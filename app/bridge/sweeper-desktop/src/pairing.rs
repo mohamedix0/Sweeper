@@ -174,7 +174,8 @@ impl PairingStore {
     /// default `%APPDATA%\Sweeper\daemon-state.json` path. Both sides resolve
     /// through this one helper; GUI pairing management operates on the same
     /// file the daemon redeems against when both processes resolve the same
-    /// absolute path (ADR 0005). A relative override resolves to no path
+    /// absolute path (ADR 0005). A relative override, or an empty or
+    /// relative `APPDATA` when no override is set, resolves to no path
     /// (unconfigured, fail-closed) rather than falling back per-process.
     pub fn configured_path() -> Option<PathBuf> {
         resolve_state_path(
@@ -417,7 +418,11 @@ fn to_dto(pairing: &StoredPairing, now: u64) -> PairingDto {
 /// non-empty absolute override wins; a relative override resolves to `None`
 /// (unconfigured, fail-closed — never a per-process current-directory file
 /// and never a fallback); an empty override is treated as unset and falls
-/// back to `%APPDATA%\Sweeper\daemon-state.json`.
+/// back to `%APPDATA%\Sweeper\daemon-state.json` only when `APPDATA` is
+/// itself non-empty and absolute — an empty or relative `APPDATA` also
+/// resolves to `None`, never a working-directory-relative default that
+/// would let processes started in different directories diverge onto
+/// different stores.
 fn resolve_state_path(
     override_path: Option<std::ffi::OsString>,
     appdata: Option<std::ffi::OsString>,
@@ -426,7 +431,9 @@ fn resolve_state_path(
         let path = PathBuf::from(value);
         return path.is_absolute().then_some(path);
     }
-    appdata.map(|v| PathBuf::from(v).join("Sweeper").join("daemon-state.json"))
+    appdata
+        .map(|v| PathBuf::from(v).join("Sweeper").join("daemon-state.json"))
+        .filter(|path| path.is_absolute())
 }
 
 /// Sibling path with `suffix` appended to the full file name
@@ -556,17 +563,40 @@ mod tests {
 
     #[test]
     fn configured_state_path_empty_override_falls_back_to_appdata() {
+        let appdata = std::env::temp_dir().join("appdata");
         let resolved = resolve_state_path(
             Some(std::ffi::OsString::new()),
-            Some(std::ffi::OsString::from("appdata")),
+            Some(appdata.as_os_str().to_os_string()),
         );
         assert_eq!(
             resolved,
-            Some(
-                PathBuf::from("appdata")
-                    .join("Sweeper")
-                    .join("daemon-state.json")
-            )
+            Some(appdata.join("Sweeper").join("daemon-state.json"))
+        );
+    }
+
+    #[test]
+    fn configured_state_path_rejects_relative_appdata_without_fallback() {
+        // A relative APPDATA would otherwise yield a working-directory-
+        // relative default path, letting GUI and daemon silently diverge
+        // onto different stores when started from different directories.
+        assert_eq!(
+            resolve_state_path(None, Some(std::ffi::OsString::from("appdata"))),
+            None
+        );
+        assert_eq!(
+            resolve_state_path(
+                Some(std::ffi::OsString::new()),
+                Some(std::ffi::OsString::from("appdata")),
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn configured_state_path_rejects_empty_appdata_without_fallback() {
+        assert_eq!(
+            resolve_state_path(None, Some(std::ffi::OsString::new())),
+            None
         );
     }
 

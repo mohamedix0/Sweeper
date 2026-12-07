@@ -16,6 +16,39 @@ fn framing_error(message: &str) -> DispatchExit {
     DispatchExit::Response((400, json!({ "error": message })))
 }
 
+/// Outcome of scanning the unread buffer for one CRLF-terminated line.
+/// The [`MAX_CHUNK_LINE_BYTES`] limit is enforced on the completed line
+/// and on buffered content alike, so it holds regardless of how the
+/// sender's TCP segments split the line.
+#[derive(Debug, PartialEq, Eq)]
+enum ChunkLineScan {
+    /// CRLF found at this content length (within the limit).
+    Complete(usize),
+    /// No CRLF yet, and the content buffered so far is within the limit.
+    Incomplete,
+    /// The line exceeds the limit, completed or still incomplete.
+    Oversized,
+}
+
+fn scan_chunk_line(unread: &[u8]) -> ChunkLineScan {
+    if let Some(idx) = find(unread, b"\r\n") {
+        return if idx > MAX_CHUNK_LINE_BYTES {
+            ChunkLineScan::Oversized
+        } else {
+            ChunkLineScan::Complete(idx)
+        };
+    }
+    // A trailing CR may be the first half of the CRLF terminator split
+    // across segments, so it is not counted as line content yet: an
+    // exactly-at-limit line whose CR arrived before its LF stays valid.
+    let trailing_cr = usize::from(unread.last() == Some(&b'\r'));
+    if unread.len() - trailing_cr > MAX_CHUNK_LINE_BYTES {
+        ChunkLineScan::Oversized
+    } else {
+        ChunkLineScan::Incomplete
+    }
+}
+
 /// Buffered reader decoding one chunked body: `chunk-size [;ext] CRLF data
 /// CRLF … 0 [;ext] CRLF trailers CRLF`.
 struct ChunkedReader<'a> {
@@ -42,17 +75,23 @@ impl<'a> ChunkedReader<'a> {
         Ok(true)
     }
 
-    /// Read one CRLF-terminated line (returned without the CRLF).
+    /// Read one CRLF-terminated line (returned without the CRLF). The
+    /// line-length limit is enforced by [`scan_chunk_line`] on the
+    /// completed line and on incomplete buffered content alike, so it
+    /// does not depend on how TCP segments deliver the line.
     fn read_line(&mut self) -> Result<Vec<u8>, DispatchExit> {
         loop {
-            if let Some(idx) = find(&self.buffer[self.pos..], b"\r\n") {
-                let end = self.pos + idx;
-                let line = self.buffer[self.pos..end].to_vec();
-                self.pos = end + 2;
-                return Ok(line);
-            }
-            if self.buffer.len() - self.pos > MAX_CHUNK_LINE_BYTES {
-                return Err(framing_error("invalid chunked body"));
+            match scan_chunk_line(&self.buffer[self.pos..]) {
+                ChunkLineScan::Complete(idx) => {
+                    let end = self.pos + idx;
+                    let line = self.buffer[self.pos..end].to_vec();
+                    self.pos = end + 2;
+                    return Ok(line);
+                }
+                ChunkLineScan::Oversized => {
+                    return Err(framing_error("invalid chunked body"));
+                }
+                ChunkLineScan::Incomplete => {}
             }
             if !self.fill_more()? {
                 return Err(framing_error("incomplete body"));
@@ -156,4 +195,56 @@ fn ensure_chunk_within_cap(chunk_size: usize, decoded_len: usize) -> Result<(), 
         return Err(framing_error("body too large"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bytes_of_len(len: usize) -> Vec<u8> {
+        vec![b'x'; len]
+    }
+
+    #[test]
+    fn scan_accepts_completed_line_at_limit() {
+        let mut unread = bytes_of_len(MAX_CHUNK_LINE_BYTES);
+        unread.extend_from_slice(b"\r\n0\r\n");
+        assert_eq!(
+            scan_chunk_line(&unread),
+            ChunkLineScan::Complete(MAX_CHUNK_LINE_BYTES)
+        );
+    }
+
+    #[test]
+    fn scan_rejects_completed_line_over_limit() {
+        let mut unread = bytes_of_len(MAX_CHUNK_LINE_BYTES + 1);
+        unread.extend_from_slice(b"\r\n");
+        assert_eq!(scan_chunk_line(&unread), ChunkLineScan::Oversized);
+    }
+
+    #[test]
+    fn scan_incomplete_at_limit_with_trailing_cr_stays_valid() {
+        // CR arrived, LF not yet: the CR is terminator, not content.
+        let mut unread = bytes_of_len(MAX_CHUNK_LINE_BYTES);
+        unread.push(b'\r');
+        assert_eq!(scan_chunk_line(&unread), ChunkLineScan::Incomplete);
+    }
+
+    #[test]
+    fn scan_rejects_incomplete_line_over_limit() {
+        assert_eq!(
+            scan_chunk_line(&bytes_of_len(MAX_CHUNK_LINE_BYTES + 1)),
+            ChunkLineScan::Oversized
+        );
+        let mut unread = bytes_of_len(MAX_CHUNK_LINE_BYTES + 1);
+        unread.push(b'\r');
+        assert_eq!(scan_chunk_line(&unread), ChunkLineScan::Oversized);
+    }
+
+    #[test]
+    fn scan_incomplete_short_line_waits_for_more() {
+        assert_eq!(scan_chunk_line(b"abc"), ChunkLineScan::Incomplete);
+        assert_eq!(scan_chunk_line(b"abc\r"), ChunkLineScan::Incomplete);
+        assert_eq!(scan_chunk_line(b""), ChunkLineScan::Incomplete);
+    }
 }

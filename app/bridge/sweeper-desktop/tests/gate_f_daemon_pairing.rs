@@ -849,6 +849,37 @@ fn chunked_body_over_cap_is_rejected_without_waiting_for_data() {
 }
 
 #[test]
+fn chunk_size_line_limit_is_enforced_on_the_completed_line() {
+    let fx = make_fixture();
+    let headers = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+    // Exactly at the 8192-byte chunk-size line limit (`0;<extension>`):
+    // the terminating zero chunk decodes to an empty body, which routes to
+    // a JSON-RPC method-not-found rather than a framing error.
+    let at_limit_line = format!("0;{}", "x".repeat(8192 - 2));
+    let request = format!("{headers}{at_limit_line}\r\n\r\n");
+    let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
+    assert_eq!(
+        status, 200,
+        "8192-byte chunk-size line must be accepted: {raw}"
+    );
+
+    // One byte over the limit: the completed line must be rejected no
+    // matter how the daemon's 4096-byte reads segment its arrival.
+    let over_limit_line = format!("0;{}", "x".repeat(8193 - 2));
+    let request = format!("{headers}{over_limit_line}\r\n\r\n");
+    let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
+    assert_eq!(
+        status, 400,
+        "8193-byte chunk-size line must be rejected: {raw}"
+    );
+    assert!(
+        raw.contains("invalid chunked body"),
+        "over-limit chunk-size line must be a framing error: {raw}"
+    );
+}
+
+#[test]
 fn eof_before_declared_length_fails_closed_and_code_survives() {
     let fx = make_fixture();
     let created =

@@ -35,8 +35,9 @@ starts an agent session, and runs without administrator rights.
   default and honours the `SWEEPER_DAEMON_PORT` override. The GUI (Tauri commands) and the
   daemon binary resolve the state path through one shared helper: a non-empty, absolute
   `SWEEPER_DAEMON_STATE` value when set, otherwise the per-user app-data path above. A relative
-  override resolves to no path on either side (fail closed, with no fallback), so the processes
-  can never silently diverge onto working-directory-relative files. Each process reads the
+  override — and likewise an empty or relative `APPDATA` when no override is set — resolves to no
+  path on either side (fail closed, with no fallback), so the processes can never silently
+  diverge onto working-directory-relative files. Each process reads the
   variable from its own environment, so the shared-file guarantee holds only when both processes
   resolve the same absolute path — the default, or the same absolute override configured for
   both; configure the override identically for the GUI and the daemon. When both resolve the
