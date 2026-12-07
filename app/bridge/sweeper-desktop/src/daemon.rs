@@ -84,60 +84,71 @@ impl<C: Clock> DaemonService<C> {
     fn handle_mcp(&self, request: &Value, authorization: Option<&str>) -> (u16, Value) {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
-        let result: Result<Value, (i64, String)> = match method {
-            "initialize" => {
-                let requested = request
-                    .pointer("/params/protocolVersion")
-                    .and_then(Value::as_str);
-                let version = match requested {
-                    Some(SUPPORTED_PROTOCOL_VERSION) => SUPPORTED_PROTOCOL_VERSION,
-                    _ => SUPPORTED_PROTOCOL_VERSION,
-                };
-                Ok(json!({
-                    "protocolVersion": version,
-                    "capabilities": { "tools": {} },
-                    "serverInfo": { "name": "sweeper-daemon", "version": "0.1.0" },
-                }))
-            }
-            "ping" => Ok(json!({})),
-            "tools/list" => Ok(json!({
-                "tools": [{
-                    "name": STATUS_TOOL,
-                    "description": "Return the authenticated principal name and effective scopes.",
-                    "inputSchema": { "type": "object", "properties": {} },
-                }]
-            })),
-            "tools/call" => {
-                let tool = request
-                    .pointer("/params/name")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if tool != STATUS_TOOL {
-                    Err((-32602, "unknown tool".to_string()))
-                } else {
-                    match self.authenticate(authorization) {
-                        Ok(principal) => {
-                            let structured = self.call_status(&principal);
-                            Ok(json!({
-                                "content": [{ "type": "text", "text": structured.to_string() }],
-                                "structuredContent": structured,
-                                "isError": false,
-                            }))
-                        }
-                        Err((status, _)) => return (status, unauthorized_body(id)),
-                    }
-                }
-            }
-            _ => Err((-32601, "method not found".to_string())),
-        };
-        match result {
-            Ok(result) => (200, json!({ "jsonrpc": "2.0", "id": id, "result": result })),
-            Err((code, message)) => (
-                200,
-                json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
-            ),
+        match method {
+            "initialize" => jsonrpc_ok(&id, initialize_result()),
+            "ping" => jsonrpc_ok(&id, json!({})),
+            "tools/list" => jsonrpc_ok(&id, tools_list_result()),
+            "tools/call" => self.call_status_tool(request, authorization, &id),
+            _ => jsonrpc_error(&id, -32601, "method not found"),
         }
     }
+
+    fn call_status_tool(
+        &self,
+        request: &Value,
+        authorization: Option<&str>,
+        id: &Value,
+    ) -> (u16, Value) {
+        let tool = request
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if tool != STATUS_TOOL {
+            return jsonrpc_error(id, -32602, "unknown tool");
+        }
+        match self.authenticate(authorization) {
+            Ok(principal) => jsonrpc_ok(id, self.status_tool_result(&principal)),
+            Err((status, _)) => (status, unauthorized_body(id.clone())),
+        }
+    }
+
+    fn status_tool_result(&self, principal: &AuthenticatedPrincipal) -> Value {
+        let structured = self.call_status(principal);
+        json!({
+            "content": [{ "type": "text", "text": structured.to_string() }],
+            "structuredContent": structured,
+            "isError": false,
+        })
+    }
+}
+
+fn initialize_result() -> Value {
+    json!({
+        "protocolVersion": SUPPORTED_PROTOCOL_VERSION,
+        "capabilities": { "tools": {} },
+        "serverInfo": { "name": "sweeper-daemon", "version": "0.1.0" },
+    })
+}
+
+fn tools_list_result() -> Value {
+    json!({
+        "tools": [{
+            "name": STATUS_TOOL,
+            "description": "Return the authenticated principal name and effective scopes.",
+            "inputSchema": { "type": "object", "properties": {} },
+        }]
+    })
+}
+
+fn jsonrpc_ok(id: &Value, result: Value) -> (u16, Value) {
+    (200, json!({ "jsonrpc": "2.0", "id": id, "result": result }))
+}
+
+fn jsonrpc_error(id: &Value, code: i64, message: &str) -> (u16, Value) {
+    (
+        200,
+        json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } }),
+    )
 }
 
 fn unauthorized() -> (u16, Value) {
@@ -196,74 +207,139 @@ fn handle_connection<C: Clock>(
     stream.write_all(response.as_bytes())
 }
 
+/// Parsed HTTP request head: request line plus the headers the daemon
+/// acts on. Body bytes already buffered past the header terminator are
+/// carried separately by [`read_header_block`].
+struct RequestHead {
+    method: String,
+    path: String,
+    content_length: usize,
+    authorization: Option<String>,
+    origin: Option<String>,
+}
+
 fn dispatch<C: Clock>(
     stream: &mut std::net::TcpStream,
     service: &DaemonService<C>,
 ) -> std::io::Result<(u16, Value)> {
-    let mut buffer = Vec::new();
     let mut chunk = [0u8; 4096];
-    // Read until header terminator, then exactly Content-Length more bytes.
+    let (head_text, buffered_body) = match read_header_block(stream, &mut chunk)? {
+        Ok(block) => block,
+        Err(response) => return Ok(response),
+    };
+    let head = parse_head(&head_text);
+    if head.content_length > MAX_REQUEST_BYTES {
+        return Ok((400, json!({ "error": "body too large" })));
+    }
+    let body = read_body(stream, buffered_body, head.content_length, &mut chunk)?;
+    if let Err(response) = check_origin(&head.origin) {
+        return Ok(response);
+    }
+    Ok(route_request(service, &head, &body))
+}
+
+/// Read until the header terminator. On success returns the lossy head
+/// text and any body bytes already buffered past the terminator; on a
+/// framing error returns the complete error response.
+/// Framing outcome of [`read_header_block`]: the head text plus body
+/// bytes buffered past the terminator, or the complete error response.
+type HeaderBlockResult = Result<(String, Vec<u8>), (u16, Value)>;
+
+fn read_header_block(
+    stream: &mut std::net::TcpStream,
+    chunk: &mut [u8; 4096],
+) -> std::io::Result<HeaderBlockResult> {
+    let mut buffer = Vec::new();
     let header_end = loop {
         if let Some(pos) = find(&buffer, b"\r\n\r\n") {
             break pos + 4;
         }
         if buffer.len() > MAX_HEADER_BYTES {
-            return Ok((400, json!({ "error": "headers too large" })));
+            return Ok(Err((400, json!({ "error": "headers too large" }))));
         }
-        let n = stream.read(&mut chunk)?;
+        let n = stream.read(chunk)?;
         if n == 0 {
-            return Ok((400, json!({ "error": "empty request" })));
+            return Ok(Err((400, json!({ "error": "empty request" }))));
         }
         buffer.extend_from_slice(&chunk[..n]);
     };
     let head = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+    let buffered_body = buffer[header_end..].to_vec();
+    Ok(Ok((head, buffered_body)))
+}
+
+fn parse_head(head: &str) -> RequestHead {
     let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();
-    let method = parts.next().unwrap_or_default();
-    let path = parts.next().unwrap_or_default();
-    let mut content_length: usize = 0;
-    let mut authorization: Option<String> = None;
-    let mut origin: Option<String> = None;
+    let mut parsed = RequestHead {
+        method: parts.next().unwrap_or_default().to_string(),
+        path: parts.next().unwrap_or_default().to_string(),
+        content_length: 0,
+        authorization: None,
+        origin: None,
+    };
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            let value = value.trim();
-            match name.trim().to_ascii_lowercase().as_str() {
-                "content-length" => content_length = value.parse().unwrap_or(0),
-                "authorization" => authorization = Some(value.to_string()),
-                "origin" => origin = Some(value.to_string()),
-                _ => {}
-            }
+            apply_header(&mut parsed, name, value);
         }
     }
-    if content_length > MAX_REQUEST_BYTES {
-        return Ok((400, json!({ "error": "body too large" })));
+    parsed
+}
+
+fn apply_header(head: &mut RequestHead, name: &str, value: &str) {
+    let value = value.trim();
+    match name.trim().to_ascii_lowercase().as_str() {
+        "content-length" => head.content_length = value.parse().unwrap_or(0),
+        "authorization" => head.authorization = Some(value.to_string()),
+        "origin" => head.origin = Some(value.to_string()),
+        _ => {}
     }
-    let mut body = buffer[header_end..].to_vec();
+}
+
+/// Read exactly `content_length` body bytes (starting from any already
+/// buffered past the headers), stopping early at end of stream.
+fn read_body(
+    stream: &mut std::net::TcpStream,
+    mut body: Vec<u8>,
+    content_length: usize,
+    chunk: &mut [u8; 4096],
+) -> std::io::Result<Vec<u8>> {
     while body.len() < content_length {
-        let n = stream.read(&mut chunk)?;
+        let n = stream.read(chunk)?;
         if n == 0 {
             break;
         }
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(content_length);
+    Ok(body)
+}
 
-    // DNS-rebinding defence: a browser Origin, when present, must be a
-    // loopback origin. Non-browser MCP hosts send no Origin at all.
-    if let Some(origin) = &origin {
-        if !is_loopback_origin(origin) {
-            return Ok((403, json!({ "error": "origin not allowed" })));
+/// DNS-rebinding defence: a browser `Origin`, when present, must be a
+/// loopback origin. Non-browser MCP hosts send no `Origin` at all.
+fn check_origin(origin: &Option<String>) -> Result<(), (u16, Value)> {
+    match origin {
+        Some(origin) if !is_loopback_origin(origin) => {
+            Err((403, json!({ "error": "origin not allowed" })))
         }
+        _ => Ok(()),
     }
-    if method != "POST" {
-        return Ok((404, json!({ "error": "not found" })));
+}
+
+fn route_request<C: Clock>(
+    service: &DaemonService<C>,
+    head: &RequestHead,
+    body: &[u8],
+) -> (u16, Value) {
+    if head.method != "POST" {
+        return (404, json!({ "error": "not found" }));
     }
-    let parsed: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-    match path {
-        "/pairings/redeem" => Ok(service.redeem(&parsed)),
-        "/mcp" => Ok(service.handle_mcp(&parsed, authorization.as_deref())),
-        _ => Ok((404, json!({ "error": "not found" }))),
+    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    match head.path.as_str() {
+        "/pairings/redeem" => service.redeem(&parsed),
+        "/mcp" => service.handle_mcp(&parsed, head.authorization.as_deref()),
+        _ => (404, json!({ "error": "not found" })),
     }
 }
 
