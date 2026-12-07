@@ -32,6 +32,24 @@ export type ExecuteCleanResponse = {
   journalErrors?: string[];
 };
 
+export type PairingStatus = 'PendingRedeem' | 'Redeemed' | 'Revoked' | 'Expired';
+
+export type Pairing = {
+  pairingId: string;
+  name: string;
+  status: PairingStatus;
+  createdAtUnixSecs: string;
+  expiresAtUnixSecs: string | null;
+  scopes: string[];
+};
+
+export type CreatePairingResult = {
+  pairingId: string;
+  name: string;
+  code: string;
+  expiresAtUnixSecs: string;
+};
+
 export type ElevationStatus = { isElevated: boolean };
 export type RelaunchResult = { launched: boolean };
 
@@ -125,6 +143,9 @@ export interface SweeperClient {
   validateCustomPath(path: string): Promise<{ path: string; allowed: boolean; reason: string }>;
   listLogs(): Promise<{ id: string; name: string; modifiedUnixSecs: string | null; sizeBytes: string | null }[]>;
   readLog(logId: string): Promise<{ id: string; content: string }>;
+  createPairing(name: string): Promise<CreatePairingResult>;
+  listPairings(): Promise<Pairing[]>;
+  revokePairing(pairingId: string): Promise<void>;
 }
 
 function isTauriRuntime(): boolean {
@@ -211,6 +232,9 @@ export function createTauriClient(): SweeperClient {
     validateCustomPath: async (path) => unwrap(await commands.validateCustomPath({ path })),
     listLogs: async () => unwrap(await commands.listLogs()),
     readLog: async (logId) => unwrap(await commands.readLog({ logId })),
+    createPairing: async (name) => unwrap(await commands.createPairing({ name })),
+    listPairings: async () => unwrap(await commands.listPairings()) as Pairing[],
+    revokePairing: async (pairingId) => { unwrap(await commands.revokePairing({ pairingId })); },
   };
 }
 

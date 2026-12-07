@@ -2,6 +2,7 @@
 
 mod analyzer;
 mod clean;
+mod daemon_pairing;
 mod elevation;
 mod log_ancestors;
 mod scan;
@@ -37,6 +38,7 @@ fn has_ancestor_sentinel_file(path: &std::path::Path) -> bool {
 
 pub use analyzer::{cancel_analyzer, start_analyzer};
 pub use clean::{execute_clean, execute_clean_default};
+pub use daemon_pairing::{create_pairing, list_pairings, revoke_pairing};
 pub use elevation::{get_elevation_status, relaunch_elevated};
 pub use scan::{cancel_scan, explain_item, get_scan_results, preview_clean, start_scan};
 pub(crate) use settings_logs::record_clean_log_summary;

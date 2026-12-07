@@ -8,7 +8,9 @@ pub mod clean_gate;
 pub mod clock;
 pub mod close_gate;
 pub mod commands_impl;
+pub mod daemon;
 pub mod elevation;
+pub mod pairing;
 pub mod session;
 pub mod settings_store;
 
@@ -30,6 +32,9 @@ pub struct AppState<C: Clock = SystemClock> {
     pub sessions: Arc<Mutex<SessionStore>>,
     /// Settings store.
     pub settings: Arc<Mutex<SettingsStore>>,
+    /// Durable pairing store shared with the local daemon (#192). The store
+    /// reloads its file per operation, so GUI and daemon never diverge.
+    pub pairings: Arc<pairing::PairingStore>,
     /// Clock for TTL enforcement.
     pub clock: C,
     /// Elevation status/relaunch provider (DI seam; tests can inject fakes).
@@ -55,10 +60,15 @@ impl AppState<SystemClock> {
             Some(path) => SettingsStore::with_path(path),
             None => SettingsStore::new_default(),
         };
+        let pairings = match pairing::PairingStore::default_path() {
+            Some(path) => Arc::new(pairing::PairingStore::with_path(path)),
+            None => Arc::new(pairing::PairingStore::new_in_memory()),
+        };
         let clean_gate = CleanGate::default();
         Self {
             sessions: Arc::new(Mutex::new(SessionStore::new())),
             settings: Arc::new(Mutex::new(settings)),
+            pairings,
             clock: SystemClock,
             elevation_provider: Arc::new(RealElevationProvider),
             single_instance: Arc::new(SingleInstanceState::new()),
@@ -85,6 +95,7 @@ impl<C: Clock> AppState<C> {
         Self {
             sessions: Arc::new(Mutex::new(SessionStore::new())),
             settings: Arc::new(Mutex::new(SettingsStore::new_default())),
+            pairings: Arc::new(pairing::PairingStore::new_in_memory()),
             clock,
             elevation_provider: Arc::new(RealElevationProvider),
             single_instance: Arc::new(SingleInstanceState::new()),

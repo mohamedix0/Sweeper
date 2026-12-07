@@ -8,6 +8,7 @@ import { AnalyzerView } from './components/AnalyzerView';
 import { CloseDraftDialog } from './components/CloseDraftDialog';
 import { AppSidebar, type View } from './components/AppSidebar';
 import { LogsView } from './components/LogsView';
+import { PairingView } from './components/PairingView';
 import { ScanAndPreviewView, type ScanAndPreviewViewHandle } from './components/ScanAndPreviewView';
 import { SettingsView } from './components/SettingsView';
 import { flushPendingDraft, isPendingDraftDirty } from './components/settings/useSettingsController';
@@ -140,6 +141,11 @@ function LogsPanel(props: { view: View; client: ReturnType<typeof createClient>;
   return <LogsView client={props.client} focusLogId={props.focusLogId} onFocusConsumed={props.onFocusConsumed} onScanAgain={props.onScanAgain} />;
 }
 
+function PairingsPanel(props: { view: View; client: ReturnType<typeof createClient> }) {
+  if (props.view !== 'pairings') return null;
+  return <PairingView client={props.client} />;
+}
+
 function ScanPanel(props: { client: ReturnType<typeof createClient>; settings: Settings | null; settingsVersion: number; elevation: ElevationStatus; scanRef: React.RefObject<ScanAndPreviewViewHandle>; onOpenLog: (logId: string) => void; onOpenSettings: (focus: SettingsFocusTarget, prefillCustomPath: string | null) => void }) {
   return (
     <ScanAndPreviewView
@@ -177,6 +183,7 @@ function ViewPanels(props: ViewPanelsProps) {
       </HiddenPanel>
       <SettingsPanel view={props.view} client={props.client} settings={props.settings} elevation={props.elevation} theme={props.theme} setTheme={props.setTheme} deepLink={props.deepLink} onDeepLinkConsumed={props.onDeepLinkConsumed} onSaved={props.onSaved} onDirtyChange={props.onSettingsDirtyChange} relaunching={props.relaunching} closePending={props.closePending} />
       <LogsPanel view={props.view} client={props.client} focusLogId={props.focusLogId} onFocusConsumed={props.onFocusConsumed} onScanAgain={props.onScanAgain} />
+      <PairingsPanel view={props.view} client={props.client} />
     </>
   );
 }
