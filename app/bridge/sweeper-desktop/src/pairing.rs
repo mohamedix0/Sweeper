@@ -4,9 +4,10 @@
 //! audit trail. Only SHA-256 hashes of one-time codes and credentials are
 //! ever persisted; plaintext secrets exist only in the create/redeem
 //! responses that first surface them. Every operation reloads the file, so
-//! the GUI process and the daemon process always observe each other's
-//! writes — there is no divergent in-memory copy to go stale (a revocation
-//! in the GUI is effective on the very next daemon request).
+//! when both processes resolve the same path (see `configured_path`) the
+//! GUI process and the daemon process observe each other's writes — there
+//! is no divergent in-memory copy to go stale (a revocation in the GUI is
+//! effective on the very next daemon request).
 //!
 //! Concurrency: every mutation runs as one load-modify-save under an
 //! exclusive interprocess file lock (`<state>.lock`, via `fs2`), so GUI and
@@ -168,11 +169,13 @@ impl PairingStore {
         resolve_state_path(None, std::env::var_os("APPDATA"))
     }
 
-    /// State path shared by the GUI and the daemon binary: a non-empty
-    /// `SWEEPER_DAEMON_STATE` override when set, otherwise the default
-    /// `%APPDATA%\Sweeper\daemon-state.json` path. Both sides resolve
-    /// through this one helper, so GUI pairing management always operates
-    /// on the same file the daemon redeems against (ADR 0005).
+    /// State path shared by the GUI and the daemon binary: a non-empty,
+    /// absolute `SWEEPER_DAEMON_STATE` override when set, otherwise the
+    /// default `%APPDATA%\Sweeper\daemon-state.json` path. Both sides resolve
+    /// through this one helper; GUI pairing management operates on the same
+    /// file the daemon redeems against when both processes resolve the same
+    /// absolute path (ADR 0005). A relative override resolves to no path
+    /// (unconfigured, fail-closed) rather than falling back per-process.
     pub fn configured_path() -> Option<PathBuf> {
         resolve_state_path(
             std::env::var_os("SWEEPER_DAEMON_STATE"),
@@ -411,14 +414,17 @@ fn to_dto(pairing: &StoredPairing, now: u64) -> PairingDto {
 }
 
 /// Resolve the shared state path from already-read environment values: a
-/// non-empty override wins; an empty override is treated as unset and
-/// falls back to `%APPDATA%\Sweeper\daemon-state.json`.
+/// non-empty absolute override wins; a relative override resolves to `None`
+/// (unconfigured, fail-closed — never a per-process current-directory file
+/// and never a fallback); an empty override is treated as unset and falls
+/// back to `%APPDATA%\Sweeper\daemon-state.json`.
 fn resolve_state_path(
     override_path: Option<std::ffi::OsString>,
     appdata: Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
     if let Some(value) = override_path.filter(|v| !v.is_empty()) {
-        return Some(PathBuf::from(value));
+        let path = PathBuf::from(value);
+        return path.is_absolute().then_some(path);
     }
     appdata.map(|v| PathBuf::from(v).join("Sweeper").join("daemon-state.json"))
 }
@@ -530,12 +536,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn configured_state_path_prefers_non_empty_override() {
+    fn configured_state_path_prefers_non_empty_absolute_override() {
+        let absolute = std::env::temp_dir().join("override-state.json");
         let resolved = resolve_state_path(
-            Some(std::ffi::OsString::from("override-state.json")),
+            Some(absolute.as_os_str().to_os_string()),
             Some(std::ffi::OsString::from("appdata")),
         );
-        assert_eq!(resolved, Some(PathBuf::from("override-state.json")));
+        assert_eq!(resolved, Some(absolute));
+    }
+
+    #[test]
+    fn configured_state_path_rejects_relative_override_without_fallback() {
+        let resolved = resolve_state_path(
+            Some(std::ffi::OsString::from("relative-state.json")),
+            Some(std::ffi::OsString::from("appdata")),
+        );
+        assert_eq!(resolved, None);
     }
 
     #[test]

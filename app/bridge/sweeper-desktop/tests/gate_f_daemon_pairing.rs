@@ -116,6 +116,44 @@ fn http_post_raw(params: HttpPostParams) -> (u16, String) {
     (status, raw[body_start + 4..].to_string())
 }
 
+/// Send raw request bytes (optionally half-closing the write side, to model
+/// an EOF-truncated body) and return status + exact response body text.
+fn http_raw_request(addr: SocketAddr, request: &[u8], half_close: bool) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).expect("connect daemon");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("read timeout");
+    stream.write_all(request).expect("write request");
+    if half_close {
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("half-close write side");
+    }
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read response");
+    let status: u16 = raw
+        .split_whitespace()
+        .nth(1)
+        .expect("status token")
+        .parse()
+        .expect("numeric status");
+    let body_start = raw.find("\r\n\r\n").expect("header/body split");
+    (status, raw[body_start + 4..].to_string())
+}
+
+/// Chunked-transfer encoding of `body`, split after `split_at` bytes with a
+/// chunk extension on the first chunk and one trailer line.
+fn chunked_body(body: &str, split_at: usize) -> String {
+    let (first, rest) = body.split_at(split_at);
+    format!(
+        "{:x};ext=1\r\n{}\r\n{:x}\r\n{}\r\n0\r\nX-Trailer: done\r\n\r\n",
+        first.len(),
+        first,
+        rest.len(),
+        rest
+    )
+}
+
 fn redeem_code(addr: SocketAddr, code: &str) -> (u16, serde_json::Value) {
     let body = serde_json::json!({ "code": code }).to_string();
     http_post(addr, "/pairings/redeem", &body, &[])
@@ -391,6 +429,7 @@ fn origin_table_drive_on_both_endpoints() {
         "http://a127.0.0.1",
         "http://user@localhost:43117",
         "http://localhost@evil.example",
+        "http://[localhost]:43117",
         "http://localhost.:43117",
         "http://evil.example",
         "http://::1",
@@ -442,6 +481,7 @@ fn host_header_must_be_present_and_loopback() {
         (Some("localhost.evil.example"), 403, "suffix Host"),
         (Some("a127.0.0.1"), 403, "prefixed Host"),
         (Some("user@localhost:43117"), 403, "userinfo Host"),
+        (Some("[localhost]:43117"), 403, "bracketed localhost Host"),
         (Some("localhost:43117"), 200, "localhost Host"),
         (Some("127.0.0.1:43117"), 200, "ipv4 Host"),
         (Some("[::1]:43117"), 200, "ipv6 Host"),
@@ -753,4 +793,83 @@ fn real_daemon_binary_survives_restart_with_same_state_file() {
         result["result"]["structuredContent"]["principal_name"],
         "Binary Host"
     );
+}
+
+#[test]
+fn chunked_initialize_and_redeem_requests_are_decoded() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Chunked Host".to_string()).expect("create");
+
+    let init_body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-11-25" }
+    })
+    .to_string();
+    let init_request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\
+         Connection: close\r\n\r\n{}",
+        chunked_body(&init_body, 10)
+    );
+    let (status, raw) = http_raw_request(fx.addr, init_request.as_bytes(), false);
+    assert_eq!(status, 200, "chunked initialize must succeed: {raw}");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("initialize JSON");
+    assert_eq!(
+        parsed["result"]["protocolVersion"], "2025-11-25",
+        "chunked initialize must reach handle_mcp as JSON"
+    );
+
+    let redeem_body = serde_json::json!({ "code": created.code }).to_string();
+    let redeem_request = format!(
+        "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{}",
+        chunked_body(&redeem_body, 6)
+    );
+    let (status, raw) = http_raw_request(fx.addr, redeem_request.as_bytes(), false);
+    assert_eq!(status, 200, "chunked redeem must succeed: {raw}");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("redeem JSON");
+    assert_eq!(parsed["principal_name"], "Chunked Host");
+}
+
+#[test]
+fn chunked_body_over_cap_is_rejected_without_waiting_for_data() {
+    let fx = make_fixture();
+    // One chunk declaring more than the 64 KiB decoded cap: the daemon must
+    // fail fast on the size line alone, not buffer or await the data.
+    let request = format!(
+        "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+        64 * 1024 + 1
+    );
+    let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
+    assert_eq!(
+        status, 400,
+        "oversized chunked body must be rejected: {raw}"
+    );
+}
+
+#[test]
+fn eof_before_declared_length_fails_closed_and_code_survives() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Truncated Host".to_string()).expect("create");
+    let body = serde_json::json!({ "code": created.code }).to_string();
+    // Declare one byte more than the complete JSON body, then half-close:
+    // the incomplete request must be a framing error, never dispatched.
+    let request = format!(
+        "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len() + 1,
+        body
+    );
+    let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), true);
+    assert_eq!(status, 400, "EOF before declared length must fail: {raw}");
+
+    // The truncated attempt must not have consumed the one-time code.
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(
+        status, 200,
+        "code must survive the truncated request: {redeemed}"
+    );
+    assert_eq!(redeemed["principal_name"], "Truncated Host");
 }

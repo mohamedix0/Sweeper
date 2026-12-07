@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatContractError, type CreatePairingResult, type Pairing, type SweeperClient } from '../api/client';
 
+// Mirrors the backend cap (pairing.rs MAX_PAIRING_NAME_CHARS): the name is
+// trimmed, then counted in Unicode code points — not UTF-16 code units — so
+// supplementary characters (e.g. emoji) are not short-changed. The backend
+// check remains the final authority.
+const MAX_PAIRING_NAME_CODE_POINTS = 128;
+
 function statusLabel(status: Pairing['status']): string {
   switch (status) {
     case 'PendingRedeem':
@@ -92,6 +98,12 @@ export function PairingView(props: { client: SweeperClient }) {
   };
 
   const onCreate = async () => {
+    const trimmedName = name.trim();
+    if (!trimmedName) return;
+    if (Array.from(trimmedName).length > MAX_PAIRING_NAME_CODE_POINTS) {
+      setError('pairing name is too long');
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -100,7 +112,9 @@ export function PairingView(props: { client: SweeperClient }) {
       setName('');
       await reload();
     } catch (e) {
-      setCreated(null);
+      // Retain any already-displayed one-time code: a failed later creation
+      // does not invalidate the still-pending earlier pairing, whose code
+      // listPairings can never return again.
       setError(formatContractError(e));
     } finally {
       setBusy(false);
@@ -122,6 +136,9 @@ export function PairingView(props: { client: SweeperClient }) {
       setBusy(false);
     }
   };
+
+  const trimmedName = name.trim();
+  const nameTooLong = Array.from(trimmedName).length > MAX_PAIRING_NAME_CODE_POINTS;
 
   return (
     <section aria-label="Agent pairings" className="pairing-view">
@@ -145,9 +162,8 @@ export function PairingView(props: { client: SweeperClient }) {
           value={name}
           onChange={(event) => setName(event.target.value)}
           placeholder="e.g. Coding agent host"
-          maxLength={128}
         />
-        <button type="submit" disabled={busy || name.trim() === ''}>
+        <button type="submit" disabled={busy || trimmedName === '' || nameTooLong}>
           Create pairing
         </button>
       </form>

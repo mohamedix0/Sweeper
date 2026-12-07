@@ -25,6 +25,8 @@ pub const STATUS_TOOL: &str = "sweeper_status";
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// Cap on one chunk-size line in a chunked body (extensions included).
+const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
 /// Absolute per-connection deadline measured from accept time. A client
 /// drip-feeding bytes inside the per-read timeout still cannot hold a
 /// connection (and its thread) beyond this bound (anti-slowloris).
@@ -303,6 +305,9 @@ struct RequestHead {
     method: String,
     path: String,
     content_length: usize,
+    /// Final `Transfer-Encoding` token is `chunked`: the body is decoded
+    /// chunk-by-chunk (RFC 9112 §7.1) instead of by `Content-Length`.
+    chunked: bool,
     authorization: Option<String>,
     origin: Option<String>,
     host: Option<String>,
@@ -349,16 +354,22 @@ fn dispatch_inner<C: Clock>(
     // Host/Origin gate runs before the body is read: a rejected peer cannot
     // make the daemon buffer (or wait for) its body at all.
     check_host_and_origin(&head).map_err(DispatchExit::Response)?;
-    if head.content_length > MAX_REQUEST_BYTES {
-        return Ok((400, json!({ "error": "body too large" })));
-    }
-    let body = read_body(BodyReadParams {
-        stream,
-        buffered_body,
-        content_length: head.content_length,
-        chunk: &mut chunk,
-        deadline,
-    })?;
+    let body = if head.chunked {
+        // Chunked framing supersedes Content-Length (RFC 9112 §7.1); the
+        // decoded byte cap and the connection deadline apply throughout.
+        read_chunked_body(stream, buffered_body, &mut chunk, deadline)?
+    } else {
+        if head.content_length > MAX_REQUEST_BYTES {
+            return Ok((400, json!({ "error": "body too large" })));
+        }
+        read_body(BodyReadParams {
+            stream,
+            buffered_body,
+            content_length: head.content_length,
+            chunk: &mut chunk,
+            deadline,
+        })?
+    };
     Ok(route_request(service, &head, &body))
 }
 
@@ -426,6 +437,7 @@ fn parse_head(head: &str) -> RequestHead {
         method: parts.next().unwrap_or_default().to_string(),
         path: parts.next().unwrap_or_default().to_string(),
         content_length: 0,
+        chunked: false,
         authorization: None,
         origin: None,
         host: None,
@@ -442,6 +454,12 @@ fn apply_header(head: &mut RequestHead, name: &str, value: &str) {
     let value = value.trim();
     match name.trim().to_ascii_lowercase().as_str() {
         "content-length" => head.content_length = value.parse().unwrap_or(0),
+        "transfer-encoding" => {
+            head.chunked = value
+                .rsplit(',')
+                .next()
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("chunked"));
+        }
         "authorization" => head.authorization = Some(value.to_string()),
         "origin" => head.origin = Some(value.to_string()),
         "host" => head.host = Some(value.to_string()),
@@ -460,8 +478,10 @@ struct BodyReadParams<'a> {
 }
 
 /// Read exactly `content_length` body bytes (starting from any already
-/// buffered past the headers), stopping early at end of stream.
-fn read_body(params: BodyReadParams) -> std::io::Result<Vec<u8>> {
+/// buffered past the headers). EOF before the declared length is an
+/// incomplete message (RFC 9112 §7.2): a framing error is returned and the
+/// partial body is never dispatched.
+fn read_body(params: BodyReadParams) -> Result<Vec<u8>, DispatchExit> {
     let BodyReadParams {
         stream,
         buffered_body: mut body,
@@ -472,12 +492,146 @@ fn read_body(params: BodyReadParams) -> std::io::Result<Vec<u8>> {
     while body.len() < content_length {
         let n = read_with_deadline(stream, chunk, deadline)?;
         if n == 0 {
-            break;
+            return Err(DispatchExit::Response((
+                400,
+                json!({ "error": "incomplete body" }),
+            )));
         }
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(content_length);
     Ok(body)
+}
+
+fn framing_error(message: &str) -> DispatchExit {
+    DispatchExit::Response((400, json!({ "error": message })))
+}
+
+/// Buffered reader decoding one chunked body: `chunk-size [;ext] CRLF data
+/// CRLF … 0 [;ext] CRLF trailers CRLF`. Every fill honours the connection
+/// deadline; decoded bytes are capped at [`MAX_REQUEST_BYTES`] checked
+/// before each chunk is read, and EOF anywhere before the terminating
+/// chunk is an incomplete body.
+struct ChunkedReader<'a> {
+    stream: &'a mut TcpStream,
+    chunk: &'a mut [u8; 4096],
+    deadline: Instant,
+    buffer: Vec<u8>,
+    pos: usize,
+}
+
+impl<'a> ChunkedReader<'a> {
+    /// Fill the buffer from the stream; `false` means EOF. Consumed bytes
+    /// are compacted away first so the buffer holds only unread data.
+    fn fill_more(&mut self) -> Result<bool, DispatchExit> {
+        if self.pos > 0 {
+            self.buffer.drain(..self.pos);
+            self.pos = 0;
+        }
+        let n = read_with_deadline(self.stream, self.chunk, self.deadline)?;
+        if n == 0 {
+            return Ok(false);
+        }
+        self.buffer.extend_from_slice(&self.chunk[..n]);
+        Ok(true)
+    }
+
+    /// Read one CRLF-terminated line (returned without the CRLF).
+    fn read_line(&mut self) -> Result<Vec<u8>, DispatchExit> {
+        loop {
+            if let Some(idx) = find(&self.buffer[self.pos..], b"\r\n") {
+                let end = self.pos + idx;
+                let line = self.buffer[self.pos..end].to_vec();
+                self.pos = end + 2;
+                return Ok(line);
+            }
+            if self.buffer.len() - self.pos > MAX_CHUNK_LINE_BYTES {
+                return Err(framing_error("invalid chunked body"));
+            }
+            if !self.fill_more()? {
+                return Err(framing_error("incomplete body"));
+            }
+        }
+    }
+
+    /// Append exactly `count` bytes to `decoded`, reading as needed.
+    fn read_exact_into(
+        &mut self,
+        decoded: &mut Vec<u8>,
+        mut count: usize,
+    ) -> Result<(), DispatchExit> {
+        while count > 0 {
+            if self.pos < self.buffer.len() {
+                let take = count.min(self.buffer.len() - self.pos);
+                decoded.extend_from_slice(&self.buffer[self.pos..self.pos + take]);
+                self.pos += take;
+                count -= take;
+            } else if !self.fill_more()? {
+                return Err(framing_error("incomplete body"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Consume the CRLF that follows each chunk's data.
+    fn expect_crlf(&mut self) -> Result<(), DispatchExit> {
+        let mut terminator = Vec::new();
+        self.read_exact_into(&mut terminator, 2)?;
+        if terminator != b"\r\n" {
+            return Err(framing_error("invalid chunked body"));
+        }
+        Ok(())
+    }
+}
+
+/// Decode a `Transfer-Encoding: chunked` body starting from any bytes
+/// buffered past the headers, enforcing the decoded-size cap and the
+/// connection deadline while decoding.
+fn read_chunked_body(
+    stream: &mut TcpStream,
+    buffered_body: Vec<u8>,
+    chunk: &mut [u8; 4096],
+    deadline: Instant,
+) -> Result<Vec<u8>, DispatchExit> {
+    let mut reader = ChunkedReader {
+        stream,
+        chunk,
+        deadline,
+        buffer: buffered_body,
+        pos: 0,
+    };
+    let mut decoded = Vec::new();
+    loop {
+        let line = reader.read_line()?;
+        let line = String::from_utf8_lossy(&line);
+        let size_token = line.split(';').next().unwrap_or("").trim();
+        if size_token.is_empty() || !size_token.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(framing_error("invalid chunked body"));
+        }
+        let chunk_size = usize::from_str_radix(size_token, 16)
+            .map_err(|_| framing_error("invalid chunked body"))?;
+        if chunk_size == 0 {
+            // Trailer section: lines until the empty line, size-capped.
+            let mut trailer_bytes = 0usize;
+            loop {
+                let trailer = reader.read_line()?;
+                if trailer.is_empty() {
+                    break;
+                }
+                trailer_bytes += trailer.len() + 2;
+                if trailer_bytes > MAX_HEADER_BYTES {
+                    return Err(framing_error("invalid chunked body"));
+                }
+            }
+            break;
+        }
+        if chunk_size > MAX_REQUEST_BYTES - decoded.len() {
+            return Err(framing_error("body too large"));
+        }
+        reader.read_exact_into(&mut decoded, chunk_size)?;
+        reader.expect_crlf()?;
+    }
+    Ok(decoded)
 }
 
 /// DNS-rebinding defence in depth, checked before any body is read:
@@ -626,12 +780,13 @@ fn is_valid_port(port: &str) -> bool {
 }
 
 fn is_loopback_host(host: &str, bracketed: bool) -> bool {
-    if host.eq_ignore_ascii_case("localhost") {
-        return true;
-    }
-    // Bracketed form: the only accepted IPv6 literal is ::1.
+    // Bracketed form: the only accepted literal is ::1 — bracketed
+    // `localhost` (or any bracketed IPv4) is rejected per ADR 0005.
     if bracketed {
         return host == "::1";
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
     }
     is_loopback_ipv4(host)
 }

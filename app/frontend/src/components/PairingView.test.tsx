@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { PairingView } from './PairingView';
@@ -238,6 +238,59 @@ describe('PairingView', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('failed to persist pairings');
     expect(screen.queryByText('one-time-code-123')).not.toBeInTheDocument();
+  });
+
+  it('retains the displayed code when a later creation fails', async () => {
+    const user = userEvent.setup();
+    let createdCount = 0;
+    const createPairing = vi.fn(async (name: string) => {
+      createdCount += 1;
+      if (createdCount === 1) {
+        return {
+          pairingId: 'pairing-1',
+          name,
+          code: 'code-A',
+          expiresAtUnixSecs: futureExpiry(),
+        };
+      }
+      throw { code: 'internal', details: { reason: 'failed to persist pairings' } };
+    });
+    render(<PairingView client={clientWith({ createPairing } as Partial<SweeperClient>)} />);
+    await user.type(screen.getByLabelText(/pairing name/i), 'Host A');
+    await user.click(screen.getByRole('button', { name: /create pairing/i }));
+    expect(await screen.findByText('code-A')).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/pairing name/i), 'Host B');
+    await user.click(screen.getByRole('button', { name: /create pairing/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('failed to persist pairings');
+    expect(screen.getByText('code-A')).toBeInTheDocument();
+  });
+
+  it('accepts backend-valid names over 128 UTF-16 units and rejects 129 code points', async () => {
+    const user = userEvent.setup();
+    const createPairing = vi.fn(async (name: string) => ({
+      pairingId: 'pairing-1',
+      name,
+      code: 'one-time-code-123',
+      expiresAtUnixSecs: futureExpiry(),
+    }));
+    render(<PairingView client={clientWith({ createPairing } as Partial<SweeperClient>)} />);
+    const input = screen.getByLabelText(/pairing name/i) as HTMLInputElement;
+    const submit = screen.getByRole('button', { name: /create pairing/i });
+    expect(input).not.toHaveAttribute('maxlength');
+
+    // 128 supplementary characters are 256 UTF-16 code units but 128 code
+    // points after trimming — exactly the backend cap, so valid.
+    const maxEmojiName = `  ${'😀'.repeat(128)}  `;
+    fireEvent.change(input, { target: { value: maxEmojiName } });
+    expect(submit).not.toBeDisabled();
+    await user.click(submit);
+    expect(createPairing).toHaveBeenCalledWith(maxEmojiName);
+    expect(await screen.findByText('one-time-code-123')).toBeInTheDocument();
+
+    // 129 code points after trimming exceed the backend cap.
+    fireEvent.change(input, { target: { value: '😀'.repeat(129) } });
+    expect(submit).toBeDisabled();
   });
 
   it('does not resurrect the code after unmount and remount', async () => {
