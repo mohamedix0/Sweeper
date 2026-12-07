@@ -8,7 +8,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sweeper_desktop::clock::FixedClock;
+use sweeper_desktop::clock::{FixedClock, SystemClock};
 use sweeper_desktop::commands_impl;
 use sweeper_desktop::daemon::{spawn_loopback, DaemonService};
 use sweeper_desktop::pairing::PairingStore;
@@ -70,6 +70,15 @@ struct HttpPostParams<'a> {
 /// Like [`http_post`] but with a caller-controlled `Host` header
 /// (`None` omits it entirely, for the Host-header table-drive).
 fn http_post_with_host(params: HttpPostParams) -> (u16, serde_json::Value) {
+    let (status, raw_body) = http_post_raw(params);
+    let json: serde_json::Value =
+        serde_json::from_str(raw_body.trim()).expect("JSON response body");
+    (status, json)
+}
+
+/// Raw variant of [`http_post_with_host`]: returns the status and the exact
+/// response body text (so empty-body responses can be asserted directly).
+fn http_post_raw(params: HttpPostParams) -> (u16, String) {
     let HttpPostParams {
         addr,
         path,
@@ -104,9 +113,7 @@ fn http_post_with_host(params: HttpPostParams) -> (u16, serde_json::Value) {
         .parse()
         .expect("numeric status");
     let body_start = raw.find("\r\n\r\n").expect("header/body split");
-    let json: serde_json::Value =
-        serde_json::from_str(raw[body_start + 4..].trim()).expect("JSON response body");
-    (status, json)
+    (status, raw[body_start + 4..].to_string())
 }
 
 fn redeem_code(addr: SocketAddr, code: &str) -> (u16, serde_json::Value) {
@@ -330,6 +337,24 @@ fn initialize_handshake_echoes_supported_protocol_version() {
     assert_eq!(status, 200, "unsupported initialize body: {body}");
     assert_eq!(body["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(body["result"]["serverInfo"]["name"], "sweeper-daemon");
+}
+
+#[test]
+fn initialized_notification_returns_202_with_empty_body() {
+    let fx = make_fixture();
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "method": "notifications/initialized", "params": {}
+    })
+    .to_string();
+    let (status, raw_body) = http_post_raw(HttpPostParams {
+        addr: fx.addr,
+        path: "/mcp",
+        body: &body,
+        headers: &[],
+        host: Some("127.0.0.1"),
+    });
+    assert_eq!(status, 202, "initialized notification must be accepted");
+    assert_eq!(raw_body, "", "initialized notification must have no body");
 }
 
 #[test]
@@ -645,8 +670,8 @@ fn concurrent_store_instances_redeem_exactly_once_and_lose_no_creates() {
     let s1 = store_a.clone();
     let s2 = store_b.clone();
     let code1 = code.clone();
-    let t1 = std::thread::spawn(move || s1.redeem(&code1, T0).is_ok());
-    let t2 = std::thread::spawn(move || s2.redeem(&code, T0).is_ok());
+    let t1 = std::thread::spawn(move || s1.redeem(&code1, || T0).is_ok());
+    let t2 = std::thread::spawn(move || s2.redeem(&code, || T0).is_ok());
     let wins = [t1.join().expect("t1"), t2.join().expect("t2")]
         .iter()
         .filter(|w| **w)
@@ -663,13 +688,16 @@ impl Drop for BinaryGuard {
 }
 
 fn spawn_daemon_binary(state_path: &std::path::Path, port: u16) -> BinaryGuard {
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_sweeper-daemon"))
+    let child = std::process::Command::new(env!("CARGO_BIN_EXE_sweeper-daemon"))
         .env("SWEEPER_DAEMON_STATE", state_path)
         .env("SWEEPER_DAEMON_PORT", port.to_string())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn sweeper-daemon binary");
+    // Guard immediately: if the readiness assertion below panics, dropping
+    // the guard kills and waits for the child instead of leaking it.
+    let mut guard = BinaryGuard(child);
     let addr: SocketAddr = ([127, 0, 0, 1], port).into();
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
@@ -682,8 +710,8 @@ fn spawn_daemon_binary(state_path: &std::path::Path, port: u16) -> BinaryGuard {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let _ = child.try_wait().expect("check child");
-    BinaryGuard(child)
+    let _ = guard.0.try_wait().expect("check child");
+    guard
 }
 
 fn free_loopback_port() -> u16 {
@@ -695,8 +723,10 @@ fn free_loopback_port() -> u16 {
 fn real_daemon_binary_survives_restart_with_same_state_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let state_path = dir.path().join("daemon-state.json");
-    let clock = FixedClock::new(T0);
-    let mut state = AppState::with_clock(clock);
+    // The daemon binary uses the system clock, so create its pairing with
+    // the same clock; a fixed T0 expiry would lapse once real time passes
+    // it. (`FixedClock` stays for the in-process boundary tests above.)
+    let mut state = AppState::with_clock(SystemClock);
     state.pairings = Arc::new(PairingStore::with_path(state_path.clone()));
     let created =
         commands_impl::create_pairing(&state, "Binary Host".to_string()).expect("GUI creates");

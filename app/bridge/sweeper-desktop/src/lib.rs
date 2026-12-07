@@ -60,7 +60,9 @@ impl AppState<SystemClock> {
             Some(path) => SettingsStore::with_path(path),
             None => SettingsStore::new_default(),
         };
-        let pairings = match pairing::PairingStore::default_path() {
+        // Same shared helper the daemon binary uses: honours
+        // `SWEEPER_DAEMON_STATE` when set, else the app-data default.
+        let pairings = match pairing::PairingStore::configured_path() {
             Some(path) => Arc::new(pairing::PairingStore::with_path(path)),
             // No derivable durable path: fail closed like the daemon binary
             // (which refuses to start) instead of silently falling back to

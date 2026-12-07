@@ -163,10 +163,21 @@ impl PairingStore {
     }
 
     /// Default state path: `%APPDATA%\Sweeper\daemon-state.json`, alongside
-    /// `settings.json` so GUI and daemon derive it identically.
+    /// `settings.json`.
     pub fn default_path() -> Option<PathBuf> {
-        std::env::var_os("APPDATA")
-            .map(|v| PathBuf::from(v).join("Sweeper").join("daemon-state.json"))
+        resolve_state_path(None, std::env::var_os("APPDATA"))
+    }
+
+    /// State path shared by the GUI and the daemon binary: a non-empty
+    /// `SWEEPER_DAEMON_STATE` override when set, otherwise the default
+    /// `%APPDATA%\Sweeper\daemon-state.json` path. Both sides resolve
+    /// through this one helper, so GUI pairing management always operates
+    /// on the same file the daemon redeems against (ADR 0005).
+    pub fn configured_path() -> Option<PathBuf> {
+        resolve_state_path(
+            std::env::var_os("SWEEPER_DAEMON_STATE"),
+            std::env::var_os("APPDATA"),
+        )
     }
 
     /// Run `f` against the current state under the store lock, reloading the
@@ -297,9 +308,19 @@ impl PairingStore {
     /// unknown codes are all rejected with the same error so the endpoint
     /// is not an oracle for which codes exist. An expired-code attempt
     /// clears the stored code hash and persists that transition.
-    pub fn redeem(&self, code: &str, now: u64) -> Result<RedeemedPairing, PairingError> {
+    ///
+    /// `now` is invoked inside the locked transaction, immediately before
+    /// expiry validation: a timestamp sampled before waiting for the
+    /// exclusive store lock could otherwise redeem a code whose expiry
+    /// passed during the lock wait.
+    pub fn redeem(
+        &self,
+        code: &str,
+        now: impl FnOnce() -> u64,
+    ) -> Result<RedeemedPairing, PairingError> {
         let presented_hash = hash_hex(code.trim());
         self.with_locked_state(true, |state| {
+            let now = now();
             let Some(index) = state.pairings.iter().position(|p| {
                 p.code_hash
                     .as_deref()
@@ -387,6 +408,19 @@ fn to_dto(pairing: &StoredPairing, now: u64) -> PairingDto {
         expires_at_unix_secs: expires,
         scopes: pairing.scopes.clone(),
     }
+}
+
+/// Resolve the shared state path from already-read environment values: a
+/// non-empty override wins; an empty override is treated as unset and
+/// falls back to `%APPDATA%\Sweeper\daemon-state.json`.
+fn resolve_state_path(
+    override_path: Option<std::ffi::OsString>,
+    appdata: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(value) = override_path.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(value));
+    }
+    appdata.map(|v| PathBuf::from(v).join("Sweeper").join("daemon-state.json"))
 }
 
 /// Sibling path with `suffix` appended to the full file name
@@ -487,4 +521,70 @@ fn ct_eq(a: &str, b: &str) -> bool {
         diff |= a[i] ^ b[i];
     }
     diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn configured_state_path_prefers_non_empty_override() {
+        let resolved = resolve_state_path(
+            Some(std::ffi::OsString::from("override-state.json")),
+            Some(std::ffi::OsString::from("appdata")),
+        );
+        assert_eq!(resolved, Some(PathBuf::from("override-state.json")));
+    }
+
+    #[test]
+    fn configured_state_path_empty_override_falls_back_to_appdata() {
+        let resolved = resolve_state_path(
+            Some(std::ffi::OsString::new()),
+            Some(std::ffi::OsString::from("appdata")),
+        );
+        assert_eq!(
+            resolved,
+            Some(
+                PathBuf::from("appdata")
+                    .join("Sweeper")
+                    .join("daemon-state.json")
+            )
+        );
+    }
+
+    #[test]
+    fn configured_state_path_without_any_source_is_none() {
+        assert_eq!(resolve_state_path(None, None), None);
+        assert_eq!(
+            resolve_state_path(Some(std::ffi::OsString::new()), None),
+            None
+        );
+    }
+
+    #[test]
+    fn redeem_samples_clock_inside_lock_and_rejects_past_expiry() {
+        let store = PairingStore::new_in_memory();
+        let (_, code) = store.create("Host", 1_000).expect("create pairing");
+        let sampled = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&sampled);
+        let result = store.redeem(&code, || {
+            flag.store(true, Ordering::SeqCst);
+            // Expiry is creation (1_000) + TTL (600) = 1_600; the lock wait
+            // carried the transaction to 1_601.
+            1_601
+        });
+        assert!(result.is_err());
+        assert_eq!(result.err(), Some(PairingError::CodeInvalid));
+        assert!(sampled.load(Ordering::SeqCst), "clock sampled by redeem");
+    }
+
+    #[test]
+    fn redeem_at_exact_expiry_succeeds_with_inside_clock() {
+        let store = PairingStore::new_in_memory();
+        let (_, code) = store.create("Host", 1_000).expect("create pairing");
+        let redeemed = store.redeem(&code, || 1_600).expect("redeem at expiry");
+        assert!(!redeemed.credential.is_empty());
+    }
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatContractError, type CreatePairingResult, type Pairing, type SweeperClient } from '../api/client';
 
 function statusLabel(status: Pairing['status']): string {
@@ -22,11 +22,20 @@ export function PairingView(props: { client: SweeperClient }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
+  const reloadGeneration = useRef(0);
+
   const reload = useCallback(async () => {
+    reloadGeneration.current += 1;
+    const generation = reloadGeneration.current;
     try {
-      setPairings(await client.listPairings());
+      const result = await client.listPairings();
+      // A newer reload may have completed while this one was in flight; its
+      // response is stale and must not replace newer pairing data.
+      if (generation !== reloadGeneration.current) return;
+      setPairings(result);
       setError(null);
     } catch (e) {
+      if (generation !== reloadGeneration.current) return;
       setError(formatContractError(e));
     }
   }, [client]);
@@ -62,13 +71,24 @@ export function PairingView(props: { client: SweeperClient }) {
 
   const onCopyCode = async () => {
     if (!created) return;
-    try {
-      await navigator.clipboard?.writeText(created.code);
-    } catch {
-      // Clipboard unavailable or denied: the code is still cleared below so
-      // it never lingers on screen after the user has tried to copy it.
+    const copiedId = created.pairingId;
+    const copiedCode = created.code;
+    const clipboard = navigator.clipboard;
+    if (!clipboard?.writeText) {
+      setError('Clipboard is unavailable — copy the code manually.');
+      return;
     }
-    setCreated(null);
+    try {
+      await clipboard.writeText(copiedCode);
+    } catch {
+      // Keep the one-time code on screen so the user can retry copying it
+      // (or copy it manually) instead of having to create a new pairing.
+      setError('Clipboard copy failed — copy the code manually.');
+      return;
+    }
+    // Clear only the code that was copied: a newer pairing created while
+    // the clipboard write was pending must keep its code visible.
+    setCreated((current) => (current && current.pairingId === copiedId ? null : current));
   };
 
   const onCreate = async () => {
@@ -92,6 +112,9 @@ export function PairingView(props: { client: SweeperClient }) {
     setError(null);
     try {
       await client.revokePairing(pairingId);
+      // Revocation succeeded: clear the matching one-time code at the
+      // confirmed transition, even if the follow-up list request fails.
+      setCreated((current) => (current && current.pairingId === pairingId ? null : current));
       await reload();
     } catch (e) {
       setError(formatContractError(e));
@@ -149,6 +172,9 @@ export function PairingView(props: { client: SweeperClient }) {
       ) : null}
 
       <h3>Existing pairings</h3>
+      <button type="button" disabled={busy} onClick={() => void reload()}>
+        Refresh pairings
+      </button>
       {pairings.length === 0 ? (
         <p>No pairings yet.</p>
       ) : (

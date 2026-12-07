@@ -49,7 +49,9 @@ impl<C: Clock> DaemonService<C> {
 
     fn redeem(&self, body: &Value) -> (u16, Value) {
         let code = body.get("code").and_then(Value::as_str).unwrap_or("");
-        match self.store.redeem(code, self.clock.now_unix_secs()) {
+        // The clock is borrowed by the closure so the store samples it
+        // inside the locked transaction (see `PairingStore::redeem`).
+        match self.store.redeem(code, || self.clock.now_unix_secs()) {
             Ok(redeemed) => (
                 200,
                 json!({
@@ -97,6 +99,10 @@ impl<C: Clock> DaemonService<C> {
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
         match method {
             "initialize" => jsonrpc_ok(&id, initialize_result()),
+            // MCP notifications are accepted with HTTP 202 and no body; the
+            // JSON value here is a placeholder that `handle_connection`
+            // never serializes for a 202 response.
+            "notifications/initialized" => (202, Value::Null),
             "ping" => jsonrpc_ok(&id, json!({})),
             "tools/list" => jsonrpc_ok(&id, tools_list_result()),
             "tools/call" => self.call_status_tool(request, authorization, &id),
@@ -265,9 +271,15 @@ fn handle_connection<C: Clock>(
 ) -> std::io::Result<()> {
     let deadline = accepted_at + Duration::from_secs(CONNECTION_DEADLINE_SECS);
     let (status, body) = dispatch(&mut stream, service, deadline)?;
-    let payload = body.to_string();
+    // A 202 response (accepted MCP notification) carries no body.
+    let payload = if status == 202 {
+        String::new()
+    } else {
+        body.to_string()
+    };
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",

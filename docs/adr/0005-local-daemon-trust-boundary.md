@@ -31,15 +31,17 @@ starts an agent session, and runs without administrator rights.
 - **One shared durable store.** Principal/pairing, scope, and audit state live in a single JSON
   file, `daemon-state.json`, next to `settings.json` under the per-user app-data directory
   (`%APPDATA%\Sweeper\daemon-state.json`). The daemon binary listens on loopback port 43117 by
-  default and honours the `SWEEPER_DAEMON_STATE` (state-file path) and `SWEEPER_DAEMON_PORT`
-  overrides. When those overrides are unset, the GUI (Tauri commands) and the daemon binary
-  derive the same durable path and load-modify-save the same file per operation under an
-  exclusive interprocess lock (atomic temp-file replace on save), so a GUI revocation is effective
-  on the very next daemon request and a one-time code still redeems exactly once across
-  processes. An unreadable or unparseable state file fails closed and is never overwritten. If
-  no state path can be derived, both sides fail fast rather than falling back to a
-  current-directory or in-memory store. Plaintext codes and credentials are never written to disk
-  or to the audit trail (audit records event, pairing id, and timestamp only).
+  default and honours the `SWEEPER_DAEMON_PORT` override. The GUI (Tauri commands) and the
+  daemon binary resolve the state path through one shared helper: a non-empty
+  `SWEEPER_DAEMON_STATE` value when set, otherwise the per-user app-data path above. Both sides
+  therefore always load-modify-save the same file per operation under an exclusive interprocess
+  lock (atomic temp-file replace on save) — with or without the override — so a GUI-created code
+  redeems at the daemon, a GUI revocation is effective on the very next daemon request, and a
+  one-time code still redeems exactly once across processes. An unreadable or unparseable state
+  file fails closed and is never overwritten. If no state path can be derived, both sides fail
+  fast rather than falling back to a current-directory or in-memory store. Plaintext codes and
+  credentials are never written to disk or to the audit trail (audit records event, pairing id,
+  and timestamp only).
 - **Tracer scope.** This ticket ships one MCP protocol revision (2025-11-25) and one tool
   (`sweeper_status`) with scope `status`. It adds no deletion capability: the daemon cannot
   scan, preview, or clean, and no path crosses the daemon boundary. Dependent tickets own scan
