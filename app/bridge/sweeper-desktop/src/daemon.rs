@@ -296,42 +296,57 @@ struct RequestHead {
     host: Option<String>,
 }
 
+/// Early exit from [`dispatch_inner`]: either a complete HTTP response
+/// (framing, gate, size, or timeout) or an I/O error to propagate.
+enum DispatchExit {
+    Response((u16, Value)),
+    Io(std::io::Error),
+}
+
+impl From<std::io::Error> for DispatchExit {
+    fn from(error: std::io::Error) -> Self {
+        if is_timeout(&error) {
+            Self::Response((408, json!({ "error": "request timeout" })))
+        } else {
+            Self::Io(error)
+        }
+    }
+}
+
 fn dispatch<C: Clock>(
     stream: &mut TcpStream,
     service: &DaemonService<C>,
     deadline: Instant,
 ) -> std::io::Result<(u16, Value)> {
+    match dispatch_inner(stream, service, deadline) {
+        Ok(response) => Ok(response),
+        Err(DispatchExit::Response(response)) => Ok(response),
+        Err(DispatchExit::Io(error)) => Err(error),
+    }
+}
+
+fn dispatch_inner<C: Clock>(
+    stream: &mut TcpStream,
+    service: &DaemonService<C>,
+    deadline: Instant,
+) -> Result<(u16, Value), DispatchExit> {
     let mut chunk = [0u8; 4096];
-    let (head_text, buffered_body) = match read_header_block(stream, &mut chunk, deadline) {
-        Ok(Ok(block)) => block,
-        Ok(Err(response)) => return Ok(response),
-        Err(e) if is_timeout(&e) => {
-            return Ok((408, json!({ "error": "request timeout" })));
-        }
-        Err(e) => return Err(e),
-    };
+    let (head_text, buffered_body) =
+        read_header_block(stream, &mut chunk, deadline)?.map_err(DispatchExit::Response)?;
     let head = parse_head(&head_text);
     // Host/Origin gate runs before the body is read: a rejected peer cannot
     // make the daemon buffer (or wait for) its body at all.
-    if let Err(response) = check_host_and_origin(&head) {
-        return Ok(response);
-    }
+    check_host_and_origin(&head).map_err(DispatchExit::Response)?;
     if head.content_length > MAX_REQUEST_BYTES {
         return Ok((400, json!({ "error": "body too large" })));
     }
-    let body = match read_body(
+    let body = read_body(BodyReadParams {
         stream,
         buffered_body,
-        head.content_length,
-        &mut chunk,
+        content_length: head.content_length,
+        chunk: &mut chunk,
         deadline,
-    ) {
-        Ok(body) => body,
-        Err(e) if is_timeout(&e) => {
-            return Ok((408, json!({ "error": "request timeout" })));
-        }
-        Err(e) => return Err(e),
-    };
+    })?;
     Ok(route_request(service, &head, &body))
 }
 
@@ -422,15 +437,26 @@ fn apply_header(head: &mut RequestHead, name: &str, value: &str) {
     }
 }
 
+/// Parameters for [`read_body`]: the stream, any body bytes buffered past
+/// the headers, the expected length, the scratch buffer, and the deadline.
+struct BodyReadParams<'a> {
+    stream: &'a mut TcpStream,
+    buffered_body: Vec<u8>,
+    content_length: usize,
+    chunk: &'a mut [u8; 4096],
+    deadline: Instant,
+}
+
 /// Read exactly `content_length` body bytes (starting from any already
 /// buffered past the headers), stopping early at end of stream.
-fn read_body(
-    stream: &mut TcpStream,
-    mut body: Vec<u8>,
-    content_length: usize,
-    chunk: &mut [u8; 4096],
-    deadline: Instant,
-) -> std::io::Result<Vec<u8>> {
+fn read_body(params: BodyReadParams) -> std::io::Result<Vec<u8>> {
+    let BodyReadParams {
+        stream,
+        buffered_body: mut body,
+        content_length,
+        chunk,
+        deadline,
+    } = params;
     while body.len() < content_length {
         let n = read_with_deadline(stream, chunk, deadline)?;
         if n == 0 {
@@ -448,15 +474,23 @@ fn read_body(
 /// Non-browser MCP hosts send no `Origin` at all, but HTTP/1.1 hosts must
 /// always send `Host`.
 fn check_host_and_origin(head: &RequestHead) -> Result<(), (u16, Value)> {
-    match &head.host {
-        Some(host) if is_loopback_authority(host) => {}
-        _ => return Err((403, json!({ "error": "host not allowed" }))),
+    if !host_is_allowed(head) {
+        return Err((403, json!({ "error": "host not allowed" })));
     }
+    if !origin_is_allowed(head) {
+        return Err((403, json!({ "error": "origin not allowed" })));
+    }
+    Ok(())
+}
+
+fn host_is_allowed(head: &RequestHead) -> bool {
+    matches!(&head.host, Some(host) if is_loopback_authority(host))
+}
+
+fn origin_is_allowed(head: &RequestHead) -> bool {
     match &head.origin {
-        Some(origin) if !is_loopback_origin(origin) => {
-            Err((403, json!({ "error": "origin not allowed" })))
-        }
-        _ => Ok(()),
+        Some(origin) => is_loopback_origin(origin),
+        None => true,
     }
 }
 
@@ -482,50 +516,115 @@ fn route_request<C: Clock>(
 /// address in 127.0.0.0/8. Userinfo (`@`), unbracketed IPv6, empty or
 /// non-numeric ports, and any other shape are rejected.
 fn is_loopback_authority(authority: &str) -> bool {
-    if authority.is_empty()
-        || authority.contains('@')
-        || authority.chars().any(|c| c.is_whitespace())
-    {
+    if authority_has_forbidden_chars(authority) {
         return false;
     }
-    let (host, port): (&str, Option<&str>) = if let Some(rest) = authority.strip_prefix('[') {
-        let Some(end) = rest.find(']') else {
-            return false;
-        };
-        let host = &rest[..end];
-        let after = &rest[end + 1..];
-        if after.is_empty() {
-            (host, None)
-        } else if let Some(port) = after.strip_prefix(':') {
-            (host, Some(port))
-        } else {
-            return false;
-        }
-    } else if authority.contains('[') || authority.contains(']') {
+    let Some(parsed) = split_authority(authority) else {
         return false;
-    } else if let Some((host, port)) = authority.rsplit_once(':') {
-        if host.contains(':') {
-            return false; // unbracketed IPv6 or multiple colons
-        }
-        (host, Some(port))
-    } else {
-        (authority, None)
     };
-    if let Some(port) = port {
-        if port.is_empty()
-            || !port.bytes().all(|b| b.is_ascii_digit())
-            || !matches!(port.parse::<u32>(), Ok(v) if v <= 65_535)
-        {
-            return false;
-        }
+    if !port_is_allowed(parsed.port) {
+        return false;
     }
+    is_loopback_host(parsed.host, parsed.bracketed)
+}
+
+/// An authority split into host and optional port. `bracketed` records the
+/// `[host]` form, whose only accepted literal is `::1`.
+struct ParsedAuthority<'a> {
+    host: &'a str,
+    port: Option<&'a str>,
+    bracketed: bool,
+}
+
+fn authority_has_forbidden_chars(authority: &str) -> bool {
+    if authority.is_empty() {
+        return true;
+    }
+    if authority.contains('@') {
+        return true;
+    }
+    authority.chars().any(|c| c.is_whitespace())
+}
+
+fn split_authority(authority: &str) -> Option<ParsedAuthority<'_>> {
+    match authority.strip_prefix('[') {
+        Some(rest) => parse_bracketed_authority(rest),
+        None => parse_unbracketed_authority(authority),
+    }
+}
+
+fn parse_bracketed_authority(rest: &str) -> Option<ParsedAuthority<'_>> {
+    let end = rest.find(']')?;
+    let host = &rest[..end];
+    let after = &rest[end + 1..];
+    if after.is_empty() {
+        return Some(ParsedAuthority {
+            host,
+            port: None,
+            bracketed: true,
+        });
+    }
+    let port = after.strip_prefix(':')?;
+    Some(ParsedAuthority {
+        host,
+        port: Some(port),
+        bracketed: true,
+    })
+}
+
+fn parse_unbracketed_authority(authority: &str) -> Option<ParsedAuthority<'_>> {
+    if authority.contains('[') {
+        return None;
+    }
+    if authority.contains(']') {
+        return None;
+    }
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return Some(ParsedAuthority {
+            host: authority,
+            port: None,
+            bracketed: false,
+        });
+    };
+    if host.contains(':') {
+        return None; // unbracketed IPv6 or multiple colons
+    }
+    Some(ParsedAuthority {
+        host,
+        port: Some(port),
+        bracketed: false,
+    })
+}
+
+fn port_is_allowed(port: Option<&str>) -> bool {
+    match port {
+        None => true,
+        Some(port) => is_valid_port(port),
+    }
+}
+
+fn is_valid_port(port: &str) -> bool {
+    if port.is_empty() {
+        return false;
+    }
+    if !port.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    matches!(port.parse::<u32>(), Ok(v) if v <= 65_535)
+}
+
+fn is_loopback_host(host: &str, bracketed: bool) -> bool {
     if host.eq_ignore_ascii_case("localhost") {
         return true;
     }
     // Bracketed form: the only accepted IPv6 literal is ::1.
-    if authority.starts_with('[') {
+    if bracketed {
         return host == "::1";
     }
+    is_loopback_ipv4(host)
+}
+
+fn is_loopback_ipv4(host: &str) -> bool {
     match host.parse::<Ipv4Addr>() {
         Ok(ip) => ip.octets()[0] == 127,
         Err(_) => false,

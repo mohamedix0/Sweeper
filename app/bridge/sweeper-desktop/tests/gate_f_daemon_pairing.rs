@@ -49,18 +49,34 @@ fn http_post(
     body: &str,
     headers: &[(&str, &str)],
 ) -> (u16, serde_json::Value) {
-    http_post_with_host(addr, path, body, headers, Some("127.0.0.1"))
+    http_post_with_host(HttpPostParams {
+        addr,
+        path,
+        body,
+        headers,
+        host: Some("127.0.0.1"),
+    })
+}
+
+/// Parameters for [`http_post_with_host`].
+struct HttpPostParams<'a> {
+    addr: SocketAddr,
+    path: &'a str,
+    body: &'a str,
+    headers: &'a [(&'a str, &'a str)],
+    host: Option<&'a str>,
 }
 
 /// Like [`http_post`] but with a caller-controlled `Host` header
 /// (`None` omits it entirely, for the Host-header table-drive).
-fn http_post_with_host(
-    addr: SocketAddr,
-    path: &str,
-    body: &str,
-    headers: &[(&str, &str)],
-    host: Option<&str>,
-) -> (u16, serde_json::Value) {
+fn http_post_with_host(params: HttpPostParams) -> (u16, serde_json::Value) {
+    let HttpPostParams {
+        addr,
+        path,
+        body,
+        headers,
+        host,
+    } = params;
     let mut stream = TcpStream::connect(addr).expect("connect daemon");
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
@@ -406,12 +422,24 @@ fn host_header_must_be_present_and_loopback() {
         (Some("[::1]:43117"), 200, "ipv6 Host"),
         (Some("127.0.0.2:43117"), 200, "127/8 Host"),
     ] {
-        let (status, _) = http_post_with_host(fx.addr, "/mcp", &init_body, &[], host);
+        let (status, _) = http_post_with_host(HttpPostParams {
+            addr: fx.addr,
+            path: "/mcp",
+            body: &init_body,
+            headers: &[],
+            host,
+        });
         assert_eq!(status, expected, "{label} must yield {expected}");
     }
     // The requirement applies to the redeem endpoint too.
     let body = serde_json::json!({ "code": "garbage" }).to_string();
-    let (status, _) = http_post_with_host(fx.addr, "/pairings/redeem", &body, &[], None);
+    let (status, _) = http_post_with_host(HttpPostParams {
+        addr: fx.addr,
+        path: "/pairings/redeem",
+        body: &body,
+        headers: &[],
+        host: None,
+    });
     assert_eq!(status, 403, "missing Host must be rejected on redeem");
 }
 
