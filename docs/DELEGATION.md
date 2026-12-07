@@ -29,8 +29,10 @@ The Orchestrator operates strictly as the **coordinator and decision-maker**:
 All sub-agents (implementation, research, testing, design, and review) must use the following target configuration unless the user explicitly specifies another model or effort for a particular task:
 
 - **`providerInstanceId`:** `opencode`
-- **`model`:** `opencode-go/hy4-flash-free` (*Hy4 flash Free* on OpenCode Go)
-- **`options`:** `{}` (default effort; no custom effort/variant overrides)
+- **`model`:** `openrouter/stealth/tinsel-alpha` (*Tinsel Alpha* — the orchestrator's own model, exactly)
+- **`options`:** `{ "variant": "max" }` (matching the orchestrator session)
+
+> **Owner decision (2026-12-07):** All delegation now uses Tinsel Alpha, identical to the orchestrator's model. This replaces the former Hy4 flash Free standard after its free-usage limit was reached and the OpenCode Go subscription ended. Amendment to this section requires an explicit new owner decision; do not silently revert to another model.
 
 ## 4. Delegation Rules
 
