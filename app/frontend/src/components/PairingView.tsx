@@ -35,6 +35,42 @@ export function PairingView(props: { client: SweeperClient }) {
     void reload();
   }, [reload]);
 
+  // The one-time code must not linger on screen: clear it the moment the
+  // backend says this pairing is no longer pending (redeemed, revoked, or
+  // expired), and at the code's own expiry time.
+  useEffect(() => {
+    if (!created) return;
+    const match = pairings.find((p) => p.pairingId === created.pairingId);
+    if (match && match.status !== 'PendingRedeem') {
+      setCreated(null);
+    }
+  }, [created, pairings]);
+
+  useEffect(() => {
+    if (!created) return;
+    const expiresMs = Number(created.expiresAtUnixSecs) * 1000;
+    const createdId = created.pairingId;
+    const clearIfExpired = () => {
+      if (Date.now() >= expiresMs) {
+        setCreated((current) => (current && current.pairingId === createdId ? null : current));
+      }
+    };
+    clearIfExpired();
+    const timer = setInterval(clearIfExpired, 1000);
+    return () => clearInterval(timer);
+  }, [created]);
+
+  const onCopyCode = async () => {
+    if (!created) return;
+    try {
+      await navigator.clipboard?.writeText(created.code);
+    } catch {
+      // Clipboard unavailable or denied: the code is still cleared below so
+      // it never lingers on screen after the user has tried to copy it.
+    }
+    setCreated(null);
+  };
+
   const onCreate = async () => {
     setBusy(true);
     setError(null);
@@ -86,6 +122,7 @@ export function PairingView(props: { client: SweeperClient }) {
           value={name}
           onChange={(event) => setName(event.target.value)}
           placeholder="e.g. Coding agent host"
+          maxLength={128}
         />
         <button type="submit" disabled={busy || name.trim() === ''}>
           Create pairing
@@ -95,7 +132,13 @@ export function PairingView(props: { client: SweeperClient }) {
       {created ? (
         <div role="status" aria-label="Pairing code created" className="notice">
           One-time code for <strong>{created.name}</strong> (shown once — copy it into the host
-          now; it expires soon): <code>{created.code}</code>
+          now; it expires soon): <code>{created.code}</code>{' '}
+          <button type="button" onClick={() => void onCopyCode()}>
+            Copy code
+          </button>{' '}
+          <button type="button" onClick={() => setCreated(null)}>
+            Dismiss
+          </button>
         </div>
       ) : null}
 

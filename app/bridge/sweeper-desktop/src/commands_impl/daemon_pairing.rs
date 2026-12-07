@@ -15,11 +15,20 @@ fn map_error(err: PairingError) -> ContractError {
         PairingError::NameRequired => ContractError::InvalidInput {
             reason: "pairing name is required".into(),
         },
+        PairingError::NameTooLong => ContractError::InvalidInput {
+            reason: "pairing name is too long".into(),
+        },
         PairingError::NotFound => ContractError::NotFound {
             reason: "pairing not found".into(),
         },
-        // Sanitized fixed category: persistence/random failures never leak
-        // paths or OS detail across IPC (mirrors update_settings).
+        // Randomness failure gets its own fixed reason; it is not a
+        // persistence failure.
+        PairingError::RandomUnavailable => ContractError::Internal {
+            reason: "secure randomness unavailable".into(),
+        },
+        // Sanitized fixed category: persistence failures (including a
+        // corrupt or unreadable state file, or no derivable state path)
+        // never leak paths or OS detail across IPC (mirrors update_settings).
         _ => ContractError::Internal {
             reason: "failed to persist pairings".into(),
         },
@@ -44,7 +53,10 @@ pub fn create_pairing<C: Clock>(
 
 /// `list_pairings` implementation. Never includes codes or credentials.
 pub fn list_pairings<C: Clock>(state: &AppState<C>) -> Result<Vec<PairingDto>, ContractError> {
-    Ok(state.pairings.list(state.clock.now_unix_secs()))
+    state
+        .pairings
+        .list(state.clock.now_unix_secs())
+        .map_err(map_error)
 }
 
 /// `revoke_pairing` implementation. Terminal and idempotent for an

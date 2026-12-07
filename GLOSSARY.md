@@ -100,6 +100,6 @@ _Avoid_: Client, user account
 A named permission granted to a pairing (for example `status`). Effective scopes are read from stored pairing state, never from client self-descriptions.
 _Avoid_: Role, capability token
 
-**Trust Policy**:
+**Trust Policy** (planned — no trust-policy surface exists in the #192 daemon-pairing tracer):
 The user-only policy deciding whether an agent's approval is sufficient for a category of item. Agent principals may read their effective permissions but can never modify the Trust Policy.
 _Avoid_: Agent settings, permissions file

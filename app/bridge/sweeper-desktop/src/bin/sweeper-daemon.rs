@@ -20,10 +20,18 @@ fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(43117);
+    // Fail fast when no durable state path can be derived: never fall back
+    // to a CWD-relative file, which would silently diverge from the GUI.
     let state_path = std::env::var_os("SWEEPER_DAEMON_STATE")
         .map(std::path::PathBuf::from)
         .or_else(PairingStore::default_path)
-        .unwrap_or_else(|| std::path::PathBuf::from("daemon-state.json"));
+        .unwrap_or_else(|| {
+            eprintln!(
+                "sweeper-daemon: cannot determine daemon state path; \
+                 set SWEEPER_DAEMON_STATE"
+            );
+            std::process::exit(1);
+        });
     let store = Arc::new(PairingStore::with_path(state_path));
     let service = DaemonService::new(store, SystemClock);
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind loopback daemon port");

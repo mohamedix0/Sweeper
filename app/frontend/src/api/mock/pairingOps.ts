@@ -24,6 +24,10 @@ export function buildPairingApi(ctx: MockCtx) {
     async createPairing(name: string) {
       const trimmed = name.trim();
       if (!trimmed) err({ code: 'invalidInput', reason: 'pairing name is required' });
+      if ([...trimmed].length > 128)
+        err({ code: 'invalidInput', reason: 'pairing name is too long' });
+      if ([...trimmed].length > 128)
+        err({ code: 'invalidInput', reason: 'pairing name is too long' });
       const nowSecs = Math.floor(ctx.state.nowMs / 1000);
       const seq = ctx.pairings.length + 1;
       const pairing: MockPairing = {

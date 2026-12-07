@@ -8,13 +8,20 @@
 //! writes — there is no divergent in-memory copy to go stale (a revocation
 //! in the GUI is effective on the very next daemon request).
 //!
-//! Concurrency note (tracer scope): mutations are load-modify-save of the
-//! whole file. Simultaneous writers in two processes can lose an update;
-//! dependent tickets (#194/#195) own the single-writer lease/coordinator.
+//! Concurrency: every mutation runs as one load-modify-save under an
+//! exclusive interprocess file lock (`<state>.lock`, via `fs2`), so GUI and
+//! daemon processes can never lose each other's update or redeem one code
+//! twice. Saves are atomic: the new state is written to a temp file in the
+//! same directory, flushed, and renamed over the state file. A missing file
+//! is an empty store; an unreadable or unparseable file fails closed with
+//! [`PairingError::PersistFailed`] and is never overwritten.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sweeper_contract::{PairingDto, PairingStatusDto, U64String};
@@ -25,6 +32,9 @@ pub const PAIRING_CODE_TTL_SECS: u64 = 600;
 
 /// Scopes granted by the tracer pairing (`sweeper_status` only, #192).
 pub const TRACER_SCOPES: [&str; 1] = ["status"];
+
+/// Maximum pairing-name length in characters (after trimming).
+pub const MAX_PAIRING_NAME_CHARS: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum StoredStatus {
@@ -102,6 +112,9 @@ pub enum PairingError {
     /// The supplied name is empty after trimming.
     #[error("pairing name is required")]
     NameRequired,
+    /// The supplied name exceeds [`MAX_PAIRING_NAME_CHARS`] after trimming.
+    #[error("pairing name is too long")]
+    NameTooLong,
     /// Persistence failed (sanitized; no path or OS detail).
     #[error("failed to persist pairing state")]
     PersistFailed,
@@ -110,27 +123,42 @@ pub enum PairingError {
     RandomUnavailable,
 }
 
-/// Path-backed (production) or in-memory (tests) pairing store.
+#[derive(Debug)]
+enum Backend {
+    File(PathBuf),
+    Memory(Mutex<DaemonState>),
+    /// No durable path could be derived. Every operation fails closed with
+    /// [`PairingError::PersistFailed`]; there is deliberately no in-memory
+    /// or current-directory fallback in production (both the GUI and the
+    /// daemon binary fail fast rather than diverge).
+    Unconfigured,
+}
+
+/// Path-backed (production), in-memory (tests), or unconfigured pairing store.
 #[derive(Debug)]
 pub struct PairingStore {
-    path: Option<PathBuf>,
-    memory: Mutex<DaemonState>,
+    backend: Backend,
 }
 
 impl PairingStore {
     /// Create a store persisted at `path` (the shared GUI/daemon file).
     pub fn with_path(path: PathBuf) -> Self {
         Self {
-            path: Some(path),
-            memory: Mutex::new(DaemonState::default()),
+            backend: Backend::File(path),
         }
     }
 
     /// Create an in-memory store (unit tests only; not durable).
     pub fn new_in_memory() -> Self {
         Self {
-            path: None,
-            memory: Mutex::new(DaemonState::default()),
+            backend: Backend::Memory(Mutex::new(DaemonState::default())),
+        }
+    }
+
+    /// Create a store with no durable backing: operations fail closed.
+    pub fn unconfigured() -> Self {
+        Self {
+            backend: Backend::Unconfigured,
         }
     }
 
@@ -141,27 +169,33 @@ impl PairingStore {
             .map(|v| PathBuf::from(v).join("Sweeper").join("daemon-state.json"))
     }
 
-    fn load(&self) -> DaemonState {
-        match &self.path {
-            Some(path) => std::fs::read_to_string(path)
-                .ok()
-                .and_then(|text| serde_json::from_str(&text).ok())
-                .unwrap_or_default(),
-            None => self
-                .memory
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone(),
-        }
-    }
-
-    fn save(&self, state: &DaemonState) -> Result<(), PairingError> {
-        match &self.path {
-            Some(path) => persist_json(path, state),
-            None => {
-                *self.memory.lock().unwrap_or_else(|e| e.into_inner()) = state.clone();
-                Ok(())
+    /// Run `f` against the current state under the store lock, reloading the
+    /// file under the lock first. `f` returns its result plus whether the
+    /// state must be persisted (even alongside an error result, e.g. an
+    /// expired redeem clearing the code hash). File-backed stores hold an
+    /// exclusive (mutations) or shared (reads) interprocess lock for the
+    /// whole load-modify-save; the in-memory store holds its mutex likewise.
+    fn with_locked_state<T>(
+        &self,
+        exclusive: bool,
+        f: impl FnOnce(&mut DaemonState) -> (Result<T, PairingError>, bool),
+    ) -> Result<T, PairingError> {
+        match &self.backend {
+            Backend::File(path) => {
+                let _lock = acquire_file_lock(path, exclusive)?;
+                let mut state = load_from_path(path)?;
+                let (result, dirty) = f(&mut state);
+                if dirty {
+                    persist_json(path, &state)?;
+                }
+                result
             }
+            Backend::Memory(memory) => {
+                let mut guard = memory.lock().unwrap_or_else(|e| e.into_inner());
+                let (result, _) = f(&mut guard);
+                result
+            }
+            Backend::Unconfigured => Err(PairingError::PersistFailed),
         }
     }
 
@@ -184,114 +218,144 @@ impl PairingStore {
         if name.is_empty() {
             return Err(PairingError::NameRequired);
         }
+        if name.chars().count() > MAX_PAIRING_NAME_CHARS {
+            return Err(PairingError::NameTooLong);
+        }
         let pairing_id = random_hex(16)?;
         let code = random_hex(16)?;
-        let mut state = self.load();
-        let pairing = StoredPairing {
-            pairing_id: pairing_id.clone(),
-            name: name.to_string(),
-            status: StoredStatus::PendingRedeem,
-            created_at_unix_secs: now,
-            code_hash: Some(hash_hex(&code)),
-            expires_at_unix_secs: now.saturating_add(PAIRING_CODE_TTL_SECS),
-            credential_hash: None,
-            scopes: TRACER_SCOPES.iter().map(|s| s.to_string()).collect(),
-        };
-        state.pairings.push(pairing);
-        Self::record(&mut state, now, "pairing_created", &pairing_id);
-        self.save(&state)?;
-        Ok((
-            StoredPairingSummary {
-                pairing_id,
-                expires_at_unix_secs: now.saturating_add(PAIRING_CODE_TTL_SECS),
-            },
-            code,
-        ))
+        let expires_at_unix_secs = now.saturating_add(PAIRING_CODE_TTL_SECS);
+        let stored_name = name.to_string();
+        let stored_code_hash = hash_hex(&code);
+        self.with_locked_state(true, |state| {
+            state.pairings.push(StoredPairing {
+                pairing_id: pairing_id.clone(),
+                name: stored_name.clone(),
+                status: StoredStatus::PendingRedeem,
+                created_at_unix_secs: now,
+                code_hash: Some(stored_code_hash.clone()),
+                expires_at_unix_secs,
+                credential_hash: None,
+                scopes: TRACER_SCOPES.iter().map(|s| s.to_string()).collect(),
+            });
+            Self::record(state, now, "pairing_created", &pairing_id);
+            (
+                Ok((
+                    StoredPairingSummary {
+                        pairing_id: pairing_id.clone(),
+                        expires_at_unix_secs,
+                    },
+                    code.clone(),
+                )),
+                true,
+            )
+        })
     }
 
     /// List pairings for the GUI. Expiry is derived at read time so the GUI
-    /// and daemon always agree without a background sweeper.
-    pub fn list(&self, now: u64) -> Vec<PairingDto> {
-        self.load()
-            .pairings
-            .iter()
-            .map(|p| to_dto(p, now))
-            .collect()
+    /// and daemon always agree without a background sweeper. A corrupt store
+    /// fails closed with [`PairingError::PersistFailed`].
+    pub fn list(&self, now: u64) -> Result<Vec<PairingDto>, PairingError> {
+        self.with_locked_state(false, |state| {
+            (
+                Ok(state
+                    .pairings
+                    .iter()
+                    .map(|p| to_dto(p, now))
+                    .collect::<Vec<PairingDto>>()),
+                false,
+            )
+        })
     }
 
     /// Revoke a pairing by id. Terminal: its one-time code (if still
-    /// pending) and credential (if redeemed) are both rejected afterwards.
-    /// Revoking an already-revoked pairing is an idempotent no-op.
+    /// pending) and credential (if redeemed) are both rejected afterwards,
+    /// and both stored hashes are cleared. Revoking an already-revoked
+    /// pairing is an idempotent success (hashes are still cleared and the
+    /// clearing persisted if any remained).
     pub fn revoke(&self, pairing_id: &str, now: u64) -> Result<(), PairingError> {
-        let mut state = self.load();
-        let Some(pairing) = state
-            .pairings
-            .iter_mut()
-            .find(|p| p.pairing_id == pairing_id)
-        else {
-            return Err(PairingError::NotFound);
-        };
-        if pairing.status == StoredStatus::Revoked {
-            return Ok(());
-        }
-        pairing.status = StoredStatus::Revoked;
-        pairing.code_hash = None;
-        Self::record(&mut state, now, "pairing_revoked", pairing_id);
-        self.save(&state)
+        self.with_locked_state(true, |state| {
+            let Some(pairing) = state
+                .pairings
+                .iter_mut()
+                .find(|p| p.pairing_id == pairing_id)
+            else {
+                return (Err(PairingError::NotFound), false);
+            };
+            let had_hashes = pairing.code_hash.is_some() || pairing.credential_hash.is_some();
+            pairing.code_hash = None;
+            pairing.credential_hash = None;
+            if pairing.status == StoredStatus::Revoked {
+                return (Ok(()), had_hashes);
+            }
+            pairing.status = StoredStatus::Revoked;
+            Self::record(state, now, "pairing_revoked", pairing_id);
+            (Ok(()), true)
+        })
     }
 
     /// Redeem a one-time code exactly once. Replayed, expired, revoked, and
     /// unknown codes are all rejected with the same error so the endpoint
-    /// is not an oracle for which codes exist.
+    /// is not an oracle for which codes exist. An expired-code attempt
+    /// clears the stored code hash and persists that transition.
     pub fn redeem(&self, code: &str, now: u64) -> Result<RedeemedPairing, PairingError> {
         let presented_hash = hash_hex(code.trim());
-        let mut state = self.load();
-        let Some(index) = state.pairings.iter().position(|p| {
-            p.code_hash
-                .as_deref()
-                .is_some_and(|h| ct_eq(h, &presented_hash))
-        }) else {
-            return Err(PairingError::CodeInvalid);
-        };
-        let pairing = &mut state.pairings[index];
-        if pairing.status != StoredStatus::PendingRedeem || now > pairing.expires_at_unix_secs {
-            return Err(PairingError::CodeInvalid);
-        }
-        let credential = random_hex(32)?;
-        pairing.status = StoredStatus::Redeemed;
-        pairing.code_hash = None;
-        pairing.credential_hash = Some(hash_hex(&credential));
-        let redeemed = RedeemedPairing {
-            principal_name: pairing.name.clone(),
-            pairing_id: pairing.pairing_id.clone(),
-            credential,
-            scopes: pairing.scopes.clone(),
-        };
-        Self::record(&mut state, now, "pairing_redeemed", &redeemed.pairing_id);
-        self.save(&state)?;
-        Ok(redeemed)
+        self.with_locked_state(true, |state| {
+            let Some(index) = state.pairings.iter().position(|p| {
+                p.code_hash
+                    .as_deref()
+                    .is_some_and(|h| ct_eq(h, &presented_hash))
+            }) else {
+                return (Err(PairingError::CodeInvalid), false);
+            };
+            let pairing = &mut state.pairings[index];
+            if pairing.status != StoredStatus::PendingRedeem {
+                return (Err(PairingError::CodeInvalid), false);
+            }
+            if now > pairing.expires_at_unix_secs {
+                pairing.code_hash = None;
+                let expired_id = pairing.pairing_id.clone();
+                Self::record(state, now, "pairing_expired", &expired_id);
+                return (Err(PairingError::CodeInvalid), true);
+            }
+            let credential = match random_hex(32) {
+                Ok(c) => c,
+                Err(e) => return (Err(e), false),
+            };
+            pairing.status = StoredStatus::Redeemed;
+            pairing.code_hash = None;
+            pairing.credential_hash = Some(hash_hex(&credential));
+            let redeemed = RedeemedPairing {
+                principal_name: pairing.name.clone(),
+                pairing_id: pairing.pairing_id.clone(),
+                credential,
+                scopes: pairing.scopes.clone(),
+            };
+            Self::record(state, now, "pairing_redeemed", &redeemed.pairing_id);
+            (Ok(redeemed), true)
+        })
     }
 
     /// Resolve a bearer credential to its principal. Client self-descriptions
     /// play no part: only the credential hash stored at redemption counts.
     pub fn authenticate(&self, credential: &str) -> Result<AuthenticatedPrincipal, PairingError> {
         let presented_hash = hash_hex(credential.trim());
-        let state = self.load();
-        state
-            .pairings
-            .iter()
-            .find(|p| {
-                p.status == StoredStatus::Redeemed
-                    && p.credential_hash
-                        .as_deref()
-                        .is_some_and(|h| ct_eq(h, &presented_hash))
-            })
-            .map(|p| AuthenticatedPrincipal {
-                principal_name: p.name.clone(),
-                pairing_id: p.pairing_id.clone(),
-                scopes: p.scopes.clone(),
-            })
-            .ok_or(PairingError::Unauthorized)
+        self.with_locked_state(false, |state| {
+            let found = state
+                .pairings
+                .iter()
+                .find(|p| {
+                    p.status == StoredStatus::Redeemed
+                        && p.credential_hash
+                            .as_deref()
+                            .is_some_and(|h| ct_eq(h, &presented_hash))
+                })
+                .map(|p| AuthenticatedPrincipal {
+                    principal_name: p.name.clone(),
+                    pairing_id: p.pairing_id.clone(),
+                    scopes: p.scopes.clone(),
+                });
+            (found.ok_or(PairingError::Unauthorized), false)
+        })
     }
 }
 
@@ -325,12 +389,81 @@ fn to_dto(pairing: &StoredPairing, now: u64) -> PairingDto {
     }
 }
 
+/// Sibling path with `suffix` appended to the full file name
+/// (e.g. `daemon-state.json.lock` / `.tmp`).
+fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+/// Acquire the interprocess lock guarding `path`'s load-modify-save. The
+/// returned file handle must be kept alive for the whole transaction; the
+/// OS releases the lock when it is dropped. Parent directories are created
+/// so first-ever use works on a fresh per-user app-data directory.
+fn acquire_file_lock(path: &Path, exclusive: bool) -> Result<std::fs::File, PairingError> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|_| PairingError::PersistFailed)?;
+        }
+    }
+    let lock_path = suffixed_path(path, ".lock");
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .map_err(|_| PairingError::PersistFailed)?;
+    if exclusive {
+        file.lock_exclusive()
+            .map_err(|_| PairingError::PersistFailed)?;
+    } else {
+        file.lock_shared()
+            .map_err(|_| PairingError::PersistFailed)?;
+    }
+    Ok(file)
+}
+
+/// Load state from `path`, failing closed: a missing file is an empty
+/// store, but any other read error or unparseable content is
+/// [`PairingError::PersistFailed`] (never a silent empty reset, and callers
+/// must not save over a file this function rejected).
+fn load_from_path(path: &Path) -> Result<DaemonState, PairingError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => serde_json::from_str(&text).map_err(|_| PairingError::PersistFailed),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DaemonState::default()),
+        Err(_) => Err(PairingError::PersistFailed),
+    }
+}
+
+/// Atomically replace `path` with the serialized state: write a temp file in
+/// the same directory, flush and sync it, then rename over the destination.
+/// A crash mid-save leaves either the old state or the complete new state
+/// (plus at worst an orphaned temp file that the next save overwrites).
+/// Callers hold the exclusive lock, so the fixed temp name cannot collide
+/// across cooperating processes.
 fn persist_json(path: &Path, state: &DaemonState) -> Result<(), PairingError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|_| PairingError::PersistFailed)?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|_| PairingError::PersistFailed)?;
+        }
     }
     let json = serde_json::to_string_pretty(state).map_err(|_| PairingError::PersistFailed)?;
-    std::fs::write(path, json.as_bytes()).map_err(|_| PairingError::PersistFailed)
+    let temp_path = suffixed_path(path, ".tmp");
+    {
+        let mut temp = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&temp_path)
+            .map_err(|_| PairingError::PersistFailed)?;
+        temp.write_all(json.as_bytes())
+            .map_err(|_| PairingError::PersistFailed)?;
+        temp.flush().map_err(|_| PairingError::PersistFailed)?;
+        temp.sync_all().map_err(|_| PairingError::PersistFailed)?;
+    }
+    std::fs::rename(&temp_path, path).map_err(|_| PairingError::PersistFailed)
 }
 
 fn random_hex(bytes: usize) -> Result<String, PairingError> {

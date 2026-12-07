@@ -49,14 +49,30 @@ fn http_post(
     body: &str,
     headers: &[(&str, &str)],
 ) -> (u16, serde_json::Value) {
+    http_post_with_host(addr, path, body, headers, Some("127.0.0.1"))
+}
+
+/// Like [`http_post`] but with a caller-controlled `Host` header
+/// (`None` omits it entirely, for the Host-header table-drive).
+fn http_post_with_host(
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+    host: Option<&str>,
+) -> (u16, serde_json::Value) {
     let mut stream = TcpStream::connect(addr).expect("connect daemon");
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
         .expect("read timeout");
-    let mut request = format!(
-        "POST {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+    let mut request = format!("POST {path} HTTP/1.1\r\nContent-Type: application/json\r\n");
+    if let Some(host) = host {
+        request.push_str(&format!("Host: {host}\r\n"));
+    }
+    request.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n",
         body.len()
-    );
+    ));
     for (name, value) in headers {
         request.push_str(&format!("{name}: {value}\r\n"));
     }
@@ -273,4 +289,410 @@ fn pairing_state_is_durable_across_restart_and_never_stores_plaintext_secrets() 
     let status_text = result.to_string();
     assert!(!status_text.contains(&created.code));
     assert!(!status_text.contains(&credential));
+}
+
+fn call_initialize(addr: SocketAddr, requested_version: &str) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": requested_version, "capabilities": {}, "clientInfo": { "name": "gate-f-host", "version": "0" } }
+    })
+    .to_string();
+    http_post(addr, "/mcp", &body, &[])
+}
+
+#[test]
+fn initialize_handshake_echoes_supported_protocol_version() {
+    let fx = make_fixture();
+    let (status, body) = call_initialize(fx.addr, "2025-11-25");
+    assert_eq!(status, 200, "initialize body: {body}");
+    assert_eq!(body["result"]["protocolVersion"], "2025-11-25");
+
+    // Unsupported-version behaviour is pinned: the tracer negotiates by
+    // answering with its single supported revision, never echoing back an
+    // unsupported request and never failing the handshake with an error.
+    let (status, body) = call_initialize(fx.addr, "1999-01-01");
+    assert_eq!(status, 200, "unsupported initialize body: {body}");
+    assert_eq!(body["result"]["protocolVersion"], "2025-11-25");
+    assert_eq!(body["result"]["serverInfo"]["name"], "sweeper-daemon");
+}
+
+#[test]
+fn happy_path_status_asserts_protocol_version_pairing_id_and_exact_scopes() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Fields Host".to_string()).expect("create");
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(status, 200, "redeem body: {redeemed}");
+    // Exact scope set (not merely "contains status") on both surfaces.
+    assert_eq!(redeemed["scopes"], serde_json::json!(["status"]));
+    let credential = redeemed["credential"].as_str().expect("credential");
+    let (status, result) = call_status(fx.addr, Some(credential), &[]);
+    assert_eq!(status, 200, "status body: {result}");
+    let structured = &result["result"]["structuredContent"];
+    assert_eq!(structured["protocol_version"], "2025-11-25");
+    assert_eq!(structured["pairing_id"], created.pairing_id);
+    assert_eq!(structured["scopes"], serde_json::json!(["status"]));
+}
+
+#[test]
+fn origin_table_drive_on_both_endpoints() {
+    let fx = make_fixture();
+    let allowed = [
+        "http://localhost:43117",
+        "http://127.0.0.1:43117",
+        "http://[::1]:43117",
+        "http://127.0.0.2:43117",
+    ];
+    let rejected = [
+        "https://localhost.evil.example",
+        "https://127.0.0.1.evil.example",
+        "https://127.0.0.1.evil.example:443",
+        "http://a127.0.0.1",
+        "http://user@localhost:43117",
+        "http://localhost@evil.example",
+        "http://localhost.:43117",
+        "http://evil.example",
+        "http://::1",
+    ];
+    let init_body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-11-25" }
+    })
+    .to_string();
+    for origin in allowed {
+        // /mcp: a valid loopback Origin proceeds (unauthenticated initialize).
+        let (status, _) = http_post(fx.addr, "/mcp", &init_body, &[("Origin", origin)]);
+        assert_eq!(status, 200, "allowed Origin must proceed on /mcp: {origin}");
+        // /pairings/redeem: proceeds past the gate (401 for a garbage code,
+        // which is distinct from a 403 gate rejection).
+        let body = serde_json::json!({ "code": "garbage-code" }).to_string();
+        let (status, _) = http_post(fx.addr, "/pairings/redeem", &body, &[("Origin", origin)]);
+        assert_eq!(
+            status, 401,
+            "allowed Origin must proceed on redeem: {origin}"
+        );
+    }
+    for origin in rejected {
+        let (status, _) = http_post(fx.addr, "/mcp", &init_body, &[("Origin", origin)]);
+        assert_eq!(
+            status, 403,
+            "foreign Origin must be rejected on /mcp: {origin}"
+        );
+        let body = serde_json::json!({ "code": "garbage-code" }).to_string();
+        let (status, _) = http_post(fx.addr, "/pairings/redeem", &body, &[("Origin", origin)]);
+        assert_eq!(
+            status, 403,
+            "foreign Origin must be rejected on redeem: {origin}"
+        );
+    }
+}
+
+#[test]
+fn host_header_must_be_present_and_loopback() {
+    let fx = make_fixture();
+    let init_body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-11-25" }
+    })
+    .to_string();
+    for (host, expected, label) in [
+        (None, 403u16, "missing Host"),
+        (Some("evil.example"), 403, "foreign Host"),
+        (Some("localhost.evil.example"), 403, "suffix Host"),
+        (Some("a127.0.0.1"), 403, "prefixed Host"),
+        (Some("user@localhost:43117"), 403, "userinfo Host"),
+        (Some("localhost:43117"), 200, "localhost Host"),
+        (Some("127.0.0.1:43117"), 200, "ipv4 Host"),
+        (Some("[::1]:43117"), 200, "ipv6 Host"),
+        (Some("127.0.0.2:43117"), 200, "127/8 Host"),
+    ] {
+        let (status, _) = http_post_with_host(fx.addr, "/mcp", &init_body, &[], host);
+        assert_eq!(status, expected, "{label} must yield {expected}");
+    }
+    // The requirement applies to the redeem endpoint too.
+    let body = serde_json::json!({ "code": "garbage" }).to_string();
+    let (status, _) = http_post_with_host(fx.addr, "/pairings/redeem", &body, &[], None);
+    assert_eq!(status, 403, "missing Host must be rejected on redeem");
+}
+
+#[test]
+fn redeem_at_599s_succeeds_code_as_bearer_fails_and_credential_survives_replay() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Boundary Host".to_string()).expect("create");
+
+    // The one-time code itself is not a credential.
+    let (status, _) = call_status(fx.addr, Some(&created.code), &[]);
+    assert_eq!(status, 401, "presenting the code as Bearer must fail");
+
+    fx.clock.advance_secs(599);
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(
+        status, 200,
+        "redeem at +599s (inside TTL) must succeed: {redeemed}"
+    );
+    let credential = redeemed["credential"]
+        .as_str()
+        .expect("credential")
+        .to_string();
+    assert_ne!(credential, created.code, "credential must differ from code");
+
+    // A rejected replay does not disturb the live credential.
+    let (status, _) = redeem_code(fx.addr, &created.code);
+    assert_eq!(status, 401, "replay must be rejected");
+    let (status, result) = call_status(fx.addr, Some(&credential), &[]);
+    assert_eq!(status, 200, "original credential must still work: {result}");
+}
+
+#[test]
+fn expired_redeem_clears_code_hash_and_persists() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Expiry Persist".to_string()).expect("create");
+    fx.clock.advance_secs(601);
+    let (status, _) = redeem_code(fx.addr, &created.code);
+    assert_eq!(status, 401);
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&fx.state_path).expect("state readable"))
+            .expect("state parses");
+    assert_eq!(
+        raw["pairings"][0]["code_hash"],
+        serde_json::Value::Null,
+        "expired redeem attempt must clear the persisted code hash"
+    );
+}
+
+#[test]
+fn two_pairings_cross_checked_and_garbage_code_rejected() {
+    let fx = make_fixture();
+    let a = commands_impl::create_pairing(&fx.state, "Host A".to_string()).expect("create A");
+    let b = commands_impl::create_pairing(&fx.state, "Host B".to_string()).expect("create B");
+
+    let (status, _) = redeem_code(fx.addr, "totally-garbage-code");
+    assert_eq!(status, 401, "garbage code must be rejected");
+
+    let (status, redeemed_a) = redeem_code(fx.addr, &a.code);
+    assert_eq!(status, 200);
+    let (status, redeemed_b) = redeem_code(fx.addr, &b.code);
+    assert_eq!(status, 200);
+    let cred_a = redeemed_a["credential"].as_str().expect("cred a");
+    let cred_b = redeemed_b["credential"].as_str().expect("cred b");
+    assert_ne!(cred_a, cred_b);
+
+    let (status, result) = call_status(fx.addr, Some(cred_a), &[]);
+    assert_eq!(status, 200);
+    assert_eq!(
+        result["result"]["structuredContent"]["principal_name"],
+        "Host A"
+    );
+    assert_eq!(
+        result["result"]["structuredContent"]["pairing_id"],
+        a.pairing_id
+    );
+
+    let (status, result) = call_status(fx.addr, Some(cred_b), &[]);
+    assert_eq!(status, 200);
+    assert_eq!(
+        result["result"]["structuredContent"]["principal_name"],
+        "Host B"
+    );
+    assert_eq!(
+        result["result"]["structuredContent"]["pairing_id"],
+        b.pairing_id
+    );
+}
+
+#[test]
+fn whitespace_name_rejected_revoked_lists_revoked_and_hashes_cleared() {
+    let fx = make_fixture();
+    let err = commands_impl::create_pairing(&fx.state, "   ".to_string())
+        .expect_err("whitespace-only name must be rejected");
+    match err {
+        sweeper_contract::ContractError::InvalidInput { reason } => {
+            assert_eq!(reason, "pairing name is required");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+
+    let created =
+        commands_impl::create_pairing(&fx.state, "Revoke List".to_string()).expect("create");
+    let (status, _redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(status, 200);
+    commands_impl::revoke_pairing(&fx.state, created.pairing_id.clone()).expect("revoke");
+    // Idempotent re-revoke is a success, not an error.
+    commands_impl::revoke_pairing(&fx.state, created.pairing_id.clone())
+        .expect("re-revoke must be idempotent Ok");
+
+    let listed = commands_impl::list_pairings(&fx.state).expect("list after revoke");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].status,
+        sweeper_contract::PairingStatusDto::Revoked
+    );
+
+    let raw: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&fx.state_path).expect("state readable"))
+            .expect("state parses");
+    assert_eq!(
+        raw["pairings"][0]["credential_hash"],
+        serde_json::Value::Null,
+        "revoke must clear the persisted credential hash"
+    );
+    assert_eq!(raw["pairings"][0]["code_hash"], serde_json::Value::Null);
+}
+
+#[test]
+fn overly_long_name_rejected() {
+    let fx = make_fixture();
+    let long_name = "x".repeat(129);
+    let err = commands_impl::create_pairing(&fx.state, long_name)
+        .expect_err("name over the cap must be rejected");
+    match err {
+        sweeper_contract::ContractError::InvalidInput { reason } => {
+            assert_eq!(reason, "pairing name is too long");
+        }
+        other => panic!("expected InvalidInput, got {other:?}"),
+    }
+    // Nothing was persisted.
+    assert!(commands_impl::list_pairings(&fx.state)
+        .expect("list")
+        .is_empty());
+}
+
+#[test]
+fn corrupt_state_fails_closed_and_is_not_clobbered() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Corrupt Host".to_string()).expect("create");
+    std::fs::write(&fx.state_path, "this is not json {{{").expect("write corrupt state");
+
+    // GUI seam: sanitized Internal error, never a silent empty list.
+    let err = commands_impl::list_pairings(&fx.state).expect_err("corrupt state must fail closed");
+    match err {
+        sweeper_contract::ContractError::Internal { reason } => {
+            assert_eq!(reason, "failed to persist pairings");
+        }
+        other => panic!("expected Internal, got {other:?}"),
+    }
+    // Daemon seam: generic 500, no detail.
+    let (status, body) = redeem_code(fx.addr, &created.code);
+    assert_eq!(status, 500, "corrupt state redeem must be 500: {body}");
+    assert_eq!(body, serde_json::json!({ "error": "internal error" }));
+
+    // The corrupt file is left exactly as found (never overwritten/reset).
+    let after = std::fs::read_to_string(&fx.state_path).expect("state readable");
+    assert_eq!(
+        after, "this is not json {{{",
+        "corrupt state must not be clobbered"
+    );
+}
+
+#[test]
+fn concurrent_store_instances_redeem_exactly_once_and_lose_no_creates() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("daemon-state.json");
+    let store_a = std::sync::Arc::new(PairingStore::with_path(path.clone()));
+    let store_b = std::sync::Arc::new(PairingStore::with_path(path.clone()));
+
+    // Interleaved creates from two "process" store instances: none lost.
+    let mut handles = Vec::new();
+    for (idx, store) in [store_a.clone(), store_b.clone()].into_iter().enumerate() {
+        let store = store.clone();
+        handles.push(std::thread::spawn(move || {
+            for i in 0..5 {
+                store
+                    .create(&format!("Thread{idx} Host{i}"), T0)
+                    .expect("concurrent create");
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("thread joined");
+    }
+    let listed = store_a.list(T0).expect("list after concurrent creates");
+    assert_eq!(listed.len(), 10, "no concurrent create may be lost");
+
+    // Two instances racing to redeem one code: exactly one wins.
+    let (_, code) = store_b.create("Race Host", T0).expect("race create");
+    let s1 = store_a.clone();
+    let s2 = store_b.clone();
+    let code1 = code.clone();
+    let t1 = std::thread::spawn(move || s1.redeem(&code1, T0).is_ok());
+    let t2 = std::thread::spawn(move || s2.redeem(&code, T0).is_ok());
+    let wins = [t1.join().expect("t1"), t2.join().expect("t2")]
+        .iter()
+        .filter(|w| **w)
+        .count();
+    assert_eq!(wins, 1, "exactly one concurrent redeem may succeed");
+}
+
+struct BinaryGuard(std::process::Child);
+impl Drop for BinaryGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn spawn_daemon_binary(state_path: &std::path::Path, port: u16) -> BinaryGuard {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_sweeper-daemon"))
+        .env("SWEEPER_DAEMON_STATE", state_path)
+        .env("SWEEPER_DAEMON_PORT", port.to_string())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn sweeper-daemon binary");
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if TcpStream::connect(addr).is_ok() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "daemon binary did not become ready on port {port}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let _ = child.try_wait().expect("check child");
+    BinaryGuard(child)
+}
+
+fn free_loopback_port() -> u16 {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind probe");
+    listener.local_addr().expect("probe addr").port()
+}
+
+#[test]
+fn real_daemon_binary_survives_restart_with_same_state_file() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("daemon-state.json");
+    let clock = FixedClock::new(T0);
+    let mut state = AppState::with_clock(clock);
+    state.pairings = Arc::new(PairingStore::with_path(state_path.clone()));
+    let created =
+        commands_impl::create_pairing(&state, "Binary Host".to_string()).expect("GUI creates");
+
+    let port = free_loopback_port();
+    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let credential;
+    {
+        let _daemon = spawn_daemon_binary(&state_path, port);
+        let (status, redeemed) = redeem_code(addr, &created.code);
+        assert_eq!(status, 200, "binary redeem: {redeemed}");
+        credential = redeemed["credential"]
+            .as_str()
+            .expect("credential")
+            .to_string();
+        let (status, result) = call_status(addr, Some(&credential), &[]);
+        assert_eq!(status, 200, "binary status: {result}");
+    } // daemon killed here (BinaryGuard drop)
+
+    let _restarted = spawn_daemon_binary(&state_path, port);
+    let (status, result) = call_status(addr, Some(&credential), &[]);
+    assert_eq!(status, 200, "status after binary restart: {result}");
+    assert_eq!(
+        result["result"]["structuredContent"]["principal_name"],
+        "Binary Host"
+    );
 }

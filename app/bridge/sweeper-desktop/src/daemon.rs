@@ -9,8 +9,9 @@
 //! This tracer adds no deletion capability of any kind.
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener};
-use std::sync::Arc;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -24,6 +25,13 @@ pub const STATUS_TOOL: &str = "sweeper_status";
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
+/// Absolute per-connection deadline measured from accept time. A client
+/// drip-feeding bytes inside the per-read timeout still cannot hold a
+/// connection (and its thread) beyond this bound (anti-slowloris).
+const CONNECTION_DEADLINE_SECS: u64 = 10;
+/// Maximum simultaneous connections handled by worker threads; further
+/// connections are dropped immediately once the bound is reached.
+const MAX_CONNECTIONS: usize = 32;
 
 /// Daemon application service: pairing redemption + MCP tool calls over the
 /// shared [`PairingStore`]. Transport-independent at this seam; the HTTP
@@ -64,9 +72,12 @@ impl<C: Clock> DaemonService<C> {
             .map(str::trim)
             .filter(|c| !c.is_empty())
             .ok_or_else(unauthorized)?;
-        self.store
-            .authenticate(credential)
-            .map_err(|_| unauthorized())
+        self.store.authenticate(credential).map_err(|e| match e {
+            PairingError::Unauthorized => unauthorized(),
+            // Store failures (e.g. corrupt state) are a generic 500, never a
+            // misleading 401 and never any detail.
+            _ => (500, json!({ "error": "internal error" })),
+        })
     }
 
     /// Handle one validated MCP `tools/call` for `sweeper_status`.
@@ -108,6 +119,14 @@ impl<C: Clock> DaemonService<C> {
         }
         match self.authenticate(authorization) {
             Ok(principal) => jsonrpc_ok(id, self.status_tool_result(&principal)),
+            Err((500, _)) => (
+                500,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32603, "message": "internal error" },
+                }),
+            ),
             Err((status, _)) => (status, unauthorized_body(id.clone())),
         }
     }
@@ -176,20 +195,76 @@ pub fn spawn_loopback<C: Clock + Send + 'static>(
 }
 
 /// Serve forever on a bound loopback listener (used by the daemon binary,
-/// which binds its configured port through this same path).
+/// which binds its configured port through this same path). Each accepted
+/// connection is handled on its own thread, bounded by
+/// [`MAX_CONNECTIONS`]; excess connections are dropped immediately.
 pub fn serve<C: Clock>(listener: TcpListener, service: DaemonService<C>) {
+    let service = Arc::new(service);
+    let semaphore = Arc::new(ConnectionSemaphore {
+        active: Mutex::new(0),
+    });
     for stream in listener.incoming() {
-        let Ok(mut stream) = stream else { continue };
-        let _ = handle_connection(&mut stream, &service);
+        let Ok(stream) = stream else { continue };
+        let accepted_at = Instant::now();
+        let Some(permit) = semaphore.try_acquire() else {
+            // At capacity: drop the connection rather than queue unboundedly.
+            continue;
+        };
+        let service = Arc::clone(&service);
+        let spawned = std::thread::Builder::new()
+            .name("sweeper-daemon-conn".to_string())
+            .spawn(move || {
+                let _permit = permit;
+                let _ = handle_connection(stream, &service, accepted_at);
+            });
+        if spawned.is_err() {
+            // Spawn failed: the closure was dropped un-run, which drops the
+            // permit and releases the slot. The connection is simply lost.
+        }
+        let _ = &semaphore;
+    }
+}
+
+/// Counting semaphore bounding concurrent connection threads.
+struct ConnectionSemaphore {
+    active: Mutex<usize>,
+}
+
+struct ConnectionPermit {
+    semaphore: Arc<ConnectionSemaphore>,
+}
+
+impl ConnectionSemaphore {
+    fn try_acquire(self: &Arc<Self>) -> Option<ConnectionPermit> {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if *active >= MAX_CONNECTIONS {
+            return None;
+        }
+        *active += 1;
+        Some(ConnectionPermit {
+            semaphore: Arc::clone(self),
+        })
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        let mut active = self
+            .semaphore
+            .active
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *active = active.saturating_sub(1);
     }
 }
 
 fn handle_connection<C: Clock>(
-    stream: &mut std::net::TcpStream,
+    mut stream: TcpStream,
     service: &DaemonService<C>,
+    accepted_at: Instant,
 ) -> std::io::Result<()> {
-    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
-    let (status, body) = dispatch(stream, service)?;
+    let deadline = accepted_at + Duration::from_secs(CONNECTION_DEADLINE_SECS);
+    let (status, body) = dispatch(&mut stream, service, deadline)?;
     let payload = body.to_string();
     let reason = match status {
         200 => "OK",
@@ -197,9 +272,11 @@ fn handle_connection<C: Clock>(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        408 => "Request Timeout",
         500 => "Internal Server Error",
         _ => "Error",
     };
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let response = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
         payload.len()
@@ -216,26 +293,71 @@ struct RequestHead {
     content_length: usize,
     authorization: Option<String>,
     origin: Option<String>,
+    host: Option<String>,
 }
 
 fn dispatch<C: Clock>(
-    stream: &mut std::net::TcpStream,
+    stream: &mut TcpStream,
     service: &DaemonService<C>,
+    deadline: Instant,
 ) -> std::io::Result<(u16, Value)> {
     let mut chunk = [0u8; 4096];
-    let (head_text, buffered_body) = match read_header_block(stream, &mut chunk)? {
-        Ok(block) => block,
-        Err(response) => return Ok(response),
+    let (head_text, buffered_body) = match read_header_block(stream, &mut chunk, deadline) {
+        Ok(Ok(block)) => block,
+        Ok(Err(response)) => return Ok(response),
+        Err(e) if is_timeout(&e) => {
+            return Ok((408, json!({ "error": "request timeout" })));
+        }
+        Err(e) => return Err(e),
     };
     let head = parse_head(&head_text);
+    // Host/Origin gate runs before the body is read: a rejected peer cannot
+    // make the daemon buffer (or wait for) its body at all.
+    if let Err(response) = check_host_and_origin(&head) {
+        return Ok(response);
+    }
     if head.content_length > MAX_REQUEST_BYTES {
         return Ok((400, json!({ "error": "body too large" })));
     }
-    let body = read_body(stream, buffered_body, head.content_length, &mut chunk)?;
-    if let Err(response) = check_origin(&head.origin) {
-        return Ok(response);
-    }
+    let body = match read_body(
+        stream,
+        buffered_body,
+        head.content_length,
+        &mut chunk,
+        deadline,
+    ) {
+        Ok(body) => body,
+        Err(e) if is_timeout(&e) => {
+            return Ok((408, json!({ "error": "request timeout" })));
+        }
+        Err(e) => return Err(e),
+    };
     Ok(route_request(service, &head, &body))
+}
+
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    )
+}
+
+/// Read once from `stream`, bounded by the absolute connection `deadline`:
+/// the per-read timeout is whatever time remains, so a slow-drip client
+/// cannot extend the connection past the deadline one byte at a time.
+fn read_with_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8; 4096],
+    deadline: Instant,
+) -> std::io::Result<usize> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+    if remaining.is_zero() {
+        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+    }
+    stream.set_read_timeout(Some(remaining))?;
+    stream.read(buf)
 }
 
 /// Read until the header terminator. On success returns the lossy head
@@ -246,8 +368,9 @@ fn dispatch<C: Clock>(
 type HeaderBlockResult = Result<(String, Vec<u8>), (u16, Value)>;
 
 fn read_header_block(
-    stream: &mut std::net::TcpStream,
+    stream: &mut TcpStream,
     chunk: &mut [u8; 4096],
+    deadline: Instant,
 ) -> std::io::Result<HeaderBlockResult> {
     let mut buffer = Vec::new();
     let header_end = loop {
@@ -257,7 +380,7 @@ fn read_header_block(
         if buffer.len() > MAX_HEADER_BYTES {
             return Ok(Err((400, json!({ "error": "headers too large" }))));
         }
-        let n = stream.read(chunk)?;
+        let n = read_with_deadline(stream, chunk, deadline)?;
         if n == 0 {
             return Ok(Err((400, json!({ "error": "empty request" }))));
         }
@@ -278,6 +401,7 @@ fn parse_head(head: &str) -> RequestHead {
         content_length: 0,
         authorization: None,
         origin: None,
+        host: None,
     };
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
@@ -293,6 +417,7 @@ fn apply_header(head: &mut RequestHead, name: &str, value: &str) {
         "content-length" => head.content_length = value.parse().unwrap_or(0),
         "authorization" => head.authorization = Some(value.to_string()),
         "origin" => head.origin = Some(value.to_string()),
+        "host" => head.host = Some(value.to_string()),
         _ => {}
     }
 }
@@ -300,13 +425,14 @@ fn apply_header(head: &mut RequestHead, name: &str, value: &str) {
 /// Read exactly `content_length` body bytes (starting from any already
 /// buffered past the headers), stopping early at end of stream.
 fn read_body(
-    stream: &mut std::net::TcpStream,
+    stream: &mut TcpStream,
     mut body: Vec<u8>,
     content_length: usize,
     chunk: &mut [u8; 4096],
+    deadline: Instant,
 ) -> std::io::Result<Vec<u8>> {
     while body.len() < content_length {
-        let n = stream.read(chunk)?;
+        let n = read_with_deadline(stream, chunk, deadline)?;
         if n == 0 {
             break;
         }
@@ -316,10 +442,17 @@ fn read_body(
     Ok(body)
 }
 
-/// DNS-rebinding defence: a browser `Origin`, when present, must be a
-/// loopback origin. Non-browser MCP hosts send no `Origin` at all.
-fn check_origin(origin: &Option<String>) -> Result<(), (u16, Value)> {
-    match origin {
+/// DNS-rebinding defence in depth, checked before any body is read:
+/// a present loopback `Host` header is required on every request, and a
+/// browser `Origin`, when present, must be a strict loopback origin.
+/// Non-browser MCP hosts send no `Origin` at all, but HTTP/1.1 hosts must
+/// always send `Host`.
+fn check_host_and_origin(head: &RequestHead) -> Result<(), (u16, Value)> {
+    match &head.host {
+        Some(host) if is_loopback_authority(host) => {}
+        _ => return Err((403, json!({ "error": "host not allowed" }))),
+    }
+    match &head.origin {
         Some(origin) if !is_loopback_origin(origin) => {
             Err((403, json!({ "error": "origin not allowed" })))
         }
@@ -343,23 +476,78 @@ fn route_request<C: Clock>(
     }
 }
 
+/// Strict loopback authority check (`host[:port]`, no scheme): the host
+/// must be exactly `localhost` (case-insensitive, no trailing dot or
+/// suffix), the bracketed IPv6 literal `[::1]`, or a dotted-quad IPv4
+/// address in 127.0.0.0/8. Userinfo (`@`), unbracketed IPv6, empty or
+/// non-numeric ports, and any other shape are rejected.
+fn is_loopback_authority(authority: &str) -> bool {
+    if authority.is_empty()
+        || authority.contains('@')
+        || authority.chars().any(|c| c.is_whitespace())
+    {
+        return false;
+    }
+    let (host, port): (&str, Option<&str>) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return false;
+        };
+        let host = &rest[..end];
+        let after = &rest[end + 1..];
+        if after.is_empty() {
+            (host, None)
+        } else if let Some(port) = after.strip_prefix(':') {
+            (host, Some(port))
+        } else {
+            return false;
+        }
+    } else if authority.contains('[') || authority.contains(']') {
+        return false;
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return false; // unbracketed IPv6 or multiple colons
+        }
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+    if let Some(port) = port {
+        if port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || !matches!(port.parse::<u32>(), Ok(v) if v <= 65_535)
+        {
+            return false;
+        }
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    // Bracketed form: the only accepted IPv6 literal is ::1.
+    if authority.starts_with('[') {
+        return host == "::1";
+    }
+    match host.parse::<Ipv4Addr>() {
+        Ok(ip) => ip.octets()[0] == 127,
+        Err(_) => false,
+    }
+}
+
+/// Strict loopback `Origin` check: `<scheme>://<authority>` with scheme
+/// `http` or `https`, no path (a bare trailing `/` is tolerated), and an
+/// authority passing [`is_loopback_authority`].
 fn is_loopback_origin(origin: &str) -> bool {
-    let authority = origin
-        .split("://")
-        .nth(1)
-        .unwrap_or(origin)
-        .split('/')
-        .next()
-        .unwrap_or("");
-    let host = authority
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(authority);
-    let host = host.trim_start_matches('[').trim_end_matches(']');
-    host.eq_ignore_ascii_case("localhost")
-        || host == "127.0.0.1"
-        || host == "::1"
-        || host.ends_with("127.0.0.1")
+    let Some((scheme, rest)) = origin.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    let after = &rest[authority.len()..];
+    if !after.is_empty() && after != "/" {
+        return false;
+    }
+    is_loopback_authority(authority)
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {

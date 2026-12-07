@@ -62,7 +62,10 @@ impl AppState<SystemClock> {
         };
         let pairings = match pairing::PairingStore::default_path() {
             Some(path) => Arc::new(pairing::PairingStore::with_path(path)),
-            None => Arc::new(pairing::PairingStore::new_in_memory()),
+            // No derivable durable path: fail closed like the daemon binary
+            // (which refuses to start) instead of silently falling back to
+            // an in-memory or CWD-relative store that would diverge.
+            None => Arc::new(pairing::PairingStore::unconfigured()),
         };
         let clean_gate = CleanGate::default();
         Self {

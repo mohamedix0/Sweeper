@@ -17,11 +17,23 @@ test.describe('Agent pairings (mock backend)', () => {
     await expect(created).toBeVisible();
     await expect(created).toContainText('shown once');
     await expect(created.locator('code')).not.toBeEmpty();
+    const codeText = await created.locator('code').innerText();
+    expect(codeText.length).toBeGreaterThan(0);
 
     const item = page.locator('li', { hasText: 'E2E Host' });
     await expect(item).toContainText('PendingRedeem');
+    // The one-time code is never rendered inside the pairing list.
+    await expect(item).not.toContainText(codeText);
 
-    await item.getByRole('button', { name: /revoke/i }).click();
-    await expect(item).toContainText('Revoked');
+    // Navigating away and back must not resurrect the displayed code:
+    // the view unmounts and the code state is not persisted anywhere.
+    await page.getByRole('button', { name: 'Scan & Clean' }).click();
+    await page.getByRole('button', { name: 'Agent Pairings' }).click();
+    await expect(page.getByText(codeText, { exact: true })).toHaveCount(0);
+    const itemAfterReturn = page.locator('li', { hasText: 'E2E Host' });
+    await expect(itemAfterReturn).toContainText('PendingRedeem');
+
+    await itemAfterReturn.getByRole('button', { name: /revoke/i }).click();
+    await expect(itemAfterReturn).toContainText('Revoked');
   });
 });
