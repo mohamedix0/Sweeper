@@ -87,6 +87,47 @@ describe('PairingView', () => {
     } as unknown as SweeperClient;
   }
 
+  const ONE_TIME_CODE = 'one-time-code-123';
+  type User = ReturnType<typeof userEvent.setup>;
+
+  async function createNamedPairing(user: User): Promise<void> {
+    await user.type(screen.getByLabelText(/pairing name/i), 'Test Host');
+    await user.click(screen.getByRole('button', { name: /create pairing/i }));
+  }
+
+  async function expectCodeVisible(): Promise<void> {
+    expect(await screen.findByText(ONE_TIME_CODE)).toBeInTheDocument();
+  }
+
+  async function renderWithDisplayedCode(user: User, clipboard: unknown): Promise<void> {
+    Object.defineProperty(navigator, 'clipboard', { value: clipboard, configurable: true });
+    render(<PairingView client={clientWith({})} />);
+    await createNamedPairing(user);
+    await expectCodeVisible();
+  }
+
+  async function expectCopyFailureKeepsCode(user: User): Promise<void> {
+    await user.click(screen.getByRole('button', { name: /copy code/i }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/clipboard/i);
+    expect(screen.getByText(ONE_TIME_CODE)).toBeInTheDocument();
+  }
+
+  async function renderWithDeferredInitialList(user: User) {
+    const initial = deferred<Pairing[]>();
+    let listCalls = 0;
+    const listPairings = vi.fn(() => {
+      listCalls += 1;
+      if (listCalls === 1) return initial.promise;
+      return Promise.resolve([
+        makePairing({ name: 'Listed Host', expiresAtUnixSecs: futureExpiry() }),
+      ]);
+    });
+    render(<PairingView client={clientWith({ listPairings } as Partial<SweeperClient>)} />);
+    await createNamedPairing(user);
+    expect(await screen.findByText('Listed Host')).toBeInTheDocument();
+    return initial;
+  }
+
   it('clears the displayed code on copy', async () => {
     const user = userEvent.setup();
     const writeText = vi.fn(async (_text: string) => undefined);
@@ -215,35 +256,20 @@ describe('PairingView', () => {
 
   it('keeps the code and shows an error when copying fails', async () => {
     const user = userEvent.setup();
-    Object.defineProperty(navigator, 'clipboard', {
-      value: {
-        writeText: vi.fn(async () => {
-          throw new Error('denied');
-        }),
-      },
-      configurable: true,
+    await renderWithDisplayedCode(user, {
+      writeText: vi.fn(async () => {
+        throw new Error('denied');
+      }),
     });
-    render(<PairingView client={clientWith({})} />);
-    await user.type(screen.getByLabelText(/pairing name/i), 'Test Host');
-    await user.click(screen.getByRole('button', { name: /create pairing/i }));
-    expect(await screen.findByText('one-time-code-123')).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /copy code/i }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(/clipboard/i);
-    expect(screen.getByText('one-time-code-123')).toBeInTheDocument();
+    await expectCopyFailureKeepsCode(user);
   });
 
   it('keeps the code when clipboard copying is unavailable', async () => {
     const user = userEvent.setup();
-    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true });
-    render(<PairingView client={clientWith({})} />);
-    await user.type(screen.getByLabelText(/pairing name/i), 'Test Host');
-    await user.click(screen.getByRole('button', { name: /create pairing/i }));
-    expect(await screen.findByText('one-time-code-123')).toBeInTheDocument();
+    await renderWithDisplayedCode(user, undefined);
 
-    await user.click(screen.getByRole('button', { name: /copy code/i }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(/clipboard/i);
-    expect(screen.getByText('one-time-code-123')).toBeInTheDocument();
+    await expectCopyFailureKeepsCode(user);
   });
 
   it('does not clear a newer code when an earlier copy completes', async () => {
@@ -280,19 +306,7 @@ describe('PairingView', () => {
 
   it('ignores a stale list response from an older reload', async () => {
     const user = userEvent.setup();
-    const initial = deferred<Pairing[]>();
-    let listCalls = 0;
-    const listPairings = vi.fn(() => {
-      listCalls += 1;
-      if (listCalls === 1) return initial.promise;
-      return Promise.resolve([
-        makePairing({ name: 'Listed Host', expiresAtUnixSecs: futureExpiry() }),
-      ]);
-    });
-    render(<PairingView client={clientWith({ listPairings } as Partial<SweeperClient>)} />);
-    await user.type(screen.getByLabelText(/pairing name/i), 'Test Host');
-    await user.click(screen.getByRole('button', { name: /create pairing/i }));
-    expect(await screen.findByText('Listed Host')).toBeInTheDocument();
+    const initial = await renderWithDeferredInitialList(user);
 
     await act(async () => {
       initial.resolve([]);
@@ -302,19 +316,7 @@ describe('PairingView', () => {
 
   it('ignores a stale reload error from an older reload', async () => {
     const user = userEvent.setup();
-    const initial = deferred<Pairing[]>();
-    let listCalls = 0;
-    const listPairings = vi.fn(() => {
-      listCalls += 1;
-      if (listCalls === 1) return initial.promise;
-      return Promise.resolve([
-        makePairing({ name: 'Listed Host', expiresAtUnixSecs: futureExpiry() }),
-      ]);
-    });
-    render(<PairingView client={clientWith({ listPairings } as Partial<SweeperClient>)} />);
-    await user.type(screen.getByLabelText(/pairing name/i), 'Test Host');
-    await user.click(screen.getByRole('button', { name: /create pairing/i }));
-    expect(await screen.findByText('Listed Host')).toBeInTheDocument();
+    const initial = await renderWithDeferredInitialList(user);
 
     await act(async () => {
       initial.reject({ code: 'internal', details: { reason: 'stale failure' } });
