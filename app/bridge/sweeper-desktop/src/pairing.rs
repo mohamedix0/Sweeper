@@ -501,32 +501,64 @@ fn load_from_path(path: &Path) -> Result<DaemonState, PairingError> {
 /// collision), so a pre-planted symlink or hard link at a guessed temp path
 /// is never followed or truncated.
 fn persist_json(path: &Path, state: &DaemonState) -> Result<(), PairingError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|_| PairingError::PersistFailed)?;
-        }
-    }
+    ensure_parent_dir(path)?;
     let json = serde_json::to_string_pretty(state).map_err(|_| PairingError::PersistFailed)?;
+    let (temp_path, mut temp) = create_secure_temp(path)?;
+    write_and_sync_temp(&mut temp, json.as_bytes())?;
+    drop(temp);
+    rename_into_place(&temp_path, path)
+}
+
+/// Create `path`'s parent directory when a non-empty parent is present.
+fn ensure_parent_dir(path: &Path) -> Result<(), PairingError> {
+    match path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        Some(parent) => std::fs::create_dir_all(parent).map_err(|_| PairingError::PersistFailed),
+        None => Ok(()),
+    }
+}
+
+/// Open a fresh temp file beside `path` with an unpredictable CSPRNG suffix
+/// under `create_new`, retrying on collision (16 attempts).
+fn create_secure_temp(path: &Path) -> Result<(PathBuf, std::fs::File), PairingError> {
     for _ in 0..16 {
-        let temp_path = suffixed_path(path, &format!(".tmp-{}", random_hex(16)?));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
-            Ok(mut temp) => {
-                temp.write_all(json.as_bytes())
-                    .map_err(|_| PairingError::PersistFailed)?;
-                temp.flush().map_err(|_| PairingError::PersistFailed)?;
-                temp.sync_all().map_err(|_| PairingError::PersistFailed)?;
-                drop(temp);
-                return std::fs::rename(&temp_path, path).map_err(|_| PairingError::PersistFailed);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => return Err(PairingError::PersistFailed),
+        if let Some(created) = try_create_secure_temp(path)? {
+            return Ok(created);
         }
     }
     Err(PairingError::PersistFailed)
+}
+
+/// One `create_new` attempt for [`create_secure_temp`]: `Ok(None)` when the
+/// generated temp name already exists (caller retries), a hard
+/// [`PairingError::PersistFailed`] for any other open failure, and
+/// [`PairingError::RandomUnavailable`] when no CSPRNG suffix can be drawn.
+fn try_create_secure_temp(path: &Path) -> Result<Option<(PathBuf, std::fs::File)>, PairingError> {
+    let temp_path = suffixed_path(path, &format!(".tmp-{}", random_hex(16)?));
+    match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temp_path)
+    {
+        Ok(temp) => Ok(Some((temp_path, temp))),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(_) => Err(PairingError::PersistFailed),
+    }
+}
+
+/// Write `bytes` to `temp`, flush, and sync it to disk.
+fn write_and_sync_temp(temp: &mut std::fs::File, bytes: &[u8]) -> Result<(), PairingError> {
+    temp.write_all(bytes)
+        .map_err(|_| PairingError::PersistFailed)?;
+    temp.flush().map_err(|_| PairingError::PersistFailed)?;
+    temp.sync_all().map_err(|_| PairingError::PersistFailed)
+}
+
+/// Atomically rename the synced temp file over `path`.
+fn rename_into_place(temp_path: &Path, path: &Path) -> Result<(), PairingError> {
+    std::fs::rename(temp_path, path).map_err(|_| PairingError::PersistFailed)
 }
 
 fn random_hex(bytes: usize) -> Result<String, PairingError> {
