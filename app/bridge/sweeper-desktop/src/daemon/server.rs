@@ -50,9 +50,11 @@ pub fn serve<C: Clock>(listener: TcpListener, service: DaemonService<C>) {
             });
         if spawned.is_err() {
             // Spawn failed: the closure was dropped un-run, which drops the
-            // permit and releases the slot. The connection is simply lost.
+            // permit and releases the slot. The connection is simply lost;
+            // log a fixed string (no peer or error detail) so the failure
+            // is observable in daemon output.
+            eprintln!("sweeper-daemon: failed to spawn connection thread");
         }
-        let _ = &semaphore;
     }
 }
 

@@ -101,7 +101,7 @@ fn dispatch_inner<C: Clock>(
     let mut chunk = [0u8; 4096];
     let (head_text, buffered_body) =
         read_header_block(stream, &mut chunk, deadline)?.map_err(DispatchExit::Response)?;
-    let head = parse_head(&head_text);
+    let head = parse_head(&head_text).map_err(DispatchExit::Response)?;
     // Host/Origin gate runs before the body is read: a rejected peer cannot
     // make the daemon buffer (or wait for) its body at all.
     check_host_and_origin(&head).map_err(DispatchExit::Response)?;
@@ -164,6 +164,13 @@ fn read_header_block(
     let mut buffer = Vec::new();
     let header_end = loop {
         if let Some(pos) = find(&buffer, b"\r\n\r\n") {
+            // The cap applies to the accumulated header block itself,
+            // including the chunk that carried the terminator: a block
+            // ending past the cap is rejected even though the terminator
+            // was found in the same read.
+            if pos + 4 > MAX_HEADER_BYTES {
+                return Ok(Err((400, json!({ "error": "headers too large" }))));
+            }
             break pos + 4;
         }
         if buffer.len() > MAX_HEADER_BYTES {
@@ -180,7 +187,11 @@ fn read_header_block(
     Ok(Ok((head, buffered_body)))
 }
 
-fn parse_head(head: &str) -> RequestHead {
+/// Parse the request head. A malformed `Content-Length` is a framing
+/// error: the caller maps it to a 400 response before any body byte is
+/// read, so an unparseable length never silently becomes a zero-length
+/// body that gets dispatched.
+fn parse_head(head: &str) -> Result<RequestHead, (u16, Value)> {
     let mut lines = head.split("\r\n");
     let request_line = lines.next().unwrap_or_default();
     let mut parts = request_line.split_whitespace();
@@ -195,16 +206,20 @@ fn parse_head(head: &str) -> RequestHead {
     };
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            apply_header(&mut parsed, name, value);
+            apply_header(&mut parsed, name, value)?;
         }
     }
-    parsed
+    Ok(parsed)
 }
 
-fn apply_header(head: &mut RequestHead, name: &str, value: &str) {
+fn apply_header(head: &mut RequestHead, name: &str, value: &str) -> Result<(), (u16, Value)> {
     let value = value.trim();
     match name.trim().to_ascii_lowercase().as_str() {
-        "content-length" => head.content_length = value.parse().unwrap_or(0),
+        "content-length" => {
+            head.content_length = value
+                .parse()
+                .map_err(|_| (400, json!({ "error": "invalid content-length" })))?;
+        }
         "transfer-encoding" => {
             head.chunked = value
                 .rsplit(',')
@@ -216,6 +231,7 @@ fn apply_header(head: &mut RequestHead, name: &str, value: &str) {
         "host" => head.host = Some(value.to_string()),
         _ => {}
     }
+    Ok(())
 }
 
 /// Parameters for [`read_body`]: the stream, any body bytes buffered past

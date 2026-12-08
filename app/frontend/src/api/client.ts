@@ -2,6 +2,7 @@ import { commands, events } from '../contract/bindings';
 import type {
   AnalyzerNodeDto,
   ContractError,
+  PairingStatusDto,
   RiskDto,
   ScanItemDto,
   SkippedReasonDto,
@@ -32,23 +33,21 @@ export type ExecuteCleanResponse = {
   journalErrors?: string[];
 };
 
-export type PairingStatus = 'PendingRedeem' | 'Redeemed' | 'Revoked' | 'Expired';
+// Pairing DTOs come from the generated contract bindings (the command
+// signatures in `contract/bindings`), never hand-mirrored here: the
+// generated `PairingStatusDto` is the lifecycle union, and the pairing /
+// create-result shapes are the `listPairings` / `createPairing` payloads.
+export type PairingStatus = PairingStatusDto;
 
-export type Pairing = {
-  pairingId: string;
-  name: string;
-  status: PairingStatus;
-  createdAtUnixSecs: string;
-  expiresAtUnixSecs: string | null;
-  scopes: string[];
-};
+export type Pairing = Extract<
+  Awaited<ReturnType<typeof commands.listPairings>>,
+  { status: 'ok' }
+>['data'][number];
 
-export type CreatePairingResult = {
-  pairingId: string;
-  name: string;
-  code: string;
-  expiresAtUnixSecs: string;
-};
+export type CreatePairingResult = Extract<
+  Awaited<ReturnType<typeof commands.createPairing>>,
+  { status: 'ok' }
+>['data'];
 
 export type ElevationStatus = { isElevated: boolean };
 export type RelaunchResult = { launched: boolean };
@@ -233,7 +232,7 @@ export function createTauriClient(): SweeperClient {
     listLogs: async () => unwrap(await commands.listLogs()),
     readLog: async (logId) => unwrap(await commands.readLog({ logId })),
     createPairing: async (name) => unwrap(await commands.createPairing({ name })),
-    listPairings: async () => unwrap(await commands.listPairings()) as Pairing[],
+    listPairings: async () => unwrap(await commands.listPairings()),
     revokePairing: async (pairingId) => { unwrap(await commands.revokePairing({ pairingId })); },
   };
 }

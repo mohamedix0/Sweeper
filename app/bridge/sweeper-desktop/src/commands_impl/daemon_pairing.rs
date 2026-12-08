@@ -41,8 +41,12 @@ pub fn create_pairing<C: Clock>(
     state: &AppState<C>,
     name: String,
 ) -> Result<CreatePairingResponse, ContractError> {
-    let now = state.clock.now_unix_secs();
-    let (summary, code) = state.pairings.create(&name, now).map_err(map_error)?;
+    // The clock is borrowed by the closure so the store samples it inside
+    // the locked transaction (see `PairingStore::create`).
+    let (summary, code) = state
+        .pairings
+        .create(&name, || state.clock.now_unix_secs())
+        .map_err(map_error)?;
     Ok(CreatePairingResponse {
         pairing_id: summary.pairing_id,
         name: name.trim().to_string(),

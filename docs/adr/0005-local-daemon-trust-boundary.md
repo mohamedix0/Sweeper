@@ -46,8 +46,10 @@ starts an agent session, and runs without administrator rights.
   exclusive interprocess lock (atomic temp-file replace on save) — so a GUI-created code redeems
   at the daemon, a GUI revocation is effective on the very next daemon request, and a one-time
   code still redeems exactly once across processes. An unreadable or unparseable state
-  file fails closed and is never overwritten. If no state path can be derived, both sides fail
-  fast rather than falling back to a current-directory or in-memory store. Plaintext codes and
+  file fails closed and is never overwritten. If no state path can be derived, the daemon
+  binary exits before serving, while the GUI still starts with an unconfigured store whose
+  pairing operations fail closed per-call; neither side falls back to a current-directory
+  or in-memory store. Plaintext codes and
   credentials are never written to disk or to the audit trail (audit records event, pairing id,
   and timestamp only).
 - **Tracer scope.** This ticket ships one MCP protocol revision (2025-11-25) and one tool

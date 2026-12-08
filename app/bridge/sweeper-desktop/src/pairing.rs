@@ -130,8 +130,9 @@ enum Backend {
     Memory(Mutex<DaemonState>),
     /// No durable path could be derived. Every operation fails closed with
     /// [`PairingError::PersistFailed`]; there is deliberately no in-memory
-    /// or current-directory fallback in production (both the GUI and the
-    /// daemon binary fail fast rather than diverge).
+    /// or current-directory fallback in production (the daemon binary
+    /// exits at startup when unconfigured, while GUI pairing operations
+    /// fail closed per-call rather than diverge).
     Unconfigured,
 }
 
@@ -224,10 +225,15 @@ impl PairingStore {
 
     /// Create a named pairing and return its id plus the one-time code
     /// (the only moment the plaintext code exists outside the host's hands).
+    ///
+    /// `now` is invoked inside the locked transaction, immediately before
+    /// the expiry is computed (mirroring [`PairingStore::redeem`]): a
+    /// timestamp sampled before waiting for the exclusive store lock could
+    /// otherwise produce a code that is born expired under contention.
     pub fn create(
         &self,
         name: &str,
-        now: u64,
+        now: impl FnOnce() -> u64,
     ) -> Result<(StoredPairingSummary, String), PairingError> {
         let name = name.trim();
         if name.is_empty() {
@@ -238,10 +244,11 @@ impl PairingStore {
         }
         let pairing_id = random_hex(16)?;
         let code = random_hex(16)?;
-        let expires_at_unix_secs = now.saturating_add(PAIRING_CODE_TTL_SECS);
         let stored_name = name.to_string();
         let stored_code_hash = hash_hex(&code);
         self.with_locked_state(true, |state| {
+            let now = now();
+            let expires_at_unix_secs = now.saturating_add(PAIRING_CODE_TTL_SECS);
             state.pairings.push(StoredPairing {
                 pairing_id: pairing_id.clone(),
                 name: stored_name.clone(),
@@ -487,9 +494,12 @@ fn load_from_path(path: &Path) -> Result<DaemonState, PairingError> {
 /// Atomically replace `path` with the serialized state: write a temp file in
 /// the same directory, flush and sync it, then rename over the destination.
 /// A crash mid-save leaves either the old state or the complete new state
-/// (plus at worst an orphaned temp file that the next save overwrites).
-/// Callers hold the exclusive lock, so the fixed temp name cannot collide
-/// across cooperating processes.
+/// (plus at worst an orphaned temp file).
+///
+/// The temp name carries a CSPRNG suffix and is opened `create_new` under
+/// the caller's exclusive lock (retrying on the vanishingly unlikely
+/// collision), so a pre-planted symlink or hard link at a guessed temp path
+/// is never followed or truncated.
 fn persist_json(path: &Path, state: &DaemonState) -> Result<(), PairingError> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -497,20 +507,26 @@ fn persist_json(path: &Path, state: &DaemonState) -> Result<(), PairingError> {
         }
     }
     let json = serde_json::to_string_pretty(state).map_err(|_| PairingError::PersistFailed)?;
-    let temp_path = suffixed_path(path, ".tmp");
-    {
-        let mut temp = OpenOptions::new()
-            .create(true)
-            .truncate(true)
+    for _ in 0..16 {
+        let temp_path = suffixed_path(path, &format!(".tmp-{}", random_hex(16)?));
+        match OpenOptions::new()
             .write(true)
+            .create_new(true)
             .open(&temp_path)
-            .map_err(|_| PairingError::PersistFailed)?;
-        temp.write_all(json.as_bytes())
-            .map_err(|_| PairingError::PersistFailed)?;
-        temp.flush().map_err(|_| PairingError::PersistFailed)?;
-        temp.sync_all().map_err(|_| PairingError::PersistFailed)?;
+        {
+            Ok(mut temp) => {
+                temp.write_all(json.as_bytes())
+                    .map_err(|_| PairingError::PersistFailed)?;
+                temp.flush().map_err(|_| PairingError::PersistFailed)?;
+                temp.sync_all().map_err(|_| PairingError::PersistFailed)?;
+                drop(temp);
+                return std::fs::rename(&temp_path, path).map_err(|_| PairingError::PersistFailed);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(PairingError::PersistFailed),
+        }
     }
-    std::fs::rename(&temp_path, path).map_err(|_| PairingError::PersistFailed)
+    Err(PairingError::PersistFailed)
 }
 
 fn random_hex(bytes: usize) -> Result<String, PairingError> {
@@ -612,7 +628,7 @@ mod tests {
     #[test]
     fn redeem_samples_clock_inside_lock_and_rejects_past_expiry() {
         let store = PairingStore::new_in_memory();
-        let (_, code) = store.create("Host", 1_000).expect("create pairing");
+        let (_, code) = store.create("Host", || 1_000).expect("create pairing");
         let sampled = std::sync::Arc::new(AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&sampled);
         let result = store.redeem(&code, || {
@@ -627,9 +643,89 @@ mod tests {
     }
 
     #[test]
+    fn persist_does_not_truncate_through_planted_predictable_temp_name() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("daemon-state.json");
+        let victim_path = dir.path().join("victim.txt");
+        std::fs::write(&victim_path, "VICTIM-MUST-SURVIVE").expect("write victim");
+        // Plant a hard link at the old predictable temp name (`<state>.tmp`):
+        // a save that truncates through that name would destroy the victim.
+        let planted = suffixed_path(&state_path, ".tmp");
+        std::fs::hard_link(&victim_path, &planted).expect("plant hard link at temp name");
+
+        persist_json(&state_path, &DaemonState::default()).expect("persist succeeds");
+
+        assert_eq!(
+            std::fs::read_to_string(&victim_path).expect("victim readable"),
+            "VICTIM-MUST-SURVIVE",
+            "atomic save must never truncate through a pre-planted temp path"
+        );
+        let saved: DaemonState =
+            serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state readable"))
+                .expect("state parses");
+        assert!(saved.pairings.is_empty());
+    }
+
+    #[test]
+    fn unconfigured_store_fails_closed_on_every_operation() {
+        let store = PairingStore::unconfigured();
+        assert_eq!(
+            store.create("Host", || 1_000).err(),
+            Some(PairingError::PersistFailed),
+            "create on an unconfigured store must fail closed"
+        );
+        assert_eq!(
+            store.list(1_000).err(),
+            Some(PairingError::PersistFailed),
+            "list on an unconfigured store must fail closed"
+        );
+        assert_eq!(
+            store.revoke("pairing-1", 1_000).err(),
+            Some(PairingError::PersistFailed),
+            "revoke on an unconfigured store must fail closed"
+        );
+        assert_eq!(
+            store.redeem("some-code", || 1_000).err(),
+            Some(PairingError::PersistFailed),
+            "redeem on an unconfigured store must fail closed"
+        );
+        assert_eq!(
+            store.authenticate("some-credential").err(),
+            Some(PairingError::PersistFailed),
+            "authenticate on an unconfigured store must fail closed"
+        );
+    }
+
+    #[test]
+    fn create_samples_clock_inside_lock_for_expiry_and_created_at() {
+        let store = PairingStore::new_in_memory();
+        let sampled = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&sampled);
+        let (summary, _code) = store
+            .create("Host", || {
+                flag.store(true, Ordering::SeqCst);
+                // Lock contention carried creation to this instant; expiry
+                // must be measured from here, not from a pre-lock sample.
+                2_000
+            })
+            .expect("create pairing");
+        assert!(sampled.load(Ordering::SeqCst), "clock sampled by create");
+        assert_eq!(
+            summary.expires_at_unix_secs, 2_600,
+            "expiry = inside-clock + TTL"
+        );
+
+        let listed = store.list(2_000).expect("list at creation");
+        assert_eq!(listed[0].created_at_unix_secs.0, 2_000);
+        assert_eq!(listed[0].expires_at_unix_secs.map(|v| v.0), Some(2_600));
+        let expired = store.list(2_601).expect("list past expiry");
+        assert_eq!(expired[0].status, PairingStatusDto::Expired);
+    }
+
+    #[test]
     fn redeem_at_exact_expiry_succeeds_with_inside_clock() {
         let store = PairingStore::new_in_memory();
-        let (_, code) = store.create("Host", 1_000).expect("create pairing");
+        let (_, code) = store.create("Host", || 1_000).expect("create pairing");
         let redeemed = store.redeem(&code, || 1_600).expect("redeem at expiry");
         assert!(!redeemed.credential.is_empty());
     }

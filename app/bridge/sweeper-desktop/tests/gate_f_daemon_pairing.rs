@@ -694,7 +694,7 @@ fn concurrent_store_instances_redeem_exactly_once_and_lose_no_creates() {
         handles.push(std::thread::spawn(move || {
             for i in 0..5 {
                 store
-                    .create(&format!("Thread{idx} Host{i}"), T0)
+                    .create(&format!("Thread{idx} Host{i}"), || T0)
                     .expect("concurrent create");
             }
         }));
@@ -706,7 +706,7 @@ fn concurrent_store_instances_redeem_exactly_once_and_lose_no_creates() {
     assert_eq!(listed.len(), 10, "no concurrent create may be lost");
 
     // Two instances racing to redeem one code: exactly one wins.
-    let (_, code) = store_b.create("Race Host", T0).expect("race create");
+    let (_, code) = store_b.create("Race Host", || T0).expect("race create");
     let s1 = store_a.clone();
     let s2 = store_b.clone();
     let code1 = code.clone();
@@ -903,4 +903,187 @@ fn eof_before_declared_length_fails_closed_and_code_survives() {
         "code must survive the truncated request: {redeemed}"
     );
     assert_eq!(redeemed["principal_name"], "Truncated Host");
+}
+
+/// POST one JSON-RPC `tools/call` for `tool` (optionally authenticated).
+fn call_tool_by_name(
+    addr: SocketAddr,
+    credential: Option<&str>,
+    tool: &str,
+) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": {} }
+    })
+    .to_string();
+    let auth;
+    let headers: &[(&str, &str)] = match credential {
+        Some(credential) => {
+            auth = format!("Bearer {credential}");
+            &[("Authorization", &auth)]
+        }
+        None => &[],
+    };
+    http_post(addr, "/mcp", &body, headers)
+}
+
+/// POST one JSON-RPC request with `method` to `/mcp` (optionally authenticated).
+fn call_mcp_method(
+    addr: SocketAddr,
+    credential: Option<&str>,
+    method: &str,
+) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 12, "method": method, "params": {}
+    })
+    .to_string();
+    let auth;
+    let headers: &[(&str, &str)] = match credential {
+        Some(credential) => {
+            auth = format!("Bearer {credential}");
+            &[("Authorization", &auth)]
+        }
+        None => &[],
+    };
+    http_post(addr, "/mcp", &body, headers)
+}
+
+#[test]
+fn tools_list_returns_only_sweeper_status_tool() {
+    let fx = make_fixture();
+
+    // Unauthenticated discovery exposes exactly the one tracer tool.
+    let (status, body) = call_mcp_method(fx.addr, None, "tools/list");
+    assert_eq!(status, 200, "tools/list body: {body}");
+    let tools = body["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 1, "exactly one tool may be listed: {body}");
+    assert_eq!(tools[0]["name"], "sweeper_status");
+    let listed = body["result"]["tools"].to_string();
+    for dangerous in ["clean", "delete", "execute"] {
+        assert!(
+            !listed.to_lowercase().contains(dangerous),
+            "tools/list must not advertise a {dangerous} capability: {listed}"
+        );
+    }
+
+    // Authenticated discovery exposes the same single-tool surface.
+    let created =
+        commands_impl::create_pairing(&fx.state, "List Host".to_string()).expect("create");
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(status, 200, "redeem body: {redeemed}");
+    let credential = redeemed["credential"].as_str().expect("credential");
+    let (status, body) = call_mcp_method(fx.addr, Some(credential), "tools/list");
+    assert_eq!(status, 200, "authenticated tools/list body: {body}");
+    let tools = body["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 1, "exactly one tool may be listed: {body}");
+    assert_eq!(tools[0]["name"], "sweeper_status");
+}
+
+#[test]
+fn dangerous_and_unknown_tool_names_are_rejected_pre_and_post_auth() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Target Host".to_string()).expect("create");
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(status, 200, "redeem body: {redeemed}");
+    let credential = redeemed["credential"]
+        .as_str()
+        .expect("credential")
+        .to_string();
+
+    let dangerous = [
+        "sweeper_clean",
+        "clean",
+        "delete",
+        "execute_clean",
+        "sweeper_delete",
+        "scan",
+        "unknown_tool",
+    ];
+    for tool in dangerous {
+        // Pre-auth: the unknown-tool rejection fires before authentication.
+        let (status, body) = call_tool_by_name(fx.addr, None, tool);
+        assert_eq!(status, 200, "pre-auth {tool} body: {body}");
+        assert_eq!(
+            body["error"]["code"], -32602,
+            "pre-auth {tool} must be an unknown-tool error: {body}"
+        );
+        assert_eq!(body["error"]["message"], "unknown tool");
+
+        // Post-auth: a valid credential does not widen the tool surface.
+        let (status, body) = call_tool_by_name(fx.addr, Some(&credential), tool);
+        assert_eq!(status, 200, "post-auth {tool} body: {body}");
+        assert_eq!(
+            body["error"]["code"], -32602,
+            "post-auth {tool} must be an unknown-tool error: {body}"
+        );
+        assert_eq!(body["error"]["message"], "unknown tool");
+    }
+
+    // The one real tool still requires authentication.
+    let (status, _) = call_tool_by_name(fx.addr, None, "sweeper_status");
+    assert_eq!(status, 401, "sweeper_status without credential must be 401");
+}
+
+#[test]
+fn invalid_content_length_fails_closed_without_dispatching() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Framing Host".to_string()).expect("create");
+    let body = serde_json::json!({ "code": created.code }).to_string();
+
+    for bogus in ["abc", "-1", "12x", "99999999999999999999999999"] {
+        let request = format!(
+            "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n\
+             Content-Length: {bogus}\r\nConnection: close\r\n\r\n{body}"
+        );
+        let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
+        assert_eq!(
+            status, 400,
+            "invalid Content-Length {bogus:?} must be a framing error: {raw}"
+        );
+    }
+
+    // None of the malformed attempts dispatched: the code still redeems.
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(
+        status, 200,
+        "code must survive invalid Content-Length attempts: {redeemed}"
+    );
+    assert_eq!(redeemed["principal_name"], "Framing Host");
+}
+
+#[test]
+fn header_block_cap_applies_to_chunk_containing_terminator() {
+    let fx = make_fixture();
+    // Build a header block whose total length (terminator included) is
+    // exactly `total`, then append no body (Content-Length: 0).
+    let build = |total: usize| -> Vec<u8> {
+        let prefix = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Pad: ";
+        let suffix = "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let pad_len = total - prefix.len() - suffix.len();
+        format!("{prefix}{}{suffix}", "x".repeat(pad_len)).into_bytes()
+    };
+
+    // Exactly at the 16 KiB cap: accepted and routed (empty body reaches the
+    // JSON-RPC layer as a method-not-found over HTTP 200).
+    let (status, raw) = http_raw_request(fx.addr, &build(16 * 1024), false);
+    assert_eq!(
+        status, 200,
+        "header block at the 16 KiB cap must be accepted: {raw}"
+    );
+
+    // One byte over: the chunk carrying the terminator crosses the cap, so
+    // the accumulated header block must still be rejected.
+    let (status, raw) = http_raw_request(fx.addr, &build(16 * 1024 + 1), false);
+    assert_eq!(
+        status, 400,
+        "header block one byte over the cap must be rejected: {raw}"
+    );
+    assert!(
+        raw.contains("headers too large"),
+        "over-cap header block must be a framing error: {raw}"
+    );
 }
