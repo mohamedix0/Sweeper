@@ -23,8 +23,10 @@ struct BinaryGuard {
     // child is killed and reaped, which closes the pipe and ends the read.
     reader: Option<std::thread::JoinHandle<()>>,
 }
-impl Drop for BinaryGuard {
-    fn drop(&mut self) {
+impl BinaryGuard {
+    /// Kill and reap the child, then join the reader thread: killing the
+    /// child closes its stdout pipe, so the reader sees EOF and can finish.
+    fn terminate(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
         if let Some(reader) = self.reader.take() {
@@ -32,71 +34,70 @@ impl Drop for BinaryGuard {
         }
     }
 }
+impl Drop for BinaryGuard {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
 
-/// Spawn the daemon binary on an OS-assigned ephemeral port
-/// (`SWEEPER_DAEMON_PORT=0`) and return its guard plus the bound address
-/// parsed from the startup line the daemon prints to stdout after bind
-/// (`sweeper-daemon listening on http://<addr>/mcp`). The child — never a
-/// pre-probed port — owns the listener between probe and connect, so no
-/// other process can steal the port in between and the probed address
-/// always identifies this child.
-fn spawn_daemon_binary(state_path: &std::path::Path) -> (BinaryGuard, SocketAddr) {
-    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_sweeper-daemon"))
+/// Spawn the daemon binary process with piped stdout.
+fn spawn_child(state_path: &std::path::Path) -> std::process::Child {
+    std::process::Command::new(env!("CARGO_BIN_EXE_sweeper-daemon"))
         .env("SWEEPER_DAEMON_STATE", state_path)
         .env("SWEEPER_DAEMON_PORT", "0")
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
-        .expect("spawn sweeper-daemon binary");
-    let stdout = child.stdout.take().expect("daemon stdout piped");
-    // Read the startup line on a separate thread and receive it with a
-    // timeout: `read_line` on the main thread would block until a newline
-    // or EOF, so a child that stays alive without completing the line
-    // would hang the test past every deadline below and never reach the
-    // guard's drop. The reader thread owns stdout for the child's
-    // lifetime (after sending the first line it keeps draining until EOF).
+        .expect("spawn sweeper-daemon binary")
+}
+
+/// Own the child's stdout on a reader thread for the child's lifetime:
+/// send the first (startup) line over the channel, then keep draining
+/// until EOF so the daemon's stdout stays valid for its whole lifetime.
+/// Reading on a thread lets the main side bound the wait with a timeout
+/// instead of blocking in `read_line` past every deadline.
+fn start_line_reader(
+    stdout: std::process::ChildStdout,
+) -> (
+    mpsc::Receiver<(std::io::Result<usize>, String)>,
+    std::thread::JoinHandle<()>,
+) {
     let (tx, rx) = mpsc::channel::<(std::io::Result<usize>, String)>();
     let reader = std::thread::spawn(move || {
         let mut stdout = std::io::BufReader::new(stdout);
         let mut line = String::new();
         let read = stdout.read_line(&mut line);
         let _ = tx.send((read, line));
-        // Keep the pipe open until EOF so the daemon's stdout stays valid
-        // for its whole lifetime, as the unsplit guard did.
-        let mut extra = String::new();
-        loop {
-            extra.clear();
-            match stdout.read_line(&mut extra) {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-        }
+        // Drain to EOF (or read error): discarding each remaining line
+        // keeps the pipe open until the child exits.
+        for _ in stdout.lines() {}
     });
-    // Guard immediately: if reading the startup line or the readiness
-    // assertion below panics, dropping the guard kills and waits for the
-    // child instead of leaking it.
-    let mut guard = BinaryGuard {
-        child,
-        reader: Some(reader),
-    };
-    let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    let (read, line) = match rx
-        .recv_timeout(startup_deadline.saturating_duration_since(std::time::Instant::now()))
-    {
-        Ok(received) => received,
-        Err(error) => {
-            // Kill and reap the child first (guard semantics) so the
-            // reader thread sees EOF and can be joined, then fail.
-            let _ = guard.child.kill();
-            let _ = guard.child.wait();
-            if let Some(reader) = guard.reader.take() {
-                let _ = reader.join();
+    (rx, reader)
+}
+
+/// Receive the startup line within 15s. On timeout, terminate the guard
+/// (kill + reap + join reader, so the reader sees EOF) before panicking.
+fn read_startup_line(
+    guard: &mut BinaryGuard,
+    rx: mpsc::Receiver<(std::io::Result<usize>, String)>,
+) -> String {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let (read, line) =
+        match rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())) {
+            Ok(received) => received,
+            Err(error) => {
+                guard.terminate();
+                panic!("daemon did not print its startup line within 15s: {error}");
             }
-            panic!("daemon did not print its startup line within 15s: {error}");
-        }
-    };
+        };
     let read = read.expect("read daemon startup line");
     assert!(read > 0, "daemon exited before printing its startup line");
+    line
+}
+
+/// Parse the bound socket address out of the startup line
+/// (`sweeper-daemon listening on http://<addr>/mcp`) and require loopback.
+fn parse_bound_addr(line: &str) -> SocketAddr {
     let addr: SocketAddr = line
         .trim()
         .strip_prefix("sweeper-daemon listening on http://")
@@ -107,11 +108,14 @@ fn spawn_daemon_binary(state_path: &std::path::Path) -> (BinaryGuard, SocketAddr
         addr.ip().is_loopback(),
         "daemon must bind loopback only: {addr}"
     );
+    addr
+}
+
+/// Poll until the daemon accepts connections (15s budget), then confirm
+/// the child is still running.
+fn wait_ready(guard: &mut BinaryGuard, addr: SocketAddr) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-    loop {
-        if TcpStream::connect(addr).is_ok() {
-            break;
-        }
+    while TcpStream::connect(addr).is_err() {
         assert!(
             std::time::Instant::now() < deadline,
             "daemon binary did not become ready at {addr}"
@@ -122,6 +126,29 @@ fn spawn_daemon_binary(state_path: &std::path::Path) -> (BinaryGuard, SocketAddr
         guard.child.try_wait().expect("check child").is_none(),
         "daemon binary exited during startup at {addr}"
     );
+}
+
+/// Spawn the daemon binary on an OS-assigned ephemeral port
+/// (`SWEEPER_DAEMON_PORT=0`) and return its guard plus the bound address
+/// parsed from the startup line the daemon prints to stdout after bind
+/// (`sweeper-daemon listening on http://<addr>/mcp`). The child — never a
+/// pre-probed port — owns the listener between probe and connect, so no
+/// other process can steal the port in between and the probed address
+/// always identifies this child.
+fn spawn_daemon_binary(state_path: &std::path::Path) -> (BinaryGuard, SocketAddr) {
+    let mut child = spawn_child(state_path);
+    let stdout = child.stdout.take().expect("daemon stdout piped");
+    let (rx, reader) = start_line_reader(stdout);
+    // Guard immediately: if reading the startup line or the readiness
+    // assertion below panics, dropping the guard kills and waits for the
+    // child instead of leaking it.
+    let mut guard = BinaryGuard {
+        child,
+        reader: Some(reader),
+    };
+    let line = read_startup_line(&mut guard, rx);
+    let addr = parse_bound_addr(&line);
+    wait_ready(&mut guard, addr);
     (guard, addr)
 }
 
