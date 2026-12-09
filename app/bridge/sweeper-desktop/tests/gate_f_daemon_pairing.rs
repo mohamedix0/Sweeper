@@ -32,7 +32,7 @@ fn paired_host_redeems_code_once_and_status_returns_principal_and_scopes() {
     let scopes = redeemed["scopes"].as_array().expect("scopes array");
     assert!(scopes.iter().any(|s| s == "status"), "status scope granted");
 
-    let (status, result) = call_status(fx.addr, Some(credential), &[]);
+    let (status, result) = call_tool(fx.addr, Some(credential), &[], "sweeper_status");
     assert_eq!(status, 200, "status body: {result}");
     let structured = &result["result"]["structuredContent"];
     assert_eq!(structured["principal_name"], "Test Host");
@@ -88,7 +88,7 @@ fn revoked_pairing_credentials_and_codes_are_rejected() {
 
     commands_impl::revoke_pairing(&fx.state, created.pairing_id.clone())
         .expect("GUI revokes pairing");
-    let (status, _) = call_status(fx.addr, Some(credential), &[]);
+    let (status, _) = call_tool(fx.addr, Some(credential), &[], "sweeper_status");
     assert_eq!(status, 401, "revoked credential must be rejected");
 
     // A still-pending pairing revoked before redemption cannot redeem either.
@@ -109,15 +109,21 @@ fn status_requires_valid_credential_and_loopback_origin() {
     assert_eq!(status, 200);
     let credential = redeemed["credential"].as_str().expect("credential");
 
-    let (status, _) = call_status(fx.addr, None, &[]);
+    let (status, _) = call_tool(fx.addr, None, &[], "sweeper_status");
     assert_eq!(status, 401, "missing credential must be rejected");
-    let (status, _) = call_status(fx.addr, Some("not-a-real-credential"), &[]);
+    let (status, _) = call_tool(
+        fx.addr,
+        Some("not-a-real-credential"),
+        &[],
+        "sweeper_status",
+    );
     assert_eq!(status, 401, "bogus credential must be rejected");
 
-    let (status, _) = call_status(
+    let (status, _) = call_tool(
         fx.addr,
         Some(credential),
         &[("Origin", "https://evil.example")],
+        "sweeper_status",
     );
     assert_eq!(status, 403, "foreign Origin must be rejected");
 
@@ -148,7 +154,7 @@ fn happy_path_status_asserts_protocol_version_pairing_id_and_exact_scopes() {
     // Exact scope set (not merely "contains status") on both surfaces.
     assert_eq!(redeemed["scopes"], serde_json::json!(["status"]));
     let credential = redeemed["credential"].as_str().expect("credential");
-    let (status, result) = call_status(fx.addr, Some(credential), &[]);
+    let (status, result) = call_tool(fx.addr, Some(credential), &[], "sweeper_status");
     assert_eq!(status, 200, "status body: {result}");
     let structured = &result["result"]["structuredContent"];
     assert_eq!(structured["protocol_version"], "2025-11-25");
@@ -163,7 +169,7 @@ fn redeem_at_599s_succeeds_code_as_bearer_fails_and_credential_survives_replay()
         commands_impl::create_pairing(&fx.state, "Boundary Host".to_string()).expect("create");
 
     // The one-time code itself is not a credential.
-    let (status, _) = call_status(fx.addr, Some(&created.code), &[]);
+    let (status, _) = call_tool(fx.addr, Some(&created.code), &[], "sweeper_status");
     assert_eq!(status, 401, "presenting the code as Bearer must fail");
 
     fx.clock.advance_secs(599);
@@ -181,7 +187,7 @@ fn redeem_at_599s_succeeds_code_as_bearer_fails_and_credential_survives_replay()
     // A rejected replay does not disturb the live credential.
     let (status, _) = redeem_code(fx.addr, &created.code);
     assert_eq!(status, 401, "replay must be rejected");
-    let (status, result) = call_status(fx.addr, Some(&credential), &[]);
+    let (status, result) = call_tool(fx.addr, Some(&credential), &[], "sweeper_status");
     assert_eq!(status, 200, "original credential must still work: {result}");
 }
 
@@ -220,7 +226,7 @@ fn two_pairings_cross_checked_and_garbage_code_rejected() {
     let cred_b = redeemed_b["credential"].as_str().expect("cred b");
     assert_ne!(cred_a, cred_b);
 
-    let (status, result) = call_status(fx.addr, Some(cred_a), &[]);
+    let (status, result) = call_tool(fx.addr, Some(cred_a), &[], "sweeper_status");
     assert_eq!(status, 200);
     assert_eq!(
         result["result"]["structuredContent"]["principal_name"],
@@ -231,7 +237,7 @@ fn two_pairings_cross_checked_and_garbage_code_rejected() {
         a.pairing_id
     );
 
-    let (status, result) = call_status(fx.addr, Some(cred_b), &[]);
+    let (status, result) = call_tool(fx.addr, Some(cred_b), &[], "sweeper_status");
     assert_eq!(status, 200);
     assert_eq!(
         result["result"]["structuredContent"]["principal_name"],

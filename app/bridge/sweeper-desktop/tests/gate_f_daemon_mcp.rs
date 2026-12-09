@@ -63,7 +63,7 @@ fn dangerous_and_unknown_tool_names_are_rejected_pre_and_post_auth() {
     ];
     for tool in dangerous {
         // Pre-auth: the unknown-tool rejection fires before authentication.
-        let (status, body) = call_tool_by_name(fx.addr, None, tool);
+        let (status, body) = call_tool(fx.addr, None, &[], tool);
         assert_eq!(status, 200, "pre-auth {tool} body: {body}");
         assert_eq!(
             body["error"]["code"], -32602,
@@ -72,7 +72,7 @@ fn dangerous_and_unknown_tool_names_are_rejected_pre_and_post_auth() {
         assert_eq!(body["error"]["message"], "unknown tool");
 
         // Post-auth: a valid credential does not widen the tool surface.
-        let (status, body) = call_tool_by_name(fx.addr, Some(&credential), tool);
+        let (status, body) = call_tool(fx.addr, Some(&credential), &[], tool);
         assert_eq!(status, 200, "post-auth {tool} body: {body}");
         assert_eq!(
             body["error"]["code"], -32602,
@@ -82,7 +82,7 @@ fn dangerous_and_unknown_tool_names_are_rejected_pre_and_post_auth() {
     }
 
     // The one real tool still requires authentication.
-    let (status, _) = call_tool_by_name(fx.addr, None, "sweeper_status");
+    let (status, _) = call_tool(fx.addr, None, &[], "sweeper_status");
     assert_eq!(status, 401, "sweeper_status without credential must be 401");
 }
 

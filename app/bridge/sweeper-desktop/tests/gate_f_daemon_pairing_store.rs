@@ -43,7 +43,7 @@ fn pairing_state_is_durable_across_restart_and_never_stores_plaintext_secrets() 
     let restarted_store = Arc::new(PairingStore::with_path(fx.state_path.clone()));
     let service = DaemonService::new(restarted_store, fx.clock.clone());
     let (addr, _join) = spawn_loopback(service).expect("restarted daemon binds");
-    let (status, result) = call_status(addr, Some(&credential), &[]);
+    let (status, result) = call_tool(addr, Some(&credential), &[], "sweeper_status");
     assert_eq!(status, 200, "status after restart: {result}");
     assert_eq!(
         result["result"]["structuredContent"]["principal_name"],

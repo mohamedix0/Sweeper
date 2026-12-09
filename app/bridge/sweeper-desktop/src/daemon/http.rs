@@ -226,39 +226,39 @@ fn parse_head(head: &str) -> Result<RequestHead, (u16, Value)> {
         origin: None,
         host: None,
     };
-    for line in lines {
-        if let Some((name, value)) = line.split_once(':') {
-            apply_header(&mut parsed, name, value)?;
-        }
+    for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+        apply_header(&mut parsed, name, value)?;
     }
-    // Validate transfer codings before dispatch, final framing first:
-    // RFC 9112 §6.3 requires 400 (and connection closure, which every
-    // daemon response carries) when a present `Transfer-Encoding`'s final
-    // coding is not `chunked` — a sole `gzip`, `chunked, gzip`, `identity`,
-    // or an empty-only field with no nonempty coding at all. Only then
-    // does the RFC 9112 §6.1 rule apply: unsupported codings followed by a
-    // final `chunked` (e.g. `unknown, chunked`, or a duplicated
-    // `chunked, chunked`) are 501, since [`super::chunked`] strips just
-    // the chunk framing and an earlier coding would otherwise be silently
-    // unhandled while the body is redeemed. Exactly `[chunked]` (empty
-    // elements already ignored) is the sole supported form.
-    if parsed.transfer_encoding_seen {
-        match parsed.transfer_codings.last().map(String::as_str) {
-            Some("chunked") => {
-                parsed.chunked = parsed.transfer_codings.len() == 1;
-                if !parsed.chunked {
-                    return Err((501, json!({ "error": "unsupported transfer-encoding" })));
-                }
-            }
-            _ => {
-                return Err((
-                    400,
-                    json!({ "error": "transfer-encoding missing final chunked coding" }),
-                ));
-            }
-        }
-    }
+    parsed.chunked = evaluate_transfer_encoding(&parsed)?;
     Ok(parsed)
+}
+
+/// Validate the accumulated `Transfer-Encoding` codings before dispatch,
+/// final framing first, and report whether the body is chunked. RFC 9112
+/// §6.3 requires 400 (and connection closure, which every daemon response
+/// carries) when a present field's final coding is not `chunked` — a sole
+/// `gzip`, `chunked, gzip`, `identity`, or an empty-only field with no
+/// nonempty coding at all. Only then does the RFC 9112 §6.1 rule apply:
+/// unsupported codings followed by a final `chunked` (e.g.
+/// `unknown, chunked`, or a duplicated `chunked, chunked`) are 501, since
+/// [`super::chunked`] strips just the chunk framing and an earlier coding
+/// would otherwise be silently unhandled while the body is redeemed.
+/// Exactly `[chunked]` (empty elements already ignored) is the sole
+/// supported form; an absent field is not chunked.
+fn evaluate_transfer_encoding(head: &RequestHead) -> Result<bool, (u16, Value)> {
+    if !head.transfer_encoding_seen {
+        return Ok(false);
+    }
+    if head.transfer_codings.last().map(String::as_str) != Some("chunked") {
+        return Err((
+            400,
+            json!({ "error": "transfer-encoding missing final chunked coding" }),
+        ));
+    }
+    if head.transfer_codings.len() != 1 {
+        return Err((501, json!({ "error": "unsupported transfer-encoding" })));
+    }
+    Ok(true)
 }
 
 fn apply_header(head: &mut RequestHead, name: &str, value: &str) -> Result<(), (u16, Value)> {

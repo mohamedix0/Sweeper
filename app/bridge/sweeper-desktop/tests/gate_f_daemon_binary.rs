@@ -77,12 +77,12 @@ fn real_daemon_binary_survives_restart_with_same_state_file() {
             .as_str()
             .expect("credential")
             .to_string();
-        let (status, result) = call_status(addr, Some(&credential), &[]);
+        let (status, result) = call_tool(addr, Some(&credential), &[], "sweeper_status");
         assert_eq!(status, 200, "binary status: {result}");
     } // daemon killed here (BinaryGuard drop)
 
     let _restarted = spawn_daemon_binary(&state_path, port);
-    let (status, result) = call_status(addr, Some(&credential), &[]);
+    let (status, result) = call_tool(addr, Some(&credential), &[], "sweeper_status");
     assert_eq!(status, 200, "status after binary restart: {result}");
     assert_eq!(
         result["result"]["structuredContent"]["principal_name"],
