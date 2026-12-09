@@ -29,10 +29,14 @@ The Orchestrator operates strictly as the **coordinator and decision-maker**:
 All sub-agents (implementation, research, testing, design, and review) must use the following target configuration unless the user explicitly specifies another model or effort for a particular task:
 
 - **`providerInstanceId`:** `opencode`
-- **`model`:** `openrouter/stealth/tinsel-alpha` (*Tinsel Alpha* — the orchestrator's own model, exactly)
-- **`options`:** `{ "variant": "max" }` (matching the orchestrator session)
+- **`model`:** `openrouter/meta/muse-ember-1.1:free` (*Muse Ember 1.1 (free)* via OpenRouter on OpenCode — the orchestrator's own model)
+- **`options` (effort-tiered by task difficulty):**
+  - **Medium / routine tasks:** `{ "variant": "high" }`
+  - **Difficult / high-stakes tasks:** `{ "variant": "xhigh" }`
 
-> **Owner decision (2026-12-07):** All delegation now uses Tinsel Alpha, identical to the orchestrator's model. This replaces the former Hy4 flash Free standard after its free-usage limit was reached and the OpenCode Go subscription ended. Amendment to this section requires an explicit new owner decision; do not silently revert to another model.
+  "Difficult" means security-sensitive or safety-critical review, complex implementation or hard debugging, and other high-stakes delegated work; everything else (routine implementation slices, standard testing, docs, ordinary research) uses `high`. When in doubt between the two tiers, choose `xhigh`.
+
+> **Owner decision (2026-12-09):** All delegation now uses Muse Ember 1.1 (free) via OpenRouter on OpenCode, effort-tiered as above (`high` for medium tasks, `xhigh` for difficult tasks). This replaces the 2026-12-07 Tinsel Alpha standard. Amendment to this section requires an explicit new owner decision; do not silently revert to another model. Go-hunting is configured separately in `.go-hunting/config.json`: all lanes use this same model at `variant: "high"`, including the strong lane.
 
 ## 4. Delegation Rules
 
