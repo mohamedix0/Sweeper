@@ -225,15 +225,15 @@ fn unsupported_transfer_coding_anywhere_is_rejected_501_and_code_survives() {
     let body = serde_json::json!({ "code": created.code }).to_string();
 
     // RFC 9112 §6.1 recommends 501 Not Implemented for unsupported transfer
-    // codings. This daemon implements exactly one coding (`chunked`), so a
-    // sole `[chunked]` coding is the only supported Transfer-Encoding; any
-    // other coding anywhere in the list must be rejected with 501 before
-    // body dispatch — stripping only the chunk framing would consume a
-    // one-time pairing code without ever handling the preceding coding.
+    // codings, but §6.3 requires 400 plus connection closure when a present
+    // Transfer-Encoding's final coding is not `chunked` (that framing check
+    // runs first). This daemon implements exactly one coding (`chunked`), so
+    // a sole `[chunked]` coding is the only supported Transfer-Encoding.
     //
-    // Codings before a final `chunked` carry a genuinely chunked body here,
-    // so accepting them would decode and redeem: rejection must happen
-    // before dispatch for the code to survive.
+    // Unsupported codings FOLLOWED BY a final `chunked` are 501: they carry
+    // a genuinely chunked body here, so accepting them would decode and
+    // redeem while silently ignoring the preceding coding — rejection must
+    // happen before dispatch for the code to survive.
     for transfer_encoding in ["unknown, chunked", "gzip, chunked"] {
         let request = format!(
             "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
@@ -255,21 +255,28 @@ fn unsupported_transfer_coding_anywhere_is_rejected_501_and_code_survives() {
         );
     }
 
-    // A present Transfer-Encoding whose final coding is not `chunked` is
-    // likewise unsupported (501, not a framing fall-through), even when a
-    // matching Content-Length would otherwise let the plaintext body
-    // through to redemption.
-    for transfer_encoding in ["gzip", "chunked, gzip", "identity"] {
+    // A present Transfer-Encoding whose final coding is not `chunked` is a
+    // framing error (400, RFC 9112 §6.3 — checked FIRST, before the 501
+    // unsupported-coding rule), even when a matching Content-Length would
+    // otherwise let the plaintext body through to redemption. `, gzip`
+    // pins that ignoring empty elements does not redeem a non-chunked final
+    // coding, and the empty-only values pin that a field with no nonempty
+    // coding at all likewise has no final `chunked`.
+    for transfer_encoding in ["gzip", "chunked, gzip", "identity", ", gzip", "", ","] {
         let request = format!(
             "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
              Transfer-Encoding: {transfer_encoding}\r\nContent-Length: {}\r\n\
              Connection: close\r\n\r\n{body}",
             body.len()
         );
-        let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
-        assert_eq!(
-            status, 501,
-            "Transfer-Encoding {transfer_encoding:?} without final chunked must be 501: {raw}"
+        let raw = http_raw_full_response(fx.addr, request.as_bytes(), false);
+        assert!(
+            raw.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "Transfer-Encoding {transfer_encoding:?} without final chunked must be 400: {raw}"
+        );
+        assert!(
+            raw.contains("\r\nConnection: close\r\n"),
+            "400 must carry Connection: close semantics: {raw}"
         );
     }
 
@@ -312,8 +319,10 @@ fn multiple_transfer_encoding_fields_with_unsupported_coding_are_rejected_501() 
         );
     }
 
-    // An unsupported final coding in a later field is likewise 501, even
-    // over a matching Content-Length plaintext body.
+    // An unsupported final coding in a later field is instead a framing
+    // error: the accumulated list's final coding is not `chunked`, so the
+    // RFC 9112 §6.3 400 rule (checked first) fires, even over a matching
+    // Content-Length plaintext body.
     let request = format!(
         "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
          Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\
@@ -322,8 +331,8 @@ fn multiple_transfer_encoding_fields_with_unsupported_coding_are_rejected_501() 
     );
     let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
     assert_eq!(
-        status, 501,
-        "Transfer-Encoding fields \"chunked\" + \"gzip\" must be 501: {raw}"
+        status, 400,
+        "Transfer-Encoding fields \"chunked\" + \"gzip\" must be 400: {raw}"
     );
 
     // None of the rejected attempts consumed the one-time code.
@@ -353,4 +362,26 @@ fn sole_uppercase_chunked_coding_is_accepted_and_redeems() {
     assert_eq!(status, 200, "sole uppercase CHUNKED must redeem: {raw}");
     let parsed: serde_json::Value = serde_json::from_str(&raw).expect("redeem JSON");
     assert_eq!(parsed["principal_name"], "Uppercase Host");
+
+    // Reasonable empty list elements are ignored (RFC 9110 §5.6.1.2): a
+    // leading comma, a trailing comma, and doubled commas around `chunked`
+    // still evaluate to the sole nonempty coding `[chunked]` and redeem a
+    // genuinely chunked body. Each form gets a fresh one-time code.
+    for transfer_encoding in [", chunked", "chunked,", "chunked,,", ",, chunked"] {
+        let created = commands_impl::create_pairing(&fx.state, "Empty Element Host".to_string())
+            .expect("create pairing");
+        let body = serde_json::json!({ "code": created.code }).to_string();
+        let request = format!(
+            "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Transfer-Encoding: {transfer_encoding}\r\nConnection: close\r\n\r\n{}",
+            chunked_body(&body, 6)
+        );
+        let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
+        assert_eq!(
+            status, 200,
+            "Transfer-Encoding {transfer_encoding:?} (empty elements ignored) must redeem: {raw}"
+        );
+        let parsed: serde_json::Value = serde_json::from_str(&raw).expect("redeem JSON");
+        assert_eq!(parsed["principal_name"], "Empty Element Host");
+    }
 }

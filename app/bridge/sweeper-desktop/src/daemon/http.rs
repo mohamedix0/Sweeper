@@ -64,11 +64,17 @@ pub(crate) struct RequestHead {
     /// A `Content-Length` field was already supplied: a second one is
     /// ambiguous framing and is rejected before dispatch (RFC 9112 §8.2).
     pub(crate) content_length_seen: bool,
-    /// Every `Transfer-Encoding` coding token supplied, trimmed and
-    /// lowercased, accumulated across all fields in order (RFC 9112
-    /// §6.1): the daemon only decodes a sole `chunked` coding, so any
-    /// other token anywhere is rejected before dispatch.
+    /// Every nonempty `Transfer-Encoding` coding token supplied, trimmed
+    /// and lowercased, accumulated across all fields in order (RFC 9112
+    /// §6.1); empty list elements are ignored (RFC 9110 §5.6.1.2). The
+    /// daemon only decodes a sole `chunked` coding, so any other token
+    /// anywhere is rejected before dispatch.
     pub(crate) transfer_codings: Vec<String>,
+    /// A `Transfer-Encoding` field was present at all (even an empty-only
+    /// one). Presence with no final `chunked` coding is a 400 framing
+    /// error (RFC 9112 §6.3), so this is tracked separately from the
+    /// nonempty coding list.
+    pub(crate) transfer_encoding_seen: bool,
     /// The codings are exactly `[chunked]`: the body is decoded
     /// chunk-by-chunk (RFC 9112 §7.1) instead of by `Content-Length`.
     pub(crate) chunked: bool,
@@ -214,6 +220,7 @@ fn parse_head(head: &str) -> Result<RequestHead, (u16, Value)> {
         content_length: 0,
         content_length_seen: false,
         transfer_codings: Vec::new(),
+        transfer_encoding_seen: false,
         chunked: false,
         authorization: None,
         origin: None,
@@ -224,17 +231,32 @@ fn parse_head(head: &str) -> Result<RequestHead, (u16, Value)> {
             apply_header(&mut parsed, name, value)?;
         }
     }
-    // Validate every transfer coding before dispatch: only a sole
-    // `chunked` coding is supported, and [`super::chunked`] strips just
-    // that framing — an earlier coding (e.g. `unknown, chunked`) would
-    // otherwise be silently unhandled while the body is redeemed. Any
-    // other coding anywhere (RFC 9112 §6.1 recommends 501 Not Implemented
-    // for unsupported transfer codings) is rejected here, before any body
-    // byte is dispatched, with a fixed sanitized reason; the response
-    // carries `Connection: close` like every daemon response.
-    parsed.chunked = parsed.transfer_codings.len() == 1 && parsed.transfer_codings[0] == "chunked";
-    if !parsed.transfer_codings.is_empty() && !parsed.chunked {
-        return Err((501, json!({ "error": "unsupported transfer-encoding" })));
+    // Validate transfer codings before dispatch, final framing first:
+    // RFC 9112 §6.3 requires 400 (and connection closure, which every
+    // daemon response carries) when a present `Transfer-Encoding`'s final
+    // coding is not `chunked` — a sole `gzip`, `chunked, gzip`, `identity`,
+    // or an empty-only field with no nonempty coding at all. Only then
+    // does the RFC 9112 §6.1 rule apply: unsupported codings followed by a
+    // final `chunked` (e.g. `unknown, chunked`, or a duplicated
+    // `chunked, chunked`) are 501, since [`super::chunked`] strips just
+    // the chunk framing and an earlier coding would otherwise be silently
+    // unhandled while the body is redeemed. Exactly `[chunked]` (empty
+    // elements already ignored) is the sole supported form.
+    if parsed.transfer_encoding_seen {
+        match parsed.transfer_codings.last().map(String::as_str) {
+            Some("chunked") => {
+                parsed.chunked = parsed.transfer_codings.len() == 1;
+                if !parsed.chunked {
+                    return Err((501, json!({ "error": "unsupported transfer-encoding" })));
+                }
+            }
+            _ => {
+                return Err((
+                    400,
+                    json!({ "error": "transfer-encoding missing final chunked coding" }),
+                ));
+            }
+        }
     }
     Ok(parsed)
 }
@@ -266,14 +288,22 @@ fn apply_content_length(head: &mut RequestHead, value: &str) -> Result<(), (u16,
     Ok(())
 }
 
-/// Apply one `Transfer-Encoding` field: accumulate every coding token,
-/// comma-split, trimmed, and lowercased. Tokens accumulate across fields
-/// in order, and empty tokens are retained, so a malformed list (a
-/// trailing comma, an empty field) is never mistaken for the sole
-/// supported `[chunked]`; [`parse_head`] rejects anything else with 501.
+/// Apply one `Transfer-Encoding` field: record that the field was
+/// present, then accumulate every nonempty coding token, comma-split,
+/// trimmed, and lowercased. Tokens accumulate across fields in order;
+/// empty list elements are ignored when evaluating a nonempty list
+/// (RFC 9110 §5.6.1.2), so `, chunked` or `chunked,` still evaluate to
+/// `[chunked]`. An empty-only field contributes no tokens but is still
+/// recorded as present, and [`parse_head`] rejects it with 400 for lack
+/// of a final `chunked` coding.
 fn apply_transfer_encoding(head: &mut RequestHead, value: &str) {
-    head.transfer_codings
-        .extend(value.split(',').map(|t| t.trim().to_ascii_lowercase()));
+    head.transfer_encoding_seen = true;
+    head.transfer_codings.extend(
+        value
+            .split(',')
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty()),
+    );
 }
 
 /// Parameters for [`read_body`]: the stream, any body bytes buffered past

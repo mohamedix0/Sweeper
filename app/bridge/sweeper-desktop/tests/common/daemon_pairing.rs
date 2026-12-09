@@ -167,16 +167,20 @@ pub fn redeem_code(addr: SocketAddr, code: &str) -> (u16, serde_json::Value) {
     http_post(addr, "/pairings/redeem", &body, &[])
 }
 
-pub fn call_status(
+/// Shared JSON-RPC POST to `/mcp`: builds the request envelope for `id` /
+/// `method` / `params`, appends the Bearer credential (after any extra
+/// headers) when one is supplied, and posts it. Every MCP helper below
+/// delegates here so the envelope and auth-header construction lives once.
+fn post_mcp_request(
     addr: SocketAddr,
     credential: Option<&str>,
     extra_headers: &[(&str, &str)],
+    id: u64,
+    method: &str,
+    params: serde_json::Value,
 ) -> (u16, serde_json::Value) {
     let body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 7,
-        "method": "tools/call",
-        "params": { "name": "sweeper_status", "arguments": {} }
+        "jsonrpc": "2.0", "id": id, "method": method, "params": params
     })
     .to_string();
     let mut headers: Vec<(&str, &str)> = extra_headers.to_vec();
@@ -186,6 +190,21 @@ pub fn call_status(
         headers.push(("Authorization", &auth));
     }
     http_post(addr, "/mcp", &body, &headers)
+}
+
+pub fn call_status(
+    addr: SocketAddr,
+    credential: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> (u16, serde_json::Value) {
+    post_mcp_request(
+        addr,
+        credential,
+        extra_headers,
+        7,
+        "tools/call",
+        serde_json::json!({ "name": "sweeper_status", "arguments": {} }),
+    )
 }
 
 pub fn call_initialize(addr: SocketAddr, requested_version: &str) -> (u16, serde_json::Value) {
@@ -203,22 +222,14 @@ pub fn call_tool_by_name(
     credential: Option<&str>,
     tool: &str,
 ) -> (u16, serde_json::Value) {
-    let body = serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 11,
-        "method": "tools/call",
-        "params": { "name": tool, "arguments": {} }
-    })
-    .to_string();
-    let auth;
-    let headers: &[(&str, &str)] = match credential {
-        Some(credential) => {
-            auth = format!("Bearer {credential}");
-            &[("Authorization", &auth)]
-        }
-        None => &[],
-    };
-    http_post(addr, "/mcp", &body, headers)
+    post_mcp_request(
+        addr,
+        credential,
+        &[],
+        11,
+        "tools/call",
+        serde_json::json!({ "name": tool, "arguments": {} }),
+    )
 }
 
 /// POST one JSON-RPC request with `method` to `/mcp` (optionally authenticated).
@@ -227,17 +238,5 @@ pub fn call_mcp_method(
     credential: Option<&str>,
     method: &str,
 ) -> (u16, serde_json::Value) {
-    let body = serde_json::json!({
-        "jsonrpc": "2.0", "id": 12, "method": method, "params": {}
-    })
-    .to_string();
-    let auth;
-    let headers: &[(&str, &str)] = match credential {
-        Some(credential) => {
-            auth = format!("Bearer {credential}");
-            &[("Authorization", &auth)]
-        }
-        None => &[],
-    };
-    http_post(addr, "/mcp", &body, headers)
+    post_mcp_request(addr, credential, &[], 12, method, serde_json::json!({}))
 }

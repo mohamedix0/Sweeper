@@ -1,0 +1,168 @@
+//! Gate F daemon MCP surface (#192): the single-tool discovery surface,
+//! unknown/dangerous tool rejection, and JSON-RPC envelope behaviour
+//! (405, parse errors, notifications) over loopback HTTP. Extracted from
+//! `gate_f_daemon_pairing.rs` by theme; fixtures are shared through
+//! `common::daemon_pairing`.
+
+mod common;
+
+use common::*;
+use sweeper_desktop::commands_impl;
+
+#[test]
+fn tools_list_returns_only_sweeper_status_tool() {
+    let fx = make_fixture();
+
+    // Unauthenticated discovery exposes exactly the one tracer tool.
+    let (status, body) = call_mcp_method(fx.addr, None, "tools/list");
+    assert_eq!(status, 200, "tools/list body: {body}");
+    let tools = body["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 1, "exactly one tool may be listed: {body}");
+    assert_eq!(tools[0]["name"], "sweeper_status");
+    let listed = body["result"]["tools"].to_string();
+    for dangerous in ["clean", "delete", "execute"] {
+        assert!(
+            !listed.to_lowercase().contains(dangerous),
+            "tools/list must not advertise a {dangerous} capability: {listed}"
+        );
+    }
+
+    // Authenticated discovery exposes the same single-tool surface.
+    let created =
+        commands_impl::create_pairing(&fx.state, "List Host".to_string()).expect("create");
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(status, 200, "redeem body: {redeemed}");
+    let credential = redeemed["credential"].as_str().expect("credential");
+    let (status, body) = call_mcp_method(fx.addr, Some(credential), "tools/list");
+    assert_eq!(status, 200, "authenticated tools/list body: {body}");
+    let tools = body["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 1, "exactly one tool may be listed: {body}");
+    assert_eq!(tools[0]["name"], "sweeper_status");
+}
+
+#[test]
+fn dangerous_and_unknown_tool_names_are_rejected_pre_and_post_auth() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Target Host".to_string()).expect("create");
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(status, 200, "redeem body: {redeemed}");
+    let credential = redeemed["credential"]
+        .as_str()
+        .expect("credential")
+        .to_string();
+
+    let dangerous = [
+        "sweeper_clean",
+        "clean",
+        "delete",
+        "execute_clean",
+        "sweeper_delete",
+        "scan",
+        "unknown_tool",
+    ];
+    for tool in dangerous {
+        // Pre-auth: the unknown-tool rejection fires before authentication.
+        let (status, body) = call_tool_by_name(fx.addr, None, tool);
+        assert_eq!(status, 200, "pre-auth {tool} body: {body}");
+        assert_eq!(
+            body["error"]["code"], -32602,
+            "pre-auth {tool} must be an unknown-tool error: {body}"
+        );
+        assert_eq!(body["error"]["message"], "unknown tool");
+
+        // Post-auth: a valid credential does not widen the tool surface.
+        let (status, body) = call_tool_by_name(fx.addr, Some(&credential), tool);
+        assert_eq!(status, 200, "post-auth {tool} body: {body}");
+        assert_eq!(
+            body["error"]["code"], -32602,
+            "post-auth {tool} must be an unknown-tool error: {body}"
+        );
+        assert_eq!(body["error"]["message"], "unknown tool");
+    }
+
+    // The one real tool still requires authentication.
+    let (status, _) = call_tool_by_name(fx.addr, None, "sweeper_status");
+    assert_eq!(status, 401, "sweeper_status without credential must be 401");
+}
+
+#[test]
+fn get_on_mcp_returns_405_with_allow_post() {
+    let fx = make_fixture();
+
+    let request = "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    let raw = http_raw_full_response(fx.addr, request.as_bytes(), false);
+    assert!(
+        raw.starts_with("HTTP/1.1 405 Method Not Allowed"),
+        "GET /mcp must be 405 (no SSE stream offered): {raw}"
+    );
+    assert!(
+        raw.contains("\r\nAllow: POST\r\n"),
+        "405 for /mcp must advertise Allow: POST: {raw}"
+    );
+
+    // Unknown endpoints keep their 404, and POST dispatch is preserved.
+    let request = "GET /no-such-endpoint HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                   Connection: close\r\n\r\n";
+    let raw = http_raw_full_response(fx.addr, request.as_bytes(), false);
+    assert!(
+        raw.starts_with("HTTP/1.1 404"),
+        "GET on an unknown endpoint must stay 404: {raw}"
+    );
+    let (status, body) = call_initialize(fx.addr, "2025-11-25");
+    assert_eq!(status, 200, "POST /mcp must still dispatch: {body}");
+}
+
+#[test]
+fn malformed_json_on_mcp_returns_parse_error_not_method_not_found() {
+    let fx = make_fixture();
+
+    for bogus in ["{", "not json", ""] {
+        let (status, body) = http_post(fx.addr, "/mcp", bogus, &[]);
+        assert_eq!(status, 200, "parse error is a JSON-RPC response: {body}");
+        assert_eq!(
+            body["error"]["code"], -32700,
+            "malformed JSON {bogus:?} must be a parse error, not masked: {body}"
+        );
+        assert_eq!(body["id"], serde_json::Value::Null);
+    }
+
+    // Valid JSON on the existing routing path still reaches method dispatch.
+    let (status, body) = call_mcp_method(fx.addr, None, "no/such-method");
+    assert_eq!(status, 200, "unknown method body: {body}");
+    assert_eq!(
+        body["error"]["code"], -32601,
+        "valid JSON with an unknown method must stay method-not-found: {body}"
+    );
+    assert_eq!(body["id"], 12);
+}
+
+#[test]
+fn notifications_without_id_return_202_empty() {
+    let fx = make_fixture();
+
+    // A cancelled notification carries no id: it must be accepted with an
+    // empty 202, never answered with a JSON-RPC error body.
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": "req-1" }
+    })
+    .to_string();
+    let (status, raw_body) = http_post_raw(HttpPostParams {
+        addr: fx.addr,
+        path: "/mcp",
+        body: &body,
+        headers: &[],
+        host: Some("127.0.0.1"),
+    });
+    assert_eq!(status, 202, "cancelled notification must be accepted");
+    assert_eq!(raw_body, "", "cancelled notification must have no body");
+
+    // Ordinary requests keep their JSON-RPC responses: unknown methods
+    // with an id still get method-not-found carrying that id.
+    let (status, body) = call_mcp_method(fx.addr, None, "no/such-method");
+    assert_eq!(status, 200, "unknown request body: {body}");
+    assert_eq!(body["error"]["code"], -32601);
+    assert_eq!(body["id"], 12);
+}
