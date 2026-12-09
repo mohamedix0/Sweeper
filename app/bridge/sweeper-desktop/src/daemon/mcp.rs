@@ -14,6 +14,13 @@ use crate::pairing::AuthenticatedPrincipal;
 use super::service::DaemonService;
 use super::{STATUS_TOOL, SUPPORTED_PROTOCOL_VERSION};
 
+struct StatusToolCall<'a> {
+    request: &'a Value,
+    authorization: Option<&'a str>,
+    id: &'a Value,
+    lock_deadline: Instant,
+}
+
 impl<C: Clock> DaemonService<C> {
     pub(crate) fn handle_mcp(
         &self,
@@ -39,18 +46,23 @@ impl<C: Clock> DaemonService<C> {
             // id-less form is accepted silently with an empty 202.
             "ping" => jsonrpc_ok(&id, json!({})),
             "tools/list" => jsonrpc_ok(&id, tools_list_result()),
-            "tools/call" => self.call_status_tool(request, authorization, &id, lock_deadline),
+            "tools/call" => self.call_status_tool(StatusToolCall {
+                request,
+                authorization,
+                id: &id,
+                lock_deadline,
+            }),
             _ => jsonrpc_error(&id, -32601, "method not found"),
         }
     }
 
-    fn call_status_tool(
-        &self,
-        request: &Value,
-        authorization: Option<&str>,
-        id: &Value,
-        lock_deadline: Instant,
-    ) -> (u16, Value) {
+    fn call_status_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
+        let StatusToolCall {
+            request,
+            authorization,
+            id,
+            lock_deadline,
+        } = call;
         let tool = request
             .pointer("/params/name")
             .and_then(Value::as_str)
