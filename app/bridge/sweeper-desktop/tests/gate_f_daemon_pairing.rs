@@ -1133,15 +1133,47 @@ fn conflicting_content_length_is_rejected_and_code_survives() {
 }
 
 #[test]
-fn transfer_encoding_without_final_chunked_is_rejected_and_code_survives() {
+fn unsupported_transfer_coding_anywhere_is_rejected_501_and_code_survives() {
     let fx = make_fixture();
     let created = commands_impl::create_pairing(&fx.state, "Transfer Host".to_string())
         .expect("create pairing");
     let body = serde_json::json!({ "code": created.code }).to_string();
 
-    // A present Transfer-Encoding whose final coding is not `chunked` is a
-    // framing error, even when a matching Content-Length would otherwise
-    // let the plaintext body through to redemption.
+    // RFC 9112 §6.1 recommends 501 Not Implemented for unsupported transfer
+    // codings. This daemon implements exactly one coding (`chunked`), so a
+    // sole `[chunked]` coding is the only supported Transfer-Encoding; any
+    // other coding anywhere in the list must be rejected with 501 before
+    // body dispatch — stripping only the chunk framing would consume a
+    // one-time pairing code without ever handling the preceding coding.
+    //
+    // Codings before a final `chunked` carry a genuinely chunked body here,
+    // so accepting them would decode and redeem: rejection must happen
+    // before dispatch for the code to survive.
+    for transfer_encoding in ["unknown, chunked", "gzip, chunked"] {
+        let request = format!(
+            "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Transfer-Encoding: {transfer_encoding}\r\nConnection: close\r\n\r\n{}",
+            chunked_body(&body, 6)
+        );
+        let raw = http_raw_full_response(fx.addr, request.as_bytes(), false);
+        assert!(
+            raw.starts_with("HTTP/1.1 501 Not Implemented\r\n"),
+            "Transfer-Encoding {transfer_encoding:?} must be 501 with the standard reason phrase: {raw}"
+        );
+        assert!(
+            raw.contains("\r\nConnection: close\r\n"),
+            "501 must carry Connection: close semantics: {raw}"
+        );
+        assert!(
+            raw.contains("unsupported transfer-encoding"),
+            "501 must carry the fixed sanitized reason: {raw}"
+        );
+    }
+
+    // A present Transfer-Encoding whose final coding is not `chunked` is
+    // likewise unsupported (501, not a framing fall-through), even when a
+    // matching Content-Length would otherwise let the plaintext body
+    // through to redemption.
     for transfer_encoding in ["gzip", "chunked, gzip", "identity"] {
         let request = format!(
             "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
@@ -1151,8 +1183,8 @@ fn transfer_encoding_without_final_chunked_is_rejected_and_code_survives() {
         );
         let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
         assert_eq!(
-            status, 400,
-            "Transfer-Encoding {transfer_encoding:?} without final chunked must be rejected: {raw}"
+            status, 501,
+            "Transfer-Encoding {transfer_encoding:?} without final chunked must be 501: {raw}"
         );
     }
 
@@ -1160,9 +1192,82 @@ fn transfer_encoding_without_final_chunked_is_rejected_and_code_survives() {
     let (status, redeemed) = redeem_code(fx.addr, &created.code);
     assert_eq!(
         status, 200,
-        "code must survive bad transfer coding: {redeemed}"
+        "code must survive unsupported transfer codings: {redeemed}"
     );
     assert_eq!(redeemed["principal_name"], "Transfer Host");
+}
+
+#[test]
+fn multiple_transfer_encoding_fields_with_unsupported_coding_are_rejected_501() {
+    let fx = make_fixture();
+    let created = commands_impl::create_pairing(&fx.state, "Multi Transfer Host".to_string())
+        .expect("create pairing");
+    let body = serde_json::json!({ "code": created.code }).to_string();
+
+    // Codings accumulate across ALL Transfer-Encoding fields: an unsupported
+    // coding in an earlier field is not absolved by a later `chunked` field
+    // (and a duplicated `chunked` is not the sole supported coding). Cases
+    // ending in `chunked` carry a chunked body, so anything short of
+    // pre-dispatch rejection would redeem the code.
+    for (first, second) in [
+        ("gzip", "chunked"),
+        ("unknown", "chunked"),
+        ("chunked", "chunked"),
+    ] {
+        let request = format!(
+            "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Transfer-Encoding: {first}\r\nTransfer-Encoding: {second}\r\n\
+             Connection: close\r\n\r\n{}",
+            chunked_body(&body, 6)
+        );
+        let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
+        assert_eq!(
+            status, 501,
+            "Transfer-Encoding fields {first:?} + {second:?} must be 501 before dispatch: {raw}"
+        );
+    }
+
+    // An unsupported final coding in a later field is likewise 501, even
+    // over a matching Content-Length plaintext body.
+    let request = format!(
+        "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Transfer-Encoding: chunked\r\nTransfer-Encoding: gzip\r\n\
+         Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
+    assert_eq!(
+        status, 501,
+        "Transfer-Encoding fields \"chunked\" + \"gzip\" must be 501: {raw}"
+    );
+
+    // None of the rejected attempts consumed the one-time code.
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(
+        status, 200,
+        "code must survive multi-field unsupported transfer codings: {redeemed}"
+    );
+    assert_eq!(redeemed["principal_name"], "Multi Transfer Host");
+}
+
+#[test]
+fn sole_uppercase_chunked_coding_is_accepted_and_redeems() {
+    let fx = make_fixture();
+    let created = commands_impl::create_pairing(&fx.state, "Uppercase Host".to_string())
+        .expect("create pairing");
+    let body = serde_json::json!({ "code": created.code }).to_string();
+
+    // Transfer codings are case-insensitive tokens: a sole `CHUNKED` is the
+    // one supported coding and takes the ordinary chunked path.
+    let request = format!(
+        "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Transfer-Encoding: CHUNKED\r\nConnection: close\r\n\r\n{}",
+        chunked_body(&body, 6)
+    );
+    let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
+    assert_eq!(status, 200, "sole uppercase CHUNKED must redeem: {raw}");
+    let parsed: serde_json::Value = serde_json::from_str(&raw).expect("redeem JSON");
+    assert_eq!(parsed["principal_name"], "Uppercase Host");
 }
 
 #[test]

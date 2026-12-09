@@ -40,6 +40,7 @@ pub(crate) fn handle_connection<C: Clock>(
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         500 => "Internal Server Error",
+        501 => "Not Implemented",
         _ => "Error",
     };
     // 405 responses (only POST is offered, on /mcp) must advertise the
@@ -63,11 +64,12 @@ pub(crate) struct RequestHead {
     /// A `Content-Length` field was already supplied: a second one is
     /// ambiguous framing and is rejected before dispatch (RFC 9112 §8.2).
     pub(crate) content_length_seen: bool,
-    /// Any `Transfer-Encoding` field was supplied, distinguished from its
-    /// absence so a present-but-not-finally-`chunked` coding can be
-    /// rejected rather than treated as a fixed-length body.
-    pub(crate) transfer_encoding_seen: bool,
-    /// Final `Transfer-Encoding` token is `chunked`: the body is decoded
+    /// Every `Transfer-Encoding` coding token supplied, trimmed and
+    /// lowercased, accumulated across all fields in order (RFC 9112
+    /// §6.1): the daemon only decodes a sole `chunked` coding, so any
+    /// other token anywhere is rejected before dispatch.
+    pub(crate) transfer_codings: Vec<String>,
+    /// The codings are exactly `[chunked]`: the body is decoded
     /// chunk-by-chunk (RFC 9112 §7.1) instead of by `Content-Length`.
     pub(crate) chunked: bool,
     pub(crate) authorization: Option<String>,
@@ -211,7 +213,7 @@ fn parse_head(head: &str) -> Result<RequestHead, (u16, Value)> {
         path: parts.next().unwrap_or_default().to_string(),
         content_length: 0,
         content_length_seen: false,
-        transfer_encoding_seen: false,
+        transfer_codings: Vec::new(),
         chunked: false,
         authorization: None,
         origin: None,
@@ -222,11 +224,17 @@ fn parse_head(head: &str) -> Result<RequestHead, (u16, Value)> {
             apply_header(&mut parsed, name, value)?;
         }
     }
-    // A Transfer-Encoding whose final coding is not `chunked` is a framing
-    // error (RFC 9112 §7.1): reject with 400 (and connection close) instead
-    // of falling through to fixed-length processing.
-    if parsed.transfer_encoding_seen && !parsed.chunked {
-        return Err((400, json!({ "error": "invalid transfer-encoding" })));
+    // Validate every transfer coding before dispatch: only a sole
+    // `chunked` coding is supported, and [`super::chunked`] strips just
+    // that framing — an earlier coding (e.g. `unknown, chunked`) would
+    // otherwise be silently unhandled while the body is redeemed. Any
+    // other coding anywhere (RFC 9112 §6.1 recommends 501 Not Implemented
+    // for unsupported transfer codings) is rejected here, before any body
+    // byte is dispatched, with a fixed sanitized reason; the response
+    // carries `Connection: close` like every daemon response.
+    parsed.chunked = parsed.transfer_codings.len() == 1 && parsed.transfer_codings[0] == "chunked";
+    if !parsed.transfer_codings.is_empty() && !parsed.chunked {
+        return Err((501, json!({ "error": "unsupported transfer-encoding" })));
     }
     Ok(parsed)
 }
@@ -258,16 +266,14 @@ fn apply_content_length(head: &mut RequestHead, value: &str) -> Result<(), (u16,
     Ok(())
 }
 
-/// Apply one `Transfer-Encoding` field: record that transfer coding was
-/// supplied and whether its final coding is `chunked`. Headers apply in
-/// order, so the last field's final coding is the overall final coding;
-/// [`parse_head`] rejects the request when that is not `chunked`.
+/// Apply one `Transfer-Encoding` field: accumulate every coding token,
+/// comma-split, trimmed, and lowercased. Tokens accumulate across fields
+/// in order, and empty tokens are retained, so a malformed list (a
+/// trailing comma, an empty field) is never mistaken for the sole
+/// supported `[chunked]`; [`parse_head`] rejects anything else with 501.
 fn apply_transfer_encoding(head: &mut RequestHead, value: &str) {
-    head.transfer_encoding_seen = true;
-    head.chunked = value
-        .rsplit(',')
-        .next()
-        .is_some_and(|t| t.trim().eq_ignore_ascii_case("chunked"));
+    head.transfer_codings
+        .extend(value.split(',').map(|t| t.trim().to_ascii_lowercase()));
 }
 
 /// Parameters for [`read_body`]: the stream, any body bytes buffered past
