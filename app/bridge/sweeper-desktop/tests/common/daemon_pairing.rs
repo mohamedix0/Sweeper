@@ -1,0 +1,243 @@
+#![allow(dead_code)]
+
+// Shared loopback-daemon fixtures and raw-HTTP helpers for the Gate F daemon
+// pairing tests. Every helper drives the in-process loopback daemon over a
+// `TempDir`-isolated state file with an injected `FixedClock`; none of them
+// touch real application-data paths.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use sweeper_desktop::clock::FixedClock;
+use sweeper_desktop::daemon::{spawn_loopback, DaemonService};
+use sweeper_desktop::pairing::PairingStore;
+use sweeper_desktop::AppState;
+
+pub const T0: u64 = 1_800_000_000;
+
+pub struct Fixture {
+    pub _dir: tempfile::TempDir,
+    pub state: AppState<FixedClock>,
+    pub clock: FixedClock,
+    pub addr: SocketAddr,
+    pub state_path: PathBuf,
+}
+
+pub fn make_fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("daemon-state.json");
+    let clock = FixedClock::new(T0);
+    let mut state = AppState::with_clock(clock.clone());
+    state.pairings = Arc::new(PairingStore::with_path(state_path.clone()));
+    let daemon_store = Arc::new(PairingStore::with_path(state_path.clone()));
+    let service = DaemonService::new(daemon_store, clock.clone());
+    let (addr, _join) = spawn_loopback(service).expect("daemon binds loopback");
+    Fixture {
+        _dir: dir,
+        state,
+        clock,
+        addr,
+        state_path,
+    }
+}
+
+/// Minimal raw-HTTP test host: one POST, reads the full response.
+pub fn http_post(
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+    headers: &[(&str, &str)],
+) -> (u16, serde_json::Value) {
+    http_post_with_host(HttpPostParams {
+        addr,
+        path,
+        body,
+        headers,
+        host: Some("127.0.0.1"),
+    })
+}
+
+/// Parameters for [`http_post_with_host`].
+pub struct HttpPostParams<'a> {
+    pub addr: SocketAddr,
+    pub path: &'a str,
+    pub body: &'a str,
+    pub headers: &'a [(&'a str, &'a str)],
+    pub host: Option<&'a str>,
+}
+
+/// Like [`http_post`] but with a caller-controlled `Host` header
+/// (`None` omits it entirely, for the Host-header table-drive).
+pub fn http_post_with_host(params: HttpPostParams) -> (u16, serde_json::Value) {
+    let (status, raw_body) = http_post_raw(params);
+    let json: serde_json::Value =
+        serde_json::from_str(raw_body.trim()).expect("JSON response body");
+    (status, json)
+}
+
+/// Raw variant of [`http_post_with_host`]: returns the status and the exact
+/// response body text (so empty-body responses can be asserted directly).
+pub fn http_post_raw(params: HttpPostParams) -> (u16, String) {
+    let HttpPostParams {
+        addr,
+        path,
+        body,
+        headers,
+        host,
+    } = params;
+    let mut stream = TcpStream::connect(addr).expect("connect daemon");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("read timeout");
+    let mut request = format!("POST {path} HTTP/1.1\r\nContent-Type: application/json\r\n");
+    if let Some(host) = host {
+        request.push_str(&format!("Host: {host}\r\n"));
+    }
+    request.push_str(&format!(
+        "Content-Length: {}\r\nConnection: close\r\n",
+        body.len()
+    ));
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(body);
+    stream.write_all(request.as_bytes()).expect("write request");
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read response");
+    let status: u16 = raw
+        .split_whitespace()
+        .nth(1)
+        .expect("status token")
+        .parse()
+        .expect("numeric status");
+    let body_start = raw.find("\r\n\r\n").expect("header/body split");
+    (status, raw[body_start + 4..].to_string())
+}
+
+/// Send raw request bytes (optionally half-closing the write side, to model
+/// an EOF-truncated body) and return the complete raw response text.
+pub fn http_raw_full_response(addr: SocketAddr, request: &[u8], half_close: bool) -> String {
+    let mut stream = TcpStream::connect(addr).expect("connect daemon");
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .expect("read timeout");
+    stream.write_all(request).expect("write request");
+    if half_close {
+        stream
+            .shutdown(std::net::Shutdown::Write)
+            .expect("half-close write side");
+    }
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).expect("read response");
+    raw
+}
+
+/// Send raw request bytes (optionally half-closing the write side, to model
+/// an EOF-truncated body) and return status + exact response body text.
+pub fn http_raw_request(addr: SocketAddr, request: &[u8], half_close: bool) -> (u16, String) {
+    let raw = http_raw_full_response(addr, request, half_close);
+    let status: u16 = raw
+        .split_whitespace()
+        .nth(1)
+        .expect("status token")
+        .parse()
+        .expect("numeric status");
+    let body_start = raw.find("\r\n\r\n").expect("header/body split");
+    (status, raw[body_start + 4..].to_string())
+}
+
+/// Chunked-transfer encoding of `body`, split after `split_at` bytes with a
+/// chunk extension on the first chunk and one trailer line.
+pub fn chunked_body(body: &str, split_at: usize) -> String {
+    let (first, rest) = body.split_at(split_at);
+    format!(
+        "{:x};ext=1\r\n{}\r\n{:x}\r\n{}\r\n0\r\nX-Trailer: done\r\n\r\n",
+        first.len(),
+        first,
+        rest.len(),
+        rest
+    )
+}
+
+pub fn redeem_code(addr: SocketAddr, code: &str) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({ "code": code }).to_string();
+    http_post(addr, "/pairings/redeem", &body, &[])
+}
+
+pub fn call_status(
+    addr: SocketAddr,
+    credential: Option<&str>,
+    extra_headers: &[(&str, &str)],
+) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "method": "tools/call",
+        "params": { "name": "sweeper_status", "arguments": {} }
+    })
+    .to_string();
+    let mut headers: Vec<(&str, &str)> = extra_headers.to_vec();
+    let auth;
+    if let Some(credential) = credential {
+        auth = format!("Bearer {credential}");
+        headers.push(("Authorization", &auth));
+    }
+    http_post(addr, "/mcp", &body, &headers)
+}
+
+pub fn call_initialize(addr: SocketAddr, requested_version: &str) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": requested_version, "capabilities": {}, "clientInfo": { "name": "gate-f-host", "version": "0" } }
+    })
+    .to_string();
+    http_post(addr, "/mcp", &body, &[])
+}
+
+/// POST one JSON-RPC `tools/call` for `tool` (optionally authenticated).
+pub fn call_tool_by_name(
+    addr: SocketAddr,
+    credential: Option<&str>,
+    tool: &str,
+) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 11,
+        "method": "tools/call",
+        "params": { "name": tool, "arguments": {} }
+    })
+    .to_string();
+    let auth;
+    let headers: &[(&str, &str)] = match credential {
+        Some(credential) => {
+            auth = format!("Bearer {credential}");
+            &[("Authorization", &auth)]
+        }
+        None => &[],
+    };
+    http_post(addr, "/mcp", &body, headers)
+}
+
+/// POST one JSON-RPC request with `method` to `/mcp` (optionally authenticated).
+pub fn call_mcp_method(
+    addr: SocketAddr,
+    credential: Option<&str>,
+    method: &str,
+) -> (u16, serde_json::Value) {
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 12, "method": method, "params": {}
+    })
+    .to_string();
+    let auth;
+    let headers: &[(&str, &str)] = match credential {
+        Some(credential) => {
+            auth = format!("Bearer {credential}");
+            &[("Authorization", &auth)]
+        }
+        None => &[],
+    };
+    http_post(addr, "/mcp", &body, headers)
+}
