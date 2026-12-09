@@ -46,7 +46,11 @@ pub fn serve<C: Clock>(listener: TcpListener, service: DaemonService<C>) {
             .name("sweeper-daemon-conn".to_string())
             .spawn(move || {
                 let _permit = permit;
-                let _ = handle_connection(stream, &service, accepted_at);
+                if handle_connection(stream, &service, accepted_at).is_err() {
+                    // Fixed string only: no peer or error detail crosses
+                    // into daemon output (mirrors the spawn-failure log).
+                    eprintln!("sweeper-daemon: connection handler failed");
+                }
             });
         if spawned.is_err() {
             // Spawn failed: the closure was dropped un-run, which drops the

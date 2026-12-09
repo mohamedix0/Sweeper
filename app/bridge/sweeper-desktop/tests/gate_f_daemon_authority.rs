@@ -42,6 +42,49 @@ fn initialized_notification_returns_202_with_empty_body() {
 }
 
 #[test]
+fn initialized_with_id_is_method_not_found_and_id_less_is_202() {
+    let fx = make_fixture();
+
+    // Id-bearing `notifications/initialized` is a request, not a
+    // notification: it falls through to JSON-RPC method-not-found
+    // (-32601) echoing the request id.
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 5, "method": "notifications/initialized", "params": {}
+    })
+    .to_string();
+    let (status, parsed) = http_post(fx.addr, "/mcp", &body, &[]);
+    assert_eq!(
+        status, 200,
+        "id-bearing initialized must be a JSON-RPC response: {parsed}"
+    );
+    assert_eq!(
+        parsed["id"], 5,
+        "method-not-found must echo the request id: {parsed}"
+    );
+    assert_eq!(
+        parsed["error"]["code"], -32601,
+        "id-bearing initialized must be method-not-found: {parsed}"
+    );
+    assert_eq!(parsed["error"]["message"], "method not found");
+
+    // Id-less `notifications/initialized` stays an accepted notification:
+    // HTTP 202 with an empty body.
+    let body = serde_json::json!({
+        "jsonrpc": "2.0", "method": "notifications/initialized", "params": {}
+    })
+    .to_string();
+    let (status, raw_body) = http_post_raw(HttpPostParams {
+        addr: fx.addr,
+        path: "/mcp",
+        body: &body,
+        headers: &[],
+        host: Some("127.0.0.1"),
+    });
+    assert_eq!(status, 202, "id-less initialized must stay 202");
+    assert_eq!(raw_body, "", "id-less initialized must have no body");
+}
+
+#[test]
 fn origin_table_drive_on_both_endpoints() {
     let fx = make_fixture();
     let allowed = [

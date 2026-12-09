@@ -32,7 +32,9 @@ starts an agent session, and runs without administrator rights.
 - **One shared durable store.** Principal/pairing, scope, and audit state live in a single JSON
   file, `daemon-state.json`, next to `settings.json` under the per-user app-data directory
   (`%APPDATA%\Sweeper\daemon-state.json`). The daemon binary listens on loopback port 43117 by
-  default and honours the `SWEEPER_DAEMON_PORT` override. The GUI (Tauri commands) and the
+  default and honours the `SWEEPER_DAEMON_PORT` override; a present-but-invalid override
+  (non-numeric, empty, or out of range) fails fast with a fixed diagnostic and a nonzero exit,
+  never a silent fallback to the default. The GUI (Tauri commands) and the
   daemon binary resolve the state path through one shared helper: a non-empty, absolute
   `SWEEPER_DAEMON_STATE` value when set, otherwise the per-user app-data path above. A relative
   override — and likewise an empty or relative `APPDATA` when no override is set — resolves to no

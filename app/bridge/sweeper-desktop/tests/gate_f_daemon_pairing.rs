@@ -210,6 +210,120 @@ fn expired_redeem_clears_code_hash_and_persists() {
 }
 
 #[test]
+fn bearer_scheme_is_case_insensitive_and_whitespace_run_separated() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Bearer Host".to_string()).expect("create");
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(status, 200, "redeem body: {redeemed}");
+    let credential = redeemed["credential"].as_str().expect("credential");
+
+    let tool_body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": { "name": "sweeper_status", "arguments": {} }
+    })
+    .to_string();
+
+    // Scheme matching is ASCII case-insensitive and the separator is the
+    // first whitespace run (spaces or tabs, any length).
+    for authorization in [
+        format!("bearer {credential}"),
+        format!("BEARER   {credential}"),
+        format!("Bearer\t{credential}"),
+        format!("bEaReR\t  {credential}"),
+    ] {
+        let (status, result) = http_post(
+            fx.addr,
+            "/mcp",
+            &tool_body,
+            &[("Authorization", &authorization)],
+        );
+        assert_eq!(
+            status, 200,
+            "valid bearer form {authorization:?} must succeed: {result}"
+        );
+        assert_eq!(
+            result["result"]["structuredContent"]["principal_name"], "Bearer Host",
+            "valid bearer form {authorization:?} must authenticate: {result}"
+        );
+    }
+
+    // Missing, wrong-scheme, or credential-less headers stay 401.
+    for authorization in [
+        format!("Basic {credential}"),
+        "Bearer".to_string(),
+        "Bearer   ".trim().to_string(),
+        credential.to_string(),
+        format!("Bear {credential}"),
+    ] {
+        let (status, _) = http_post(
+            fx.addr,
+            "/mcp",
+            &tool_body,
+            &[("Authorization", &authorization)],
+        );
+        assert_eq!(
+            status, 401,
+            "garbage authorization {authorization:?} must be 401"
+        );
+    }
+}
+
+#[test]
+fn tools_call_requires_status_scope_in_principal() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Scoped Host".to_string()).expect("create");
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(status, 200, "redeem body: {redeemed}");
+    let credential = redeemed["credential"]
+        .as_str()
+        .expect("credential")
+        .to_string();
+
+    // Craft a redeemed pairing whose stored scopes lack `status` by editing
+    // the durable state file directly (the daemon reloads it per request).
+    let edit_scopes = |scopes: serde_json::Value| {
+        let raw = std::fs::read_to_string(&fx.state_path).expect("state readable");
+        let mut state: serde_json::Value = serde_json::from_str(&raw).expect("state parses");
+        state["pairings"][0]["scopes"] = scopes;
+        std::fs::write(
+            &fx.state_path,
+            serde_json::to_string_pretty(&state).expect("serialize state"),
+        )
+        .expect("state writable");
+    };
+    edit_scopes(serde_json::json!(["other"]));
+
+    // Authenticated but unscoped: the tools/call is rejected before dispatch
+    // and the status tool never executes (no result payload).
+    let (status, result) = call_tool(fx.addr, Some(&credential), &[], "sweeper_status");
+    assert_eq!(
+        status, 403,
+        "status-scope-less tools/call must be rejected: {result}"
+    );
+    assert_eq!(
+        result["error"]["code"], -32001,
+        "scope rejection must use the JSON-RPC auth error shape: {result}"
+    );
+    assert_eq!(result["error"]["message"], "insufficient scope");
+    assert!(
+        result.get("result").is_none(),
+        "status tool must not execute: {result}"
+    );
+
+    // Restoring the scope makes the same credential succeed again, proving
+    // the rejection was the scope check and the normal tracer is unaffected.
+    edit_scopes(serde_json::json!(["status"]));
+    let (status, result) = call_tool(fx.addr, Some(&credential), &[], "sweeper_status");
+    assert_eq!(status, 200, "rescoped credential must succeed: {result}");
+    assert_eq!(
+        result["result"]["structuredContent"]["principal_name"],
+        "Scoped Host"
+    );
+}
+
+#[test]
 fn two_pairings_cross_checked_and_garbage_code_rejected() {
     let fx = make_fixture();
     let a = commands_impl::create_pairing(&fx.state, "Host A".to_string()).expect("create A");

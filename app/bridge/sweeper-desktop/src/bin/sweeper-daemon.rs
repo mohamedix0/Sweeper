@@ -4,7 +4,10 @@
 //! operation over loopback HTTP without the GUI or administrator rights.
 //!
 //! Configuration (machine-neutral env vars):
-//! - `SWEEPER_DAEMON_PORT`: loopback port (default 43117).
+//! - `SWEEPER_DAEMON_PORT`: loopback port (default 43117 when unset). A
+//!   present-but-invalid value (non-numeric, empty, or out of range) fails
+//!   fast with a fixed diagnostic and a nonzero exit — it never silently
+//!   falls back to the default.
 //! - `SWEEPER_DAEMON_STATE`: state file path (default:
 //!   `%APPDATA%\Sweeper\daemon-state.json`). Resolved through the same
 //!   shared helper the GUI uses, so an override applies to both sides.
@@ -16,11 +19,31 @@ use sweeper_desktop::daemon::{serve, DaemonService};
 use sweeper_desktop::pairing::PairingStore;
 use sweeper_desktop::SystemClock;
 
+/// Resolve the listen port: the `SWEEPER_DAEMON_PORT` override when set and
+/// valid, the default 43117 when unset, and a fail-fast exit (fixed
+/// diagnostic, no echoed value) when present but invalid.
+fn daemon_port() -> u16 {
+    match std::env::var("SWEEPER_DAEMON_PORT") {
+        Ok(value) => value.parse().unwrap_or_else(|_| {
+            eprintln!(
+                "sweeper-daemon: invalid SWEEPER_DAEMON_PORT value; \
+                 expected a decimal port between 0 and 65535"
+            );
+            std::process::exit(1);
+        }),
+        Err(std::env::VarError::NotPresent) => 43117,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            eprintln!(
+                "sweeper-daemon: invalid SWEEPER_DAEMON_PORT value; \
+                 expected a decimal port between 0 and 65535"
+            );
+            std::process::exit(1);
+        }
+    }
+}
+
 fn main() {
-    let port: u16 = std::env::var("SWEEPER_DAEMON_PORT")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(43117);
+    let port = daemon_port();
     // Fail fast when no durable state path can be derived: never fall back
     // to a CWD-relative file, which would silently diverge from the GUI.
     let state_path = PairingStore::configured_path().unwrap_or_else(|| {

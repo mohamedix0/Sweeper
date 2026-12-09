@@ -79,8 +79,18 @@ pub(crate) struct RequestHead {
     /// chunk-by-chunk (RFC 9112 §7.1) instead of by `Content-Length`.
     pub(crate) chunked: bool,
     pub(crate) authorization: Option<String>,
+    /// A second `Authorization` field is rejected before dispatch: a
+    /// repeated singleton credential header is ambiguous (mirrors the
+    /// `Content-Length` seen-flag handling above).
+    pub(crate) authorization_seen: bool,
     pub(crate) origin: Option<String>,
+    /// A second `Origin` field is rejected before dispatch (see
+    /// `authorization_seen`).
+    pub(crate) origin_seen: bool,
     pub(crate) host: Option<String>,
+    /// A second `Host` field is rejected before dispatch (see
+    /// `authorization_seen`).
+    pub(crate) host_seen: bool,
 }
 
 /// Early exit from [`dispatch_inner`]: either a complete HTTP response
@@ -223,8 +233,11 @@ fn parse_head(head: &str) -> Result<RequestHead, (u16, Value)> {
         transfer_encoding_seen: false,
         chunked: false,
         authorization: None,
+        authorization_seen: false,
         origin: None,
+        origin_seen: false,
         host: None,
+        host_seen: false,
     };
     for (name, value) in lines.filter_map(|line| line.split_once(':')) {
         apply_header(&mut parsed, name, value)?;
@@ -266,11 +279,31 @@ fn apply_header(head: &mut RequestHead, name: &str, value: &str) -> Result<(), (
     match name.trim().to_ascii_lowercase().as_str() {
         "content-length" => apply_content_length(head, value)?,
         "transfer-encoding" => apply_transfer_encoding(head, value),
-        "authorization" => head.authorization = Some(value.to_string()),
-        "origin" => head.origin = Some(value.to_string()),
-        "host" => head.host = Some(value.to_string()),
+        "authorization" => {
+            apply_singleton_header(&mut head.authorization_seen, &mut head.authorization, value)?
+        }
+        "origin" => apply_singleton_header(&mut head.origin_seen, &mut head.origin, value)?,
+        "host" => apply_singleton_header(&mut head.host_seen, &mut head.host, value)?,
         _ => {}
     }
+    Ok(())
+}
+
+/// Apply one singleton header field (`Host`, `Origin`, or `Authorization`).
+/// Any second occurrence — any value, identical or not — is ambiguous and
+/// is rejected fail-closed with a fixed 400 reason before dispatch
+/// (mirroring [`apply_content_length`]); the first value never silently
+/// wins or loses to a later one.
+fn apply_singleton_header(
+    seen: &mut bool,
+    slot: &mut Option<String>,
+    value: &str,
+) -> Result<(), (u16, Value)> {
+    if *seen {
+        return Err((400, json!({ "error": "duplicate singleton header" })));
+    }
+    *seen = true;
+    *slot = Some(value.to_string());
     Ok(())
 }
 
@@ -357,10 +390,13 @@ fn route_request<C: Clock>(
         };
     }
     match head.path.as_str() {
-        "/pairings/redeem" => {
-            let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
-            service.redeem(&parsed)
-        }
+        "/pairings/redeem" => match serde_json::from_slice::<Value>(body) {
+            Ok(parsed) => service.redeem(&parsed),
+            // Malformed JSON is a 400 with a fixed reason and never reaches
+            // redeem: it must not be masked as a 401 code-invalid (which
+            // could consume or mutate code state).
+            Err(_) => (400, json!({ "error": "invalid request body" })),
+        },
         "/mcp" => route_mcp(service, head, body),
         _ => (404, json!({ "error": "not found" })),
     }

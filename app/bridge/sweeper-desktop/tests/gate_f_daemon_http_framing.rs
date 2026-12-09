@@ -345,6 +345,105 @@ fn multiple_transfer_encoding_fields_with_unsupported_coding_are_rejected_501() 
 }
 
 #[test]
+fn duplicate_singleton_headers_are_rejected_before_dispatch_and_code_survives() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Singleton Host".to_string()).expect("create");
+    let redeem_body = serde_json::json!({ "code": created.code }).to_string();
+
+    // A second Host field — any value, including an identical repeat or a
+    // loopback value after a foreign first value — is ambiguous singleton
+    // framing: 400 before dispatch, never last-value-wins.
+    for hosts in [
+        "Host: evil.example\r\nHost: 127.0.0.1\r\n",
+        "Host: 127.0.0.1\r\nHost: 127.0.0.1\r\n",
+        "Host: 127.0.0.1\r\nHost: evil.example\r\n",
+    ] {
+        let request = format!(
+            "POST /pairings/redeem HTTP/1.1\r\n{hosts}Content-Type: application/json\r\n\
+             Content-Length: {}\r\nConnection: close\r\n\r\n{redeem_body}",
+            redeem_body.len()
+        );
+        let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
+        assert_eq!(status, 400, "duplicate Host must be 400: {raw}");
+        assert!(
+            raw.contains("duplicate singleton header"),
+            "duplicate Host must carry the fixed reason: {raw}"
+        );
+    }
+
+    // Duplicate Origin and duplicate Authorization are singleton fields too.
+    let init_body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-11-25" }
+    })
+    .to_string();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: http://localhost:43117\r\n\
+         Origin: http://127.0.0.1:43117\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{init_body}",
+        init_body.len()
+    );
+    let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
+    assert_eq!(status, 400, "duplicate Origin must be 400: {raw}");
+
+    let tool_body = serde_json::json!({
+        "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+        "params": { "name": "sweeper_status", "arguments": {} }
+    })
+    .to_string();
+    let request = format!(
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer first\r\n\
+         Authorization: Bearer second\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{tool_body}",
+        tool_body.len()
+    );
+    let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
+    assert_eq!(status, 400, "duplicate Authorization must be 400: {raw}");
+
+    // None of the rejected attempts dispatched: the code still redeems.
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(
+        status, 200,
+        "code must survive duplicate singleton headers: {redeemed}"
+    );
+    assert_eq!(redeemed["principal_name"], "Singleton Host");
+}
+
+#[test]
+fn malformed_redeem_json_is_400_without_calling_redeem_and_code_survives() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Malformed Host".to_string()).expect("create");
+
+    // Malformed JSON on the redeem route is a 400 with a fixed reason and
+    // must never reach the redeem logic (which would mask it as a 401
+    // code-invalid and could consume state): the code survives untouched.
+    for bad in ["not json", "{", ""] {
+        let (status, raw) = http_post_raw(HttpPostParams {
+            addr: fx.addr,
+            path: "/pairings/redeem",
+            body: bad,
+            headers: &[],
+            host: Some("127.0.0.1"),
+        });
+        assert_eq!(
+            status, 400,
+            "malformed redeem body {bad:?} must be 400: {raw}"
+        );
+        assert!(
+            raw.contains("invalid request body"),
+            "malformed redeem body must carry the fixed reason: {raw}"
+        );
+    }
+
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(
+        status, 200,
+        "code must still redeem after malformed bodies: {redeemed}"
+    );
+    assert_eq!(redeemed["principal_name"], "Malformed Host");
+}
+
+#[test]
 fn sole_uppercase_chunked_coding_is_accepted_and_redeems() {
     let fx = make_fixture();
     let created = commands_impl::create_pairing(&fx.state, "Uppercase Host".to_string())

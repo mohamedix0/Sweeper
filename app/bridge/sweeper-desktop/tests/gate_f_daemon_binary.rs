@@ -45,8 +45,50 @@ fn spawn_daemon_binary(state_path: &std::path::Path, port: u16) -> BinaryGuard {
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    let _ = guard.0.try_wait().expect("check child");
+    assert!(
+        guard.0.try_wait().expect("check child").is_none(),
+        "daemon binary exited during startup on port {port}"
+    );
     guard
+}
+
+#[test]
+fn daemon_binary_rejects_invalid_port_env_and_exits_nonzero() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("daemon-state.json");
+    // Present-but-invalid port values (non-numeric, out of range, empty)
+    // must fail fast with a fixed diagnostic and a nonzero exit — never a
+    // silent fallback to the default port.
+    for invalid in ["abc", "99999", ""] {
+        let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_sweeper-daemon"))
+            .env("SWEEPER_DAEMON_STATE", &state_path)
+            .env("SWEEPER_DAEMON_PORT", invalid)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn sweeper-daemon binary");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if child.try_wait().expect("poll child").is_some() {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                panic!("daemon with invalid port {invalid:?} did not exit promptly");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let output = child.wait_with_output().expect("collect daemon output");
+        assert!(
+            !output.status.success(),
+            "invalid port {invalid:?} must exit nonzero, got {output:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("invalid SWEEPER_DAEMON_PORT"),
+            "invalid port {invalid:?} must print the fixed diagnostic: {stderr}"
+        );
+    }
 }
 
 fn free_loopback_port() -> u16 {

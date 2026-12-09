@@ -26,10 +26,10 @@ impl<C: Clock> DaemonService<C> {
         }
         match method {
             "initialize" => jsonrpc_ok(&id, initialize_result()),
-            // MCP notifications are accepted with HTTP 202 and no body; the
-            // JSON value here is a placeholder that `handle_connection`
-            // never serializes for a 202 response.
-            "notifications/initialized" => (202, Value::Null),
+            // An id-bearing `notifications/initialized` is a request, not a
+            // notification (handled above): it falls through to the
+            // method-not-found arm below, echoing the request id. Only the
+            // id-less form is accepted silently with an empty 202.
             "ping" => jsonrpc_ok(&id, json!({})),
             "tools/list" => jsonrpc_ok(&id, tools_list_result()),
             "tools/call" => self.call_status_tool(request, authorization, &id),
@@ -51,7 +51,21 @@ impl<C: Clock> DaemonService<C> {
             return jsonrpc_error(id, -32602, "unknown tool");
         }
         match self.authenticate(authorization) {
-            Ok(principal) => jsonrpc_ok(id, self.status_tool_result(&principal)),
+            Ok(principal) if principal.scopes.iter().any(|scope| scope == "status") => {
+                jsonrpc_ok(id, self.status_tool_result(&principal))
+            }
+            // Authenticated but not authorized for this tool: the principal
+            // lacks the `status` scope, so the tool is never dispatched.
+            // Rejection follows the same JSON-RPC auth error shape as an
+            // authentication failure, with a fixed message and HTTP 403.
+            Ok(_) => (
+                403,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": { "code": -32001, "message": "insufficient scope" },
+                }),
+            ),
             Err((500, _)) => (
                 500,
                 json!({

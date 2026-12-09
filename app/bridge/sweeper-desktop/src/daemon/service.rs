@@ -49,9 +49,7 @@ impl<C: Clock> DaemonService<C> {
         authorization: Option<&str>,
     ) -> Result<AuthenticatedPrincipal, (u16, Value)> {
         let credential = authorization
-            .and_then(|h| h.strip_prefix("Bearer "))
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
+            .and_then(bearer_credential)
             .ok_or_else(unauthorized)?;
         self.store.authenticate(credential).map_err(|e| match e {
             PairingError::Unauthorized => unauthorized(),
@@ -72,6 +70,22 @@ impl<C: Clock> DaemonService<C> {
             "protocol_version": SUPPORTED_PROTOCOL_VERSION,
         })
     }
+}
+
+/// Extract the credential from a `Bearer` authorization value: the scheme
+/// is matched ASCII case-insensitively and separated from the credential by
+/// the first whitespace run (spaces, tabs, or a mix, of any length). A
+/// missing separator, a different scheme, or an empty credential yields
+/// `None` (the caller maps it to the fixed 401).
+fn bearer_credential(header: &str) -> Option<&str> {
+    let header = header.trim_start();
+    let boundary = header.find(|c: char| c.is_whitespace())?;
+    let (scheme, rest) = header.split_at(boundary);
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    let credential = rest.trim();
+    (!credential.is_empty()).then_some(credential)
 }
 
 fn unauthorized() -> (u16, Value) {

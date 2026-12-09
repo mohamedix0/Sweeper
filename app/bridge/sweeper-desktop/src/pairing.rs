@@ -21,8 +21,8 @@ use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sweeper_contract::{PairingDto, PairingStatusDto, U64String};
@@ -36,6 +36,13 @@ pub const TRACER_SCOPES: [&str; 1] = ["status"];
 
 /// Maximum pairing-name length in characters (after trimming).
 pub const MAX_PAIRING_NAME_CHARS: usize = 128;
+
+/// Absolute bound on acquiring the interprocess store lock before failing
+/// closed with [`PairingError::PersistFailed`]. Aligned with the daemon's
+/// per-connection deadline (`CONNECTION_DEADLINE_SECS`): a wedged lock
+/// holder can delay a GUI or daemon operation by at most this long, never
+/// hang it indefinitely.
+const FILE_LOCK_ACQUIRE_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum StoredStatus {
@@ -451,16 +458,30 @@ fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Acquire the interprocess lock guarding `path`'s load-modify-save. The
-/// returned file handle must be kept alive for the whole transaction; the
-/// OS releases the lock when it is dropped. Parent directories are created
-/// so first-ever use works on a fresh per-user app-data directory.
+/// Acquire the interprocess lock guarding `path`'s load-modify-save, bounded
+/// by [`FILE_LOCK_ACQUIRE_TIMEOUT_SECS`]. The returned file handle must be
+/// kept alive for the whole transaction; the OS releases the lock when it
+/// is dropped. Parent directories are created so first-ever use works on a
+/// fresh per-user app-data directory.
 fn acquire_file_lock(path: &Path, exclusive: bool) -> Result<std::fs::File, PairingError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|_| PairingError::PersistFailed)?;
-        }
-    }
+    acquire_file_lock_bounded(
+        path,
+        exclusive,
+        Duration::from_secs(FILE_LOCK_ACQUIRE_TIMEOUT_SECS),
+    )
+}
+
+/// Acquire the interprocess lock with an explicit bound: retry `try_lock`
+/// (shared or exclusive, preserving the distinction) until `timeout`
+/// elapses, then fail closed with [`PairingError::PersistFailed`] instead
+/// of blocking indefinitely on a wedged lock holder. Non-contention lock
+/// errors fail immediately.
+fn acquire_file_lock_bounded(
+    path: &Path,
+    exclusive: bool,
+    timeout: Duration,
+) -> Result<std::fs::File, PairingError> {
+    ensure_parent_dir(path)?;
     let lock_path = suffixed_path(path, ".lock");
     let file = OpenOptions::new()
         .create(true)
@@ -469,14 +490,35 @@ fn acquire_file_lock(path: &Path, exclusive: bool) -> Result<std::fs::File, Pair
         .write(true)
         .open(&lock_path)
         .map_err(|_| PairingError::PersistFailed)?;
-    if exclusive {
-        file.lock_exclusive()
-            .map_err(|_| PairingError::PersistFailed)?;
-    } else {
-        file.lock_shared()
-            .map_err(|_| PairingError::PersistFailed)?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        // Qualified through `fs2` so the std inherent `try_lock_*` methods
+        // (different error type) are not picked instead.
+        let attempted = if exclusive {
+            fs2::FileExt::try_lock_exclusive(&file)
+        } else {
+            fs2::FileExt::try_lock_shared(&file)
+        };
+        match attempted {
+            Ok(()) => return Ok(file),
+            Err(error) if is_lock_contention(&error) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(PairingError::PersistFailed);
+                }
+                std::thread::sleep(Duration::from_millis(25).min(deadline - now));
+            }
+            Err(_) => return Err(PairingError::PersistFailed),
+        }
     }
-    Ok(file)
+}
+
+/// Whether a `try_lock` failure means another holder owns the lock (retry
+/// is worthwhile) as opposed to a genuine error. Unix reports
+/// `WouldBlock`; Windows surfaces `ERROR_LOCK_VIOLATION` (33) from
+/// `LockFileEx`, which `fs2` propagates as the raw OS error.
+fn is_lock_contention(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33)
 }
 
 /// Load state from `path`, failing closed: a missing file is an empty
@@ -752,6 +794,72 @@ mod tests {
         assert_eq!(listed[0].expires_at_unix_secs.map(|v| v.0), Some(2_600));
         let expired = store.list(2_601).expect("list past expiry");
         assert_eq!(expired[0].status, PairingStatusDto::Expired);
+    }
+
+    #[test]
+    fn acquire_file_lock_fails_closed_within_bound_when_lock_is_held() {
+        use fs2::FileExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("daemon-state.json");
+        let lock_path = suffixed_path(&state_path, ".lock");
+        let holder = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock file");
+        holder
+            .lock_exclusive()
+            .expect("holder takes exclusive lock");
+
+        // A separate handle attempting either lock mode while the exclusive
+        // holder lives must fail closed within the bound — never hang.
+        for exclusive in [true, false] {
+            let started = Instant::now();
+            let result =
+                acquire_file_lock_bounded(&state_path, exclusive, Duration::from_millis(250));
+            let elapsed = started.elapsed();
+            assert_eq!(
+                result.err(),
+                Some(PairingError::PersistFailed),
+                "contended lock must fail closed (exclusive={exclusive})"
+            );
+            assert!(
+                elapsed >= Duration::from_millis(200) && elapsed < Duration::from_secs(5),
+                "contended lock must retry until its bound, not hang (exclusive={exclusive}): {elapsed:?}"
+            );
+        }
+
+        // Releasing the holder lets acquisition succeed again promptly.
+        drop(holder);
+        assert!(
+            acquire_file_lock_bounded(&state_path, true, Duration::from_secs(2)).is_ok(),
+            "lock must be acquirable once the holder releases it"
+        );
+
+        // Shared/exclusive distinction is preserved: a shared holder admits
+        // another shared lock but blocks an exclusive one.
+        let shared_holder = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock file for shared holder");
+        shared_holder
+            .lock_shared()
+            .expect("holder takes shared lock");
+        assert!(
+            acquire_file_lock_bounded(&state_path, false, Duration::from_millis(250)).is_ok(),
+            "shared lock must admit a concurrent shared lock"
+        );
+        assert_eq!(
+            acquire_file_lock_bounded(&state_path, true, Duration::from_millis(250)).err(),
+            Some(PairingError::PersistFailed),
+            "exclusive lock must be blocked by a shared holder"
+        );
     }
 
     #[test]

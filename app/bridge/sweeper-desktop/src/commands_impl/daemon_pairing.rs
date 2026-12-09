@@ -11,26 +11,35 @@ use crate::pairing::PairingError;
 use crate::AppState;
 
 fn map_error(err: PairingError) -> ContractError {
+    // Every variant is mapped explicitly with its own fixed, sanitized
+    // reason: no catch-all may relabel one failure as another, and no
+    // path, OS, or secret detail crosses IPC.
     match err {
+        PairingError::CodeInvalid => ContractError::InvalidInput {
+            reason: "pairing code invalid".into(),
+        },
+        PairingError::Unauthorized => ContractError::SessionInvalid {
+            reason: "authentication required".into(),
+        },
+        PairingError::NotFound => ContractError::NotFound {
+            reason: "pairing not found".into(),
+        },
         PairingError::NameRequired => ContractError::InvalidInput {
             reason: "pairing name is required".into(),
         },
         PairingError::NameTooLong => ContractError::InvalidInput {
             reason: "pairing name is too long".into(),
         },
-        PairingError::NotFound => ContractError::NotFound {
-            reason: "pairing not found".into(),
+        // Persistence failures (including a corrupt or unreadable state
+        // file, or no derivable state path) get their own fixed category
+        // (mirrors update_settings).
+        PairingError::PersistFailed => ContractError::Internal {
+            reason: "failed to persist pairings".into(),
         },
         // Randomness failure gets its own fixed reason; it is not a
         // persistence failure.
         PairingError::RandomUnavailable => ContractError::Internal {
             reason: "secure randomness unavailable".into(),
-        },
-        // Sanitized fixed category: persistence failures (including a
-        // corrupt or unreadable state file, or no derivable state path)
-        // never leak paths or OS detail across IPC (mirrors update_settings).
-        _ => ContractError::Internal {
-            reason: "failed to persist pairings".into(),
         },
     }
 }
@@ -73,4 +82,55 @@ pub fn revoke_pairing<C: Clock>(
         .pairings
         .revoke(&pairing_id, state.clock.now_unix_secs())
         .map_err(map_error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_error_maps_every_variant_explicitly() {
+        assert_eq!(
+            map_error(PairingError::CodeInvalid),
+            ContractError::InvalidInput {
+                reason: "pairing code invalid".into()
+            }
+        );
+        assert_eq!(
+            map_error(PairingError::Unauthorized),
+            ContractError::SessionInvalid {
+                reason: "authentication required".into()
+            }
+        );
+        assert_eq!(
+            map_error(PairingError::NotFound),
+            ContractError::NotFound {
+                reason: "pairing not found".into()
+            }
+        );
+        assert_eq!(
+            map_error(PairingError::NameRequired),
+            ContractError::InvalidInput {
+                reason: "pairing name is required".into()
+            }
+        );
+        assert_eq!(
+            map_error(PairingError::NameTooLong),
+            ContractError::InvalidInput {
+                reason: "pairing name is too long".into()
+            }
+        );
+        assert_eq!(
+            map_error(PairingError::PersistFailed),
+            ContractError::Internal {
+                reason: "failed to persist pairings".into()
+            }
+        );
+        assert_eq!(
+            map_error(PairingError::RandomUnavailable),
+            ContractError::Internal {
+                reason: "secure randomness unavailable".into()
+            }
+        );
+    }
 }
