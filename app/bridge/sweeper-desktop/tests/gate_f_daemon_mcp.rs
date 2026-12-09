@@ -14,7 +14,16 @@ fn tools_list_returns_only_sweeper_status_tool() {
     let fx = make_fixture();
 
     // Unauthenticated discovery exposes exactly the one tracer tool.
-    let (status, body) = call_mcp_method(fx.addr, None, "tools/list");
+    let (status, body) = call_mcp_method(
+        fx.addr,
+        McpRequestParams {
+            credential: None,
+            extra_headers: &[],
+            id: 12,
+            method: "tools/list",
+            params: serde_json::json!({}),
+        },
+    );
     assert_eq!(status, 200, "tools/list body: {body}");
     let tools = body["result"]["tools"].as_array().expect("tools array");
     assert_eq!(tools.len(), 1, "exactly one tool may be listed: {body}");
@@ -33,7 +42,16 @@ fn tools_list_returns_only_sweeper_status_tool() {
     let (status, redeemed) = redeem_code(fx.addr, &created.code);
     assert_eq!(status, 200, "redeem body: {redeemed}");
     let credential = redeemed["credential"].as_str().expect("credential");
-    let (status, body) = call_mcp_method(fx.addr, Some(credential), "tools/list");
+    let (status, body) = call_mcp_method(
+        fx.addr,
+        McpRequestParams {
+            credential: Some(credential),
+            extra_headers: &[],
+            id: 12,
+            method: "tools/list",
+            params: serde_json::json!({}),
+        },
+    );
     assert_eq!(status, 200, "authenticated tools/list body: {body}");
     let tools = body["result"]["tools"].as_array().expect("tools array");
     assert_eq!(tools.len(), 1, "exactly one tool may be listed: {body}");
@@ -128,7 +146,16 @@ fn malformed_json_on_mcp_returns_parse_error_not_method_not_found() {
     }
 
     // Valid JSON on the existing routing path still reaches method dispatch.
-    let (status, body) = call_mcp_method(fx.addr, None, "no/such-method");
+    let (status, body) = call_mcp_method(
+        fx.addr,
+        McpRequestParams {
+            credential: None,
+            extra_headers: &[],
+            id: 12,
+            method: "no/such-method",
+            params: serde_json::json!({}),
+        },
+    );
     assert_eq!(status, 200, "unknown method body: {body}");
     assert_eq!(
         body["error"]["code"], -32601,
@@ -161,7 +188,16 @@ fn notifications_without_id_return_202_empty() {
 
     // Ordinary requests keep their JSON-RPC responses: unknown methods
     // with an id still get method-not-found carrying that id.
-    let (status, body) = call_mcp_method(fx.addr, None, "no/such-method");
+    let (status, body) = call_mcp_method(
+        fx.addr,
+        McpRequestParams {
+            credential: None,
+            extra_headers: &[],
+            id: 12,
+            method: "no/such-method",
+            params: serde_json::json!({}),
+        },
+    );
     assert_eq!(status, 200, "unknown request body: {body}");
     assert_eq!(body["error"]["code"], -32601);
     assert_eq!(body["id"], 12);

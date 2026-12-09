@@ -167,19 +167,30 @@ pub fn redeem_code(addr: SocketAddr, code: &str) -> (u16, serde_json::Value) {
     http_post(addr, "/pairings/redeem", &body, &[])
 }
 
+/// Parameters for [`post_mcp_request`]: the JSON-RPC envelope fields plus
+/// the optional Bearer credential and any extra headers to send with it.
+pub struct McpRequestParams<'a> {
+    pub credential: Option<&'a str>,
+    pub extra_headers: &'a [(&'a str, &'a str)],
+    pub id: u64,
+    pub method: &'a str,
+    pub params: serde_json::Value,
+}
+
 /// The single JSON-RPC POST to `/mcp`: builds the request envelope for
 /// `id` / `method` / `params`, appends the Bearer credential (after any
-/// extra headers) when one is supplied, and posts it. Both MCP helpers
-/// below are one-line delegations here with their explicit ids preserved,
-/// so the envelope and auth-header construction lives exactly once.
-fn post_mcp_request(
-    addr: SocketAddr,
-    credential: Option<&str>,
-    extra_headers: &[(&str, &str)],
-    id: u64,
-    method: &str,
-    params: serde_json::Value,
-) -> (u16, serde_json::Value) {
+/// extra headers) when one is supplied, and posts it. The MCP helpers
+/// below reach this one entry point (directly or through
+/// [`call_mcp_method`]) with their explicit ids preserved, so the
+/// envelope and auth-header construction lives exactly once.
+fn post_mcp_request(addr: SocketAddr, params: McpRequestParams<'_>) -> (u16, serde_json::Value) {
+    let McpRequestParams {
+        credential,
+        extra_headers,
+        id,
+        method,
+        params,
+    } = params;
     let body = serde_json::json!({
         "jsonrpc": "2.0", "id": id, "method": method, "params": params
     })
@@ -204,13 +215,15 @@ pub fn call_tool(
     extra_headers: &[(&str, &str)],
     tool: &str,
 ) -> (u16, serde_json::Value) {
-    post_mcp_request(
+    call_mcp_method(
         addr,
-        credential,
-        extra_headers,
-        7,
-        "tools/call",
-        serde_json::json!({ "name": tool, "arguments": {} }),
+        McpRequestParams {
+            credential,
+            extra_headers,
+            id: 7,
+            method: "tools/call",
+            params: serde_json::json!({ "name": tool, "arguments": {} }),
+        },
     )
 }
 
@@ -223,12 +236,9 @@ pub fn call_initialize(addr: SocketAddr, requested_version: &str) -> (u16, serde
     http_post(addr, "/mcp", &body, &[])
 }
 
-/// POST one JSON-RPC request with `method` to `/mcp` (optionally
-/// authenticated), using the asserted test-internal JSON-RPC id 12.
-pub fn call_mcp_method(
-    addr: SocketAddr,
-    credential: Option<&str>,
-    method: &str,
-) -> (u16, serde_json::Value) {
-    post_mcp_request(addr, credential, &[], 12, method, serde_json::json!({}))
+/// POST one JSON-RPC request to `/mcp` from `params`. Callers carry the
+/// asserted test-internal JSON-RPC id in `params` (id 12 at the direct
+/// call sites); [`call_tool`] reaches this same entry point with id 7.
+pub fn call_mcp_method(addr: SocketAddr, params: McpRequestParams<'_>) -> (u16, serde_json::Value) {
+    post_mcp_request(addr, params)
 }

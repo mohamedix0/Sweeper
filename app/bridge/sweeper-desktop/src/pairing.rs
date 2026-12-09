@@ -492,25 +492,43 @@ fn acquire_file_lock_bounded(
         .map_err(|_| PairingError::PersistFailed)?;
     let deadline = Instant::now() + timeout;
     loop {
-        // Qualified through `fs2` so the std inherent `try_lock_*` methods
-        // (different error type) are not picked instead.
-        let attempted = if exclusive {
-            fs2::FileExt::try_lock_exclusive(&file)
-        } else {
-            fs2::FileExt::try_lock_shared(&file)
-        };
-        match attempted {
-            Ok(()) => return Ok(file),
-            Err(error) if is_lock_contention(&error) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    return Err(PairingError::PersistFailed);
-                }
-                std::thread::sleep(Duration::from_millis(25).min(deadline - now));
-            }
-            Err(_) => return Err(PairingError::PersistFailed),
+        match try_acquire_once(&file, exclusive) {
+            Some(Ok(())) => return Ok(file),
+            Some(Err(error)) => return Err(error),
+            None => wait_before_retry(deadline)?,
         }
     }
+}
+
+/// One non-blocking lock attempt on an already-open lock file. `Some(Ok)`
+/// means the lock was taken, `None` means contention (another holder owns
+/// the lock, including Windows `ERROR_LOCK_VIOLATION` (33)) so a bounded
+/// retry is worthwhile, and `Some(Err)` is a genuine failure to fail
+/// closed on immediately.
+fn try_acquire_once(file: &std::fs::File, exclusive: bool) -> Option<Result<(), PairingError>> {
+    // Qualified through `fs2` so the std inherent `try_lock_*` methods
+    // (different error type) are not picked instead.
+    let attempted = if exclusive {
+        fs2::FileExt::try_lock_exclusive(file)
+    } else {
+        fs2::FileExt::try_lock_shared(file)
+    };
+    match attempted {
+        Ok(()) => Some(Ok(())),
+        Err(error) if is_lock_contention(&error) => None,
+        Err(_) => Some(Err(PairingError::PersistFailed)),
+    }
+}
+
+/// Sleep briefly before the next lock attempt, failing closed once the
+/// acquisition deadline has elapsed.
+fn wait_before_retry(deadline: Instant) -> Result<(), PairingError> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(PairingError::PersistFailed);
+    }
+    std::thread::sleep(Duration::from_millis(25).min(deadline - now));
+    Ok(())
 }
 
 /// Whether a `try_lock` failure means another holder owns the lock (retry

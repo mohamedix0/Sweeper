@@ -381,25 +381,33 @@ fn route_request<C: Clock>(
     body: &[u8],
 ) -> (u16, Value) {
     if head.method != "POST" {
-        // The MCP endpoint offers no GET SSE stream, so non-POST methods
-        // there are 405 (with `Allow: POST`); unknown paths stay 404.
-        return if head.path == "/mcp" {
-            (405, json!({ "error": "method not allowed" }))
-        } else {
-            (404, json!({ "error": "not found" }))
-        };
+        return route_non_post(head);
     }
     match head.path.as_str() {
-        "/pairings/redeem" => match serde_json::from_slice::<Value>(body) {
-            Ok(parsed) => service.redeem(&parsed),
-            // Malformed JSON is a 400 with a fixed reason and never reaches
-            // redeem: it must not be masked as a 401 code-invalid (which
-            // could consume or mutate code state).
-            Err(_) => (400, json!({ "error": "invalid request body" })),
-        },
+        "/pairings/redeem" => route_redeem(service, body),
         "/mcp" => route_mcp(service, head, body),
         _ => (404, json!({ "error": "not found" })),
     }
+}
+
+/// Route one non-POST request. The MCP endpoint offers no GET SSE stream,
+/// so non-POST methods there are 405 (with `Allow: POST`); unknown paths
+/// stay 404.
+fn route_non_post(head: &RequestHead) -> (u16, Value) {
+    if head.path == "/mcp" {
+        return (405, json!({ "error": "method not allowed" }));
+    }
+    (404, json!({ "error": "not found" }))
+}
+
+/// Route one POST `/pairings/redeem` body. Malformed JSON is a 400 with a
+/// fixed reason and never reaches redeem: it must not be masked as a 401
+/// code-invalid (which could consume or mutate code state).
+fn route_redeem<C: Clock>(service: &DaemonService<C>, body: &[u8]) -> (u16, Value) {
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return (400, json!({ "error": "invalid request body" }));
+    };
+    service.redeem(&parsed)
 }
 
 /// Route one POST `/mcp` body. A body that is not valid JSON is a JSON-RPC
@@ -410,17 +418,17 @@ fn route_mcp<C: Clock>(
     head: &RequestHead,
     body: &[u8],
 ) -> (u16, Value) {
-    match serde_json::from_slice::<Value>(body) {
-        Ok(parsed) => service.handle_mcp(&parsed, head.authorization.as_deref()),
-        Err(_) => (
+    let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
+        return (
             200,
             json!({
                 "jsonrpc": "2.0",
                 "id": null,
                 "error": { "code": -32700, "message": "parse error" },
             }),
-        ),
-    }
+        );
+    };
+    service.handle_mcp(&parsed, head.authorization.as_deref())
 }
 
 pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
