@@ -37,13 +37,17 @@ pub(crate) fn handle_connection<C: Clock>(
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
+        405 => "Method Not Allowed",
         408 => "Request Timeout",
         500 => "Internal Server Error",
         _ => "Error",
     };
+    // 405 responses (only POST is offered, on /mcp) must advertise the
+    // allowed method (RFC 9110 §15.5.6).
+    let allow = if status == 405 { "Allow: POST\r\n" } else { "" };
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let response = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{allow}Connection: close\r\n\r\n{payload}",
         payload.len()
     );
     stream.write_all(response.as_bytes())
@@ -56,6 +60,13 @@ pub(crate) struct RequestHead {
     pub(crate) method: String,
     pub(crate) path: String,
     pub(crate) content_length: usize,
+    /// A `Content-Length` field was already supplied: a second one is
+    /// ambiguous framing and is rejected before dispatch (RFC 9112 §8.2).
+    pub(crate) content_length_seen: bool,
+    /// Any `Transfer-Encoding` field was supplied, distinguished from its
+    /// absence so a present-but-not-finally-`chunked` coding can be
+    /// rejected rather than treated as a fixed-length body.
+    pub(crate) transfer_encoding_seen: bool,
     /// Final `Transfer-Encoding` token is `chunked`: the body is decoded
     /// chunk-by-chunk (RFC 9112 §7.1) instead of by `Content-Length`.
     pub(crate) chunked: bool,
@@ -199,6 +210,8 @@ fn parse_head(head: &str) -> Result<RequestHead, (u16, Value)> {
         method: parts.next().unwrap_or_default().to_string(),
         path: parts.next().unwrap_or_default().to_string(),
         content_length: 0,
+        content_length_seen: false,
+        transfer_encoding_seen: false,
         chunked: false,
         authorization: None,
         origin: None,
@@ -209,29 +222,52 @@ fn parse_head(head: &str) -> Result<RequestHead, (u16, Value)> {
             apply_header(&mut parsed, name, value)?;
         }
     }
+    // A Transfer-Encoding whose final coding is not `chunked` is a framing
+    // error (RFC 9112 §7.1): reject with 400 (and connection close) instead
+    // of falling through to fixed-length processing.
+    if parsed.transfer_encoding_seen && !parsed.chunked {
+        return Err((400, json!({ "error": "invalid transfer-encoding" })));
+    }
     Ok(parsed)
 }
 
 fn apply_header(head: &mut RequestHead, name: &str, value: &str) -> Result<(), (u16, Value)> {
     let value = value.trim();
     match name.trim().to_ascii_lowercase().as_str() {
-        "content-length" => {
-            head.content_length = value
-                .parse()
-                .map_err(|_| (400, json!({ "error": "invalid content-length" })))?;
-        }
-        "transfer-encoding" => {
-            head.chunked = value
-                .rsplit(',')
-                .next()
-                .is_some_and(|t| t.trim().eq_ignore_ascii_case("chunked"));
-        }
+        "content-length" => apply_content_length(head, value)?,
+        "transfer-encoding" => apply_transfer_encoding(head, value),
         "authorization" => head.authorization = Some(value.to_string()),
         "origin" => head.origin = Some(value.to_string()),
         "host" => head.host = Some(value.to_string()),
         _ => {}
     }
     Ok(())
+}
+
+/// Apply one `Content-Length` field. Any second field — conflicting or
+/// identical — is ambiguous framing for this single-purpose daemon and is
+/// rejected fail-closed (RFC 9112 §8.2) before any body byte is read.
+fn apply_content_length(head: &mut RequestHead, value: &str) -> Result<(), (u16, Value)> {
+    if head.content_length_seen {
+        return Err((400, json!({ "error": "conflicting content-length" })));
+    }
+    head.content_length_seen = true;
+    head.content_length = value
+        .parse()
+        .map_err(|_| (400, json!({ "error": "invalid content-length" })))?;
+    Ok(())
+}
+
+/// Apply one `Transfer-Encoding` field: record that transfer coding was
+/// supplied and whether its final coding is `chunked`. Headers apply in
+/// order, so the last field's final coding is the overall final coding;
+/// [`parse_head`] rejects the request when that is not `chunked`.
+fn apply_transfer_encoding(head: &mut RequestHead, value: &str) {
+    head.transfer_encoding_seen = true;
+    head.chunked = value
+        .rsplit(',')
+        .next()
+        .is_some_and(|t| t.trim().eq_ignore_ascii_case("chunked"));
 }
 
 /// Parameters for [`read_body`]: the stream, any body bytes buffered past
@@ -276,13 +312,42 @@ fn route_request<C: Clock>(
     body: &[u8],
 ) -> (u16, Value) {
     if head.method != "POST" {
-        return (404, json!({ "error": "not found" }));
+        // The MCP endpoint offers no GET SSE stream, so non-POST methods
+        // there are 405 (with `Allow: POST`); unknown paths stay 404.
+        return if head.path == "/mcp" {
+            (405, json!({ "error": "method not allowed" }))
+        } else {
+            (404, json!({ "error": "not found" }))
+        };
     }
-    let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     match head.path.as_str() {
-        "/pairings/redeem" => service.redeem(&parsed),
-        "/mcp" => service.handle_mcp(&parsed, head.authorization.as_deref()),
+        "/pairings/redeem" => {
+            let parsed: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+            service.redeem(&parsed)
+        }
+        "/mcp" => route_mcp(service, head, body),
         _ => (404, json!({ "error": "not found" })),
+    }
+}
+
+/// Route one POST `/mcp` body. A body that is not valid JSON is a JSON-RPC
+/// parse error (-32700, id null) returned before method dispatch, never
+/// masked as a method-not-found; valid JSON keeps the existing routing.
+fn route_mcp<C: Clock>(
+    service: &DaemonService<C>,
+    head: &RequestHead,
+    body: &[u8],
+) -> (u16, Value) {
+    match serde_json::from_slice::<Value>(body) {
+        Ok(parsed) => service.handle_mcp(&parsed, head.authorization.as_deref()),
+        Err(_) => (
+            200,
+            json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32700, "message": "parse error" },
+            }),
+        ),
     }
 }
 

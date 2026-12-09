@@ -16,6 +16,14 @@ impl<C: Clock> DaemonService<C> {
     pub(crate) fn handle_mcp(&self, request: &Value, authorization: Option<&str>) -> (u16, Value) {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
+        // MCP notifications (`notifications/*` with no `id` member) never
+        // receive a JSON-RPC response: accepted notifications are answered
+        // with an empty 202 before request dispatch. The tracer handles
+        // requests synchronously, so `notifications/cancelled` needs no
+        // bookkeeping and is accepted like `notifications/initialized`.
+        if request.get("id").is_none() && method.starts_with("notifications/") {
+            return (202, Value::Null);
+        }
         match method {
             "initialize" => jsonrpc_ok(&id, initialize_result()),
             // MCP notifications are accepted with HTTP 202 and no body; the

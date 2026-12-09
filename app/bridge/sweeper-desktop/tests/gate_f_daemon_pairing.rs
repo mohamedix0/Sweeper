@@ -117,8 +117,8 @@ fn http_post_raw(params: HttpPostParams) -> (u16, String) {
 }
 
 /// Send raw request bytes (optionally half-closing the write side, to model
-/// an EOF-truncated body) and return status + exact response body text.
-fn http_raw_request(addr: SocketAddr, request: &[u8], half_close: bool) -> (u16, String) {
+/// an EOF-truncated body) and return the complete raw response text.
+fn http_raw_full_response(addr: SocketAddr, request: &[u8], half_close: bool) -> String {
     let mut stream = TcpStream::connect(addr).expect("connect daemon");
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(10)))
@@ -131,6 +131,13 @@ fn http_raw_request(addr: SocketAddr, request: &[u8], half_close: bool) -> (u16,
     }
     let mut raw = String::new();
     stream.read_to_string(&mut raw).expect("read response");
+    raw
+}
+
+/// Send raw request bytes (optionally half-closing the write side, to model
+/// an EOF-truncated body) and return status + exact response body text.
+fn http_raw_request(addr: SocketAddr, request: &[u8], half_close: bool) -> (u16, String) {
+    let raw = http_raw_full_response(addr, request, half_close);
     let status: u16 = raw
         .split_whitespace()
         .nth(1)
@@ -1067,8 +1074,8 @@ fn header_block_cap_applies_to_chunk_containing_terminator() {
         format!("{prefix}{}{suffix}", "x".repeat(pad_len)).into_bytes()
     };
 
-    // Exactly at the 16 KiB cap: accepted and routed (empty body reaches the
-    // JSON-RPC layer as a method-not-found over HTTP 200).
+    // Exactly at the 16 KiB cap: accepted and routed (the empty body is a
+    // JSON-RPC parse error over HTTP 200).
     let (status, raw) = http_raw_request(fx.addr, &build(16 * 1024), false);
     assert_eq!(
         status, 200,
@@ -1086,4 +1093,155 @@ fn header_block_cap_applies_to_chunk_containing_terminator() {
         raw.contains("headers too large"),
         "over-cap header block must be a framing error: {raw}"
     );
+}
+
+#[test]
+fn conflicting_content_length_is_rejected_and_code_survives() {
+    let fx = make_fixture();
+    let created = commands_impl::create_pairing(&fx.state, "Duplicate Length Host".to_string())
+        .expect("create pairing");
+    let body = serde_json::json!({ "code": created.code }).to_string();
+
+    // Conflicting lengths, identical duplicates, and the reverse order are
+    // all ambiguous framing: the daemon must fail closed with 400 before
+    // dispatch, never let the last field silently win.
+    for lengths in [
+        (1usize, body.len()),
+        (body.len(), 1usize),
+        (body.len(), body.len()),
+    ] {
+        let request = format!(
+            "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Content-Length: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            lengths.0, lengths.1
+        );
+        let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
+        assert_eq!(
+            status, 400,
+            "duplicate Content-Length {:?} must be rejected: {raw}",
+            lengths
+        );
+    }
+
+    // None of the ambiguous attempts consumed the one-time code.
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(
+        status, 200,
+        "code must survive duplicate-length attempts: {redeemed}"
+    );
+    assert_eq!(redeemed["principal_name"], "Duplicate Length Host");
+}
+
+#[test]
+fn transfer_encoding_without_final_chunked_is_rejected_and_code_survives() {
+    let fx = make_fixture();
+    let created = commands_impl::create_pairing(&fx.state, "Transfer Host".to_string())
+        .expect("create pairing");
+    let body = serde_json::json!({ "code": created.code }).to_string();
+
+    // A present Transfer-Encoding whose final coding is not `chunked` is a
+    // framing error, even when a matching Content-Length would otherwise
+    // let the plaintext body through to redemption.
+    for transfer_encoding in ["gzip", "chunked, gzip", "identity"] {
+        let request = format!(
+            "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+             Transfer-Encoding: {transfer_encoding}\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let (status, raw) = http_raw_request(fx.addr, request.as_bytes(), false);
+        assert_eq!(
+            status, 400,
+            "Transfer-Encoding {transfer_encoding:?} without final chunked must be rejected: {raw}"
+        );
+    }
+
+    // The rejected attempts must not have consumed the one-time code.
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(
+        status, 200,
+        "code must survive bad transfer coding: {redeemed}"
+    );
+    assert_eq!(redeemed["principal_name"], "Transfer Host");
+}
+
+#[test]
+fn get_on_mcp_returns_405_with_allow_post() {
+    let fx = make_fixture();
+
+    let request = "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    let raw = http_raw_full_response(fx.addr, request.as_bytes(), false);
+    assert!(
+        raw.starts_with("HTTP/1.1 405 Method Not Allowed"),
+        "GET /mcp must be 405 (no SSE stream offered): {raw}"
+    );
+    assert!(
+        raw.contains("\r\nAllow: POST\r\n"),
+        "405 for /mcp must advertise Allow: POST: {raw}"
+    );
+
+    // Unknown endpoints keep their 404, and POST dispatch is preserved.
+    let request = "GET /no-such-endpoint HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+                   Connection: close\r\n\r\n";
+    let raw = http_raw_full_response(fx.addr, request.as_bytes(), false);
+    assert!(
+        raw.starts_with("HTTP/1.1 404"),
+        "GET on an unknown endpoint must stay 404: {raw}"
+    );
+    let (status, body) = call_initialize(fx.addr, "2025-11-25");
+    assert_eq!(status, 200, "POST /mcp must still dispatch: {body}");
+}
+
+#[test]
+fn malformed_json_on_mcp_returns_parse_error_not_method_not_found() {
+    let fx = make_fixture();
+
+    for bogus in ["{", "not json", ""] {
+        let (status, body) = http_post(fx.addr, "/mcp", bogus, &[]);
+        assert_eq!(status, 200, "parse error is a JSON-RPC response: {body}");
+        assert_eq!(
+            body["error"]["code"], -32700,
+            "malformed JSON {bogus:?} must be a parse error, not masked: {body}"
+        );
+        assert_eq!(body["id"], serde_json::Value::Null);
+    }
+
+    // Valid JSON on the existing routing path still reaches method dispatch.
+    let (status, body) = call_mcp_method(fx.addr, None, "no/such-method");
+    assert_eq!(status, 200, "unknown method body: {body}");
+    assert_eq!(
+        body["error"]["code"], -32601,
+        "valid JSON with an unknown method must stay method-not-found: {body}"
+    );
+    assert_eq!(body["id"], 12);
+}
+
+#[test]
+fn notifications_without_id_return_202_empty() {
+    let fx = make_fixture();
+
+    // A cancelled notification carries no id: it must be accepted with an
+    // empty 202, never answered with a JSON-RPC error body.
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/cancelled",
+        "params": { "requestId": "req-1" }
+    })
+    .to_string();
+    let (status, raw_body) = http_post_raw(HttpPostParams {
+        addr: fx.addr,
+        path: "/mcp",
+        body: &body,
+        headers: &[],
+        host: Some("127.0.0.1"),
+    });
+    assert_eq!(status, 202, "cancelled notification must be accepted");
+    assert_eq!(raw_body, "", "cancelled notification must have no body");
+
+    // Ordinary requests keep their JSON-RPC responses: unknown methods
+    // with an id still get method-not-found carrying that id.
+    let (status, body) = call_mcp_method(fx.addr, None, "no/such-method");
+    assert_eq!(status, 200, "unknown request body: {body}");
+    assert_eq!(body["error"]["code"], -32601);
+    assert_eq!(body["id"], 12);
 }
