@@ -150,7 +150,7 @@ fn dispatch_inner<C: Clock>(
             deadline,
         })?
     };
-    Ok(route_request(service, &head, &body))
+    Ok(route_request(service, &head, &body, deadline))
 }
 
 fn is_timeout(e: &std::io::Error) -> bool {
@@ -379,13 +379,14 @@ fn route_request<C: Clock>(
     service: &DaemonService<C>,
     head: &RequestHead,
     body: &[u8],
+    deadline: Instant,
 ) -> (u16, Value) {
     if head.method != "POST" {
         return route_non_post(head);
     }
     match head.path.as_str() {
-        "/pairings/redeem" => route_redeem(service, body),
-        "/mcp" => route_mcp(service, head, body),
+        "/pairings/redeem" => route_redeem(service, body, deadline),
+        "/mcp" => route_mcp(service, head, body, deadline),
         _ => (404, json!({ "error": "not found" })),
     }
 }
@@ -403,11 +404,15 @@ fn route_non_post(head: &RequestHead) -> (u16, Value) {
 /// Route one POST `/pairings/redeem` body. Malformed JSON is a 400 with a
 /// fixed reason and never reaches redeem: it must not be masked as a 401
 /// code-invalid (which could consume or mutate code state).
-fn route_redeem<C: Clock>(service: &DaemonService<C>, body: &[u8]) -> (u16, Value) {
+fn route_redeem<C: Clock>(
+    service: &DaemonService<C>,
+    body: &[u8],
+    deadline: Instant,
+) -> (u16, Value) {
     let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
         return (400, json!({ "error": "invalid request body" }));
     };
-    service.redeem(&parsed)
+    service.redeem(&parsed, deadline)
 }
 
 /// Route one POST `/mcp` body. A body that is not valid JSON is a JSON-RPC
@@ -417,6 +422,7 @@ fn route_mcp<C: Clock>(
     service: &DaemonService<C>,
     head: &RequestHead,
     body: &[u8],
+    deadline: Instant,
 ) -> (u16, Value) {
     let Ok(parsed) = serde_json::from_slice::<Value>(body) else {
         return (
@@ -428,7 +434,7 @@ fn route_mcp<C: Clock>(
             }),
         );
     };
-    service.handle_mcp(&parsed, head.authorization.as_deref())
+    service.handle_mcp(&parsed, head.authorization.as_deref(), deadline)
 }
 
 pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {

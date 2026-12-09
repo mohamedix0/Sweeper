@@ -143,6 +143,10 @@ fn malformed_json_on_mcp_returns_parse_error_not_method_not_found() {
             "malformed JSON {bogus:?} must be a parse error, not masked: {body}"
         );
         assert_eq!(body["id"], serde_json::Value::Null);
+        // `body["id"]` is also `Null` when the member is absent entirely;
+        // require the explicit `id` member so a parse-error reply that
+        // omits it (violating JSON-RPC's id-null rule) fails here.
+        assert_eq!(body.get("id"), Some(&serde_json::Value::Null));
     }
 
     // Valid JSON on the existing routing path still reaches method dispatch.

@@ -280,6 +280,30 @@ fn unsupported_transfer_coding_anywhere_is_rejected_501_and_code_survives() {
         );
     }
 
+    // The same final-coding rule applies WITHOUT any Content-Length: a sole
+    // non-`chunked` coding (`gzip` alone) is a 400 framing error (RFC 9112
+    // §6.3) with connection closure, never a 501 for the coding alone — a
+    // parser gated on the presence of Content-Length would wrongly pass
+    // every case above yet fail this one. The plaintext body must not be
+    // dispatched either (the code-survival check below covers the state).
+    let request = format!(
+        "POST /pairings/redeem HTTP/1.1\r\nHost: 127.0.0.1\r\n\
+         Transfer-Encoding: gzip\r\nConnection: close\r\n\r\n{body}"
+    );
+    let raw = http_raw_full_response(fx.addr, request.as_bytes(), false);
+    assert!(
+        raw.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+        "Transfer-Encoding: gzip without Content-Length must be 400: {raw}"
+    );
+    assert!(
+        raw.contains("\r\nConnection: close\r\n"),
+        "400 without Content-Length must carry Connection: close semantics: {raw}"
+    );
+    assert!(
+        raw.contains("transfer-encoding missing final chunked coding"),
+        "400 without Content-Length must carry the fixed reason: {raw}"
+    );
+
     // The rejected attempts must not have consumed the one-time code.
     let (status, redeemed) = redeem_code(fx.addr, &created.code);
     assert_eq!(

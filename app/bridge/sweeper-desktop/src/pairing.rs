@@ -38,10 +38,12 @@ pub const TRACER_SCOPES: [&str; 1] = ["status"];
 pub const MAX_PAIRING_NAME_CHARS: usize = 128;
 
 /// Absolute bound on acquiring the interprocess store lock before failing
-/// closed with [`PairingError::PersistFailed`]. Aligned with the daemon's
-/// per-connection deadline (`CONNECTION_DEADLINE_SECS`): a wedged lock
-/// holder can delay a GUI or daemon operation by at most this long, never
-/// hang it indefinitely.
+/// closed with [`PairingError::PersistFailed`] when no caller deadline
+/// applies (the GUI paths). Daemon connection handling passes its
+/// per-connection deadline instead, and the effective bound is the earlier
+/// of the two, so a late-body client cannot extend a connection past its
+/// deadline by waiting on this lock, and a wedged lock holder can never
+/// hang an operation indefinitely.
 const FILE_LOCK_ACQUIRE_TIMEOUT_SECS: u64 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -201,11 +203,12 @@ impl PairingStore {
     fn with_locked_state<T>(
         &self,
         exclusive: bool,
+        lock_deadline: Option<Instant>,
         f: impl FnOnce(&mut DaemonState) -> (Result<T, PairingError>, bool),
     ) -> Result<T, PairingError> {
         match &self.backend {
             Backend::File(path) => {
-                let _lock = acquire_file_lock(path, exclusive)?;
+                let _lock = acquire_file_lock(path, exclusive, lock_deadline)?;
                 let mut state = load_from_path(path)?;
                 let (result, dirty) = f(&mut state);
                 if dirty {
@@ -253,7 +256,7 @@ impl PairingStore {
         let code = random_hex(16)?;
         let stored_name = name.to_string();
         let stored_code_hash = hash_hex(&code);
-        self.with_locked_state(true, |state| {
+        self.with_locked_state(true, None, |state| {
             let now = now();
             let expires_at_unix_secs = now.saturating_add(PAIRING_CODE_TTL_SECS);
             state.pairings.push(StoredPairing {
@@ -284,7 +287,7 @@ impl PairingStore {
     /// and daemon always agree without a background sweeper. A corrupt store
     /// fails closed with [`PairingError::PersistFailed`].
     pub fn list(&self, now: u64) -> Result<Vec<PairingDto>, PairingError> {
-        self.with_locked_state(false, |state| {
+        self.with_locked_state(false, None, |state| {
             (
                 Ok(state
                     .pairings
@@ -302,7 +305,7 @@ impl PairingStore {
     /// pairing is an idempotent success (hashes are still cleared and the
     /// clearing persisted if any remained).
     pub fn revoke(&self, pairing_id: &str, now: u64) -> Result<(), PairingError> {
-        self.with_locked_state(true, |state| {
+        self.with_locked_state(true, None, |state| {
             let Some(pairing) = state
                 .pairings
                 .iter_mut()
@@ -331,13 +334,20 @@ impl PairingStore {
     /// expiry validation: a timestamp sampled before waiting for the
     /// exclusive store lock could otherwise redeem a code whose expiry
     /// passed during the lock wait.
+    ///
+    /// `lock_deadline` bounds the lock wait itself: the daemon passes its
+    /// per-connection deadline so a late-body client cannot hold a
+    /// connection thread past that deadline waiting on a contended lock
+    /// (an already-expired deadline fails closed immediately); `None`
+    /// keeps the fresh [`FILE_LOCK_ACQUIRE_TIMEOUT_SECS`] bound.
     pub fn redeem(
         &self,
         code: &str,
         now: impl FnOnce() -> u64,
+        lock_deadline: Option<Instant>,
     ) -> Result<RedeemedPairing, PairingError> {
         let presented_hash = hash_hex(code.trim());
-        self.with_locked_state(true, |state| {
+        self.with_locked_state(true, lock_deadline, |state| {
             let now = now();
             let Some(index) = state.pairings.iter().position(|p| {
                 p.code_hash
@@ -376,9 +386,16 @@ impl PairingStore {
 
     /// Resolve a bearer credential to its principal. Client self-descriptions
     /// play no part: only the credential hash stored at redemption counts.
-    pub fn authenticate(&self, credential: &str) -> Result<AuthenticatedPrincipal, PairingError> {
+    ///
+    /// `lock_deadline` bounds the lock wait exactly as in
+    /// [`PairingStore::redeem`].
+    pub fn authenticate(
+        &self,
+        credential: &str,
+        lock_deadline: Option<Instant>,
+    ) -> Result<AuthenticatedPrincipal, PairingError> {
         let presented_hash = hash_hex(credential.trim());
-        self.with_locked_state(false, |state| {
+        self.with_locked_state(false, lock_deadline, |state| {
             let found = state
                 .pairings
                 .iter()
@@ -458,28 +475,37 @@ fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-/// Acquire the interprocess lock guarding `path`'s load-modify-save, bounded
-/// by [`FILE_LOCK_ACQUIRE_TIMEOUT_SECS`]. The returned file handle must be
-/// kept alive for the whole transaction; the OS releases the lock when it
-/// is dropped. Parent directories are created so first-ever use works on a
-/// fresh per-user app-data directory.
-fn acquire_file_lock(path: &Path, exclusive: bool) -> Result<std::fs::File, PairingError> {
-    acquire_file_lock_bounded(
-        path,
-        exclusive,
-        Duration::from_secs(FILE_LOCK_ACQUIRE_TIMEOUT_SECS),
-    )
-}
-
-/// Acquire the interprocess lock with an explicit bound: retry `try_lock`
-/// (shared or exclusive, preserving the distinction) until `timeout`
-/// elapses, then fail closed with [`PairingError::PersistFailed`] instead
-/// of blocking indefinitely on a wedged lock holder. Non-contention lock
-/// errors fail immediately.
-fn acquire_file_lock_bounded(
+/// Acquire the interprocess lock guarding `path`'s load-modify-save. The
+/// wait is bounded by the earlier of a fresh
+/// [`FILE_LOCK_ACQUIRE_TIMEOUT_SECS`] budget starting now and
+/// `caller_deadline` when supplied (the daemon's per-connection deadline):
+/// an already-expired effective deadline fails closed immediately with
+/// [`PairingError::PersistFailed`] instead of starting a fresh wait. The
+/// returned file handle must be kept alive for the whole transaction; the
+/// OS releases the lock when it is dropped. Parent directories are created
+/// so first-ever use works on a fresh per-user app-data directory.
+fn acquire_file_lock(
     path: &Path,
     exclusive: bool,
-    timeout: Duration,
+    caller_deadline: Option<Instant>,
+) -> Result<std::fs::File, PairingError> {
+    let own_deadline = Instant::now() + Duration::from_secs(FILE_LOCK_ACQUIRE_TIMEOUT_SECS);
+    let deadline = caller_deadline.map_or(own_deadline, |d| d.min(own_deadline));
+    if Instant::now() >= deadline {
+        return Err(PairingError::PersistFailed);
+    }
+    acquire_file_lock_until(path, exclusive, deadline)
+}
+
+/// Acquire the interprocess lock until an absolute `deadline`: retry
+/// `try_lock` (shared or exclusive, preserving the distinction) until the
+/// deadline elapses, then fail closed with [`PairingError::PersistFailed`]
+/// instead of blocking indefinitely on a wedged lock holder. Non-contention
+/// lock errors fail immediately.
+fn acquire_file_lock_until(
+    path: &Path,
+    exclusive: bool,
+    deadline: Instant,
 ) -> Result<std::fs::File, PairingError> {
     ensure_parent_dir(path)?;
     let lock_path = suffixed_path(path, ".lock");
@@ -490,7 +516,6 @@ fn acquire_file_lock_bounded(
         .write(true)
         .open(&lock_path)
         .map_err(|_| PairingError::PersistFailed)?;
-    let deadline = Instant::now() + timeout;
     loop {
         match try_acquire_once(&file, exclusive) {
             Some(Ok(())) => return Ok(file),
@@ -723,12 +748,16 @@ mod tests {
         let (_, code) = store.create("Host", || 1_000).expect("create pairing");
         let sampled = std::sync::Arc::new(AtomicBool::new(false));
         let flag = std::sync::Arc::clone(&sampled);
-        let result = store.redeem(&code, || {
-            flag.store(true, Ordering::SeqCst);
-            // Expiry is creation (1_000) + TTL (600) = 1_600; the lock wait
-            // carried the transaction to 1_601.
-            1_601
-        });
+        let result = store.redeem(
+            &code,
+            || {
+                flag.store(true, Ordering::SeqCst);
+                // Expiry is creation (1_000) + TTL (600) = 1_600; the lock wait
+                // carried the transaction to 1_601.
+                1_601
+            },
+            None,
+        );
         assert!(result.is_err());
         assert_eq!(result.err(), Some(PairingError::CodeInvalid));
         assert!(sampled.load(Ordering::SeqCst), "clock sampled by redeem");
@@ -777,12 +806,12 @@ mod tests {
             "revoke on an unconfigured store must fail closed"
         );
         assert_eq!(
-            store.redeem("some-code", || 1_000).err(),
+            store.redeem("some-code", || 1_000, None).err(),
             Some(PairingError::PersistFailed),
             "redeem on an unconfigured store must fail closed"
         );
         assert_eq!(
-            store.authenticate("some-credential").err(),
+            store.authenticate("some-credential", None).err(),
             Some(PairingError::PersistFailed),
             "authenticate on an unconfigured store must fail closed"
         );
@@ -836,8 +865,11 @@ mod tests {
         // holder lives must fail closed within the bound — never hang.
         for exclusive in [true, false] {
             let started = Instant::now();
-            let result =
-                acquire_file_lock_bounded(&state_path, exclusive, Duration::from_millis(250));
+            let result = acquire_file_lock_until(
+                &state_path,
+                exclusive,
+                Instant::now() + Duration::from_millis(250),
+            );
             let elapsed = started.elapsed();
             assert_eq!(
                 result.err(),
@@ -853,7 +885,8 @@ mod tests {
         // Releasing the holder lets acquisition succeed again promptly.
         drop(holder);
         assert!(
-            acquire_file_lock_bounded(&state_path, true, Duration::from_secs(2)).is_ok(),
+            acquire_file_lock_until(&state_path, true, Instant::now() + Duration::from_secs(2))
+                .is_ok(),
             "lock must be acquirable once the holder releases it"
         );
 
@@ -870,13 +903,101 @@ mod tests {
             .lock_shared()
             .expect("holder takes shared lock");
         assert!(
-            acquire_file_lock_bounded(&state_path, false, Duration::from_millis(250)).is_ok(),
+            acquire_file_lock_until(
+                &state_path,
+                false,
+                Instant::now() + Duration::from_millis(250)
+            )
+            .is_ok(),
             "shared lock must admit a concurrent shared lock"
         );
         assert_eq!(
-            acquire_file_lock_bounded(&state_path, true, Duration::from_millis(250)).err(),
+            acquire_file_lock_until(
+                &state_path,
+                true,
+                Instant::now() + Duration::from_millis(250)
+            )
+            .err(),
             Some(PairingError::PersistFailed),
             "exclusive lock must be blocked by a shared holder"
+        );
+    }
+
+    #[test]
+    fn redeem_and_authenticate_fail_promptly_when_lock_deadline_expired() {
+        use fs2::FileExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("daemon-state.json");
+        let store = PairingStore::with_path(state_path.clone());
+        let (_, code) = store
+            .create("Deadline Host", || 1_000)
+            .expect("create pairing");
+
+        // Hold the exclusive interprocess lock, as a wedged GUI process
+        // would: any further acquisition must wait on the caller's bound.
+        let lock_path = suffixed_path(&state_path, ".lock");
+        let holder = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock file");
+        holder
+            .lock_exclusive()
+            .expect("holder takes exclusive lock");
+
+        // Already-expired deadline: immediate PersistFailed, never a fresh
+        // full lock timeout (the daemon connection deadline has passed).
+        let expired = Instant::now() - Duration::from_secs(1);
+        let started = Instant::now();
+        assert_eq!(
+            store.redeem(&code, || 1_000, Some(expired)).err(),
+            Some(PairingError::PersistFailed),
+            "redeem past its deadline must fail closed"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "already-expired deadline must fail promptly, not after a fresh lock wait: {:?}",
+            started.elapsed()
+        );
+
+        // Near-expired deadline (50 ms of budget left) under the held lock:
+        // bounded by the remaining budget, not restarted at the full
+        // file-lock timeout.
+        let near_expired = Instant::now() + Duration::from_millis(50);
+        let started = Instant::now();
+        assert_eq!(
+            store
+                .authenticate("some-credential", Some(near_expired))
+                .err(),
+            Some(PairingError::PersistFailed),
+            "authenticate past its deadline must fail closed"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "near-expired deadline must fail promptly under a held lock: {:?}",
+            started.elapsed()
+        );
+
+        // Normal paths are unaffected once the holder releases: a future
+        // deadline redeems and authenticates, and the GUI-style no-deadline
+        // form (fresh bounded wait) works too.
+        drop(holder);
+        let future = Instant::now() + Duration::from_secs(10);
+        let redeemed = store
+            .redeem(&code, || 1_000, Some(future))
+            .expect("redeem with a future deadline");
+        assert!(
+            store
+                .authenticate(&redeemed.credential, Some(future))
+                .is_ok(),
+            "authenticate with a future deadline must succeed"
+        );
+        assert!(
+            store.authenticate(&redeemed.credential, None).is_ok(),
+            "authenticate without a caller deadline must succeed"
         );
     }
 
@@ -884,7 +1005,9 @@ mod tests {
     fn redeem_at_exact_expiry_succeeds_with_inside_clock() {
         let store = PairingStore::new_in_memory();
         let (_, code) = store.create("Host", || 1_000).expect("create pairing");
-        let redeemed = store.redeem(&code, || 1_600).expect("redeem at expiry");
+        let redeemed = store
+            .redeem(&code, || 1_600, None)
+            .expect("redeem at expiry");
         assert!(!redeemed.credential.is_empty());
     }
 }

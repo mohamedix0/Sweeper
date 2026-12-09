@@ -4,6 +4,8 @@
 //! [`super::service::DaemonService::authenticate`]; client
 //! self-descriptions (`clientInfo`) are never consulted.
 
+use std::time::Instant;
+
 use serde_json::{json, Value};
 
 use crate::clock::Clock;
@@ -13,7 +15,12 @@ use super::service::DaemonService;
 use super::{STATUS_TOOL, SUPPORTED_PROTOCOL_VERSION};
 
 impl<C: Clock> DaemonService<C> {
-    pub(crate) fn handle_mcp(&self, request: &Value, authorization: Option<&str>) -> (u16, Value) {
+    pub(crate) fn handle_mcp(
+        &self,
+        request: &Value,
+        authorization: Option<&str>,
+        lock_deadline: Instant,
+    ) -> (u16, Value) {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
         // MCP notifications (`notifications/*` with no `id` member) never
@@ -32,7 +39,7 @@ impl<C: Clock> DaemonService<C> {
             // id-less form is accepted silently with an empty 202.
             "ping" => jsonrpc_ok(&id, json!({})),
             "tools/list" => jsonrpc_ok(&id, tools_list_result()),
-            "tools/call" => self.call_status_tool(request, authorization, &id),
+            "tools/call" => self.call_status_tool(request, authorization, &id, lock_deadline),
             _ => jsonrpc_error(&id, -32601, "method not found"),
         }
     }
@@ -42,6 +49,7 @@ impl<C: Clock> DaemonService<C> {
         request: &Value,
         authorization: Option<&str>,
         id: &Value,
+        lock_deadline: Instant,
     ) -> (u16, Value) {
         let tool = request
             .pointer("/params/name")
@@ -50,7 +58,7 @@ impl<C: Clock> DaemonService<C> {
         if tool != STATUS_TOOL {
             return jsonrpc_error(id, -32602, "unknown tool");
         }
-        match self.authenticate(authorization) {
+        match self.authenticate(authorization, lock_deadline) {
             Ok(principal) if principal.scopes.iter().any(|scope| scope == "status") => {
                 jsonrpc_ok(id, self.status_tool_result(&principal))
             }

@@ -171,8 +171,8 @@ fn concurrent_store_instances_redeem_exactly_once_and_lose_no_creates() {
     let s1 = store_a.clone();
     let s2 = store_b.clone();
     let code1 = code.clone();
-    let t1 = std::thread::spawn(move || s1.redeem(&code1, || T0).is_ok());
-    let t2 = std::thread::spawn(move || s2.redeem(&code, || T0).is_ok());
+    let t1 = std::thread::spawn(move || s1.redeem(&code1, || T0, None).is_ok());
+    let t2 = std::thread::spawn(move || s2.redeem(&code, || T0, None).is_ok());
     let wins = [t1.join().expect("t1"), t2.join().expect("t2")]
         .iter()
         .filter(|w| **w)

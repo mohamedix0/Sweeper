@@ -5,6 +5,7 @@
 
 mod common;
 
+use std::io::BufRead;
 use std::net::{SocketAddr, TcpStream};
 use std::sync::Arc;
 
@@ -14,26 +15,58 @@ use sweeper_desktop::commands_impl;
 use sweeper_desktop::pairing::PairingStore;
 use sweeper_desktop::AppState;
 
-struct BinaryGuard(std::process::Child);
+struct BinaryGuard {
+    child: std::process::Child,
+    // Kept alive for the child's lifetime so its stdout stays open; the
+    // startup line is read from it at spawn time.
+    stdout: std::io::BufReader<std::process::ChildStdout>,
+}
 impl Drop for BinaryGuard {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
-fn spawn_daemon_binary(state_path: &std::path::Path, port: u16) -> BinaryGuard {
-    let child = std::process::Command::new(env!("CARGO_BIN_EXE_sweeper-daemon"))
+/// Spawn the daemon binary on an OS-assigned ephemeral port
+/// (`SWEEPER_DAEMON_PORT=0`) and return its guard plus the bound address
+/// parsed from the startup line the daemon prints to stdout after bind
+/// (`sweeper-daemon listening on http://<addr>/mcp`). The child — never a
+/// pre-probed port — owns the listener between probe and connect, so no
+/// other process can steal the port in between and the probed address
+/// always identifies this child.
+fn spawn_daemon_binary(state_path: &std::path::Path) -> (BinaryGuard, SocketAddr) {
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_sweeper-daemon"))
         .env("SWEEPER_DAEMON_STATE", state_path)
-        .env("SWEEPER_DAEMON_PORT", port.to_string())
-        .stdout(std::process::Stdio::null())
+        .env("SWEEPER_DAEMON_PORT", "0")
+        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null())
         .spawn()
         .expect("spawn sweeper-daemon binary");
-    // Guard immediately: if the readiness assertion below panics, dropping
-    // the guard kills and waits for the child instead of leaking it.
-    let mut guard = BinaryGuard(child);
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    let stdout = child.stdout.take().expect("daemon stdout piped");
+    // Guard immediately: if reading the startup line or the readiness
+    // assertion below panics, dropping the guard kills and waits for the
+    // child instead of leaking it.
+    let mut guard = BinaryGuard {
+        child,
+        stdout: std::io::BufReader::new(stdout),
+    };
+    let mut line = String::new();
+    let read = guard
+        .stdout
+        .read_line(&mut line)
+        .expect("read daemon startup line");
+    assert!(read > 0, "daemon exited before printing its startup line");
+    let addr: SocketAddr = line
+        .trim()
+        .strip_prefix("sweeper-daemon listening on http://")
+        .and_then(|rest| rest.strip_suffix("/mcp"))
+        .and_then(|addr| addr.parse().ok())
+        .unwrap_or_else(|| panic!("unexpected daemon startup line: {line:?}"));
+    assert!(
+        addr.ip().is_loopback(),
+        "daemon must bind loopback only: {addr}"
+    );
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         if TcpStream::connect(addr).is_ok() {
@@ -41,15 +74,15 @@ fn spawn_daemon_binary(state_path: &std::path::Path, port: u16) -> BinaryGuard {
         }
         assert!(
             std::time::Instant::now() < deadline,
-            "daemon binary did not become ready on port {port}"
+            "daemon binary did not become ready at {addr}"
         );
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     assert!(
-        guard.0.try_wait().expect("check child").is_none(),
-        "daemon binary exited during startup on port {port}"
+        guard.child.try_wait().expect("check child").is_none(),
+        "daemon binary exited during startup at {addr}"
     );
-    guard
+    (guard, addr)
 }
 
 #[test]
@@ -73,7 +106,10 @@ fn daemon_binary_rejects_invalid_port_env_and_exits_nonzero() {
                 break;
             }
             if std::time::Instant::now() >= deadline {
+                // Same kill-and-wait cleanup as BinaryGuard: dropping a
+                // killed `Child` would leave it unreaped.
                 let _ = child.kill();
+                let _ = child.wait();
                 panic!("daemon with invalid port {invalid:?} did not exit promptly");
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -91,11 +127,6 @@ fn daemon_binary_rejects_invalid_port_env_and_exits_nonzero() {
     }
 }
 
-fn free_loopback_port() -> u16 {
-    let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind probe");
-    listener.local_addr().expect("probe addr").port()
-}
-
 #[test]
 fn real_daemon_binary_survives_restart_with_same_state_file() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -108,11 +139,12 @@ fn real_daemon_binary_survives_restart_with_same_state_file() {
     let created =
         commands_impl::create_pairing(&state, "Binary Host".to_string()).expect("GUI creates");
 
-    let port = free_loopback_port();
-    let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+    // Each child allocates its own ephemeral port (SWEEPER_DAEMON_PORT=0)
+    // and reports it on its startup line; the restart reuses the same
+    // state file and credential on a NEW port, never a pre-probed one.
     let credential;
     {
-        let _daemon = spawn_daemon_binary(&state_path, port);
+        let (_daemon, addr) = spawn_daemon_binary(&state_path);
         let (status, redeemed) = redeem_code(addr, &created.code);
         assert_eq!(status, 200, "binary redeem: {redeemed}");
         credential = redeemed["credential"]
@@ -123,8 +155,8 @@ fn real_daemon_binary_survives_restart_with_same_state_file() {
         assert_eq!(status, 200, "binary status: {result}");
     } // daemon killed here (BinaryGuard drop)
 
-    let _restarted = spawn_daemon_binary(&state_path, port);
-    let (status, result) = call_tool(addr, Some(&credential), &[], "sweeper_status");
+    let (_restarted, restarted_addr) = spawn_daemon_binary(&state_path);
+    let (status, result) = call_tool(restarted_addr, Some(&credential), &[], "sweeper_status");
     assert_eq!(status, 200, "status after binary restart: {result}");
     assert_eq!(
         result["result"]["structuredContent"]["principal_name"],

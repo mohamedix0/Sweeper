@@ -4,6 +4,7 @@
 //! front end over this seam.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use serde_json::{json, Value};
 
@@ -26,11 +27,16 @@ impl<C: Clock> DaemonService<C> {
         Self { store, clock }
     }
 
-    pub(crate) fn redeem(&self, body: &Value) -> (u16, Value) {
+    pub(crate) fn redeem(&self, body: &Value, lock_deadline: Instant) -> (u16, Value) {
         let code = body.get("code").and_then(Value::as_str).unwrap_or("");
         // The clock is borrowed by the closure so the store samples it
-        // inside the locked transaction (see `PairingStore::redeem`).
-        match self.store.redeem(code, || self.clock.now_unix_secs()) {
+        // inside the locked transaction (see `PairingStore::redeem`). The
+        // connection deadline bounds the lock wait, so a late-body client
+        // cannot hold this thread past that deadline on a contended lock.
+        match self
+            .store
+            .redeem(code, || self.clock.now_unix_secs(), Some(lock_deadline))
+        {
             Ok(redeemed) => (
                 200,
                 json!({
@@ -47,16 +53,19 @@ impl<C: Clock> DaemonService<C> {
     pub(crate) fn authenticate(
         &self,
         authorization: Option<&str>,
+        lock_deadline: Instant,
     ) -> Result<AuthenticatedPrincipal, (u16, Value)> {
         let credential = authorization
             .and_then(bearer_credential)
             .ok_or_else(unauthorized)?;
-        self.store.authenticate(credential).map_err(|e| match e {
-            PairingError::Unauthorized => unauthorized(),
-            // Store failures (e.g. corrupt state) are a generic 500, never a
-            // misleading 401 and never any detail.
-            _ => (500, json!({ "error": "internal error" })),
-        })
+        self.store
+            .authenticate(credential, Some(lock_deadline))
+            .map_err(|e| match e {
+                PairingError::Unauthorized => unauthorized(),
+                // Store failures (e.g. corrupt state) are a generic 500, never a
+                // misleading 401 and never any detail.
+                _ => (500, json!({ "error": "internal error" })),
+            })
     }
 
     /// Handle one validated MCP `tools/call` for `sweeper_status`.

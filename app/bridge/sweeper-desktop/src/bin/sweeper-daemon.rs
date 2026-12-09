@@ -4,10 +4,16 @@
 //! operation over loopback HTTP without the GUI or administrator rights.
 //!
 //! Configuration (machine-neutral env vars):
-//! - `SWEEPER_DAEMON_PORT`: loopback port (default 43117 when unset). A
-//!   present-but-invalid value (non-numeric, empty, or out of range) fails
-//!   fast with a fixed diagnostic and a nonzero exit — it never silently
-//!   falls back to the default.
+//! - `SWEEPER_DAEMON_PORT`: loopback port (default 43117 when unset). `0`
+//!   is valid and asks the OS for an ephemeral port. A present-but-invalid
+//!   value (non-numeric, empty, or out of range) fails fast with a fixed
+//!   diagnostic and a nonzero exit — it never silently falls back to the
+//!   default. After a successful bind the daemon prints exactly one
+//!   startup line to **stdout** —
+//!   `sweeper-daemon listening on http://<bound-addr>/mcp` — carrying the
+//!   bound local address only (the OS-assigned port when `0` was
+//!   requested), so the spawning host can learn where to connect without
+//!   guessing or probing.
 //! - `SWEEPER_DAEMON_STATE`: state file path (default:
 //!   `%APPDATA%\Sweeper\daemon-state.json`). Resolved through the same
 //!   shared helper the GUI uses, so an override applies to both sides.
@@ -20,11 +26,12 @@ use sweeper_desktop::pairing::PairingStore;
 use sweeper_desktop::SystemClock;
 
 /// Resolve the listen port: the `SWEEPER_DAEMON_PORT` override when set and
-/// valid, the default 43117 when unset, and a fail-fast exit (fixed
+/// valid (`0` parses as a valid `u16` and binds an OS-assigned ephemeral
+/// port), the default 43117 when unset, and a fail-fast exit (fixed
 /// diagnostic, no echoed value) when present but invalid.
 fn daemon_port() -> u16 {
     match std::env::var("SWEEPER_DAEMON_PORT") {
-        Ok(value) => value.parse().unwrap_or_else(|_| {
+        Ok(value) => value.parse::<u16>().unwrap_or_else(|_| {
             eprintln!(
                 "sweeper-daemon: invalid SWEEPER_DAEMON_PORT value; \
                  expected a decimal port between 0 and 65535"
