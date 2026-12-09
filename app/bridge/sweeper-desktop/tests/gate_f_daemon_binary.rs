@@ -7,7 +7,7 @@ mod common;
 
 use std::io::BufRead;
 use std::net::{SocketAddr, TcpStream};
-use std::sync::Arc;
+use std::sync::{mpsc, Arc};
 
 use common::*;
 use sweeper_desktop::clock::SystemClock;
@@ -17,14 +17,19 @@ use sweeper_desktop::AppState;
 
 struct BinaryGuard {
     child: std::process::Child,
-    // Kept alive for the child's lifetime so its stdout stays open; the
-    // startup line is read from it at spawn time.
-    stdout: std::io::BufReader<std::process::ChildStdout>,
+    // Owns the child's stdout on a reader thread so the startup-line read
+    // can be bounded by a timeout (see `spawn_daemon_binary`). Kept for the
+    // child's lifetime so stdout stays open; joined in `Drop` after the
+    // child is killed and reaped, which closes the pipe and ends the read.
+    reader: Option<std::thread::JoinHandle<()>>,
 }
 impl Drop for BinaryGuard {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
     }
 }
 
@@ -44,18 +49,53 @@ fn spawn_daemon_binary(state_path: &std::path::Path) -> (BinaryGuard, SocketAddr
         .spawn()
         .expect("spawn sweeper-daemon binary");
     let stdout = child.stdout.take().expect("daemon stdout piped");
+    // Read the startup line on a separate thread and receive it with a
+    // timeout: `read_line` on the main thread would block until a newline
+    // or EOF, so a child that stays alive without completing the line
+    // would hang the test past every deadline below and never reach the
+    // guard's drop. The reader thread owns stdout for the child's
+    // lifetime (after sending the first line it keeps draining until EOF).
+    let (tx, rx) = mpsc::channel::<(std::io::Result<usize>, String)>();
+    let reader = std::thread::spawn(move || {
+        let mut stdout = std::io::BufReader::new(stdout);
+        let mut line = String::new();
+        let read = stdout.read_line(&mut line);
+        let _ = tx.send((read, line));
+        // Keep the pipe open until EOF so the daemon's stdout stays valid
+        // for its whole lifetime, as the unsplit guard did.
+        let mut extra = String::new();
+        loop {
+            extra.clear();
+            match stdout.read_line(&mut extra) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+        }
+    });
     // Guard immediately: if reading the startup line or the readiness
     // assertion below panics, dropping the guard kills and waits for the
     // child instead of leaking it.
     let mut guard = BinaryGuard {
         child,
-        stdout: std::io::BufReader::new(stdout),
+        reader: Some(reader),
     };
-    let mut line = String::new();
-    let read = guard
-        .stdout
-        .read_line(&mut line)
-        .expect("read daemon startup line");
+    let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let (read, line) = match rx
+        .recv_timeout(startup_deadline.saturating_duration_since(std::time::Instant::now()))
+    {
+        Ok(received) => received,
+        Err(error) => {
+            // Kill and reap the child first (guard semantics) so the
+            // reader thread sees EOF and can be joined, then fail.
+            let _ = guard.child.kill();
+            let _ = guard.child.wait();
+            if let Some(reader) = guard.reader.take() {
+                let _ = reader.join();
+            }
+            panic!("daemon did not print its startup line within 15s: {error}");
+        }
+    };
+    let read = read.expect("read daemon startup line");
     assert!(read > 0, "daemon exited before printing its startup line");
     let addr: SocketAddr = line
         .trim()
