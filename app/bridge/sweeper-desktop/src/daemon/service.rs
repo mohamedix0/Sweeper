@@ -368,6 +368,13 @@ impl<C: Clock> DaemonService<C> {
         let cancels = Arc::clone(&self.cancels);
         let worker_job_id = job_id.clone();
         let spawned = (self.spawner)(Box::new(move || {
+            // Drop-guard: the cancel-registry entry is released on EVERY
+            // exit path — success, error, or a panic unwinding the worker
+            // — never leaked with its dead handle.
+            let _registry_guard = CancelRegistryGuard {
+                cancels: Arc::clone(&cancels),
+                job_id: worker_job_id.clone(),
+            };
             run_scan_worker(ScanWorker {
                 job_id: &worker_job_id,
                 jobs: Arc::clone(&jobs),
@@ -376,10 +383,6 @@ impl<C: Clock> DaemonService<C> {
                 cancel,
                 now: Arc::clone(&tick),
             });
-            cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&worker_job_id);
         }));
         if spawned.is_err() {
             record_spawn_failure(&self.jobs, &job_id, self.clock.now_unix_secs());
@@ -412,6 +415,45 @@ pub enum JobStartError {
 /// reconciles it durably once the store recovers.
 fn record_spawn_failure(jobs: &JobStore, job_id: &str, now_unix_secs: u64) {
     jobs.retain_spawn_failure(job_id, now_unix_secs);
+}
+
+/// Releases one cancel-registry entry on drop, including panic unwinds,
+/// so a dead worker can never leave its handle registered.
+struct CancelRegistryGuard {
+    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    job_id: String,
+}
+
+impl Drop for CancelRegistryGuard {
+    fn drop(&mut self) {
+        self.cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.job_id);
+    }
+}
+
+/// Raises the watcher stop flag and joins the watcher on drop, including
+/// panic unwinds, so the watcher can never outlive its worker polling
+/// the store forever.
+struct WatcherGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WatcherGuard {
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
 }
 
 struct ScanWorker<'a> {
@@ -493,17 +535,36 @@ fn run_scan_worker(worker: ScanWorker<'_>) {
         let _ = jobs.update_progress(&job_id, mapped, cb_now());
     });
     let watcher_stop = Arc::new(AtomicBool::new(false));
-    let watcher = spawn_cancellation_watcher(
-        Arc::clone(&worker.jobs),
-        worker.job_id.to_string(),
-        Arc::clone(&worker.cancel),
-        Arc::clone(&watcher_stop),
-    );
-    let result = (worker.runner)(worker.settings, worker.cancel, Some(progress_cb));
-    watcher_stop.store(true, Ordering::Relaxed);
-    if let Some(watcher) = watcher {
-        let _ = watcher.join();
-    }
+    // Drop-guard owns the watcher: its stop flag is raised and the thread
+    // joined on every path out of this function (panic included), not
+    // only on the happy path below.
+    let mut watcher = WatcherGuard {
+        stop: Arc::clone(&watcher_stop),
+        handle: spawn_cancellation_watcher(
+            Arc::clone(&worker.jobs),
+            worker.job_id.to_string(),
+            Arc::clone(&worker.cancel),
+            Arc::clone(&watcher_stop),
+        ),
+    };
+    // A panicking runner must be converted into the ordinary terminal
+    // failure path below (watcher stop, bounded finish, registry release
+    // by the spawner's guard) instead of unwinding past all of it and
+    // stranding the job active. The panic payload is deliberately NOT
+    // read: it can carry local detail that must never be persisted or
+    // surfaced, and `summarize_outcome` maps every `Targets` error to
+    // the fixed `scan_failed` reason.
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (worker.runner)(
+            worker.settings,
+            Arc::clone(&worker.cancel),
+            Some(progress_cb),
+        )
+    })) {
+        Ok(result) => result,
+        Err(_) => Err(ScanError::Targets("scan runner panicked".to_string())),
+    };
+    watcher.stop_and_join();
     let fallback_progress = last_progress
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -531,7 +592,8 @@ fn summarize_outcome(
 ) -> (JobOutcome, JobProgress) {
     // Prefer the persisted record; if re-reading it fails, fall back to
     // the worker's in-hand latest progress instead of losing it entirely.
-    let progress = match jobs.get(job_id, None) {
+    // Internal worker read: no flush-at-start (see `get_without_flush`).
+    let progress = match jobs.get_without_flush(job_id, None) {
         Ok(job) => job.progress,
         Err(_) => fallback_progress,
     };
@@ -889,6 +951,117 @@ mod tests {
         assert_spawn_failure_retained_failed(&ctx);
         assert_equivalent_start_does_not_resurrect(&service, &principal, &first_id, deadline);
         assert_recovery_flushes_failed_terminal(&ctx);
+    }
+
+    /// A panicking runner must not strand the job: the worker converts the
+    /// panic into the same terminal `Failed` path, releases the cancel
+    /// registry, stops the watcher, and an equivalent start is not deduped
+    /// onto the dead handle (it runs to `Completed`).
+    #[test]
+    fn panicking_runner_reaches_failed_terminal_and_cleans_up() {
+        use std::sync::atomic::AtomicUsize;
+
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let runner_calls = Arc::new(AtomicUsize::new(0));
+        let runner: ScanRunner = Arc::new({
+            let runner_calls = Arc::clone(&runner_calls);
+            move |_settings, _cancel, _progress| {
+                if runner_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("test runner panic");
+                }
+                Ok(ScanReport {
+                    started_unix_secs: 1_800_000_000,
+                    min_age_hours: 24,
+                    targets: Vec::new(),
+                })
+            }
+        });
+        let service = DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(1000),
+            JobComponents {
+                jobs: Arc::clone(&jobs),
+                runner,
+                settings_provider: Arc::new(SweeperSettings::default),
+                spawner: production_thread_spawner(),
+            },
+        );
+        let principal = spawn_failure_principal();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let first = service
+            .start_profile_scan(&principal, "full", deadline)
+            .expect("start panicking scan");
+        assert!(!first.deduped);
+        let first_id = first.job.job_id.clone();
+
+        // Poll to the terminal Failed state (a stranded job would time out).
+        let poll_deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let polled = service
+                .get_scan_job(&principal, &first_id, deadline)
+                .expect("poll panicked job");
+            if polled["status"] == "failed" {
+                assert_eq!(polled["failure_reason"], "scan_failed");
+                break;
+            }
+            assert!(
+                Instant::now() < poll_deadline,
+                "panicked job never reached a terminal state: {polled}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // Cancel after the panic is a prompt idempotent no-op, and the
+        // cancel registry entry is released (the watcher was joined on the
+        // same path that persisted the terminal outcome).
+        let cancel_started = Instant::now();
+        let cancelled = service
+            .cancel_scan_job(&principal, &first_id, deadline)
+            .expect("cancel after panic");
+        assert!(
+            cancel_started.elapsed() < std::time::Duration::from_secs(2),
+            "cancel after panic must return promptly"
+        );
+        assert_eq!(cancelled["status"], "failed");
+        let registry_deadline = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let still_registered = service
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&first_id);
+            if !still_registered {
+                break;
+            }
+            assert!(
+                Instant::now() < registry_deadline,
+                "cancel registry entry leaked after runner panic"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // An equivalent start must not dedupe onto the dead handle; the
+        // fresh worker (runner no longer panics) completes.
+        let second = service
+            .start_profile_scan(&principal, "full", deadline)
+            .expect("equivalent start after panic");
+        assert!(!second.deduped, "dead handle must not be resurrected");
+        assert_ne!(second.job.job_id, first_id);
+        let second_id = second.job.job_id.clone();
+        let poll_deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let polled = service
+                .get_scan_job(&principal, &second_id, deadline)
+                .expect("poll second job");
+            if polled["status"] == "completed" {
+                break;
+            }
+            assert!(
+                Instant::now() < poll_deadline,
+                "second job never completed: {polled}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
     }
 
     #[test]

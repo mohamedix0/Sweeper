@@ -494,6 +494,34 @@ describe('AgentScanJobs', () => {
     expect(getScanJobReport.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 
+  it('surfaces an action error when the report stays stale after refetch', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', totalItemCount: '1' });
+    // Every fetch returns a stale Running page for a Completed job, so the
+    // sequenced refetch is exhausted and fetchFreshReport resolves false:
+    // the user must see a retryable notice instead of a silent no-op.
+    const getScanJobReport = vi.fn<SweeperClient['getScanJobReport']>(async () => ({
+      jobId: JOB_ID,
+      status: 'Running' as const,
+      items: [],
+      nextCursor: null,
+      totalItemCount: '0',
+    }));
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          getScanJobReport,
+        })}
+      />,
+    );
+
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /view report/i }));
+    expect(await screen.findByText(/Report changed — try View report again/)).toBeTruthy();
+    expect(getScanJobReport.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
   it('shows an empty state when there are no jobs', async () => {
     render(<AgentScanJobs client={clientWith({})} />);
     expect(await screen.findByText(/No scan jobs yet/i)).toBeTruthy();

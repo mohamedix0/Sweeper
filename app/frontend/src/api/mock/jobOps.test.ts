@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ScanJob } from '../client';
-import { buildJobApi } from './jobOps';
-import type { MockCtx, MockJob } from './types';
+import { createMockController } from './controller';
+import type { MockJob } from './types';
 
 function makeJob(overrides: Partial<MockJob> = {}): MockJob {
   const job: ScanJob = {
@@ -35,12 +35,21 @@ function makeJob(overrides: Partial<MockJob> = {}): MockJob {
   };
 }
 
+// Seed through the mock controller's `seedScanJob` seam (the same seam
+// the E2E surface uses) instead of casting a partial ctx past the type
+// system: the controller builds a complete ctx and the real job API.
 function apiWith(job: MockJob) {
-  return buildJobApi({ jobs: [job] } as unknown as MockCtx);
+  const controller = createMockController();
+  controller.seedScanJob(job);
+  return controller;
 }
 
 function apiWithJobs(jobs: MockJob[]) {
-  return buildJobApi({ jobs } as unknown as MockCtx);
+  const controller = createMockController();
+  for (const job of jobs) {
+    controller.seedScanJob(job);
+  }
+  return controller;
 }
 
 describe('mock jobOps report cursor', () => {

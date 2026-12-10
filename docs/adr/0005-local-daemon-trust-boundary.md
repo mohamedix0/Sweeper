@@ -54,11 +54,14 @@ starts an agent session, and runs without administrator rights.
   or in-memory store. Plaintext codes and
   credentials are never written to disk or to the audit trail (audit records event, pairing id,
   and timestamp only).
-- **Tracer scope.** This ticket ships one MCP protocol revision (2025-11-25) and one tool
-  (`sweeper_status`) with scope `status`. It adds no deletion capability: the daemon cannot
-  scan, preview, or clean, and no path crosses the daemon boundary. Dependent tickets own scan
-  jobs (#193), decisions/trust execution (#194), and the stdio bridge plus dual-revision
-  hardening (#200).
+- **Tracer scope (as shipped in #192; superseded in part by the #193 Extension below).** This
+  ticket shipped one MCP protocol revision (2025-11-25) and one tool (`sweeper_status`) with
+  scope `status`, and added no deletion capability: at that time the daemon could not scan,
+  preview, or clean, and no path crossed the daemon boundary. The #193 Extension below later
+  added the four scan-job tools (`sweeper_start_profile_scan`, `sweeper_get_scan_job`,
+  `sweeper_get_scan_report`, `sweeper_cancel_scan_job`) — five known tools in total
+  (`KNOWN_TOOLS`) — still with no decision or deletion capability. Decisions/trust execution
+  (#194) and the stdio bridge plus dual-revision hardening (#200) remain dependent tickets.
 
 ## Consequences
 

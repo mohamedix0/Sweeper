@@ -318,7 +318,12 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
       // Sequenced + status-guarded inside fetchFreshReport: a response
       // that resolves after the job completed (stale Running page) is
       // discarded and refetched instead of sticking as the report.
-      await fetchFreshReport(jobId);
+      // Exhaustion (or supersession) resolves false: surface it as a
+      // retryable action error instead of an apparent no-op.
+      const applied = await fetchFreshReport(jobId);
+      if (!applied) {
+        setActionError('Report changed — try View report again');
+      }
     });
 
   // Continuation: fetch the page after the cached page's nextCursor and

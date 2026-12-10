@@ -232,6 +232,16 @@ impl JobStore {
     fn persist_items(path: &Path, state: &JobsState) -> Result<(), JobError> {
         for (job_id, items) in &state.items_by_job {
             let Some(items_path) = Self::items_path_for(path, job_id) else {
+                // Invariant (#193/#cg6): `items_by_job` only ever holds ids
+                // minted by the create path (`random_hex(16)` — exactly 32
+                // lowercase hex chars), which always resolve to an items
+                // path. Reaching here means that invariant broke; assert
+                // it in debug builds, but skip silently in release so the
+                // finish error semantics stay unchanged.
+                debug_assert!(
+                    Self::items_path_for(path, job_id).is_some(),
+                    "persist_items: minted job id must resolve to an items path"
+                );
                 continue;
             };
             let mut text = String::new();
@@ -352,9 +362,36 @@ impl JobStore {
         pairing_id: Option<&str>,
         lock_deadline: Option<Instant>,
     ) -> Result<StoredJob, JobError> {
+        self.get_inner(job_id, pairing_id, lock_deadline, true)
+    }
+
+    /// Overlay-aware read WITHOUT the flush-at-start: the internal
+    /// watcher/progress polls use this so a retained terminal on a
+    /// failing store cannot stall them with a flush attempt on every
+    /// 50 ms poll. Client operations keep [`Self::get_with_deadline`]'s
+    /// flush-on-op. The retained overlay still applies, so internal
+    /// readers observe the same terminal state.
+    pub(crate) fn get_without_flush(
+        &self,
+        job_id: &str,
+        pairing_id: Option<&str>,
+    ) -> Result<StoredJob, JobError> {
+        self.get_inner(job_id, pairing_id, None, false)
+    }
+
+    fn get_inner(
+        &self,
+        job_id: &str,
+        pairing_id: Option<&str>,
+        lock_deadline: Option<Instant>,
+        flush_at_start: bool,
+    ) -> Result<StoredJob, JobError> {
         // Flush attempt at the start of the operation (same process): a
         // recovered store persists retained terminals on this poll.
-        let _ = self.flush_pending_terminals_bounded(lock_deadline);
+        // Skipped for internal reads (see `get_without_flush`).
+        if flush_at_start {
+            let _ = self.flush_pending_terminals_bounded(lock_deadline);
+        }
         let (mut job, pending) = self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
@@ -467,7 +504,9 @@ impl JobStore {
     /// store failure reads as `false` so a transient error never aborts a
     /// scan on its own; the in-process cancel registry is the fast path.
     pub fn is_cancel_requested(&self, job_id: &str) -> bool {
-        self.get(job_id, None)
+        // Internal watcher/progress read: never flush retained terminals
+        // here, or a failing store would stall every poll.
+        self.get_without_flush(job_id, None)
             .map(|job| job.cancel_requested)
             .unwrap_or(false)
     }
@@ -1365,5 +1404,69 @@ mod tests {
         let stored = store.get(&job.job_id, None).expect("stored job");
         assert_eq!(stored.status, JobStatus::Queued);
         assert_eq!(stored.progress, progress);
+    }
+
+    /// Internal watcher/progress reads must NOT flush retained terminals:
+    /// with a retained outcome and a failing store, repeated
+    /// `is_cancel_requested` polls (the watcher's 50 ms cadence in
+    /// miniature) consume no flush attempts and stay prompt, while the
+    /// next CLIENT op (`get`) still flushes on recovery.
+    #[test]
+    fn internal_cancel_polls_do_not_flush_retained_terminals() {
+        let store = JobStore::new_in_memory();
+        let watcher_job = create_running_job(&store);
+        let cancel_job = {
+            let (job, _) = store
+                .create_or_existing(CreateJobParams {
+                    pairing_id: "pairing-2".to_string(),
+                    principal_name: "Host".to_string(),
+                    profile: profile_by_name("full").expect("full profile"),
+                    fingerprint: "fingerprint-other".to_string(),
+                    now_unix_secs: 1000,
+                })
+                .expect("create second job");
+            store.mark_running(&job.job_id, 1000).expect("mark running");
+            store
+                .request_cancel(&job.job_id, Some("pairing-2"), 1001)
+                .expect("persist cancel");
+            job
+        };
+        // A persisted cancel is still observed promptly by the internal read.
+        assert!(store.is_cancel_requested(&cancel_job.job_id));
+
+        // Retain one terminal outcome, then make every flush attempt fail.
+        store.inject_finish_failures(1);
+        let failed = store.finish(FinishJobParams {
+            job_id: &watcher_job.job_id,
+            outcome: completed_outcome(),
+            progress: JobProgress::default(),
+            now_unix_secs: 1002,
+        });
+        assert_eq!(failed, Err(JobError::PersistFailed));
+        assert_eq!(store.pending_terminal_count(), 1);
+        store.inject_finish_failures(100);
+
+        let started = Instant::now();
+        for _ in 0..20 {
+            assert!(!store.is_cancel_requested(&watcher_job.job_id));
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "internal cancel polls must stay prompt, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            store.injected_finish_failures.load(Ordering::SeqCst),
+            100,
+            "watcher polls must not consume flush attempts"
+        );
+        assert_eq!(store.pending_terminal_count(), 1, "outcome still retained");
+
+        // Flush-on-op for client operations is unchanged: once the store
+        // recovers, a normal `get` persists the retained terminal.
+        store.inject_finish_failures(0);
+        let recovered = store.get(&watcher_job.job_id, None).expect("client get");
+        assert_eq!(recovered.status, JobStatus::Completed);
+        assert_eq!(store.pending_terminal_count(), 0);
     }
 }

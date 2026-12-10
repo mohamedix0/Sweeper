@@ -32,16 +32,46 @@ struct ItemsPageQuery<'a> {
     window: PageWindow,
 }
 
-/// A found job plus its retained-outcome snapshot and page window,
-/// carried out of the locked report-page section.
-struct LockedReportJob {
+/// Where a report page's items come from, decided INSIDE the locked
+/// section (metadata, ownership, retained snapshot, and the metadata
+/// item count) and resolved OUTSIDE it: the committed items file is
+/// immutable once the terminal metadata lands, so streaming its lines
+/// under the lock would only stall every other store operation behind
+/// the scan (a huge past-end cursor used to worsen that scan).
+enum ReportPageSource {
+    /// Retained outcome snapshot: slice it in memory after the lock.
+    Pending {
+        pending: PendingTerminal,
+        window: PageWindow,
+    },
+    /// In-memory backend: the bounded slice was taken inside the lock
+    /// (the state only exists there; just the window is cloned).
+    Memory(Vec<StoredReportItem>),
+    /// File backend, completed job, in-range offset: stream the NDJSON
+    /// window from disk after the lock is released.
+    Disk {
+        metadata_path: PathBuf,
+        job_id: String,
+    },
+    /// Nothing to read: a non-completed record, no retained outcome, or
+    /// an offset at/past the metadata item count (short-circuit — the
+    /// items file is never touched).
+    Empty,
+}
+
+/// A found job snapshot carried out of the locked report-page section:
+/// metadata, the retained-outcome snapshot, the page window, the item
+/// source, and the total (from metadata or the retained outcome).
+struct LockedReportSnapshot {
     job: StoredJob,
     pending: Option<PendingTerminal>,
     window: PageWindow,
+    source: ReportPageSource,
+    total_item_count: u64,
 }
 
-/// The result of the locked report-page section, before any retained
-/// overlay is applied to the job metadata.
+/// The resolved report page, before any retained overlay is applied to
+/// the job metadata.
 struct LockedReportPage {
     job: StoredJob,
     pending: Option<PendingTerminal>,
@@ -146,19 +176,28 @@ impl JobStore {
     /// terminal outcome). The metadata record is loaded and the caller's
     /// ownership proven INSIDE the locked section BEFORE any items file
     /// is accessed, and disk items are served only when the committed
-    /// status is `Completed`. The store enforces the page bound itself
+    /// status is `Completed`; the NDJSON window itself is streamed AFTER
+    /// the lock is released (the committed items file is immutable), and
+    /// a past-end offset short-circuits from the metadata count without
+    /// touching the file at all. The store enforces the page bound itself
     /// (`1..=200`, else `InvalidInput`) regardless of caller.
     pub fn report_page_query(&self, query: ReportPageQuery<'_>) -> Result<ReportPage, JobError> {
         validate_report_limit(query.limit)?;
         // Flush attempt at the start of the operation (same process).
         let _ = self.flush_pending_terminals_bounded(query.lock_deadline);
-        Ok(assemble_report_page(self.report_page_locked(query)?))
+        let snapshot = self.report_snapshot_locked(query)?;
+        let locked = self.resolve_report_snapshot(snapshot)?;
+        Ok(assemble_report_page(locked))
     }
 
-    /// The locked section of [`Self::report_page_query`]: snapshot the
-    /// retained outcome and prove ownership INSIDE the lock before any
-    /// items file is touched, then delegate the page choice.
-    fn report_page_locked(&self, query: ReportPageQuery<'_>) -> Result<LockedReportPage, JobError> {
+    /// The locked section of [`Self::report_page_query`]: load metadata,
+    /// snapshot the retained outcome, and prove ownership INSIDE the lock
+    /// — and nothing else. No items file is touched while the lock is
+    /// held; the page source is decided here and carried out.
+    fn report_snapshot_locked(
+        &self,
+        query: ReportPageQuery<'_>,
+    ) -> Result<LockedReportSnapshot, JobError> {
         self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
@@ -169,85 +208,135 @@ impl JobStore {
                 let Some(found) = find_owned(state, query.job_id, query.pairing_id) else {
                     return (Err(JobError::NotFound), false);
                 };
-                let locked_job = LockedReportJob {
-                    job: found.clone(),
+                let snapshot = self.locked_snapshot_for_job(
+                    state,
+                    found.clone(),
                     pending,
-                    window: PageWindow {
+                    PageWindow {
                         offset: query.offset,
                         limit: query.limit,
                     },
-                };
-                (self.locked_page_for_job(state, locked_job), false)
+                );
+                (snapshot, false)
             },
         )
     }
 
-    /// Page choice for a found job inside the lock: a retained outcome
-    /// overlays first; otherwise disk items are served only for a
-    /// committed `Completed` record.
-    fn locked_page_for_job(
+    /// Resolve a locked snapshot into a page OUTSIDE the lock: retained
+    /// outcomes slice in memory, memory-backend items were already
+    /// sliced inside, and file-backend items stream their NDJSON window
+    /// here — the store lock is no longer held, so a slow/huge read
+    /// cannot stall other operations.
+    fn resolve_report_snapshot(
+        &self,
+        snapshot: LockedReportSnapshot,
+    ) -> Result<LockedReportPage, JobError> {
+        let LockedReportSnapshot {
+            job,
+            pending,
+            window,
+            source,
+            total_item_count,
+        } = snapshot;
+        let (items, total_item_count) = match source {
+            ReportPageSource::Pending { pending, window } => {
+                pending_page(&pending, window.offset, window.limit)
+            }
+            ReportPageSource::Memory(items) => (items, total_item_count),
+            ReportPageSource::Disk {
+                metadata_path,
+                job_id,
+            } => {
+                let items = self.read_items_page(ItemsPageQuery {
+                    metadata_path: &metadata_path,
+                    job_id: &job_id,
+                    window,
+                })?;
+                (items, total_item_count)
+            }
+            ReportPageSource::Empty => (Vec::new(), total_item_count),
+        };
+        Ok(LockedReportPage {
+            job,
+            pending,
+            items,
+            total_item_count,
+        })
+    }
+
+    /// Page-source choice for a found job inside the lock: a retained
+    /// outcome overlays first; otherwise items exist only for a committed
+    /// `Completed` record, and a past-end offset short-circuits to an
+    /// empty source from the metadata count (the items file — possibly
+    /// malformed or missing — is never touched for such a page).
+    fn locked_snapshot_for_job(
         &self,
         state: &JobsState,
-        locked_job: LockedReportJob,
-    ) -> Result<LockedReportPage, JobError> {
-        if let Some(pending) = &locked_job.pending {
-            let (items, total) =
-                pending_page(pending, locked_job.window.offset, locked_job.window.limit);
-            return Ok(LockedReportPage {
-                job: locked_job.job,
-                pending: locked_job.pending,
-                items,
+        job: StoredJob,
+        pending: Option<PendingTerminal>,
+        window: PageWindow,
+    ) -> Result<LockedReportSnapshot, JobError> {
+        if let Some(pending) = &pending {
+            let (_, total) = pending_page(pending, window.offset, window.limit);
+            return Ok(LockedReportSnapshot {
+                source: ReportPageSource::Pending {
+                    pending: pending.clone(),
+                    window,
+                },
+                job,
+                pending: Some(pending.clone()),
+                window,
                 total_item_count: total,
             });
         }
-        if locked_job.job.status != JobStatus::Completed {
+        if job.status != JobStatus::Completed {
             // Never serve disk items for a non-completed committed
             // record: an items file orphaned by a partial write
             // (metadata never committed Completed) stays invisible.
-            return Ok(LockedReportPage {
-                job: locked_job.job,
+            return Ok(LockedReportSnapshot {
+                job,
                 pending: None,
-                items: Vec::new(),
+                window,
+                source: ReportPageSource::Empty,
                 total_item_count: 0,
             });
         }
-        self.committed_disk_page(state, locked_job)
-    }
-
-    /// Disk/memory page for a committed `Completed` job (ownership already
-    /// proven): stream just the requested NDJSON window, total from the
-    /// metadata count.
-    fn committed_disk_page(
-        &self,
-        state: &JobsState,
-        locked_job: LockedReportJob,
-    ) -> Result<LockedReportPage, JobError> {
-        let total = locked_job.job.total_item_count;
-        let window = locked_job.window;
-        let page = match &self.backend {
-            Backend::File(path) => self.read_items_page(ItemsPageQuery {
-                metadata_path: path,
-                job_id: &locked_job.job.job_id,
+        let total = job.total_item_count;
+        if window.offset as u64 >= total {
+            return Ok(LockedReportSnapshot {
+                job,
+                pending: None,
                 window,
-            }),
-            Backend::Memory(_) => Ok(state
-                .items_by_job
-                .get(&locked_job.job.job_id)
-                .map(|items| {
-                    items
-                        .iter()
-                        .skip(window.offset)
-                        .take(window.limit)
-                        .cloned()
-                        .collect()
-                })
-                .unwrap_or_default()),
-            Backend::Unconfigured => Err(JobError::PersistFailed),
+                source: ReportPageSource::Empty,
+                total_item_count: total,
+            });
+        }
+        let source = match &self.backend {
+            Backend::File(path) => ReportPageSource::Disk {
+                metadata_path: path.clone(),
+                job_id: job.job_id.clone(),
+            },
+            Backend::Memory(_) => ReportPageSource::Memory(
+                state
+                    .items_by_job
+                    .get(&job.job_id)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .skip(window.offset)
+                            .take(window.limit)
+                            .cloned()
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ),
+            Backend::Unconfigured => return Err(JobError::PersistFailed),
         };
-        Ok(LockedReportPage {
-            job: locked_job.job,
-            pending: locked_job.pending,
-            items: page?,
+        Ok(LockedReportSnapshot {
+            job,
+            pending: None,
+            window,
+            source,
             total_item_count: total,
         })
     }
@@ -255,7 +344,154 @@ impl JobStore {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::JobStore;
+    use crate::jobs::{
+        config_fingerprint, profile_by_name, CreateJobParams, FinishJobParams, JobOutcome,
+        JobProgress, ReportPageQuery, StoredReportItem,
+    };
+    use sweeper_core::settings::SweeperSettings;
+
+    fn stored_item(n: u64) -> StoredReportItem {
+        StoredReportItem {
+            item_id: format!("item-{n}"),
+            category: "user-temp".to_string(),
+            label: "Temp".to_string(),
+            risk: "Safe".to_string(),
+            size_bytes: 10,
+            reason_codes: vec!["eligible".to_string()],
+            eligible: true,
+            local_path: "fixture.tmp".to_string(),
+        }
+    }
+
+    /// Arrange: a file-backed store with one completed 3-item job whose
+    /// items file has been overwritten with invalid UTF-8 bytes (a
+    /// malformed file any page read would fail on if it touched it).
+    /// Returns the tempdir guard, the store, the metadata path, and the
+    /// job handle.
+    fn completed_job_with_malformed_items_file(
+    ) -> (tempfile::TempDir, JobStore, std::path::PathBuf, String) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let (job, deduped) = store
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        assert!(!deduped);
+        store.mark_running(&job.job_id, 1000).expect("mark running");
+        store
+            .finish(FinishJobParams {
+                job_id: &job.job_id,
+                outcome: JobOutcome::Completed {
+                    categories: Vec::new(),
+                    items: vec![stored_item(1), stored_item(2), stored_item(3)],
+                },
+                progress: JobProgress::default(),
+                now_unix_secs: 1001,
+            })
+            .expect("finish job");
+        let items_path = JobStore::items_path_for(&path, &job.job_id).expect("items path");
+        std::fs::write(&items_path, [0xff, 0xfe, b'\n', 0x80, b'\n'])
+            .expect("overwrite items file with malformed bytes");
+        (dir, store, path, job.job_id)
+    }
+
+    /// Past-end offsets must short-circuit from the metadata count without
+    /// touching the items file: neither a beyond-total offset nor
+    /// `usize::MAX` may surface the malformed/unreadable file as a read
+    /// error. The malformed-content half pins the no-parse outcome; the
+    /// missing-file half is the read error a file-touching shortcut
+    /// would surface.
+    #[test]
+    fn past_end_report_offset_does_not_touch_malformed_items_file() {
+        let (_dir, store, path, job_id) = completed_job_with_malformed_items_file();
+
+        let past_end = store
+            .report_page_query(ReportPageQuery {
+                job_id: &job_id,
+                pairing_id: None,
+                offset: 99,
+                limit: 2,
+                lock_deadline: None,
+            })
+            .expect("past-end offset must be an empty page, not a read error");
+        assert!(past_end.items.is_empty());
+        assert_eq!(past_end.total_item_count, 3);
+
+        let started = Instant::now();
+        let huge = store
+            .report_page_query(ReportPageQuery {
+                job_id: &job_id,
+                pairing_id: None,
+                offset: usize::MAX,
+                limit: 2,
+                lock_deadline: None,
+            })
+            .expect("usize::MAX offset must be an empty page, not a read error");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "usize::MAX offset must short-circuit promptly"
+        );
+        assert!(huge.items.is_empty());
+        assert_eq!(huge.total_item_count, 3);
+
+        // With the items file gone entirely, a past-end offset still must
+        // not touch the file: opening it would be a spurious read error
+        // for a page that metadata alone proves empty.
+        let items_path = JobStore::items_path_for(&path, &job_id).expect("items path");
+        // Rename away rather than remove: `remove_file` is Gate-A-banned
+        // in this crate; the expected path is equally missing afterwards
+        // and the tempdir owns cleanup of the stash.
+        std::fs::rename(&items_path, items_path.with_extension("stashed"))
+            .expect("rename items file away");
+        for offset in [99usize, usize::MAX] {
+            let page = store
+                .report_page_query(ReportPageQuery {
+                    job_id: &job_id,
+                    pairing_id: None,
+                    offset,
+                    limit: 2,
+                    lock_deadline: None,
+                })
+                .expect("past-end offset must not open the items file");
+            assert!(page.items.is_empty(), "offset {offset}");
+            assert_eq!(page.total_item_count, 3, "offset {offset}");
+        }
+    }
+
+    /// Pin the `persist_items` invariant (#cg6): handles minted by the
+    /// real create path always resolve to an items path, so the skip on
+    /// `items_path_for(..) == None` there is unreachable today.
+    #[test]
+    fn minted_job_ids_always_resolve_to_an_items_path() {
+        let store = JobStore::new_in_memory();
+        let metadata_path = std::path::Path::new("daemon-jobs.json");
+        for index in 0..16u64 {
+            let (job, deduped) = store
+                .create_or_existing(CreateJobParams {
+                    pairing_id: format!("pairing-{index}"),
+                    principal_name: "Host".to_string(),
+                    profile: profile_by_name("full").expect("full profile"),
+                    fingerprint: format!("fingerprint-{index}"),
+                    now_unix_secs: 1000,
+                })
+                .expect("create job");
+            assert!(!deduped);
+            assert!(
+                JobStore::items_path_for(metadata_path, &job.job_id).is_some(),
+                "minted job id must resolve to an items path: {}",
+                job.job_id
+            );
+        }
+    }
 
     /// Only Sweeper-generated handles pass: `random_hex(16)` in the create
     /// path yields exactly 32 lowercase hex characters. Every other shape

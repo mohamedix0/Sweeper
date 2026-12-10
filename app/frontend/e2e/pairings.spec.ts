@@ -1,39 +1,9 @@
 import { expect, test, type Page } from '@playwright/test';
-
-type ScanJobStatusForE2e = 'Queued' | 'Running' | 'Completed' | 'Cancelled' | 'Failed' | 'Interrupted';
-
-type MockJobForE2e = {
-  jobId: string;
-  principalName: string;
-  profile: string;
-  status: ScanJobStatusForE2e;
-  includesCScan: boolean;
-  scopeLabels: string[];
-  createdAtUnixSecs: string;
-  updatedAtUnixSecs: string;
-  completedTargets: number;
-  totalTargets: number;
-  scannedItems: string;
-  scannedBytes: string;
-  cancelRequested: boolean;
-  failureReason: string | null;
-  totalItemCount: string;
-  totalSkippedCount: string;
-  totalSizeBytes: string;
-  categories: unknown[];
-  reportItems: {
-    itemId: string;
-    category: string;
-    label: string;
-    risk: string;
-    sizeBytes: string;
-    reasonCodes: string[];
-  }[];
-};
+import type { MockJob } from '../src/api/mock/types';
 
 type MockJobsBackend = {
-  seedScanJob: (job: MockJobForE2e) => void;
-  setScanJobStatus: (jobId: string, status: ScanJobStatusForE2e) => void;
+  seedScanJob: (job: MockJob) => void;
+  setScanJobStatus: (jobId: string, status: MockJob['status']) => void;
 };
 
 function sweeperMock(page: Page) {
@@ -43,7 +13,7 @@ function sweeperMock(page: Page) {
   });
 }
 
-function makeE2eJob(jobId: string, status: ScanJobStatusForE2e, itemCount: number): MockJobForE2e {
+function makeE2eJob(jobId: string, status: MockJob['status'], itemCount: number): MockJob {
   return {
     jobId,
     principalName: 'E2E Host',
