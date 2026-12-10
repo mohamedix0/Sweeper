@@ -165,15 +165,54 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
   const [reports, setReports] = useState<Record<string, ScanReportPage>>({});
   const reloadGeneration = useRef(0);
   const reloadInFlight = useRef(false);
-  // Mirror of `reports` for use inside async reloads (transition refresh),
-  // plus the previous poll's job statuses to spot unfinished -> terminal.
+  // Mirror of `reports` for use inside async reloads (stale-report
+  // refresh), plus a mirror of the latest polled jobs so async report
+  // responses can be checked against the current job status before they
+  // are applied. `reportRequestSeqRef` holds a per-job request sequence:
+  // every report fetch (view / refresh / load-more) increments it, and a
+  // response is applied only while its sequence is still current.
   const reportsRef = useRef<Record<string, ScanReportPage>>({});
-  const previousStatusRef = useRef<Map<string, ScanJob['status']>>(new Map());
+  const jobsRef = useRef<ScanJob[]>([]);
+  const reportRequestSeqRef = useRef<Map<string, number>>(new Map());
 
   const setReport = useCallback((jobId: string, page: ScanReportPage) => {
     reportsRef.current = { ...reportsRef.current, [jobId]: page };
     setReports(reportsRef.current);
   }, []);
+
+  const beginReportRequest = useCallback((jobId: string): number => {
+    const seq = (reportRequestSeqRef.current.get(jobId) ?? 0) + 1;
+    reportRequestSeqRef.current.set(jobId, seq);
+    return seq;
+  }, []);
+
+  // Fetch the first report page and apply it unless it lost the race: a
+  // superseded sequence means a newer fetch owns the cache, and a page
+  // still reporting an active status for a job that has since reached a
+  // terminal state predates the completion — discard it and refetch once
+  // (a second stale page is dropped; the cached-status-vs-job-status
+  // check on the next poll keeps it retryable).
+  const fetchFreshReport = useCallback(
+    async (jobId: string): Promise<boolean> => {
+      let seq = beginReportRequest(jobId);
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const page = await client.getScanJobReport(jobId, 50, null);
+        if (reportRequestSeqRef.current.get(jobId) !== seq) return false;
+        const currentJob = jobsRef.current.find((job) => job.jobId === jobId);
+        const stale =
+          currentJob !== undefined &&
+          !isActiveStatus(currentJob.status) &&
+          isActiveStatus(page.status);
+        if (!stale) {
+          setReport(jobId, page);
+          return true;
+        }
+        seq = beginReportRequest(jobId);
+      }
+      return false;
+    },
+    [beginReportRequest, client, setReport],
+  );
 
   const reload = useCallback(async () => {
     if (typeof client.listScanJobs !== 'function') return;
@@ -183,28 +222,27 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
     try {
       const result = await client.listScanJobs();
       if (generation !== reloadGeneration.current) return;
+      jobsRef.current = result;
       // A report opened while its job was unfinished cached an empty/stale
-      // page; when polling observes that job reach a terminal state,
-      // refresh exactly those cached pages. Pages fetched for jobs that
-      // were already terminal are preserved untouched.
-      const previous = previousStatusRef.current;
-      const finishedTransitions = result.filter((job) => {
-        const prior = previous.get(job.jobId);
+      // page. Derive staleness on EVERY poll from the cached page status
+      // versus the current job status: while they differ (cached active,
+      // job terminal) the page is refreshed, so a failed refresh stays
+      // retryable on the next poll until it succeeds. Pages whose status
+      // already matches a terminal job are preserved untouched.
+      const staleReports = result.filter((job) => {
+        const cached = reportsRef.current[job.jobId];
         return (
-          prior !== undefined &&
-          isActiveStatus(prior) &&
+          cached !== undefined &&
           !isActiveStatus(job.status) &&
-          reportsRef.current[job.jobId] !== undefined
+          isActiveStatus(cached.status)
         );
       });
-      previousStatusRef.current = new Map(result.map((job) => [job.jobId, job.status]));
       setJobs(result);
       setListError(null);
-      for (const job of finishedTransitions) {
+      for (const job of staleReports) {
         try {
-          const page = await client.getScanJobReport(job.jobId, 50, null);
+          await fetchFreshReport(job.jobId);
           if (generation !== reloadGeneration.current) return;
-          setReport(job.jobId, page);
         } catch (e) {
           if (generation !== reloadGeneration.current) return;
           setListError(formatContractError(e));
@@ -218,7 +256,7 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
         reloadInFlight.current = false;
       }
     }
-  }, [client, setReport]);
+  }, [client, fetchFreshReport]);
 
   useEffect(() => {
     void reload();
@@ -277,8 +315,10 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
 
   const onViewReport = async (jobId: string) =>
     runAction(async () => {
-      const page = await client.getScanJobReport(jobId, 50, null);
-      setReport(jobId, page);
+      // Sequenced + status-guarded inside fetchFreshReport: a response
+      // that resolves after the job completed (stale Running page) is
+      // discarded and refetched instead of sticking as the report.
+      await fetchFreshReport(jobId);
     });
 
   // Continuation: fetch the page after the cached page's nextCursor and
@@ -287,7 +327,9 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
     const current = reportsRef.current[jobId];
     if (!current?.nextCursor) return;
     await runAction(async () => {
+      const seq = beginReportRequest(jobId);
       const page = await client.getScanJobReport(jobId, 50, current.nextCursor);
+      if (reportRequestSeqRef.current.get(jobId) !== seq) return;
       const existing = reportsRef.current[jobId];
       const known = new Set((existing?.items ?? []).map((item) => item.itemId));
       setReport(jobId, {

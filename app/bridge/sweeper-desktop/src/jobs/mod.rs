@@ -1,12 +1,16 @@
 //! Durable profile-scan job state shared by the GUI and the local daemon
 //! (#193). Job **metadata** lives in one JSON file (`daemon-jobs.json`,
 //! beside `daemon-state.json`): principal binding, profile, progress, and
-//! category summaries. Report **items** live in per-job files under a
-//! sibling `daemon-jobs-items/` directory (`<job_id>.json`), so metadata
-//! reads (list, status, cancel polling) never load or clone items and a
-//! report page loads only its own job's items to slice one bounded page.
-//! (Pre-release format change: the earlier single-file format embedded
-//! items in the metadata file; those embedded items are ignored on load.)
+//! category summaries. Report **items** live in per-job NDJSON files
+//! under a sibling `daemon-jobs-items/` directory (`<job_id>.ndjson`, one
+//! JSON item per line), so metadata reads (list, status, cancel polling)
+//! never touch items and a report page streams only its own window of
+//! lines from its own job's file (the total comes from the metadata
+//! item count recorded at terminal persist).
+//! (Pre-release format changes: the earlier single-file format embedded
+//! items in the metadata file — those embedded items are ignored on
+//! load — and per-job items were a single JSON array in `<job_id>.json`
+//! before becoming NDJSON lines in `<job_id>.ndjson`.)
 //! Report items keep their local path **only** in this per-user store —
 //! the minimized agent/GUI projections never carry it (see
 //! [`minimized_item_json`]).

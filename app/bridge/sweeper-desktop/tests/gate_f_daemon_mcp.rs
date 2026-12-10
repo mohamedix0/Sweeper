@@ -30,23 +30,31 @@ fn contains_unnegated(text: &str, needle: &str) -> bool {
     false
 }
 
-#[test]
-fn tools_list_returns_status_and_scan_job_tools_only() {
-    let fx = make_fixture();
-
-    // Unauthenticated discovery exposes exactly the status + #193 job tools.
+/// One `tools/list` call (status asserted under `label`); returns the body.
+fn fetch_tools_list(
+    addr: std::net::SocketAddr,
+    credential: Option<&str>,
+    label: &str,
+) -> serde_json::Value {
     let (status, body) = call_mcp_method(
-        fx.addr,
+        addr,
         McpRequestParams {
-            credential: None,
+            credential,
             extra_headers: &[],
             id: 12,
             method: "tools/list",
             params: serde_json::json!({}),
         },
     );
-    assert_eq!(status, 200, "tools/list body: {body}");
-    let tools = body["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(status, 200, "{label} body: {body}");
+    body
+}
+
+/// Assert the exact advertised tool names; returns them for the scan below.
+fn assert_listed_tool_names<'a>(
+    tools: &'a [serde_json::Value],
+    body: &serde_json::Value,
+) -> Vec<&'a str> {
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
@@ -62,10 +70,14 @@ fn tools_list_returns_status_and_scan_job_tools_only() {
         ],
         "exactly the status and scan-job tools may be listed: {body}"
     );
-    // No decision-execution or deletion capability is advertised (#194 owns
-    // decisions/execution; #193 is read-only scan + report + cancel). The
-    // scan covers DESCRIPTIONS as well as names, with negation-aware
-    // matching so honest "never deletes"-style wording cannot false-trip.
+    names
+}
+
+/// No decision-execution or deletion capability is advertised (#194 owns
+/// decisions/execution; #193 is read-only scan + report + cancel). The
+/// scan covers DESCRIPTIONS as well as names, with negation-aware
+/// matching so honest "never deletes"-style wording cannot false-trip.
+fn assert_no_dangerous_capability_advertised(tools: &[serde_json::Value], names: &[&str]) {
     let descriptions: Vec<&str> = tools
         .iter()
         .map(|tool| {
@@ -92,24 +104,33 @@ fn tools_list_returns_status_and_scan_job_tools_only() {
             );
         }
     }
+}
 
-    // Authenticated discovery exposes the same tool surface.
+/// Redeem a fresh host credential for the authenticated listing check.
+fn redeem_list_host(fx: &Fixture) -> String {
     let created =
         commands_impl::create_pairing(&fx.state, "List Host".to_string()).expect("create");
     let (status, redeemed) = redeem_code(fx.addr, &created.code);
     assert_eq!(status, 200, "redeem body: {redeemed}");
-    let credential = redeemed["credential"].as_str().expect("credential");
-    let (status, body) = call_mcp_method(
-        fx.addr,
-        McpRequestParams {
-            credential: Some(credential),
-            extra_headers: &[],
-            id: 12,
-            method: "tools/list",
-            params: serde_json::json!({}),
-        },
-    );
-    assert_eq!(status, 200, "authenticated tools/list body: {body}");
+    redeemed["credential"]
+        .as_str()
+        .expect("credential")
+        .to_string()
+}
+
+#[test]
+fn tools_list_returns_status_and_scan_job_tools_only() {
+    let fx = make_fixture();
+
+    // Unauthenticated discovery exposes exactly the status + #193 job tools.
+    let body = fetch_tools_list(fx.addr, None, "tools/list");
+    let tools = body["result"]["tools"].as_array().expect("tools array");
+    let names = assert_listed_tool_names(tools, &body);
+    assert_no_dangerous_capability_advertised(tools, &names);
+
+    // Authenticated discovery exposes the same tool surface.
+    let credential = redeem_list_host(&fx);
+    let body = fetch_tools_list(fx.addr, Some(&credential), "authenticated tools/list");
     let tools = body["result"]["tools"].as_array().expect("tools array");
     assert_eq!(tools.len(), 5, "exactly five tools may be listed: {body}");
 }

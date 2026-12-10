@@ -734,67 +734,100 @@ mod tests {
         assert_eq!(persisted.status, crate::jobs::JobStatus::Failed);
     }
 
-    /// The REAL `spawned.is_err()` arm (not just the helper): with a
-    /// failing spawner seam and a failing store, `start_profile_scan`
-    /// records the terminal Failed outcome (retained, never stuck
-    /// Queued), cleans the cancel registry, and does not resurrect the
-    /// dead handle on an equivalent start; once the store recovers, the
-    /// next normal status op flushes the retained outcome to disk.
-    #[test]
-    fn spawn_failure_arm_records_terminal_and_cleans_cancel_registry() {
-        let jobs = Arc::new(JobStore::new_in_memory());
-        let failing_spawner: ThreadSpawner = Arc::new(|_job| {
-            Err(std::io::Error::other("test spawn failure"))
-        });
-        let service = DaemonService::with_job_components(
+    fn spawn_failure_service(jobs: &Arc<JobStore>) -> DaemonService<crate::clock::FixedClock> {
+        let failing_spawner: ThreadSpawner =
+            Arc::new(|_job| Err(std::io::Error::other("test spawn failure")));
+        DaemonService::<crate::clock::FixedClock>::with_job_components(
             Arc::new(PairingStore::new_in_memory()),
             crate::clock::FixedClock::new(1000),
             JobComponents {
-                jobs: Arc::clone(&jobs),
+                jobs: Arc::clone(jobs),
                 runner: production_scan_runner(),
                 settings_provider: Arc::new(SweeperSettings::default),
                 spawner: failing_spawner,
             },
-        );
-        let principal = AuthenticatedPrincipal {
+        )
+    }
+
+    fn spawn_failure_principal() -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
             principal_name: "Host".to_string(),
             pairing_id: "pairing-1".to_string(),
             scopes: vec!["scan:full".to_string(), "status".to_string()],
-        };
-        jobs.inject_finish_failures(100);
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        }
+    }
 
-        let started = service
-            .start_profile_scan(&principal, "full", deadline)
-            .expect("start returns a handle even when spawning fails");
-        assert!(!started.deduped);
-        let first_id = started.job.job_id.clone();
+    fn assert_cancel_registry_has_no_entry(
+        service: &DaemonService<crate::clock::FixedClock>,
+        job_id: &str,
+    ) {
         assert!(
             !service
                 .cancels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&first_id),
+                .contains_key(job_id),
             "cancel registry entry must be cleaned on spawn failure"
         );
+    }
+
+    /// Start against the failing spawner; returns the first job handle.
+    fn start_with_failing_spawner(
+        service: &DaemonService<crate::clock::FixedClock>,
+        principal: &AuthenticatedPrincipal,
+        deadline: Instant,
+    ) -> String {
+        let started = service
+            .start_profile_scan(principal, "full", deadline)
+            .expect("start returns a handle even when spawning fails");
+        assert!(!started.deduped);
+        let first_id = started.job.job_id.clone();
+        assert_cancel_registry_has_no_entry(service, &first_id);
+        first_id
+    }
+
+    /// Polling reaches the retained Failed terminal (never stuck Queued).
+    fn assert_spawn_failure_retained_failed(
+        service: &DaemonService<crate::clock::FixedClock>,
+        principal: &AuthenticatedPrincipal,
+        first_id: &str,
+        deadline: Instant,
+        jobs: &JobStore,
+    ) {
         let polled = service
-            .get_scan_job(&principal, &first_id, deadline)
+            .get_scan_job(principal, first_id, deadline)
             .expect("poll spawned-failed job");
         assert_eq!(polled["status"], "failed", "job must not stick Queued");
         assert_eq!(polled["failure_reason"], "worker_unavailable");
         assert_eq!(jobs.pending_terminal_count(), 1, "outcome retained");
+    }
 
-        // Equivalent start must not resurrect the dead handle.
+    /// Equivalent start must not resurrect the dead handle.
+    fn assert_equivalent_start_does_not_resurrect(
+        service: &DaemonService<crate::clock::FixedClock>,
+        principal: &AuthenticatedPrincipal,
+        first_id: &str,
+        deadline: Instant,
+    ) {
         let second = service
-            .start_profile_scan(&principal, "full", deadline)
+            .start_profile_scan(principal, "full", deadline)
             .expect("equivalent start");
         assert!(!second.deduped, "dead handle must not be resurrected");
         assert_ne!(second.job.job_id, first_id);
+    }
 
-        // Store recovers: a NORMAL status op flushes (no manual flush).
+    /// Store recovers: a NORMAL status op flushes (no manual flush) and
+    /// the persisted record + cancel registry are exactly as expected.
+    fn assert_recovery_flushes_failed_terminal(
+        service: &DaemonService<crate::clock::FixedClock>,
+        principal: &AuthenticatedPrincipal,
+        first_id: &str,
+        deadline: Instant,
+        jobs: &JobStore,
+    ) {
         jobs.inject_finish_failures(0);
         let recovered = service
-            .get_scan_job(&principal, &first_id, deadline)
+            .get_scan_job(principal, first_id, deadline)
             .expect("poll after recovery");
         assert_eq!(recovered["status"], "failed");
         assert_eq!(
@@ -802,7 +835,7 @@ mod tests {
             0,
             "status op must have flushed retained terminals"
         );
-        let persisted = jobs.get(&first_id, None).expect("persisted job");
+        let persisted = jobs.get(first_id, None).expect("persisted job");
         assert_eq!(persisted.status, crate::jobs::JobStatus::Failed);
         assert_eq!(
             persisted.failure_reason.as_deref(),
@@ -816,6 +849,26 @@ mod tests {
                 .is_empty(),
             "no cancel registry entries may leak from failed spawns"
         );
+    }
+
+    /// The REAL `spawned.is_err()` arm (not just the helper): with a
+    /// failing spawner seam and a failing store, `start_profile_scan`
+    /// records the terminal Failed outcome (retained, never stuck
+    /// Queued), cleans the cancel registry, and does not resurrect the
+    /// dead handle on an equivalent start; once the store recovers, the
+    /// next normal status op flushes the retained outcome to disk.
+    #[test]
+    fn spawn_failure_arm_records_terminal_and_cleans_cancel_registry() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let service = spawn_failure_service(&jobs);
+        let principal = spawn_failure_principal();
+        jobs.inject_finish_failures(100);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+
+        let first_id = start_with_failing_spawner(&service, &principal, deadline);
+        assert_spawn_failure_retained_failed(&service, &principal, &first_id, deadline, &jobs);
+        assert_equivalent_start_does_not_resurrect(&service, &principal, &first_id, deadline);
+        assert_recovery_flushes_failed_terminal(&service, &principal, &first_id, deadline, &jobs);
     }
 
     #[test]

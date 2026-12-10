@@ -625,10 +625,17 @@ pub(crate) fn persist_json<T>(path: &Path, state: &T) -> Result<(), PairingError
 where
     T: Serialize,
 {
-    ensure_parent_dir(path)?;
     let json = serde_json::to_string_pretty(state).map_err(|_| PairingError::PersistFailed)?;
+    persist_text(path, &json)
+}
+
+/// Atomically replace `path` with `text` via the same secure-temp +
+/// sync + rename discipline as [`persist_json`] (for already-rendered
+/// content that is not a single JSON value, e.g. NDJSON lines).
+pub(crate) fn persist_text(path: &Path, text: &str) -> Result<(), PairingError> {
+    ensure_parent_dir(path)?;
     let (temp_path, mut temp) = create_secure_temp(path)?;
-    write_and_sync_temp(&mut temp, json.as_bytes())?;
+    write_and_sync_temp(&mut temp, text.as_bytes())?;
     drop(temp);
     rename_into_place(&temp_path, path)
 }

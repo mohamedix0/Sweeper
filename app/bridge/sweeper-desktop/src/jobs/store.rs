@@ -12,7 +12,9 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::pairing::{acquire_file_lock, load_json_from_path, persist_json, random_hex};
+use crate::pairing::{
+    acquire_file_lock, load_json_from_path, persist_json, persist_text, random_hex,
+};
 
 use super::model::{
     CancelJobRequest, CreateJobParams, FinishJobParams, JobError, JobOutcome, JobProgress,
@@ -35,10 +37,10 @@ pub(crate) struct JobsState {
     #[serde(default)]
     pub(crate) audit: Vec<JobAuditEvent>,
     /// Report items by job id. In-memory backends keep them here; for the
-    /// file backend this map is scratch within one locked operation (a
-    /// single preloaded job for reads, the finishing job's items for
-    /// writes) and is never serialized into the metadata file — items are
-    /// persisted to their per-job files instead.
+    /// file backend this map is scratch within one locked operation (the
+    /// finishing job's items for writes) and is never serialized into the
+    /// metadata file — items are persisted to their per-job NDJSON files
+    /// instead, and page reads stream only the requested lines from disk.
     #[serde(default, skip)]
     pub(crate) items_by_job: HashMap<String, Vec<StoredReportItem>>,
 }
@@ -47,14 +49,15 @@ pub(crate) struct JobsState {
 /// ownership with the outcome retained in memory.
 pub(crate) const FINISH_MAX_ATTEMPTS: u32 = 5;
 
-/// Parameters for one locked-state transaction: lock mode, the caller's
-/// absolute lock-wait deadline when it carries its original connection
-/// deadline, and the single job whose items to preload for a bounded read.
+/// Parameters for one locked-state transaction: lock mode and the
+/// caller's absolute lock-wait deadline when it carries its original
+/// connection deadline. Report-item files are never preloaded here:
+/// callers prove metadata ownership inside the locked section first and
+/// only then touch that job's items (see `items`).
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct LockedStateContext<'a> {
+pub(crate) struct LockedStateContext {
     pub(crate) exclusive: bool,
     pub(crate) lock_deadline: Option<Instant>,
-    pub(crate) preload_items_for: Option<&'a str>,
 }
 
 #[derive(Debug)]
@@ -137,7 +140,7 @@ impl JobStore {
 
     pub(crate) fn with_locked_state<T>(
         &self,
-        ctx: LockedStateContext<'_>,
+        ctx: LockedStateContext,
         f: impl FnOnce(&mut JobsState) -> (Result<T, JobError>, bool),
     ) -> Result<T, JobError> {
         match &self.backend {
@@ -153,17 +156,18 @@ impl JobStore {
 
     /// File-backed locked transaction: acquire the interprocess lock
     /// (bounded by `ctx.lock_deadline` when the caller carries the original
-    /// connection deadline), load (optionally preloading one job's items),
-    /// run `f`, and persist when `f` reports the state dirty.
+    /// connection deadline), load the metadata state, run `f`, and persist
+    /// when `f` reports the state dirty.
     fn with_file_state<T>(
         &self,
         path: &Path,
-        ctx: &LockedStateContext<'_>,
+        ctx: &LockedStateContext,
         f: impl FnOnce(&mut JobsState) -> (Result<T, JobError>, bool),
     ) -> Result<T, JobError> {
         let _lock = acquire_file_lock(path, ctx.exclusive, ctx.lock_deadline)
             .map_err(|_| JobError::PersistFailed)?;
-        let mut state = Self::load_state_with_preload(path, ctx.preload_items_for)?;
+        let mut state: JobsState =
+            load_json_from_path(path).map_err(|_| JobError::PersistFailed)?;
         let (result, dirty) = f(&mut state);
         if dirty {
             Self::persist_items(path, &state)?;
@@ -172,40 +176,22 @@ impl JobStore {
         result
     }
 
-    /// Load the metadata state, preloading ONLY the requested job's
-    /// per-job items file (bounded read), never the whole archive.
-    fn load_state_with_preload(
-        path: &Path,
-        preload_items_for: Option<&str>,
-    ) -> Result<JobsState, JobError> {
-        let mut state: JobsState =
-            load_json_from_path(path).map_err(|_| JobError::PersistFailed)?;
-        let Some(job_id) = preload_items_for else {
-            return Ok(state);
-        };
-        Self::preload_items(path, &mut state, job_id)?;
-        Ok(state)
-    }
-
-    fn preload_items(path: &Path, state: &mut JobsState, job_id: &str) -> Result<(), JobError> {
-        let Some(items_path) = Self::items_path_for(path, job_id) else {
-            return Ok(());
-        };
-        let items: Vec<StoredReportItem> =
-            load_json_from_path(&items_path).map_err(|_| JobError::PersistFailed)?;
-        state.items_by_job.insert(job_id.to_string(), items);
-        Ok(())
-    }
-
-    /// Persist every loaded/staged per-job items file. Items land BEFORE
-    /// the metadata that makes a job terminal, so a crash can never leave
-    /// a completed job whose items were never written.
+    /// Persist every staged per-job items file as NDJSON (one JSON item
+    /// per line), so a later page read streams only its own window of
+    /// lines. Items land BEFORE the metadata that makes a job terminal,
+    /// so a crash can never leave a completed job whose items were never
+    /// written.
     fn persist_items(path: &Path, state: &JobsState) -> Result<(), JobError> {
         for (job_id, items) in &state.items_by_job {
             let Some(items_path) = Self::items_path_for(path, job_id) else {
                 continue;
             };
-            persist_json(&items_path, items).map_err(|_| JobError::PersistFailed)?;
+            let mut text = String::new();
+            for item in items {
+                text.push_str(&serde_json::to_string(item).map_err(|_| JobError::PersistFailed)?);
+                text.push('\n');
+            }
+            persist_text(&items_path, &text).map_err(|_| JobError::PersistFailed)?;
         }
         Ok(())
     }
@@ -248,7 +234,6 @@ impl JobStore {
             LockedStateContext {
                 exclusive: true,
                 lock_deadline,
-                preload_items_for: None,
             },
             |state| {
                 // Snapshot retained outcomes INSIDE the locked section so
@@ -326,7 +311,6 @@ impl JobStore {
             LockedStateContext {
                 exclusive: false,
                 lock_deadline,
-                preload_items_for: None,
             },
             |state| {
                 // Snapshot the retained outcome INSIDE the locked section
@@ -353,7 +337,6 @@ impl JobStore {
             LockedStateContext {
                 exclusive: false,
                 lock_deadline: None,
-                preload_items_for: None,
             },
             |state| {
                 // Snapshot retained outcomes INSIDE the locked section.
@@ -418,7 +401,6 @@ impl JobStore {
             LockedStateContext {
                 exclusive: true,
                 lock_deadline: None,
-                preload_items_for: None,
             },
             |state| match find_mut(state, job_id) {
                 Some(job) => {
@@ -479,7 +461,6 @@ impl JobStore {
             LockedStateContext {
                 exclusive: true,
                 lock_deadline,
-                preload_items_for: None,
             },
             |state| {
                 // Snapshot the retained outcome INSIDE the locked section:
@@ -544,7 +525,6 @@ impl JobStore {
             LockedStateContext {
                 exclusive: false,
                 lock_deadline: Some(deadline),
-                preload_items_for: None,
             },
             |state| {
                 let terminal =
@@ -566,37 +546,50 @@ impl JobStore {
             progress,
             now_unix_secs: now,
         } = params;
-        if self.consume_injected_finish_failure() {
-            // A late attempt whose persisted job is ALREADY terminal (e.g.
-            // a flush won the race) is a no-op success, never a stale
-            // re-retained overlay.
-            if self.persisted_is_terminal(job_id) {
-                self.clear_pending(job_id);
-                return Ok(());
-            }
-            self.retain_pending(
-                job_id,
-                &PendingTerminal {
-                    outcome: outcome.clone(),
-                    progress: progress.clone(),
-                    now_unix_secs: now,
-                },
-            );
-            return Err(JobError::PersistFailed);
-        }
         let retained = PendingTerminal {
             outcome: outcome.clone(),
             progress: progress.clone(),
             now_unix_secs: now,
         };
-        let owned_job_id = job_id.to_string();
+        if self.consume_injected_finish_failure() {
+            return self.retain_unless_persisted_terminal(job_id, &retained);
+        }
+        let result = self.persist_terminal_attempt(job_id, outcome, progress, now, lock_deadline);
+        self.settle_finish_attempt(job_id, &retained, result)
+    }
+
+    /// Retain `retained` for later reconciliation — unless the PERSISTED
+    /// record is already terminal (a flush won the race), which makes
+    /// this late attempt a no-op success, never a stale re-retained
+    /// overlay.
+    fn retain_unless_persisted_terminal(
+        &self,
+        job_id: &str,
+        retained: &PendingTerminal,
+    ) -> Result<(), JobError> {
+        if self.persisted_is_terminal(job_id) {
+            self.clear_pending(job_id);
+            return Ok(());
+        }
+        self.retain_pending(job_id, retained);
+        Err(JobError::PersistFailed)
+    }
+
+    /// One locked terminal-persist attempt under the bounded deadline.
+    fn persist_terminal_attempt(
+        &self,
+        job_id: &str,
+        outcome: JobOutcome,
+        progress: JobProgress,
+        now: u64,
+        lock_deadline: Option<Instant>,
+    ) -> Result<(), JobError> {
         let own_deadline = Instant::now() + Duration::from_millis(250);
         let deadline = lock_deadline.map_or(own_deadline, |deadline| deadline.min(own_deadline));
-        let result = self.with_locked_state(
+        self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
                 lock_deadline: Some(deadline),
-                preload_items_for: None,
             },
             |state| {
                 // Split the state borrow so the job record and the items map
@@ -623,23 +616,24 @@ impl JobStore {
                 Self::record(state, now, event, &snapshot);
                 (Ok(()), true)
             },
-        );
+        )
+    }
+
+    /// Settle one terminal-persist attempt: success clears any retained
+    /// outcome; a persist failure retains it (subject to the
+    /// persisted-is-terminal check); other errors pass through.
+    fn settle_finish_attempt(
+        &self,
+        job_id: &str,
+        retained: &PendingTerminal,
+        result: Result<(), JobError>,
+    ) -> Result<(), JobError> {
         match result {
             Ok(()) => {
-                self.clear_pending(&owned_job_id);
+                self.clear_pending(job_id);
                 Ok(())
             }
-            Err(JobError::PersistFailed) => {
-                // Never retain a stale overlay over an already-terminal
-                // persisted record: a lock/contention failure on a late
-                // attempt after a successful flush is a no-op success.
-                if self.persisted_is_terminal(&owned_job_id) {
-                    self.clear_pending(&owned_job_id);
-                    return Ok(());
-                }
-                self.retain_pending(&owned_job_id, &retained);
-                Err(JobError::PersistFailed)
-            }
+            Err(JobError::PersistFailed) => self.retain_unless_persisted_terminal(job_id, retained),
             Err(error) => Err(error),
         }
     }
@@ -693,7 +687,6 @@ impl JobStore {
             LockedStateContext {
                 exclusive: true,
                 lock_deadline: None,
-                preload_items_for: None,
             },
             |state| {
                 let mut dirty = false;
@@ -894,7 +887,6 @@ mod tests {
                 LockedStateContext {
                     exclusive: true,
                     lock_deadline: None,
-                    preload_items_for: None,
                 },
                 |state| {
                     let found = find_mut(state, &job.job_id).expect("job present");

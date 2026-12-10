@@ -129,12 +129,20 @@ pub(crate) fn apply_pending_overlay(job: &mut StoredJob, pending: &PendingTermin
     }
 }
 
-/// The items a retained outcome contributes to a report read: the
-/// completed items (a retained outcome wins over a later-persisted cancel
-/// flag, exactly like the flush path; see [`apply_pending_overlay`]).
-pub(crate) fn pending_items(pending: &PendingTerminal, _job: &StoredJob) -> Vec<StoredReportItem> {
+/// The page slice (and total) a retained outcome contributes to a
+/// report read: the completed items window (a retained outcome wins
+/// over a later-persisted cancel flag, exactly like the flush path; see
+/// [`apply_pending_overlay`]). Only the requested window is cloned.
+pub(crate) fn pending_page(
+    pending: &PendingTerminal,
+    offset: usize,
+    limit: usize,
+) -> (Vec<StoredReportItem>, u64) {
     match &pending.outcome {
-        JobOutcome::Completed { items, .. } => items.clone(),
-        _ => Vec::new(),
+        JobOutcome::Completed { items, .. } => (
+            items.iter().skip(offset).take(limit).cloned().collect(),
+            items.len() as u64,
+        ),
+        _ => (Vec::new(), 0),
     }
 }

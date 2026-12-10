@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { AgentScanJobs } from './AgentScanJobs';
@@ -359,6 +359,124 @@ describe('AgentScanJobs', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('retries a failed completion report refresh on the next reload', async () => {
+    const user = userEvent.setup();
+    let phase: 'running' | 'completed' = 'running';
+    let reportCalls = 0;
+    const listScanJobs = vi.fn<SweeperClient['listScanJobs']>(async () =>
+      phase === 'running'
+        ? [makeJob()]
+        : [makeJob({ status: 'Completed', totalItemCount: '1' })],
+    );
+    const getScanJobReport = vi.fn<SweeperClient['getScanJobReport']>(async () => {
+      reportCalls += 1;
+      if (phase === 'running') {
+        return {
+          jobId: JOB_ID,
+          status: 'Running' as const,
+          items: [],
+          nextCursor: null,
+          totalItemCount: '0',
+        };
+      }
+      if (reportCalls === 2) {
+        throw new Error('report refresh failed');
+      }
+      return {
+        jobId: JOB_ID,
+        status: 'Completed' as const,
+        items: [
+          {
+            itemId: 'item-done',
+            category: 'user-temp',
+            label: 'User Temp',
+            risk: 'Safe',
+            sizeBytes: '100',
+            reasonCodes: ['eligible'],
+          } as ScanReportPage['items'][number],
+        ],
+        nextCursor: null,
+        totalItemCount: '1',
+      };
+    });
+    render(<AgentScanJobs client={clientWith({ listScanJobs, getScanJobReport })} />);
+
+    expect(await screen.findByText(/Running/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /view report/i }));
+    expect(await screen.findByText(/No report items yet/i)).toBeTruthy();
+    expect(reportCalls).toBe(1);
+
+    // Completion refresh fails once: the cached Running page stays stale
+    // (and the failure is visible) instead of being marked refreshed.
+    phase = 'completed';
+    await user.click(screen.getByRole('button', { name: /reload jobs/i }));
+    expect(await screen.findByText(/report refresh failed/)).toBeTruthy();
+    expect(screen.queryByText(/item-done/)).toBeNull();
+
+    // The next successful poll retries because the cached page status
+    // still differs from the terminal job status.
+    await user.click(screen.getByRole('button', { name: /reload jobs/i }));
+    expect(await screen.findByText(/item-done/)).toBeTruthy();
+    expect(reportCalls).toBeGreaterThanOrEqual(3);
+  });
+
+  it('discards a late running report response that resolves after completion', async () => {
+    let phase: 'running' | 'completed' = 'running';
+    let resolveSlow: (page: ScanReportPage) => void = () => {};
+    const slowPage = new Promise<ScanReportPage>((resolve) => {
+      resolveSlow = resolve;
+    });
+    const listScanJobs = vi.fn<SweeperClient['listScanJobs']>(async () =>
+      phase === 'running'
+        ? [makeJob()]
+        : [makeJob({ status: 'Completed', totalItemCount: '1' })],
+    );
+    const completedPage: ScanReportPage = {
+      jobId: JOB_ID,
+      status: 'Completed',
+      items: [
+        {
+          itemId: 'item-done',
+          category: 'user-temp',
+          label: 'User Temp',
+          risk: 'Safe',
+          sizeBytes: '100',
+          reasonCodes: ['eligible'],
+        } as ScanReportPage['items'][number],
+      ],
+      nextCursor: null,
+      totalItemCount: '1',
+    };
+    const getScanJobReport = vi
+      .fn<SweeperClient['getScanJobReport']>()
+      .mockImplementationOnce(() => slowPage)
+      .mockResolvedValue(completedPage);
+    render(<AgentScanJobs client={clientWith({ listScanJobs, getScanJobReport })} />);
+
+    expect(await screen.findByText(/Running/)).toBeTruthy();
+    // Start the slow report request (do not await it: it stays pending).
+    fireEvent.click(screen.getByRole('button', { name: /view report/i }));
+
+    // The job completes and a list poll observes it while the slow
+    // Running page is still in flight.
+    phase = 'completed';
+    await waitFor(() => expect(screen.getByText(/Completed/)).toBeTruthy(), {
+      timeout: 5000,
+    });
+
+    // The stale Running page resolves late; it must not stick — a fresh
+    // completed page is fetched and shown instead.
+    resolveSlow({
+      jobId: JOB_ID,
+      status: 'Running',
+      items: [],
+      nextCursor: null,
+      totalItemCount: '0',
+    });
+    expect(await screen.findByText(/item-done/)).toBeTruthy();
+    expect(getScanJobReport.mock.calls.length).toBeGreaterThanOrEqual(2);
   });
 
   it('shows an empty state when there are no jobs', async () => {
