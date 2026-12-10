@@ -2,28 +2,49 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatContractError, type ScanJob, type ScanReportPage, type SweeperClient } from '../api/client';
 import { formatBytes } from '../utils/format';
 
-function isActive(job: ScanJob): boolean {
-  return job.status === 'Queued' || job.status === 'Running';
+function isActiveStatus(status: ScanJob['status']): boolean {
+  return status === 'Queued' || status === 'Running';
 }
 
-function JobReport(props: { page: ScanReportPage }) {
-  const { page } = props;
-  if (page.items.length === 0) {
-    return <p>No report items yet.</p>;
-  }
+function isActive(job: ScanJob): boolean {
+  return isActiveStatus(job.status);
+}
+
+function JobReport(props: {
+  page: ScanReportPage;
+  busy: boolean;
+  onLoadMore: (jobId: string) => void;
+}) {
+  const { page, busy, onLoadMore } = props;
   return (
-    <ul aria-label="Scan job report items">
-      {page.items.map((item) => (
-        <li key={item.itemId}>
-          <span>{item.itemId}</span>{' '}
-          <span>{item.label}</span>{' '}
-          <span>{item.category}</span>{' '}
-          <span>{item.risk}</span>{' '}
-          <span>{formatBytes({ bytes: item.sizeBytes })}</span>{' '}
-          <span>{item.reasonCodes.join(', ')}</span>
-        </li>
-      ))}
-    </ul>
+    <>
+      {page.items.length === 0 ? (
+        <p>No report items yet.</p>
+      ) : (
+        <ul aria-label="Scan job report items">
+          {page.items.map((item) => (
+            <li key={item.itemId}>
+              <span>{item.itemId}</span>{' '}
+              <span>{item.label}</span>{' '}
+              <span>{item.category}</span>{' '}
+              <span>{item.risk}</span>{' '}
+              <span>{formatBytes({ bytes: item.sizeBytes })}</span>{' '}
+              <span>{item.reasonCodes.join(', ')}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {page.nextCursor ? (
+        <button
+          type="button"
+          disabled={busy}
+          aria-label="Load more report items"
+          onClick={() => onLoadMore(page.jobId)}
+        >
+          Load more
+        </button>
+      ) : null}
+    </>
   );
 }
 
@@ -33,8 +54,9 @@ function JobEntry(props: {
   report: ScanReportPage | undefined;
   onCancel: (jobId: string) => void;
   onViewReport: (jobId: string) => void;
+  onLoadMore: (jobId: string) => void;
 }) {
-  const { job, busy, report, onCancel, onViewReport } = props;
+  const { job, busy, report, onCancel, onViewReport, onLoadMore } = props;
   return (
     <li>
       <span>{job.principalName}</span>{' '}
@@ -78,7 +100,7 @@ function JobEntry(props: {
           ))}
         </ul>
       ) : null}
-      {report ? <JobReport page={report} /> : null}
+      {report ? <JobReport page={report} busy={busy} onLoadMore={onLoadMore} /> : null}
     </li>
   );
 }
@@ -99,8 +121,9 @@ function JobList(props: {
   reports: Record<string, ScanReportPage>;
   onCancel: (jobId: string) => void;
   onViewReport: (jobId: string) => void;
+  onLoadMore: (jobId: string) => void;
 }) {
-  const { jobs, busy, reports, onCancel, onViewReport } = props;
+  const { jobs, busy, reports, onCancel, onViewReport, onLoadMore } = props;
   if (jobs.length === 0) {
     return <p>No scan jobs yet.</p>;
   }
@@ -114,6 +137,7 @@ function JobList(props: {
           report={reports[job.jobId]}
           onCancel={onCancel}
           onViewReport={onViewReport}
+          onLoadMore={onLoadMore}
         />
       ))}
     </ul>
@@ -131,6 +155,15 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
   const [busy, setBusy] = useState(false);
   const [reports, setReports] = useState<Record<string, ScanReportPage>>({});
   const reloadGeneration = useRef(0);
+  // Mirror of `reports` for use inside async reloads (transition refresh),
+  // plus the previous poll's job statuses to spot unfinished -> terminal.
+  const reportsRef = useRef<Record<string, ScanReportPage>>({});
+  const previousStatusRef = useRef<Map<string, ScanJob['status']>>(new Map());
+
+  const setReport = useCallback((jobId: string, page: ScanReportPage) => {
+    reportsRef.current = { ...reportsRef.current, [jobId]: page };
+    setReports(reportsRef.current);
+  }, []);
 
   const reload = useCallback(async () => {
     if (typeof client.listScanJobs !== 'function') return;
@@ -139,13 +172,38 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
     try {
       const result = await client.listScanJobs();
       if (generation !== reloadGeneration.current) return;
+      // A report opened while its job was unfinished cached an empty/stale
+      // page; when polling observes that job reach a terminal state,
+      // refresh exactly those cached pages. Pages fetched for jobs that
+      // were already terminal are preserved untouched.
+      const previous = previousStatusRef.current;
+      const finishedTransitions = result.filter((job) => {
+        const prior = previous.get(job.jobId);
+        return (
+          prior !== undefined &&
+          isActiveStatus(prior) &&
+          !isActiveStatus(job.status) &&
+          reportsRef.current[job.jobId] !== undefined
+        );
+      });
+      previousStatusRef.current = new Map(result.map((job) => [job.jobId, job.status]));
       setJobs(result);
       setError(null);
+      for (const job of finishedTransitions) {
+        try {
+          const page = await client.getScanJobReport(job.jobId, 50, null);
+          if (generation !== reloadGeneration.current) return;
+          setReport(job.jobId, page);
+        } catch (e) {
+          if (generation !== reloadGeneration.current) return;
+          setError(formatContractError(e));
+        }
+      }
     } catch (e) {
       if (generation !== reloadGeneration.current) return;
       setError(formatContractError(e));
     }
-  }, [client]);
+  }, [client, setReport]);
 
   useEffect(() => {
     void reload();
@@ -180,7 +238,32 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
     setError(null);
     try {
       const page = await client.getScanJobReport(jobId, 50, null);
-      setReports((current) => ({ ...current, [jobId]: page }));
+      setReport(jobId, page);
+    } catch (e) {
+      setError(formatContractError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Continuation: fetch the page after the cached page's nextCursor and
+  // append its items (deduplicated by opaque id) to the cached report.
+  const onLoadMore = async (jobId: string) => {
+    const current = reportsRef.current[jobId];
+    if (!current?.nextCursor) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const page = await client.getScanJobReport(jobId, 50, current.nextCursor);
+      const existing = reportsRef.current[jobId];
+      const known = new Set((existing?.items ?? []).map((item) => item.itemId));
+      setReport(jobId, {
+        ...page,
+        items: [
+          ...(existing?.items ?? []),
+          ...page.items.filter((item) => !known.has(item.itemId)),
+        ],
+      });
     } catch (e) {
       setError(formatContractError(e));
     } finally {
@@ -205,6 +288,7 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
         reports={reports}
         onCancel={(jobId) => void onCancel(jobId)}
         onViewReport={(jobId) => void onViewReport(jobId)}
+        onLoadMore={(jobId) => void onLoadMore(jobId)}
       />
     </section>
   );

@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use sweeper_desktop::clock::FixedClock;
-use sweeper_desktop::daemon::{spawn_loopback, DaemonService, ScanRunner};
+use sweeper_desktop::daemon::{spawn_loopback, DaemonService, ScanRunner, SettingsProvider};
 use sweeper_desktop::jobs::JobStore;
 use sweeper_desktop::pairing::PairingStore;
 use sweeper_desktop::AppState;
@@ -216,10 +216,12 @@ pub fn call_tool(
     extra_headers: &[(&str, &str)],
     tool: &str,
 ) -> (u16, serde_json::Value) {
-    dispatch_tool_call(addr, credential, extra_headers, tool, serde_json::json!({}))
+    post_tool_call(ToolCallRequest::new(addr, credential, tool).with_extra_headers(extra_headers))
 }
 
-/// Parameters for [`post_tool_call`].
+/// Parameters for [`post_tool_call`], built through [`ToolCallRequest::new`]
+/// plus the consuming `with_*` builders so no helper needs more than four
+/// arguments.
 pub struct ToolCallRequest<'a> {
     pub addr: SocketAddr,
     pub credential: Option<&'a str>,
@@ -228,24 +230,30 @@ pub struct ToolCallRequest<'a> {
     pub arguments: serde_json::Value,
 }
 
-/// The single [`ToolCallRequest`] construction site behind [`call_tool`]
-/// and [`call_tool_args`]: both helpers delegate here with their exact
-/// defaults (empty arguments / no extra headers respectively), so the
-/// struct is built and handed to [`post_tool_call`] in exactly one place.
-fn dispatch_tool_call(
-    addr: SocketAddr,
-    credential: Option<&str>,
-    extra_headers: &[(&str, &str)],
-    tool: &str,
-    arguments: serde_json::Value,
-) -> (u16, serde_json::Value) {
-    post_tool_call(ToolCallRequest {
-        addr,
-        credential,
-        extra_headers,
-        tool,
-        arguments,
-    })
+impl<'a> ToolCallRequest<'a> {
+    /// A tool call with the defaults: no extra headers, empty arguments.
+    pub fn new(addr: SocketAddr, credential: Option<&'a str>, tool: &'a str) -> Self {
+        Self {
+            addr,
+            credential,
+            extra_headers: &[],
+            tool,
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    /// Attach extra headers to send with the call.
+    pub fn with_extra_headers(self, extra_headers: &'a [(&'a str, &'a str)]) -> Self {
+        Self {
+            extra_headers,
+            ..self
+        }
+    }
+
+    /// Attach explicit tool arguments to the call.
+    pub fn with_arguments(self, arguments: serde_json::Value) -> Self {
+        Self { arguments, ..self }
+    }
 }
 
 /// The single `tools/call` entry point behind [`call_tool`] and
@@ -281,9 +289,20 @@ pub struct JobFixture {
     pub addr: SocketAddr,
     pub state_path: PathBuf,
     pub job_path: PathBuf,
+    pub jobs: Arc<JobStore>,
 }
 
 pub fn make_job_fixture(runner: ScanRunner) -> JobFixture {
+    make_job_fixture_with_provider(
+        runner,
+        Arc::new(sweeper_core::settings::SweeperSettings::default),
+    )
+}
+
+pub fn make_job_fixture_with_provider(
+    runner: ScanRunner,
+    settings_provider: SettingsProvider,
+) -> JobFixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let state_path = dir.path().join("daemon-state.json");
     let job_path = JobStore::path_for_state_path(&state_path);
@@ -296,9 +315,9 @@ pub fn make_job_fixture(runner: ScanRunner) -> JobFixture {
         daemon_store,
         clock.clone(),
         sweeper_desktop::daemon::JobComponents {
-            jobs,
+            jobs: Arc::clone(&jobs),
             runner,
-            settings_provider: Arc::new(sweeper_core::settings::SweeperSettings::default),
+            settings_provider,
         },
     );
     let (addr, _join) = spawn_loopback(service).expect("daemon binds loopback");
@@ -309,6 +328,7 @@ pub fn make_job_fixture(runner: ScanRunner) -> JobFixture {
         addr,
         state_path,
         job_path,
+        jobs,
     }
 }
 
@@ -319,7 +339,7 @@ pub fn call_tool_args(
     tool: &str,
     arguments: serde_json::Value,
 ) -> (u16, serde_json::Value) {
-    dispatch_tool_call(addr, credential, &[], tool, arguments)
+    post_tool_call(ToolCallRequest::new(addr, credential, tool).with_arguments(arguments))
 }
 
 pub fn call_initialize(addr: SocketAddr, requested_version: &str) -> (u16, serde_json::Value) {

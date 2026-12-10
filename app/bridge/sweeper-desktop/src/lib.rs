@@ -53,7 +53,10 @@ pub struct AppState<C: Clock = SystemClock> {
 }
 
 fn default_settings_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|p| PathBuf::from(p).join("Sweeper").join("settings.json"))
+    // Shared with the daemon binary: one APPDATA resolver for both, so a
+    // daemon-state override can never make the two processes read different
+    // `settings.json` files.
+    settings_store::configured_settings_path()
 }
 
 impl AppState<SystemClock> {

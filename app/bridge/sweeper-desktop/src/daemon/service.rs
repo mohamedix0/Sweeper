@@ -37,8 +37,27 @@ pub type ScanRunner = Arc<
 >;
 
 /// Injected settings source: each job start samples the user's current
-/// settings (the daemon reloads `settings.json` beside its state file).
+/// settings (the daemon reloads the GUI `settings.json` on every start).
 pub type SettingsProvider = Arc<dyn Fn() -> SweeperSettings + Send + Sync>;
+
+/// Settings provider reading one explicit settings file through the existing
+/// validated loader (missing/invalid file yields safe defaults).
+pub fn settings_provider_for_path(path: std::path::PathBuf) -> SettingsProvider {
+    Arc::new(move || SweeperSettings::load_untrusted(&path).settings)
+}
+
+/// The daemon binary's settings provider: resolves `settings.json` through
+/// the same shared APPDATA resolver the GUI uses
+/// ([`crate::settings_store::configured_settings_path`]), never beside the
+/// daemon state file — a `SWEEPER_DAEMON_STATE` override relocates state,
+/// not settings, so GUI Custom Paths always reach profile scans. When no
+/// settings path can be derived the provider yields safe defaults.
+pub fn configured_settings_provider() -> SettingsProvider {
+    match crate::settings_store::configured_settings_path() {
+        Some(path) => settings_provider_for_path(path),
+        None => Arc::new(SweeperSettings::default),
+    }
+}
 
 /// The production scan runner: the existing settings-driven scanner with
 /// progress/cancellation, unchanged.
@@ -251,23 +270,21 @@ impl<C: Clock> DaemonService<C> {
             limit,
             offset,
         } = request;
-        let job = self.jobs.get(job_id, Some(&principal.pairing_id))?;
-        let total = job.items.len();
-        let page: Vec<Value> = job
-            .items
-            .iter()
-            .skip(offset)
-            .take(limit)
-            .map(minimized_item_json)
-            .collect();
-        let next_offset = offset.saturating_add(page.len());
+        // Bounded read: the store loads only this job's items and slices
+        // the requested page; ownership is enforced inside the store.
+        let page = self
+            .jobs
+            .report_page(job_id, Some(&principal.pairing_id), offset, limit)?;
+        let total = page.total_item_count as usize;
+        let items: Vec<Value> = page.items.iter().map(minimized_item_json).collect();
+        let next_offset = offset.saturating_add(items.len());
         let next_cursor = (next_offset < total).then(|| next_offset.to_string());
         Ok(json!({
-            "job_id": job.job_id,
-            "status": job.status.label(),
-            "items": page,
+            "job_id": page.job.job_id,
+            "status": page.job.status.label(),
+            "items": items,
             "next_cursor": next_cursor,
-            "total_item_count": job.total_item_count.to_string(),
+            "total_item_count": page.total_item_count.to_string(),
         }))
     }
 
@@ -382,7 +399,12 @@ fn run_scan_worker(worker: ScanWorker<'_>) {
     });
     let result = (worker.runner)(worker.settings, worker.cancel, Some(progress_cb));
     let (outcome, final_progress) = summarize_outcome(&worker.jobs, worker.job_id, result);
-    let _ = worker.jobs.finish(FinishJobParams {
+    // Bounded retry/backoff on the terminal write happens HERE, inside the
+    // worker, before ownership (the cancel registry entry) is released by
+    // the spawner. If every attempt still fails transiently, the store
+    // retains the outcome in memory — polling reaches the terminal state
+    // and dedupe will not resurrect this handle.
+    let _ = worker.jobs.finish_with_retry(FinishJobParams {
         job_id: worker.job_id,
         outcome,
         progress: final_progress,
@@ -486,4 +508,73 @@ fn bearer_credential(header: &str) -> Option<&str> {
 
 fn unauthorized() -> (u16, Value) {
     (401, json!({ "error": "authentication required" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::effective_settings;
+    use crate::settings_store::resolve_settings_path;
+
+    /// The daemon samples settings through the same APPDATA resolver the GUI
+    /// uses: with the daemon-state override pointing at a different directory
+    /// (which holds no `settings.json`), the resolved GUI settings — Custom
+    /// Paths included — are still what a `full` job's effective settings see.
+    #[test]
+    fn daemon_settings_provider_reads_gui_settings_not_state_override_dir() {
+        let gui_dir = tempfile::tempdir().expect("gui tempdir");
+        let gui_appdata = gui_dir.path().join("AppData");
+        let sweeper_dir = gui_appdata.join("Sweeper");
+        std::fs::create_dir_all(&sweeper_dir).expect("gui sweeper dir");
+        // The validated loader keeps only existing, unprotected Custom
+        // Paths (a `%TEMP%`/AppData fixture would be dropped as protected),
+        // so the fixture lives under the package `target-fallback/` tree
+        // like the other sandbox fixtures, built dynamically — no drive
+        // literal in source.
+        let custom_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target-fallback")
+            .join(format!("daemon-settings-fixture-{}", std::process::id()));
+        let custom_dir = custom_root.join("CustomFixture");
+        std::fs::create_dir_all(&custom_dir).expect("custom fixture dir");
+        let custom_path = custom_dir.to_string_lossy().into_owned();
+        let gui_settings = SweeperSettings {
+            custom_paths: vec![custom_path.clone()],
+            ..Default::default()
+        };
+        std::fs::write(
+            sweeper_dir.join("settings.json"),
+            serde_json::to_string_pretty(&gui_settings).expect("serialize gui settings"),
+        )
+        .expect("write gui settings");
+
+        // A state-override directory with no settings file of its own: the
+        // old beside-state resolution would silently fall back to defaults.
+        let state_dir = tempfile::tempdir().expect("state tempdir");
+
+        let resolved = resolve_settings_path(Some(gui_appdata.as_os_str().to_os_string()))
+            .expect("appdata resolves a settings path");
+        assert!(
+            !resolved.starts_with(state_dir.path()),
+            "settings must not be resolved beside the state override"
+        );
+
+        let provider = settings_provider_for_path(resolved);
+        let sampled = provider();
+        assert_eq!(sampled.custom_paths.len(), 1, "sampled: {sampled:?}");
+        assert!(
+            sampled.custom_paths[0].ends_with("CustomFixture"),
+            "GUI Custom Path sampled: {:?}",
+            sampled.custom_paths
+        );
+
+        let profile = profile_by_name("full").expect("full profile");
+        let effective = effective_settings(profile, &sampled);
+        assert_eq!(
+            effective.custom_paths, sampled.custom_paths,
+            "full effective settings keep the GUI Custom Paths (fixture {custom_path})"
+        );
+        // No cleanup removal here: Gate A forbids fs removal outside the
+        // handle-based remover. The empty fixture dir stays under the
+        // gitignored target-fallback tree, like the sandbox fixtures.
+    }
 }

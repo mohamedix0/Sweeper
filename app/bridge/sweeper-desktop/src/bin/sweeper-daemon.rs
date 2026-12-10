@@ -19,30 +19,15 @@
 //!   shared helper the GUI uses, so an override applies to both sides.
 
 use std::net::TcpListener;
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use sweeper_desktop::clock::Clock;
-use sweeper_desktop::daemon::{production_scan_runner, serve, DaemonService, JobComponents};
+use sweeper_desktop::daemon::{
+    configured_settings_provider, production_scan_runner, serve, DaemonService, JobComponents,
+};
 use sweeper_desktop::jobs::JobStore;
 use sweeper_desktop::pairing::PairingStore;
 use sweeper_desktop::SystemClock;
-
-/// Settings file the daemon samples for each scan job: `settings.json`
-/// beside the daemon state file (the same per-user app-data directory the
-/// GUI writes, so profile scans honor the user's configured locations).
-fn settings_provider_for(
-    state_path: &std::path::Path,
-) -> sweeper_desktop::daemon::SettingsProvider {
-    let settings_path: PathBuf = state_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .map(|parent| parent.join("settings.json"))
-        .unwrap_or_else(|| PathBuf::from("settings.json"));
-    Arc::new(move || {
-        sweeper_core::settings::SweeperSettings::load_untrusted(&settings_path).settings
-    })
-}
 
 /// Resolve the listen port: the `SWEEPER_DAEMON_PORT` override when set and
 /// valid (`0` parses as a valid `u16` and binds an OS-assigned ephemeral
@@ -83,6 +68,17 @@ fn main() {
     let jobs = Arc::new(JobStore::with_path(JobStore::path_for_state_path(
         &state_path,
     )));
+    // Singleton BEFORE any recovery sweep, held for the daemon's whole
+    // lifetime: a second launch against this state fails fast here without
+    // touching stored jobs. Binding the port first would not suffice —
+    // port 0 lets both processes bind ephemeral ports successfully.
+    let _singleton = jobs.try_acquire_singleton().unwrap_or_else(|_| {
+        eprintln!(
+            "sweeper-daemon: another sweeper-daemon instance is already \
+             running for this state"
+        );
+        std::process::exit(1);
+    });
     // Jobs left active by a previous daemon process are interrupted, never
     // blindly resumed (#193 durable lifecycle).
     let clock = SystemClock;
@@ -99,7 +95,9 @@ fn main() {
         JobComponents {
             jobs,
             runner: production_scan_runner(),
-            settings_provider: settings_provider_for(&state_path),
+            // Shared APPDATA settings resolver (same as the GUI): the
+            // `SWEEPER_DAEMON_STATE` override relocates state, not settings.
+            settings_provider: configured_settings_provider(),
         },
     );
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind loopback daemon port");

@@ -617,17 +617,22 @@ fn completed_job_survives_service_restart_over_same_files() {
     );
 
     // Fresh store instance over the same file sees the durable job + items
-    // (local paths exist only here, never in MCP/GUI projections).
+    // (local paths exist only here, never in MCP/GUI projections). Items are
+    // read through the bounded per-job report page, never via job metadata.
     let reopened = sweeper_desktop::jobs::JobStore::with_path(fx.job_path.clone());
     let stored = reopened.get(&job_id, None).expect("job persisted");
-    assert_eq!(stored.items.len(), 3);
+    assert_eq!(stored.status, sweeper_desktop::jobs::JobStatus::Completed);
+    let stored_page = reopened
+        .report_page(&job_id, None, 0, 50)
+        .expect("stored report page");
+    assert_eq!(stored_page.items.len(), 3);
     assert!(
-        stored
+        stored_page
             .items
             .iter()
             .all(|item| item.local_path.contains("SandboxFixture")),
         "local store keeps paths for the local UI/audit: {:?}",
-        stored.items[0].local_path
+        stored_page.items[0].local_path
     );
 
     // A brand-new daemon service on a new port answers from the same files.
@@ -775,4 +780,250 @@ fn developer_caches_profile_scans_tier2_only_without_custom_paths() {
     let seen = seen.lock().expect("seen lock");
     assert_developer_caches_tiers(&seen);
     assert_developer_caches_exclusions(&seen);
+}
+
+/// A runner double that honours tier toggles exactly like the production
+/// scanner (a disabled tier contributes no targets), records the settings it
+/// was handed, and drops Protected-risk targets (the scanner's downstream
+/// Protected Path exclusion at this seam). Optionally adds one Protected
+/// Tier 1 target so tests can prove it never reaches a report.
+fn tier_respecting_runner(
+    seen: Arc<Mutex<Vec<sweeper_core::settings::SweeperSettings>>>,
+    include_protected_target: bool,
+) -> sweeper_desktop::daemon::ScanRunner {
+    Arc::new(move |settings, _cancel, _progress| {
+        seen.lock().expect("seen lock").push(settings.clone());
+        let mut report = canned_report();
+        if include_protected_target {
+            report.targets.push(TargetScanResult {
+                target_id: "protected-fixture".to_string(),
+                target_name: "Protected Fixture".to_string(),
+                tier: Tier::Tier1,
+                risk: Risk::Protected,
+                resolved_paths: vec![sandbox_fixture_path("Protected")],
+                scanned: true,
+                status_reason: None,
+                total_bytes: 10,
+                eligible_bytes: 10,
+                file_count: 1,
+                eligible_count: 1,
+                skipped_count: 0,
+                skipped_reasons: BTreeMap::new(),
+                skipped_diagnostics: Vec::new(),
+                items: vec![ScanItem {
+                    id: "protected::x".to_string(),
+                    target_id: "protected-fixture".to_string(),
+                    path: sandbox_fixture_path("Protected/secret.tmp"),
+                    file_identity: None,
+                    size: 10,
+                    mtime_unix_secs: 1_700_000_000,
+                    age_eligible: true,
+                }],
+            });
+        }
+        report.targets.retain(|target| {
+            let tier_enabled = match target.tier {
+                Tier::Tier1 => settings.enable_tier1,
+                Tier::Tier2 => settings.enable_tier2,
+                Tier::Tier3 => settings.enable_tier3,
+            };
+            tier_enabled && target.risk != Risk::Protected
+        });
+        Ok(report)
+    })
+}
+
+fn settings_provider_with(
+    settings: sweeper_core::settings::SweeperSettings,
+) -> sweeper_desktop::daemon::SettingsProvider {
+    Arc::new(move || settings.clone())
+}
+
+#[test]
+fn developer_caches_forces_tier2_when_user_disabled_it() {
+    let seen: Arc<Mutex<Vec<sweeper_core::settings::SweeperSettings>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let user = sweeper_core::settings::SweeperSettings {
+        enable_tier2: false,
+        enable_tier3: true,
+        custom_paths: vec![sandbox_fixture_path("Custom")],
+        ..Default::default()
+    };
+    let fx = make_job_fixture_with_provider(
+        tier_respecting_runner(Arc::clone(&seen), false),
+        settings_provider_with(user),
+    );
+    let credential = redeem_paired_host(&fx);
+
+    let started = start_profile_scan(&fx, &credential, "developer-caches");
+    let job_id = assert_started_full_handle(&started);
+    assert_eq!(
+        poll_until_terminal(fx.addr, &credential, &job_id)["status"],
+        "completed"
+    );
+
+    let seen = seen.lock().expect("seen lock");
+    assert_developer_caches_tiers(&seen);
+    assert_developer_caches_exclusions(&seen);
+    assert!(
+        !seen[0].enable_elevation_targets,
+        "no elevation targets for developer-caches"
+    );
+    drop(seen);
+
+    // The Tier 2 sandbox item is reported even though the user disabled Tier 2.
+    let page = fetch_report_page(
+        &fx,
+        &credential,
+        serde_json::json!({ "job_id": job_id, "limit": 50 }),
+    );
+    let categories: Vec<&str> = page["items"]
+        .as_array()
+        .expect("page items")
+        .iter()
+        .filter_map(|item| item["category"].as_str())
+        .collect();
+    assert_eq!(categories, vec!["npm-cache"], "page: {page}");
+}
+
+#[test]
+fn full_profile_forces_c_scan_when_all_tiers_disabled() {
+    let seen: Arc<Mutex<Vec<sweeper_core::settings::SweeperSettings>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let user = sweeper_core::settings::SweeperSettings {
+        enable_tier1: false,
+        enable_tier2: false,
+        enable_tier3: false,
+        custom_paths: Vec::new(),
+        ..Default::default()
+    };
+    let fx = make_job_fixture_with_provider(
+        tier_respecting_runner(Arc::clone(&seen), true),
+        settings_provider_with(user),
+    );
+    let credential = redeem_paired_host(&fx);
+
+    let started = start_profile_scan(&fx, &credential, "full");
+    assert_started_full_profile(&started);
+    let job_id = assert_started_full_handle(&started);
+    assert_eq!(
+        poll_until_terminal(fx.addr, &credential, &job_id)["status"],
+        "completed"
+    );
+
+    let seen = seen.lock().expect("seen lock");
+    assert_eq!(seen.len(), 1, "runner invoked exactly once");
+    assert!(seen[0].enable_tier1, "full forces Tier 1 (C:) coverage");
+    assert!(seen[0].enable_tier2, "full forces Tier 2 coverage");
+    assert!(seen[0].enable_tier3, "full forces Tier 3 coverage");
+    drop(seen);
+
+    // The C: (sandbox-root) items are reported and the Protected target the
+    // tier-visible runner offered never reaches the minimized report.
+    let page = fetch_report_page(
+        &fx,
+        &credential,
+        serde_json::json!({ "job_id": job_id, "limit": 50 }),
+    );
+    let items = page["items"].as_array().expect("page items");
+    let categories: Vec<&str> = items
+        .iter()
+        .filter_map(|item| item["category"].as_str())
+        .collect();
+    assert!(
+        categories.contains(&"user-temp"),
+        "C: sandbox items reported: {page}"
+    );
+    assert!(
+        !categories.contains(&"protected-fixture"),
+        "protected items remain excluded: {page}"
+    );
+    assert!(
+        items.iter().all(|item| item["risk"] != "Protected"),
+        "no Protected-risk item in report: {page}"
+    );
+    assert_reports_minimized(&[&page], &page);
+}
+
+/// Bounded report reads (#6): a page request returns only its slice of the
+/// per-job items, list/metadata reads carry totals without items, and the
+/// slice survives a store reopen over the same files.
+#[test]
+fn report_pages_are_bounded_slices_without_item_clones_in_metadata() {
+    let fx = make_job_fixture(canned_runner());
+    let credential = redeem_paired_host(&fx);
+    let started = start_profile_scan(&fx, &credential, "full");
+    let job_id = assert_started_full_handle(&started);
+    assert_eq!(
+        poll_until_terminal(fx.addr, &credential, &job_id)["status"],
+        "completed"
+    );
+
+    // Metadata (list) reports the total but is not the items carrier.
+    let listed = fx.jobs.list().expect("list jobs");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].total_item_count, 3);
+
+    let page1 = fx.jobs.report_page(&job_id, None, 0, 2).expect("page 1");
+    assert_eq!(page1.items.len(), 2);
+    assert_eq!(page1.total_item_count, 3);
+    assert_eq!(page1.job.job_id, job_id);
+
+    let page2 = fx.jobs.report_page(&job_id, None, 2, 2).expect("page 2");
+    assert_eq!(page2.items.len(), 1);
+    assert_eq!(page2.items[0].category, "npm-cache");
+
+    let past_end = fx.jobs.report_page(&job_id, None, 99, 2).expect("past end");
+    assert!(past_end.items.is_empty());
+    assert_eq!(past_end.total_item_count, 3);
+
+    // Another principal still cannot read the page.
+    assert!(matches!(
+        fx.jobs.report_page(&job_id, Some("other-pairing"), 0, 2),
+        Err(sweeper_desktop::jobs::JobError::NotFound)
+    ));
+}
+
+/// Terminal-write retention (#3): when every bounded `finish` attempt fails
+/// transiently, the outcome is retained in memory — polling reaches the
+/// terminal state, an equivalent start does NOT resurrect the dead handle,
+/// and once the store recovers the retained outcomes flush to disk.
+#[test]
+fn terminal_write_failure_is_retained_and_does_not_resurrect_dead_handle() {
+    let fx = make_job_fixture(canned_runner());
+    fx.jobs.inject_finish_failures(100);
+    let credential = redeem_paired_host(&fx);
+
+    let first = start_profile_scan(&fx, &credential, "full");
+    let first_id = assert_started_full_handle(&first);
+    assert_eq!(
+        poll_until_terminal(fx.addr, &credential, &first_id)["status"],
+        "completed",
+        "polling must reach terminal from the retained outcome"
+    );
+    assert_eq!(fx.jobs.pending_terminal_count(), 1);
+
+    // Equivalent start must create a NEW job, not dedupe onto the dead one.
+    let second = start_profile_scan(&fx, &credential, "full");
+    let second_id = assert_started_full_handle(&second);
+    assert_ne!(second_id, first_id, "dead handle must not be resurrected");
+    assert_eq!(second["deduped"], false);
+    assert_eq!(
+        poll_until_terminal(fx.addr, &credential, &second_id)["status"],
+        "completed"
+    );
+    assert_eq!(fx.jobs.pending_terminal_count(), 2);
+
+    // Store recovers: retained outcomes reconcile onto disk.
+    fx.jobs.inject_finish_failures(0);
+    assert_eq!(fx.jobs.flush_pending_terminals(), 2);
+    assert_eq!(fx.jobs.pending_terminal_count(), 0);
+
+    let reopened = sweeper_desktop::jobs::JobStore::with_path(fx.job_path.clone());
+    let stored = reopened.get(&first_id, None).expect("first job persisted");
+    assert_eq!(stored.status, sweeper_desktop::jobs::JobStatus::Completed);
+    let page = reopened
+        .report_page(&first_id, None, 0, 50)
+        .expect("persisted page");
+    assert_eq!(page.items.len(), 3);
 }

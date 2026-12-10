@@ -500,6 +500,29 @@ pub(crate) fn acquire_file_lock(
     acquire_file_lock_until(path, exclusive, deadline)
 }
 
+/// Try once to take an exclusive lock on `lock_path` (itself a lock file,
+/// not a state file): contention fails IMMEDIATELY with
+/// [`PairingError::PersistFailed`] instead of waiting — this is the daemon
+/// singleton primitive, where "another holder" means "another daemon is
+/// already running for this store" and waiting could never succeed within
+/// the new daemon's startup. The returned handle must be kept alive for
+/// the lock's lifetime.
+pub(crate) fn try_acquire_singleton_lock(lock_path: &Path) -> Result<std::fs::File, PairingError> {
+    ensure_parent_dir(lock_path)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|_| PairingError::PersistFailed)?;
+    match try_acquire_once(&file, true) {
+        Some(Ok(())) => Ok(file),
+        Some(Err(error)) => Err(error),
+        None => Err(PairingError::PersistFailed),
+    }
+}
+
 /// Acquire the interprocess lock until an absolute `deadline`: retry
 /// `try_lock` (shared or exclusive, preserving the distinction) until the
 /// deadline elapses, then fail closed with [`PairingError::PersistFailed`]

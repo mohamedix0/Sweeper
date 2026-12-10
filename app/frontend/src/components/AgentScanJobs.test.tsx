@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { AgentScanJobs } from './AgentScanJobs';
@@ -118,6 +118,173 @@ describe('AgentScanJobs', () => {
     await user.click(screen.getByRole('button', { name: /view report/i }));
     await waitFor(() => expect(getScanJobReport).toHaveBeenCalledWith(JOB_ID, 50, null));
     expect(await screen.findByText(/item-abc/)).toBeTruthy();
+  });
+
+  it('loads the next report page via nextCursor and hides the control at the end', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', totalItemCount: '51' });
+    const pageItem = (n: number): ScanReportPage['items'][number] => ({
+      itemId: `item-${n}`,
+      category: 'user-temp',
+      label: 'User Temp',
+      risk: 'Safe',
+      sizeBytes: '100',
+      reasonCodes: ['eligible'],
+    });
+    const getScanJobReport = vi.fn<SweeperClient['getScanJobReport']>(
+      async (_jobId: string, _limit: number, cursor: string | null) =>
+        cursor === '50'
+          ? {
+              jobId: JOB_ID,
+              status: 'Completed' as const,
+              items: [pageItem(51)],
+              nextCursor: null,
+              totalItemCount: '51',
+            }
+          : {
+              jobId: JOB_ID,
+              status: 'Completed' as const,
+              items: Array.from({ length: 50 }, (_, i) => pageItem(i + 1)),
+              nextCursor: '50',
+              totalItemCount: '51',
+            },
+    );
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          getScanJobReport,
+        })}
+      />,
+    );
+
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /view report/i }));
+    expect(await screen.findByText(/item-1\b/)).toBeTruthy();
+
+    const loadMore = screen.getByRole('button', { name: /load more/i });
+    await user.click(loadMore);
+
+    await waitFor(() => expect(getScanJobReport).toHaveBeenCalledWith(JOB_ID, 50, '50'));
+    expect(await screen.findByText(/item-51/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /load more/i })).toBeNull();
+  });
+
+  it('hides the pagination control when the report fits one page', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', totalItemCount: '1' });
+    const getScanJobReport = vi.fn<SweeperClient['getScanJobReport']>(async () => ({
+      jobId: JOB_ID,
+      status: 'Completed',
+      items: [
+        {
+          itemId: 'item-only',
+          category: 'user-temp',
+          label: 'User Temp',
+          risk: 'Safe',
+          sizeBytes: '100',
+          reasonCodes: ['eligible'],
+        } as ScanReportPage['items'][number],
+      ],
+      nextCursor: null,
+      totalItemCount: '1',
+    }));
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          getScanJobReport,
+        })}
+      />,
+    );
+
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /view report/i }));
+    expect(await screen.findByText(/item-only/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /load more/i })).toBeNull();
+  });
+
+  it('refreshes a cached running report page when the job completes', async () => {
+    const user = userEvent.setup();
+    let phase: 'running' | 'completed' = 'running';
+    const listScanJobs = vi.fn<SweeperClient['listScanJobs']>(async () =>
+      phase === 'running'
+        ? [makeJob()]
+        : [makeJob({ status: 'Completed', totalItemCount: '1' })],
+    );
+    const getScanJobReport = vi.fn<SweeperClient['getScanJobReport']>(async () =>
+      phase === 'running'
+        ? {
+            jobId: JOB_ID,
+            status: 'Running' as const,
+            items: [],
+            nextCursor: null,
+            totalItemCount: '0',
+          }
+        : {
+            jobId: JOB_ID,
+            status: 'Completed' as const,
+            items: [
+              {
+                itemId: 'item-done',
+                category: 'user-temp',
+                label: 'User Temp',
+                risk: 'Safe',
+                sizeBytes: '100',
+                reasonCodes: ['eligible'],
+              } as ScanReportPage['items'][number],
+            ],
+            nextCursor: null,
+            totalItemCount: '1',
+          },
+    );
+    render(<AgentScanJobs client={clientWith({ listScanJobs, getScanJobReport })} />);
+
+    expect(await screen.findByText(/Running/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /view report/i }));
+    expect(await screen.findByText(/No report items yet/i)).toBeTruthy();
+    expect(getScanJobReport).toHaveBeenCalledTimes(1);
+
+    phase = 'completed';
+    await user.click(screen.getByRole('button', { name: /reload jobs/i }));
+
+    expect(await screen.findByText(/item-done/)).toBeTruthy();
+    expect(getScanJobReport.mock.calls.length).toBeGreaterThan(1);
+    expect(getScanJobReport).toHaveBeenCalledWith(JOB_ID, 50, null);
+  });
+
+  it('preserves an already-completed cached report page across reloads', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', totalItemCount: '1' });
+    const listScanJobs = vi.fn<SweeperClient['listScanJobs']>(async () => [completed]);
+    const getScanJobReport = vi.fn<SweeperClient['getScanJobReport']>(async () => ({
+      jobId: JOB_ID,
+      status: 'Completed',
+      items: [
+        {
+          itemId: 'item-kept',
+          category: 'user-temp',
+          label: 'User Temp',
+          risk: 'Safe',
+          sizeBytes: '100',
+          reasonCodes: ['eligible'],
+        } as ScanReportPage['items'][number],
+      ],
+      nextCursor: null,
+      totalItemCount: '1',
+    }));
+    render(<AgentScanJobs client={clientWith({ listScanJobs, getScanJobReport })} />);
+
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /view report/i }));
+    expect(await screen.findByText(/item-kept/)).toBeTruthy();
+    expect(getScanJobReport).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: /reload jobs/i }));
+    await waitFor(() => expect(listScanJobs.mock.calls.length).toBeGreaterThan(1));
+    await act(async () => {});
+    expect(getScanJobReport).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(/item-kept/)).toBeTruthy();
   });
 
   it('shows an empty state when there are no jobs', async () => {

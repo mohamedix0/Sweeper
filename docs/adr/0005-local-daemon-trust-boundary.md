@@ -96,7 +96,9 @@ starts an agent session, and runs without administrator rights.
 - **Reports are minimized.** Agent- and GUI-visible items carry only a stable opaque item id,
   category, non-sensitive label, Risk, size, and reason codes, paginated by opaque cursor. Full
   local paths remain only in the local job store (for the GUI/audit and later tickets) and never
-  cross the MCP boundary in this ticket. The daemon binary samples `settings.json` beside its
-  state file through the existing validated loader.
+  cross the MCP boundary in this ticket. The daemon binary samples the same shared
+  `%APPDATA%\Sweeper\settings.json` the GUI writes, resolved through the one settings-path
+  resolver both processes use — a `SWEEPER_DAEMON_STATE` override relocates daemon state,
+  never settings — through the existing validated loader.
 - **Read-only.** #193 adds no decision or deletion capability: the job tools are start, status,
   report page, and cancel. Decisions/execution remain #194, worktree profiles #196+.

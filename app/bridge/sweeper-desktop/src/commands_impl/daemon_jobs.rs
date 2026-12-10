@@ -131,13 +131,15 @@ pub fn get_scan_job_report<C: Clock>(
     cursor: Option<String>,
 ) -> Result<ScanReportPageDto, ContractError> {
     let (limit, offset) = parse_pagination(limit, cursor)?;
-    let job = state.jobs.get(&job_id, None).map_err(map_error)?;
-    let total = job.items.len();
-    let items: Vec<ScanReportItemDto> = job
+    // Bounded read: only this job's page slice is loaded and DTO-cloned.
+    let page = state
+        .jobs
+        .report_page(&job_id, None, offset, limit)
+        .map_err(map_error)?;
+    let total = page.total_item_count as usize;
+    let items: Vec<ScanReportItemDto> = page
         .items
         .iter()
-        .skip(offset)
-        .take(limit)
         .map(|item| ScanReportItemDto {
             item_id: item.item_id.clone(),
             category: item.category.clone(),
@@ -150,11 +152,11 @@ pub fn get_scan_job_report<C: Clock>(
     let next_offset = offset.saturating_add(items.len());
     let next_cursor = (next_offset < total).then(|| next_offset.to_string());
     Ok(ScanReportPageDto {
-        job_id: job.job_id.clone(),
-        status: status_dto(job.status),
+        job_id: page.job.job_id.clone(),
+        status: status_dto(page.job.status),
         items,
         next_cursor,
-        total_item_count: U64String(total as u64),
+        total_item_count: U64String(page.total_item_count),
     })
 }
 
