@@ -324,70 +324,91 @@ impl JobStore {
         &self,
         query: LockedSnapshotQuery<'_>,
     ) -> Result<LockedReportSnapshot, JobError> {
+        if query.pending.is_some() {
+            return Ok(Self::pending_snapshot(query));
+        }
+        if query.job.status != JobStatus::Completed {
+            // Never serve disk items for a non-completed committed
+            // record: an items file orphaned by a partial write
+            // (metadata never committed Completed) stays invisible.
+            return Ok(Self::empty_snapshot(query, 0));
+        }
+        let total = query.job.total_item_count;
+        if query.window.offset as u64 >= total {
+            return Ok(Self::empty_snapshot(query, total));
+        }
+        self.persisted_snapshot(query, total)
+    }
+
+    /// Retained-outcome snapshot: total from the outcome in place (no
+    /// window clone under the lock); the single snapshot clone moves
+    /// once into the locked snapshot and is sliced after the lock by
+    /// `resolve_report_snapshot`. The deadline rides along unchanged.
+    fn pending_snapshot(query: LockedSnapshotQuery<'_>) -> LockedReportSnapshot {
         let LockedSnapshotQuery {
-            state,
             job,
             pending,
             window,
             lock_deadline,
+            ..
         } = query;
-        if let Some(pending) = pending {
-            // Total from the outcome in place (no window clone under the
-            // lock); the snapshot moves once into the locked snapshot and
-            // is sliced after the lock by `resolve_report_snapshot`.
-            let total = pending_total_count(&pending);
-            return Ok(LockedReportSnapshot {
-                source: ReportPageSource::Pending,
-                job,
-                pending: Some(pending),
-                window,
-                lock_deadline,
-                total_item_count: total,
-            });
+        let total_item_count = pending.as_ref().map(pending_total_count).unwrap_or(0);
+        LockedReportSnapshot {
+            source: ReportPageSource::Pending,
+            job,
+            pending,
+            window,
+            lock_deadline,
+            total_item_count,
         }
-        if job.status != JobStatus::Completed {
-            // Never serve disk items for a non-completed committed
-            // record: an items file orphaned by a partial write
-            // (metadata never committed Completed) stays invisible.
-            return Ok(LockedReportSnapshot {
-                job,
-                pending: None,
-                window,
-                lock_deadline,
-                source: ReportPageSource::Empty,
-                total_item_count: 0,
-            });
+    }
+
+    /// Empty snapshot for a non-completed record (total 0) or a
+    /// past-end offset (total from metadata): the items file is never
+    /// touched for such a page. The deadline rides along unchanged.
+    fn empty_snapshot(
+        query: LockedSnapshotQuery<'_>,
+        total_item_count: u64,
+    ) -> LockedReportSnapshot {
+        let LockedSnapshotQuery {
+            job,
+            window,
+            lock_deadline,
+            ..
+        } = query;
+        LockedReportSnapshot {
+            job,
+            pending: None,
+            window,
+            lock_deadline,
+            source: ReportPageSource::Empty,
+            total_item_count,
         }
-        let total = job.total_item_count;
-        if window.offset as u64 >= total {
-            return Ok(LockedReportSnapshot {
-                job,
-                pending: None,
-                window,
-                lock_deadline,
-                source: ReportPageSource::Empty,
-                total_item_count: total,
-            });
-        }
+    }
+
+    /// Committed snapshot for an in-range `Completed` record: disk
+    /// pages stream after the lock, memory pages slice the window
+    /// inside it. The deadline rides along unchanged.
+    fn persisted_snapshot(
+        &self,
+        query: LockedSnapshotQuery<'_>,
+        total_item_count: u64,
+    ) -> Result<LockedReportSnapshot, JobError> {
+        let LockedSnapshotQuery {
+            state,
+            job,
+            window,
+            lock_deadline,
+            ..
+        } = query;
         let source = match &self.backend {
             Backend::File(path) => ReportPageSource::Disk {
                 metadata_path: path.clone(),
                 job_id: job.job_id.clone(),
             },
-            Backend::Memory(_) => ReportPageSource::Memory(
-                state
-                    .items_by_job
-                    .get(&job.job_id)
-                    .map(|items| {
-                        items
-                            .iter()
-                            .skip(window.offset)
-                            .take(window.limit)
-                            .cloned()
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            ),
+            Backend::Memory(_) => {
+                ReportPageSource::Memory(memory_items_window(state, &job.job_id, window))
+            }
             Backend::Unconfigured => return Err(JobError::PersistFailed),
         };
         Ok(LockedReportSnapshot {
@@ -396,9 +417,30 @@ impl JobStore {
             window,
             lock_deadline,
             source,
-            total_item_count: total,
+            total_item_count,
         })
     }
+}
+
+/// The bounded memory-backend window cloned inside the lock (the
+/// state only exists there; just the window is cloned).
+fn memory_items_window(
+    state: &JobsState,
+    job_id: &str,
+    window: PageWindow,
+) -> Vec<StoredReportItem> {
+    state
+        .items_by_job
+        .get(job_id)
+        .map(|items| {
+            items
+                .iter()
+                .skip(window.offset)
+                .take(window.limit)
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
