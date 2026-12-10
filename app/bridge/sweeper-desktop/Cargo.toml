@@ -1,6 +1,9 @@
 [package]
 name = "sweeper-desktop"
 version = "0.1.0"
+# Tauri CLI needs an unambiguous main binary now that the daemon ships as a
+# second bin target in this package.
+default-run = "sweeper-desktop"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -17,6 +20,8 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
+getrandom = { workspace = true }
+fs2 = { workspace = true }
 tauri = { version = "2", default-features = false, features = ["wry", "isolation"] }
 
 [build-dependencies]

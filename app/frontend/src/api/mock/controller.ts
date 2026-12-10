@@ -4,6 +4,7 @@ import { buildScanAnalyzerApi } from './scanAnalyzerOps';
 import { buildPreviewApi } from './previewOps';
 import { buildCleanApi } from './cleanOps';
 import { buildConfigApi, defaultSettings } from './configOps';
+import { buildPairingApi } from './pairingOps';
 import { buildTestApi } from './testOps';
 import type { AnalyzerSessionState, PreviewState, RevalidationEntry, ScanSessionState } from './types';
 
@@ -44,10 +45,11 @@ export function createMockController(): SweeperClient & {
     analyzerSessions: new Map<string, AnalyzerSessionState>(),
     previews: new Map<string, PreviewState>(),
     logs: defaultSeedLogs({ nowMs: state.nowMs }),
+    pairings: [],
     revalidation: new Map<string, RevalidationEntry>(),
     bumpSettings: () => {
       state.settingsGeneration += 1;
     },
   };
-  return { ...buildScanAnalyzerApi(ctx), ...buildPreviewApi(ctx), ...buildCleanApi(ctx), ...buildConfigApi(ctx), ...buildTestApi(ctx) };
+  return { ...buildScanAnalyzerApi(ctx), ...buildPreviewApi(ctx), ...buildCleanApi(ctx), ...buildConfigApi(ctx), ...buildPairingApi(ctx), ...buildTestApi(ctx) };
 }

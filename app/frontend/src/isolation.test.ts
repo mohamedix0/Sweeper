@@ -51,6 +51,9 @@ const VALID_ARGUMENTS: Record<string, unknown> = {
   resolve_close: { approved: true, requestId: 'close-1' },
   notify_close_listener_ready: {},
   reset_pending_close: {},
+  create_pairing: { name: 'Test Host' },
+  list_pairings: {},
+  revoke_pairing: { pairingId: 'pairing-1' },
 };
 
 /** Command names generated into bindings.ts (the contract's IPC surface). */

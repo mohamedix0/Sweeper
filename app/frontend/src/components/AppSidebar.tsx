@@ -1,7 +1,7 @@
 ﻿import sweeperIcon from '../assets/sweeper-icon.png';
 import { AnalyzerIcon, LogsIcon, ScanIcon, SettingsIcon, ShieldIcon } from './Icons';
 
-export type View = 'scan' | 'analyzer' | 'settings' | 'logs';
+export type View = 'scan' | 'analyzer' | 'settings' | 'logs' | 'pairings';
 
 export function AppSidebar(props: {
   view: View;
@@ -35,6 +35,9 @@ export function AppSidebar(props: {
             </button>
             <button aria-current={props.view === 'logs' ? 'page' : undefined} onClick={() => props.onSwitchView('logs')}>
               <LogsIcon className="nav-icon" /><span>Activity</span>
+            </button>
+            <button aria-current={props.view === 'pairings' ? 'page' : undefined} onClick={() => props.onSwitchView('pairings')}>
+              <ShieldIcon className="nav-icon" /><span>Agent Pairings</span>
             </button>
           </div>
         </nav>

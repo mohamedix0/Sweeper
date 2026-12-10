@@ -525,6 +525,53 @@ pub struct CloseReadyResultDto {
     pub pending_request: Option<CloseRequestDto>,
 }
 
+/// Lifecycle state of a named host pairing (daemon pairing tracer, #192).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+pub enum PairingStatusDto {
+    /// Created in the GUI; the one-time code has not been redeemed yet.
+    PendingRedeem,
+    /// A test host redeemed the one-time code exactly once.
+    Redeemed,
+    /// Revoked by the user in the GUI; credentials are rejected immediately.
+    Revoked,
+    /// The one-time code expired before redemption.
+    Expired,
+}
+
+/// A named pairing as shown in the GUI. Never carries the one-time code or
+/// any credential material (only hashes are stored, and never exposed).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PairingDto {
+    /// Stable pairing identifier (opaque, not a secret).
+    pub pairing_id: String,
+    /// User-chosen name for the paired host installation.
+    pub name: String,
+    /// Current lifecycle state (expiry is derived at read time).
+    pub status: PairingStatusDto,
+    /// Creation time as unix seconds (decimal string).
+    pub created_at_unix_secs: U64String,
+    /// One-time code expiry as unix seconds (decimal string) while pending.
+    pub expires_at_unix_secs: Option<U64String>,
+    /// Effective scopes granted to the paired principal.
+    pub scopes: Vec<String>,
+}
+
+/// Result of creating a pairing: the one-time code is returned exactly once
+/// here and is never stored or listed in plaintext afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct CreatePairingResponse {
+    /// Stable pairing identifier.
+    pub pairing_id: String,
+    /// User-chosen pairing name.
+    pub name: String,
+    /// Short-lived one-time pairing code (shown once; redeem promptly).
+    pub code: String,
+    /// Code expiry as unix seconds (decimal string).
+    pub expires_at_unix_secs: U64String,
+}
+
 /// Structured contract error variants (no internal paths or stack traces).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, thiserror::Error)]
 #[serde(tag = "code", content = "details", rename_all = "camelCase")]

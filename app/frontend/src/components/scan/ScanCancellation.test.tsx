@@ -38,6 +38,9 @@ function makeClient(overrides: Partial<SweeperClient> = {}): SweeperClient {
     validateCustomPath: async (path) => ({ path, allowed: false, reason: 'test' }),
     listLogs: async () => [],
     readLog: async (logId) => ({ id: logId, content: '' }),
+    createPairing: async (name) => ({ pairingId: 'p', name, code: 'c', expiresAtUnixSecs: '0' }),
+    listPairings: async () => [],
+    revokePairing: async () => undefined,
   };
   return { ...base, ...overrides };
 }

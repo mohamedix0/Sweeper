@@ -5,10 +5,10 @@
 
 use sweeper_contract::{
     AnalyzerProgressEvent, CleanProgressEvent, CloseReadyResultDto, CloseRequestDto, ContractError,
-    ElevationStatusDto, ExecuteCleanResponse, ExplainItemResponse, LogMetadataDto, LogReadResponse,
-    PreviewCleanResponse, PreviewConfirmationsDto, RelaunchResultDto, ScanProgressEvent,
-    ScanResultsDto, SettingsDto, StartAnalyzerResponse, StartScanResponse, TierDto,
-    ValidateCustomPathResponse,
+    CreatePairingResponse, ElevationStatusDto, ExecuteCleanResponse, ExplainItemResponse,
+    LogMetadataDto, LogReadResponse, PairingDto, PreviewCleanResponse, PreviewConfirmationsDto,
+    RelaunchResultDto, ScanProgressEvent, ScanResultsDto, SettingsDto, StartAnalyzerResponse,
+    StartScanResponse, TierDto, ValidateCustomPathResponse,
 };
 use sweeper_desktop::close_gate::{CloseApproval, CloseDecision, CloseRequest};
 use sweeper_desktop::{commands_impl, AppState, SystemClock};
@@ -182,6 +182,32 @@ async fn relaunch_elevated(
     run_blocking(state, commands_impl::relaunch_elevated).await
 }
 
+/// Create a named daemon pairing; returns the one-time code exactly once (#192).
+#[tauri::command]
+async fn create_pairing(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    name: String,
+) -> Result<CreatePairingResponse, ContractError> {
+    run_blocking(state, move |s| commands_impl::create_pairing(s, name)).await
+}
+
+/// List daemon pairings for management (never includes codes/credentials) (#192).
+#[tauri::command]
+async fn list_pairings(
+    state: tauri::State<'_, AppState<SystemClock>>,
+) -> Result<Vec<PairingDto>, ContractError> {
+    run_blocking(state, commands_impl::list_pairings).await
+}
+
+/// Revoke a daemon pairing immediately; its credential is rejected (#192).
+#[tauri::command]
+async fn revoke_pairing(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    pairing_id: String,
+) -> Result<(), ContractError> {
+    run_blocking(state, move |s| commands_impl::revoke_pairing(s, pairing_id)).await
+}
+
 /// Webview's answer to a deferred close request. The request id is echoed back
 /// so a late decision for an older request cannot answer a newer one, and a
 /// retried decision is idempotent (#93). Sealing the Clean gate and waiting for
@@ -274,6 +300,9 @@ fn main() {
             get_settings,
             update_settings,
             validate_custom_path,
+            create_pairing,
+            list_pairings,
+            revoke_pairing,
             list_logs,
             read_log,
             get_elevation_status,
