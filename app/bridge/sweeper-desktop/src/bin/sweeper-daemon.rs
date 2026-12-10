@@ -19,11 +19,30 @@
 //!   shared helper the GUI uses, so an override applies to both sides.
 
 use std::net::TcpListener;
+use std::path::PathBuf;
 use std::sync::Arc;
 
-use sweeper_desktop::daemon::{serve, DaemonService};
+use sweeper_desktop::clock::Clock;
+use sweeper_desktop::daemon::{production_scan_runner, serve, DaemonService};
+use sweeper_desktop::jobs::JobStore;
 use sweeper_desktop::pairing::PairingStore;
 use sweeper_desktop::SystemClock;
+
+/// Settings file the daemon samples for each scan job: `settings.json`
+/// beside the daemon state file (the same per-user app-data directory the
+/// GUI writes, so profile scans honor the user's configured locations).
+fn settings_provider_for(
+    state_path: &std::path::Path,
+) -> sweeper_desktop::daemon::SettingsProvider {
+    let settings_path: PathBuf = state_path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.join("settings.json"))
+        .unwrap_or_else(|| PathBuf::from("settings.json"));
+    Arc::new(move || {
+        sweeper_core::settings::SweeperSettings::load_untrusted(&settings_path).settings
+    })
+}
 
 /// Resolve the listen port: the `SWEEPER_DAEMON_PORT` override when set and
 /// valid (`0` parses as a valid `u16` and binds an OS-assigned ephemeral
@@ -60,8 +79,27 @@ fn main() {
         );
         std::process::exit(1);
     });
-    let store = Arc::new(PairingStore::with_path(state_path));
-    let service = DaemonService::new(store, SystemClock);
+    let store = Arc::new(PairingStore::with_path(state_path.clone()));
+    let jobs = Arc::new(JobStore::with_path(JobStore::path_for_state_path(
+        &state_path,
+    )));
+    // Jobs left active by a previous daemon process are interrupted, never
+    // blindly resumed (#193 durable lifecycle).
+    let clock = SystemClock;
+    if jobs
+        .mark_interrupted_on_startup(clock.now_unix_secs())
+        .is_err()
+    {
+        eprintln!("sweeper-daemon: cannot initialize scan job state");
+        std::process::exit(1);
+    }
+    let service = DaemonService::with_job_components(
+        store,
+        clock,
+        jobs,
+        production_scan_runner(),
+        settings_provider_for(&state_path),
+    );
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind loopback daemon port");
     if let Ok(addr) = listener.local_addr() {
         println!("sweeper-daemon listening on http://{addr}/mcp");

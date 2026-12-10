@@ -35,5 +35,9 @@ test.describe('Agent pairings (mock backend)', () => {
 
     await itemAfterReturn.getByRole('button', { name: /revoke/i }).click();
     await expect(itemAfterReturn).toContainText('Revoked');
+
+    // The scan-job surface (#193) renders its empty state under the pairings.
+    const jobs = page.getByRole('region', { name: 'Agent scan jobs' });
+    await expect(jobs).toContainText('No scan jobs yet.');
   });
 });

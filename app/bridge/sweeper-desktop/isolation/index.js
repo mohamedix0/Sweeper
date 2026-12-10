@@ -28,6 +28,9 @@ const ALLOWED_COMMANDS = new Set([
   'create_pairing',
   'list_pairings',
   'revoke_pairing',
+  'list_scan_jobs',
+  'get_scan_job_report',
+  'cancel_scan_job',
 ]);
 
 // Tauri's event-plugin messages carry progress events emitted by the backend.
@@ -55,6 +58,10 @@ function isBoolean(value) {
 
 function isStringArray(value) {
   return Array.isArray(value) && value.every(isString);
+}
+
+function isNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value);
 }
 
 function isOptional(value, predicate) {
@@ -88,6 +95,13 @@ const ARGUMENT_SHAPES = {
   create_pairing: { name: isString },
   list_pairings: {},
   revoke_pairing: { pairingId: isString },
+  list_scan_jobs: {},
+  get_scan_job_report: {
+    jobId: isString,
+    limit: isNumber,
+    cursor: (v) => isOptional(v, isString),
+  },
+  cancel_scan_job: { jobId: isString },
 };
 
 function hasValidArguments(cmd, payload) {

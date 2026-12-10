@@ -572,6 +572,121 @@ pub struct CreatePairingResponse {
     pub expires_at_unix_secs: U64String,
 }
 
+/// Lifecycle state of a durable profile-scan job (#193).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+pub enum ScanJobStatusDto {
+    /// Created; the worker has not started yet.
+    Queued,
+    /// The background scan is running.
+    Running,
+    /// Scan finished; the minimized report is available.
+    Completed,
+    /// Cancellation was honored at a safe boundary.
+    Cancelled,
+    /// The scan failed (sanitized reason only).
+    Failed,
+    /// The daemon stopped mid-job; never blindly resumed.
+    Interrupted,
+}
+
+/// Per-category summary of a scan job's report (#193). Carries no paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanJobCategoryDto {
+    /// Category identifier (the Target id).
+    pub category: String,
+    /// Non-sensitive label (the Target name).
+    pub label: String,
+    /// Risk classification.
+    pub risk: RiskDto,
+    /// Eligible bytes in this category (decimal string).
+    pub size_bytes: U64String,
+    /// Item count in this category (decimal string).
+    pub item_count: U64String,
+    /// Skipped entry count in this category (decimal string).
+    pub skipped_count: U64String,
+    /// Skip reason codes observed in this category.
+    pub skip_reason_codes: Vec<String>,
+}
+
+/// A durable profile-scan job as shown in the GUI (#193). Never carries
+/// local paths, codes, or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanJobDto {
+    /// High-entropy durable job handle (principal-bound).
+    pub job_id: String,
+    /// Owning principal (pairing) name.
+    pub principal_name: String,
+    /// Profile name (`full` / `developer-caches`).
+    pub profile: String,
+    /// Current lifecycle status.
+    pub status: ScanJobStatusDto,
+    /// Whether the profile always includes a C: scan.
+    pub includes_c_scan: bool,
+    /// Non-sensitive scope labels for the profile.
+    pub scope_labels: Vec<String>,
+    /// Creation time as unix seconds (decimal string).
+    pub created_at_unix_secs: U64String,
+    /// Last update time as unix seconds (decimal string).
+    pub updated_at_unix_secs: U64String,
+    /// Targets completed so far.
+    pub completed_targets: u32,
+    /// Total targets in this scan.
+    pub total_targets: u32,
+    /// Items observed so far (decimal string).
+    pub scanned_items: U64String,
+    /// Bytes observed so far (decimal string).
+    pub scanned_bytes: U64String,
+    /// Whether cancellation was requested.
+    pub cancel_requested: bool,
+    /// Sanitized failure reason code when the job failed.
+    pub failure_reason: Option<String>,
+    /// Total report items (completed jobs).
+    pub total_item_count: U64String,
+    /// Total skipped entries across categories.
+    pub total_skipped_count: U64String,
+    /// Total eligible bytes across categories.
+    pub total_size_bytes: U64String,
+    /// Per-category summaries.
+    pub categories: Vec<ScanJobCategoryDto>,
+}
+
+/// One minimized report item (#193): stable opaque id, category, Risk,
+/// size, and reason codes — never a full local path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanReportItemDto {
+    /// Stable opaque item identifier (unique within the job).
+    pub item_id: String,
+    /// Category identifier (the Target id).
+    pub category: String,
+    /// Non-sensitive label (the Target name).
+    pub label: String,
+    /// Risk classification.
+    pub risk: RiskDto,
+    /// Item size in bytes (decimal string).
+    pub size_bytes: U64String,
+    /// Machine-readable reason codes.
+    pub reason_codes: Vec<String>,
+}
+
+/// One paginated page of a scan job's minimized report (#193).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanReportPageDto {
+    /// The job this page belongs to.
+    pub job_id: String,
+    /// Job lifecycle status at read time.
+    pub status: ScanJobStatusDto,
+    /// Minimized items on this page.
+    pub items: Vec<ScanReportItemDto>,
+    /// Opaque cursor for the next page; `null` when exhausted.
+    pub next_cursor: Option<String>,
+    /// Total report items across all pages (decimal string).
+    pub total_item_count: U64String,
+}
+
 /// Structured contract error variants (no internal paths or stack traces).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type, thiserror::Error)]
 #[serde(tag = "code", content = "details", rename_all = "camelCase")]

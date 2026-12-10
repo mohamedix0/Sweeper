@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use sweeper_desktop::clock::FixedClock;
-use sweeper_desktop::daemon::{spawn_loopback, DaemonService};
+use sweeper_desktop::daemon::{spawn_loopback, DaemonService, ScanRunner};
+use sweeper_desktop::jobs::JobStore;
 use sweeper_desktop::pairing::PairingStore;
 use sweeper_desktop::AppState;
 
@@ -223,6 +224,64 @@ pub fn call_tool(
             id: 7,
             method: "tools/call",
             params: serde_json::json!({ "name": tool, "arguments": {} }),
+        },
+    )
+}
+
+/// Fixture for profile-scan job tests (#193): the pairing fixture plus a
+/// file-backed job store in the same temp directory and an injected scan
+/// runner (tests never scan real paths).
+pub struct JobFixture {
+    pub _dir: tempfile::TempDir,
+    pub state: AppState<FixedClock>,
+    pub clock: FixedClock,
+    pub addr: SocketAddr,
+    pub state_path: PathBuf,
+    pub job_path: PathBuf,
+}
+
+pub fn make_job_fixture(runner: ScanRunner) -> JobFixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("daemon-state.json");
+    let job_path = JobStore::path_for_state_path(&state_path);
+    let clock = FixedClock::new(T0);
+    let mut state = AppState::with_clock(clock.clone());
+    state.pairings = Arc::new(PairingStore::with_path(state_path.clone()));
+    let daemon_store = Arc::new(PairingStore::with_path(state_path.clone()));
+    let jobs = Arc::new(JobStore::with_path(job_path.clone()));
+    let service = DaemonService::with_job_components(
+        daemon_store,
+        clock.clone(),
+        jobs,
+        runner,
+        Arc::new(sweeper_core::settings::SweeperSettings::default),
+    );
+    let (addr, _join) = spawn_loopback(service).expect("daemon binds loopback");
+    JobFixture {
+        _dir: dir,
+        state,
+        clock,
+        addr,
+        state_path,
+        job_path,
+    }
+}
+
+/// POST one JSON-RPC `tools/call` for `tool` with explicit `arguments`.
+pub fn call_tool_args(
+    addr: SocketAddr,
+    credential: Option<&str>,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    call_mcp_method(
+        addr,
+        McpRequestParams {
+            credential,
+            extra_headers: &[],
+            id: 7,
+            method: "tools/call",
+            params: serde_json::json!({ "name": tool, "arguments": arguments }),
         },
     )
 }

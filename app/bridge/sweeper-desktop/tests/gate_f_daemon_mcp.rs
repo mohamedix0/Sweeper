@@ -10,10 +10,10 @@ use common::*;
 use sweeper_desktop::commands_impl;
 
 #[test]
-fn tools_list_returns_only_sweeper_status_tool() {
+fn tools_list_returns_status_and_scan_job_tools_only() {
     let fx = make_fixture();
 
-    // Unauthenticated discovery exposes exactly the one tracer tool.
+    // Unauthenticated discovery exposes exactly the status + #193 job tools.
     let (status, body) = call_mcp_method(
         fx.addr,
         McpRequestParams {
@@ -26,17 +26,31 @@ fn tools_list_returns_only_sweeper_status_tool() {
     );
     assert_eq!(status, 200, "tools/list body: {body}");
     let tools = body["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 1, "exactly one tool may be listed: {body}");
-    assert_eq!(tools[0]["name"], "sweeper_status");
-    let listed = body["result"]["tools"].to_string();
-    for dangerous in ["clean", "delete", "execute"] {
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "sweeper_status",
+            "sweeper_start_profile_scan",
+            "sweeper_get_scan_job",
+            "sweeper_get_scan_report",
+            "sweeper_cancel_scan_job",
+        ],
+        "exactly the status and scan-job tools may be listed: {body}"
+    );
+    // No decision-execution or deletion capability is advertised (#194 owns
+    // decisions/execution; #193 is read-only scan + report + cancel).
+    for dangerous in ["clean", "delete", "execute", "approve", "decision"] {
         assert!(
-            !listed.to_lowercase().contains(dangerous),
-            "tools/list must not advertise a {dangerous} capability: {listed}"
+            !names.iter().any(|name| name.contains(dangerous)),
+            "tools/list must not advertise a {dangerous} capability: {names:?}"
         );
     }
 
-    // Authenticated discovery exposes the same single-tool surface.
+    // Authenticated discovery exposes the same tool surface.
     let created =
         commands_impl::create_pairing(&fx.state, "List Host".to_string()).expect("create");
     let (status, redeemed) = redeem_code(fx.addr, &created.code);
@@ -54,8 +68,7 @@ fn tools_list_returns_only_sweeper_status_tool() {
     );
     assert_eq!(status, 200, "authenticated tools/list body: {body}");
     let tools = body["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 1, "exactly one tool may be listed: {body}");
-    assert_eq!(tools[0]["name"], "sweeper_status");
+    assert_eq!(tools.len(), 5, "exactly five tools may be listed: {body}");
 }
 
 #[test]

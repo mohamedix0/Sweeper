@@ -1,6 +1,6 @@
 import type { ContractError } from '../client';
 import { defaultSeedLogs } from './data';
-import type { MockCtx } from './types';
+import type { MockCtx, MockJob } from './types';
 import { defaultSettings } from './configOps';
 
 export function resetMockCtx(ctx: MockCtx) {
@@ -19,6 +19,7 @@ export function resetMockCtx(ctx: MockCtx) {
   ctx.mutable.scanStepDelayMs = 0;
   ctx.revalidation.clear();
   ctx.pairings.length = 0;
+  ctx.jobs.length = 0;
   ctx.logs.length = 0;
   ctx.logs.push(...defaultSeedLogs({ nowMs: ctx.state.nowMs }));
 }
@@ -39,6 +40,9 @@ export function buildTestApi(ctx: MockCtx) {
     },
     setRelaunchResult(result: { launched: boolean } | { error: ContractError }) {
       ctx.mutable.relaunchResult = 'error' in result ? result : { ...result };
+    },
+    seedScanJob(job: MockJob) {
+      ctx.jobs.push(job);
     },
     invalidateItem(itemId: string, options?: { reason?: string; abort?: boolean }) {
       ctx.revalidation.set(itemId, {

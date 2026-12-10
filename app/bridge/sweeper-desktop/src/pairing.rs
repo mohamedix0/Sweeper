@@ -31,8 +31,11 @@ use sweeper_contract::{PairingDto, PairingStatusDto, U64String};
 /// lifetime convention in the implementation plan).
 pub const PAIRING_CODE_TTL_SECS: u64 = 600;
 
-/// Scopes granted by the tracer pairing (`sweeper_status` only, #192).
-pub const TRACER_SCOPES: [&str; 1] = ["status"];
+/// Scopes granted to a newly created pairing: `status` (#192) plus the
+/// profile-scan scopes (#193). Scopes are stored server-side per pairing,
+/// so pairings created before #193 keep exactly their stored scopes and
+/// stay unauthorized for profile scans until re-paired.
+pub const TRACER_SCOPES: [&str; 3] = ["status", "scan:full", "scan:developer-caches"];
 
 /// Maximum pairing-name length in characters (after trimming).
 pub const MAX_PAIRING_NAME_CHARS: usize = 128;
@@ -469,7 +472,7 @@ fn resolve_state_path(
 
 /// Sibling path with `suffix` appended to the full file name
 /// (e.g. `daemon-state.json.lock` / `.tmp`).
-fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
@@ -484,7 +487,7 @@ fn suffixed_path(path: &Path, suffix: &str) -> PathBuf {
 /// returned file handle must be kept alive for the whole transaction; the
 /// OS releases the lock when it is dropped. Parent directories are created
 /// so first-ever use works on a fresh per-user app-data directory.
-fn acquire_file_lock(
+pub(crate) fn acquire_file_lock(
     path: &Path,
     exclusive: bool,
     caller_deadline: Option<Instant>,
@@ -569,9 +572,19 @@ fn is_lock_contention(error: &std::io::Error) -> bool {
 /// [`PairingError::PersistFailed`] (never a silent empty reset, and callers
 /// must not save over a file this function rejected).
 fn load_from_path(path: &Path) -> Result<DaemonState, PairingError> {
+    load_json_from_path(path)
+}
+
+/// Load typed JSON state from `path`, failing closed: a missing file is the
+/// default value; any other read error or unparseable content is
+/// [`PairingError::PersistFailed`] (never a silent empty reset).
+pub(crate) fn load_json_from_path<T>(path: &Path) -> Result<T, PairingError>
+where
+    T: serde::de::DeserializeOwned + Default,
+{
     match std::fs::read_to_string(path) {
         Ok(text) => serde_json::from_str(&text).map_err(|_| PairingError::PersistFailed),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DaemonState::default()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
         Err(_) => Err(PairingError::PersistFailed),
     }
 }
@@ -585,7 +598,10 @@ fn load_from_path(path: &Path) -> Result<DaemonState, PairingError> {
 /// the caller's exclusive lock (retrying on the vanishingly unlikely
 /// collision), so a pre-planted symlink or hard link at a guessed temp path
 /// is never followed or truncated.
-fn persist_json(path: &Path, state: &DaemonState) -> Result<(), PairingError> {
+pub(crate) fn persist_json<T>(path: &Path, state: &T) -> Result<(), PairingError>
+where
+    T: Serialize,
+{
     ensure_parent_dir(path)?;
     let json = serde_json::to_string_pretty(state).map_err(|_| PairingError::PersistFailed)?;
     let (temp_path, mut temp) = create_secure_temp(path)?;
@@ -646,13 +662,13 @@ fn rename_into_place(temp_path: &Path, path: &Path) -> Result<(), PairingError> 
     std::fs::rename(temp_path, path).map_err(|_| PairingError::PersistFailed)
 }
 
-fn random_hex(bytes: usize) -> Result<String, PairingError> {
+pub(crate) fn random_hex(bytes: usize) -> Result<String, PairingError> {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).map_err(|_| PairingError::RandomUnavailable)?;
     Ok(hex::encode(buf))
 }
 
-fn hash_hex(value: &str) -> String {
+pub(crate) fn hash_hex(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
 

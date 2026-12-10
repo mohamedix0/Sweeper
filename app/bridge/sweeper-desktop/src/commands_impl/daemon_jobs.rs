@@ -1,0 +1,174 @@
+//! GUI profile-scan job commands (#193): list durable jobs started by
+//! paired hosts, read minimized report pages, and cancel running jobs.
+//! All state goes through the shared [`crate::jobs::JobStore`] the daemon
+//! writes, so a GUI cancel is persisted immediately and honored by the
+//! daemon worker at its next safe boundary. No command accepts a path.
+
+use sweeper_contract::{
+    ContractError, RiskDto, ScanJobCategoryDto, ScanJobDto, ScanJobStatusDto, ScanReportItemDto,
+    ScanReportPageDto, U64String,
+};
+
+use crate::clock::Clock;
+use crate::jobs::{JobError, JobStatus, StoredJob};
+use crate::AppState;
+
+/// Maximum report page size accepted by the GUI command (mirrors the MCP
+/// report tool bound).
+pub const MAX_REPORT_LIMIT: u32 = 200;
+
+/// Default report page size when the caller passes `0`.
+pub const DEFAULT_REPORT_LIMIT: u32 = 50;
+
+fn map_error(err: JobError) -> ContractError {
+    match err {
+        JobError::NotFound => ContractError::NotFound {
+            reason: "scan job not found".into(),
+        },
+        JobError::PersistFailed => ContractError::Internal {
+            reason: "failed to persist scan jobs".into(),
+        },
+        JobError::RandomUnavailable => ContractError::Internal {
+            reason: "secure randomness unavailable".into(),
+        },
+    }
+}
+
+fn risk_dto(label: &str) -> RiskDto {
+    match label {
+        "Safe" => RiskDto::Safe,
+        "Caution" => RiskDto::Caution,
+        "Protected" => RiskDto::Protected,
+        _ => RiskDto::Unknown,
+    }
+}
+
+fn status_dto(status: JobStatus) -> ScanJobStatusDto {
+    match status {
+        JobStatus::Queued => ScanJobStatusDto::Queued,
+        JobStatus::Running => ScanJobStatusDto::Running,
+        JobStatus::Completed => ScanJobStatusDto::Completed,
+        JobStatus::Cancelled => ScanJobStatusDto::Cancelled,
+        JobStatus::Failed => ScanJobStatusDto::Failed,
+        JobStatus::Interrupted => ScanJobStatusDto::Interrupted,
+    }
+}
+
+fn job_dto(job: &StoredJob) -> ScanJobDto {
+    ScanJobDto {
+        job_id: job.job_id.clone(),
+        principal_name: job.principal_name.clone(),
+        profile: job.profile.clone(),
+        status: status_dto(job.status),
+        includes_c_scan: job.includes_c_scan,
+        scope_labels: job.scope_labels.clone(),
+        created_at_unix_secs: U64String(job.created_at_unix_secs),
+        updated_at_unix_secs: U64String(job.updated_at_unix_secs),
+        completed_targets: job.progress.completed_targets,
+        total_targets: job.progress.total_targets,
+        scanned_items: U64String(job.progress.scanned_items),
+        scanned_bytes: U64String(job.progress.scanned_bytes),
+        cancel_requested: job.cancel_requested,
+        failure_reason: job.failure_reason.clone(),
+        total_item_count: U64String(job.total_item_count),
+        total_skipped_count: U64String(job.total_skipped_count),
+        total_size_bytes: U64String(job.total_size_bytes),
+        categories: job
+            .categories
+            .iter()
+            .map(|category| ScanJobCategoryDto {
+                category: category.category.clone(),
+                label: category.label.clone(),
+                risk: risk_dto(&category.risk),
+                size_bytes: U64String(category.size_bytes),
+                item_count: U64String(category.item_count),
+                skipped_count: U64String(category.skipped_count),
+                skip_reason_codes: category.skip_reason_codes.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// `list_scan_jobs` implementation. Newest first; never includes paths.
+pub fn list_scan_jobs<C: Clock>(state: &AppState<C>) -> Result<Vec<ScanJobDto>, ContractError> {
+    state
+        .jobs
+        .list()
+        .map(|jobs| jobs.iter().map(job_dto).collect())
+        .map_err(map_error)
+}
+
+/// Parse and validate report pagination: `limit` 0 selects the default,
+/// 1..=200 is explicit, anything else is invalid input; `cursor` is the
+/// opaque decimal offset from a prior page's `next_cursor`.
+fn parse_pagination(limit: u32, cursor: Option<String>) -> Result<(usize, usize), ContractError> {
+    let limit = match limit {
+        0 => DEFAULT_REPORT_LIMIT as usize,
+        1..=MAX_REPORT_LIMIT => limit as usize,
+        _ => {
+            return Err(ContractError::InvalidInput {
+                reason: "invalid limit".into(),
+            })
+        }
+    };
+    let offset = match cursor {
+        None => 0,
+        Some(cursor) => cursor
+            .parse::<usize>()
+            .map_err(|_| ContractError::InvalidInput {
+                reason: "invalid cursor".into(),
+            })?,
+    };
+    Ok((limit, offset))
+}
+
+/// `get_scan_job_report` implementation: one minimized page. Unfinished
+/// jobs report an empty page with the live total (zero).
+pub fn get_scan_job_report<C: Clock>(
+    state: &AppState<C>,
+    job_id: String,
+    limit: u32,
+    cursor: Option<String>,
+) -> Result<ScanReportPageDto, ContractError> {
+    let (limit, offset) = parse_pagination(limit, cursor)?;
+    let job = state.jobs.get(&job_id, None).map_err(map_error)?;
+    let total = job.items.len();
+    let items: Vec<ScanReportItemDto> = job
+        .items
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|item| ScanReportItemDto {
+            item_id: item.item_id.clone(),
+            category: item.category.clone(),
+            label: item.label.clone(),
+            risk: risk_dto(&item.risk),
+            size_bytes: U64String(item.size_bytes),
+            reason_codes: item.reason_codes.clone(),
+        })
+        .collect();
+    let next_offset = offset.saturating_add(items.len());
+    let next_cursor = (next_offset < total).then(|| next_offset.to_string());
+    Ok(ScanReportPageDto {
+        job_id: job.job_id.clone(),
+        status: status_dto(job.status),
+        items,
+        next_cursor,
+        total_item_count: U64String(total as u64),
+    })
+}
+
+/// `cancel_scan_job` implementation. Persists the cancel request (the
+/// daemon worker polls it); cancelling a terminal job is idempotent and
+/// returns the job unchanged.
+pub fn cancel_scan_job<C: Clock>(
+    state: &AppState<C>,
+    job_id: String,
+) -> Result<ScanJobDto, ContractError> {
+    let now = state.clock.now_unix_secs();
+    let job = state
+        .jobs
+        .request_cancel(&job_id, None, now)
+        .map_err(map_error)?;
+    Ok(job_dto(&job))
+}

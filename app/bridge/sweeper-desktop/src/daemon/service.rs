@@ -3,15 +3,65 @@
 //! independent; the HTTP layer in [`super::http`] is a thin loopback
 //! front end over this seam.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{json, Value};
+use sweeper_core::scanner::{ScanError, ScanProgressCallback, ScanReport, ScanRunControl};
+use sweeper_core::settings::SweeperSettings;
 
 use crate::clock::Clock;
+use crate::jobs::{
+    config_fingerprint, effective_settings, job_json, minimized_item_json, profile_by_name,
+    CategorySummary, CreateJobParams, JobError, JobOutcome, JobProgress, JobStore,
+    StoredReportItem,
+};
 use crate::pairing::{AuthenticatedPrincipal, PairingError, PairingStore};
 
 use super::SUPPORTED_PROTOCOL_VERSION;
+
+/// Injected scan execution seam (production runner in the daemon binary,
+/// canned/blocking runners in tests). Arguments are the profile-effective
+/// settings, the cooperative cancellation flag, and an optional progress
+/// callback — exactly what the existing scanner consumes.
+pub type ScanRunner = Arc<
+    dyn Fn(
+            &SweeperSettings,
+            Arc<AtomicBool>,
+            Option<ScanProgressCallback>,
+        ) -> Result<ScanReport, ScanError>
+        + Send
+        + Sync,
+>;
+
+/// Injected settings source: each job start samples the user's current
+/// settings (the daemon reloads `settings.json` beside its state file).
+pub type SettingsProvider = Arc<dyn Fn() -> SweeperSettings + Send + Sync>;
+
+/// The production scan runner: the existing settings-driven scanner with
+/// progress/cancellation, unchanged.
+pub fn production_scan_runner() -> ScanRunner {
+    Arc::new(|settings, cancel, progress_cb| {
+        sweeper_core::scanner::scan_with_settings_options_current_elevation_with_progress(
+            settings,
+            sweeper_core::scanner::ScanSettingsOptions::default(),
+            ScanRunControl {
+                cancel,
+                progress_cb,
+            },
+        )
+    })
+}
+
+/// Outcome of starting a profile scan (job projection + dedupe flag).
+pub struct StartedScan {
+    /// The (possibly pre-existing) job to report.
+    pub job: crate::jobs::StoredJob,
+    /// Whether an equivalent active job was returned instead of a new one.
+    pub deduped: bool,
+}
 
 /// Daemon application service: pairing redemption + MCP tool calls over the
 /// shared [`PairingStore`]. Transport-independent at this seam; the HTTP
@@ -19,12 +69,49 @@ use super::SUPPORTED_PROTOCOL_VERSION;
 pub struct DaemonService<C: Clock> {
     store: Arc<PairingStore>,
     clock: C,
+    jobs: Arc<JobStore>,
+    runner: ScanRunner,
+    settings_provider: SettingsProvider,
+    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl<C: Clock> DaemonService<C> {
     /// Create the service over the shared store with an injectable clock.
+    /// Job operations use an in-memory job store and the production scan
+    /// runner; the daemon binary and job tests use
+    /// [`DaemonService::with_job_components`] instead.
     pub fn new(store: Arc<PairingStore>, clock: C) -> Self {
-        Self { store, clock }
+        Self::with_job_components(
+            store,
+            clock,
+            Arc::new(JobStore::new_in_memory()),
+            production_scan_runner(),
+            Arc::new(SweeperSettings::default),
+        )
+    }
+
+    /// Create the service with injected job store, scan runner, and
+    /// settings provider (daemon binary wiring and tests).
+    pub fn with_job_components(
+        store: Arc<PairingStore>,
+        clock: C,
+        jobs: Arc<JobStore>,
+        runner: ScanRunner,
+        settings_provider: SettingsProvider,
+    ) -> Self {
+        Self {
+            store,
+            clock,
+            jobs,
+            runner,
+            settings_provider,
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// The durable job store behind this service.
+    pub fn job_store(&self) -> &Arc<JobStore> {
+        &self.jobs
     }
 
     pub(crate) fn redeem(&self, body: &Value, lock_deadline: Instant) -> (u16, Value) {
@@ -78,6 +165,274 @@ impl<C: Clock> DaemonService<C> {
             "scopes": principal.scopes,
             "protocol_version": SUPPORTED_PROTOCOL_VERSION,
         })
+    }
+
+    /// Start an authorized profile scan as a durable background job and
+    /// return its handle immediately. Equivalent concurrent requests
+    /// (same principal, profile, configuration fingerprint) coalesce onto
+    /// the active job. The worker thread runs independently of any client
+    /// connection, so status stays queryable after a disconnect.
+    pub fn start_profile_scan(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        profile_name: &str,
+    ) -> Result<StartedScan, JobStartError> {
+        let profile = profile_by_name(profile_name).ok_or(JobStartError::InvalidProfile)?;
+        if !principal
+            .scopes
+            .iter()
+            .any(|scope| scope == profile.required_scope)
+        {
+            return Err(JobStartError::InsufficientScope);
+        }
+        let settings = effective_settings(profile, &(self.settings_provider)());
+        let fingerprint = config_fingerprint(profile.name, &settings);
+        let now = self.clock.now_unix_secs();
+        let (job, deduped) = self
+            .jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: principal.pairing_id.clone(),
+                principal_name: principal.principal_name.clone(),
+                profile,
+                fingerprint,
+                now_unix_secs: now,
+            })
+            .map_err(|_| JobStartError::Internal)?;
+        if !deduped {
+            self.spawn_worker(job.job_id.clone(), settings);
+        }
+        Ok(StartedScan { job, deduped })
+    }
+
+    /// Fetch one owned job for status/progress polling.
+    pub fn get_scan_job(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        job_id: &str,
+    ) -> Result<Value, JobError> {
+        let job = self.jobs.get(job_id, Some(&principal.pairing_id))?;
+        Ok(job_json(&job, false))
+    }
+
+    /// One minimized, paginated report page for an owned job.
+    pub fn scan_report_page(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        job_id: &str,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Value, JobError> {
+        let job = self.jobs.get(job_id, Some(&principal.pairing_id))?;
+        let total = job.items.len();
+        let page: Vec<Value> = job
+            .items
+            .iter()
+            .skip(offset)
+            .take(limit)
+            .map(minimized_item_json)
+            .collect();
+        let next_offset = offset.saturating_add(page.len());
+        let next_cursor = (next_offset < total).then(|| next_offset.to_string());
+        Ok(json!({
+            "job_id": job.job_id,
+            "status": job.status.label(),
+            "items": page,
+            "next_cursor": next_cursor,
+            "total_item_count": job.total_item_count.to_string(),
+        }))
+    }
+
+    /// Cancel an owned job: persisted immediately (so the GUI and daemon
+    /// agree) and signalled to a same-process worker at once.
+    pub fn cancel_scan_job(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        job_id: &str,
+    ) -> Result<Value, JobError> {
+        let now = self.clock.now_unix_secs();
+        let job = self
+            .jobs
+            .request_cancel(job_id, Some(&principal.pairing_id), now)?;
+        self.signal_cancel(job_id);
+        Ok(job_json(&job, false))
+    }
+
+    fn signal_cancel(&self, job_id: &str) {
+        let cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = cancels.get(job_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn spawn_worker(&self, job_id: String, settings: SweeperSettings) {
+        let jobs = Arc::clone(&self.jobs);
+        let runner = Arc::clone(&self.runner);
+        let clock_now = self.clock.clone();
+        let tick: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(move || clock_now.now_unix_secs());
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
+            cancels.insert(job_id.clone(), Arc::clone(&cancel));
+        }
+        let cancels = Arc::clone(&self.cancels);
+        let worker_job_id = job_id.clone();
+        let spawned = std::thread::Builder::new()
+            .name("sweeper-scan-job".to_string())
+            .spawn(move || {
+                run_scan_worker(ScanWorker {
+                    job_id: &worker_job_id,
+                    jobs: Arc::clone(&jobs),
+                    runner: &runner,
+                    settings: &settings,
+                    cancel,
+                    now: Arc::clone(&tick),
+                });
+                cancels
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&worker_job_id);
+            });
+        if spawned.is_err() {
+            let _ = self.jobs.finish(
+                &job_id,
+                JobOutcome::Failed("worker_unavailable"),
+                JobProgress::default(),
+                self.clock.now_unix_secs(),
+            );
+            self.cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&job_id);
+        }
+    }
+}
+
+/// Why a profile scan could not be started (fixed categories only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobStartError {
+    /// The named profile does not exist in this build.
+    InvalidProfile,
+    /// The principal lacks the profile's required scope.
+    InsufficientScope,
+    /// The job store could not persist the new job.
+    Internal,
+}
+
+struct ScanWorker<'a> {
+    job_id: &'a str,
+    jobs: Arc<JobStore>,
+    runner: &'a ScanRunner,
+    settings: &'a SweeperSettings,
+    cancel: Arc<AtomicBool>,
+    now: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+/// Worker body: mark running, scan with progress persisted per callback,
+/// then record the terminal outcome. The persisted cancel flag is polled
+/// on every (already throttled) progress callback so a GUI-side cancel in
+/// another process is honored at the next safe boundary.
+fn run_scan_worker(worker: ScanWorker<'_>) {
+    let now_fn = Arc::clone(&worker.now);
+    let _ = worker.jobs.mark_running(worker.job_id, now_fn());
+    let jobs = Arc::clone(&worker.jobs);
+    let job_id = worker.job_id.to_string();
+    let cancel_flag = Arc::clone(&worker.cancel);
+    let cb_now = Arc::clone(&now_fn);
+    let progress_cb: ScanProgressCallback = Arc::new(move |progress| {
+        if jobs.is_cancel_requested(&job_id) {
+            cancel_flag.store(true, Ordering::Relaxed);
+        }
+        let mapped = JobProgress {
+            completed_targets: progress.completed_targets,
+            total_targets: progress.total_targets,
+            scanned_items: progress.scanned_items,
+            scanned_bytes: progress.scanned_bytes,
+            current_target_name: progress.current_target_name.clone(),
+        };
+        let _ = jobs.update_progress(&job_id, mapped, cb_now());
+    });
+    let result = (worker.runner)(worker.settings, worker.cancel, Some(progress_cb));
+    let (outcome, final_progress) = summarize_outcome(&worker.jobs, worker.job_id, result);
+    let _ = worker
+        .jobs
+        .finish(worker.job_id, outcome, final_progress, now_fn());
+}
+
+fn summarize_outcome(
+    jobs: &JobStore,
+    job_id: &str,
+    result: Result<ScanReport, ScanError>,
+) -> (JobOutcome, JobProgress) {
+    let progress = jobs
+        .get(job_id, None)
+        .map(|job| job.progress)
+        .unwrap_or_default();
+    match result {
+        Ok(report) => {
+            let completed = completed_report(&report);
+            (
+                JobOutcome::Completed {
+                    categories: completed.categories,
+                    items: completed.items,
+                },
+                progress,
+            )
+        }
+        Err(ScanError::Cancelled) => (JobOutcome::Cancelled, progress),
+        Err(ScanError::Targets(_)) => (JobOutcome::Failed("scan_failed"), progress),
+    }
+}
+
+struct CompletedReport {
+    categories: Vec<CategorySummary>,
+    items: Vec<StoredReportItem>,
+}
+
+fn completed_report(report: &ScanReport) -> CompletedReport {
+    let mut categories = Vec::new();
+    let mut items = Vec::new();
+    for target in &report.targets {
+        let mut skip_codes: Vec<String> = target.skipped_reasons.keys().cloned().collect();
+        skip_codes.sort();
+        categories.push(CategorySummary {
+            category: target.target_id.clone(),
+            label: target.target_name.clone(),
+            risk: format!("{:?}", target.risk),
+            size_bytes: target.eligible_bytes,
+            item_count: target.items.len() as u64,
+            skipped_count: target.skipped_count,
+            skip_reason_codes: skip_codes,
+        });
+        for item in &target.items {
+            items.push(StoredReportItem {
+                item_id: opaque_item_id(target, item),
+                category: target.target_id.clone(),
+                label: target.target_name.clone(),
+                risk: format!("{:?}", target.risk),
+                size_bytes: item.size,
+                reason_codes: item_reason_codes(item.age_eligible),
+                eligible: item.age_eligible,
+                local_path: item.path.clone(),
+            });
+        }
+    }
+    CompletedReport { categories, items }
+}
+
+fn opaque_item_id(
+    target: &sweeper_core::scanner::TargetScanResult,
+    item: &sweeper_core::scanner::ScanItem,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{}|{}", target.target_id, item.id).as_bytes());
+    format!("item-{}", &hex::encode(digest)[..32])
+}
+
+fn item_reason_codes(age_eligible: bool) -> Vec<String> {
+    if age_eligible {
+        vec!["eligible".to_string()]
+    } else {
+        vec!["minimum_age".to_string()]
     }
 }
 

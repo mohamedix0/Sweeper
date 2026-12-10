@@ -9,10 +9,14 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use crate::clock::Clock;
+use crate::jobs::{job_json, JobError};
 use crate::pairing::AuthenticatedPrincipal;
 
-use super::service::DaemonService;
-use super::{STATUS_TOOL, SUPPORTED_PROTOCOL_VERSION};
+use super::service::{DaemonService, JobStartError};
+use super::{
+    CANCEL_JOB_TOOL, GET_JOB_TOOL, GET_REPORT_TOOL, KNOWN_TOOLS, START_SCAN_TOOL, STATUS_TOOL,
+    SUPPORTED_PROTOCOL_VERSION,
+};
 
 struct StatusToolCall<'a> {
     request: &'a Value,
@@ -46,7 +50,7 @@ impl<C: Clock> DaemonService<C> {
             // id-less form is accepted silently with an empty 202.
             "ping" => jsonrpc_ok(&id, json!({})),
             "tools/list" => jsonrpc_ok(&id, tools_list_result()),
-            "tools/call" => self.call_status_tool(StatusToolCall {
+            "tools/call" => self.dispatch_tool_call(StatusToolCall {
                 request,
                 authorization,
                 id: &id,
@@ -56,45 +60,150 @@ impl<C: Clock> DaemonService<C> {
         }
     }
 
-    fn call_status_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
-        let StatusToolCall {
-            request,
-            authorization,
-            id,
-            lock_deadline,
-        } = call;
-        let tool = request
+    fn dispatch_tool_call(&self, call: StatusToolCall<'_>) -> (u16, Value) {
+        let tool = call
+            .request
             .pointer("/params/name")
             .and_then(Value::as_str)
             .unwrap_or("");
-        if tool != STATUS_TOOL {
-            return jsonrpc_error(id, -32602, "unknown tool");
+        if !KNOWN_TOOLS.contains(&tool) {
+            return jsonrpc_error(call.id, -32602, "unknown tool");
         }
-        match self.authenticate(authorization, lock_deadline) {
-            Ok(principal) if principal.scopes.iter().any(|scope| scope == "status") => {
-                jsonrpc_ok(id, self.status_tool_result(&principal))
-            }
-            // Authenticated but not authorized for this tool: the principal
-            // lacks the `status` scope, so the tool is never dispatched.
-            // Rejection follows the same JSON-RPC auth error shape as an
-            // authentication failure, with a fixed message and HTTP 403.
-            Ok(_) => (
+        match tool {
+            STATUS_TOOL => self.call_status_tool(call),
+            START_SCAN_TOOL => self.call_start_scan_tool(call),
+            GET_JOB_TOOL => self.call_get_job_tool(call),
+            GET_REPORT_TOOL => self.call_get_report_tool(call),
+            _ => self.call_cancel_job_tool(call),
+        }
+    }
+
+    /// Authenticate a tool call, mapping failures to the shared JSON-RPC
+    /// auth shapes (401 for a missing/bad credential, 500 for a store
+    /// failure, never any detail).
+    fn authenticate_tool(
+        &self,
+        call: &StatusToolCall<'_>,
+    ) -> Result<AuthenticatedPrincipal, (u16, Value)> {
+        match self.authenticate(call.authorization, call.lock_deadline) {
+            Ok(principal) => Ok(principal),
+            Err((500, _)) => Err((
+                500,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": call.id,
+                    "error": { "code": -32603, "message": "internal error" },
+                }),
+            )),
+            Err((status, _)) => Err((status, unauthorized_body(call.id.clone()))),
+        }
+    }
+
+    fn require_scope(
+        principal: &AuthenticatedPrincipal,
+        scope: &str,
+        id: &Value,
+    ) -> Result<(), (u16, Value)> {
+        if principal.scopes.iter().any(|held| held == scope) {
+            Ok(())
+        } else {
+            // Authenticated but not authorized: the tool is never
+            // dispatched, with the shared insufficient-scope shape.
+            Err((
                 403,
                 json!({
                     "jsonrpc": "2.0",
                     "id": id,
                     "error": { "code": -32001, "message": "insufficient scope" },
                 }),
+            ))
+        }
+    }
+
+    fn call_status_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
+        match self.authenticate_tool(&call) {
+            Ok(principal) => match Self::require_scope(&principal, "status", call.id) {
+                Ok(()) => jsonrpc_ok(call.id, self.status_tool_result(&principal)),
+                Err(error) => error,
+            },
+            Err(error) => error,
+        }
+    }
+
+    fn call_start_scan_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
+        let principal = match self.authenticate_tool(&call) {
+            Ok(principal) => principal,
+            Err(error) => return error,
+        };
+        let arguments = tool_arguments(call.request);
+        // A host names a profile, never a path: any path-shaped argument is
+        // rejected outright instead of being interpreted as scan scope.
+        if has_path_scope_argument(&arguments) {
+            return jsonrpc_error(call.id, -32602, "arbitrary path scope not allowed");
+        }
+        let profile = arguments
+            .get("profile")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match self.start_profile_scan(&principal, profile) {
+            Ok(started) => jsonrpc_ok(
+                call.id,
+                tool_result(job_json(&started.job, started.deduped)),
             ),
-            Err((500, _)) => (
-                500,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32603, "message": "internal error" },
-                }),
-            ),
-            Err((status, _)) => (status, unauthorized_body(id.clone())),
+            Err(JobStartError::InvalidProfile) => jsonrpc_error(call.id, -32602, "invalid profile"),
+            Err(JobStartError::InsufficientScope) => insufficient_scope_body(call.id.clone()),
+            Err(JobStartError::Internal) => internal_error_body(call.id.clone()),
+        }
+    }
+
+    fn call_get_job_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
+        self.with_owned_job_argument(call, |service, principal, job_id| {
+            service.get_scan_job(principal, job_id)
+        })
+    }
+
+    fn call_cancel_job_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
+        self.with_owned_job_argument(call, |service, principal, job_id| {
+            service.cancel_scan_job(principal, job_id)
+        })
+    }
+
+    fn call_get_report_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
+        let principal = match self.authenticate_tool(&call) {
+            Ok(principal) => principal,
+            Err(error) => return error,
+        };
+        let arguments = tool_arguments(call.request);
+        let Some(job_id) = job_id_argument(&arguments) else {
+            return jsonrpc_error(call.id, -32602, "invalid job_id");
+        };
+        let (limit, offset) = match pagination_arguments(&arguments) {
+            Ok(pair) => pair,
+            Err(message) => return jsonrpc_error(call.id, -32602, message),
+        };
+        match self.scan_report_page(&principal, job_id, limit, offset) {
+            Ok(page) => jsonrpc_ok(call.id, tool_result(page)),
+            Err(error) => job_error_response(call.id, error),
+        }
+    }
+
+    /// Shared shape for the job_id-addressed tools: authenticate, require a
+    /// well-formed job_id, then run the ownership-checked operation.
+    fn with_owned_job_argument<F>(&self, call: StatusToolCall<'_>, operation: F) -> (u16, Value)
+    where
+        F: FnOnce(&Self, &AuthenticatedPrincipal, &str) -> Result<Value, JobError>,
+    {
+        let principal = match self.authenticate_tool(&call) {
+            Ok(principal) => principal,
+            Err(error) => return error,
+        };
+        let arguments = tool_arguments(call.request);
+        let Some(job_id) = job_id_argument(&arguments) else {
+            return jsonrpc_error(call.id, -32602, "invalid job_id");
+        };
+        match operation(self, &principal, job_id) {
+            Ok(payload) => jsonrpc_ok(call.id, tool_result(payload)),
+            Err(error) => job_error_response(call.id, error),
         }
     }
 
@@ -118,11 +227,135 @@ fn initialize_result() -> Value {
 
 fn tools_list_result() -> Value {
     json!({
-        "tools": [{
-            "name": STATUS_TOOL,
-            "description": "Return the authenticated principal name and effective scopes.",
-            "inputSchema": { "type": "object", "properties": {} },
-        }]
+        "tools": [
+            {
+                "name": STATUS_TOOL,
+                "description": "Return the authenticated principal name and effective scopes.",
+                "inputSchema": { "type": "object", "properties": {} },
+            },
+            {
+                "name": START_SCAN_TOOL,
+                "description": "Start an authorized Sweeper profile scan by name (full or developer-caches) as a durable background job and return its handle.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "profile": { "type": "string" } },
+                    "required": ["profile"],
+                },
+            },
+            {
+                "name": GET_JOB_TOOL,
+                "description": "Read a scan job's status and progress by handle.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "job_id": { "type": "string" } },
+                    "required": ["job_id"],
+                },
+            },
+            {
+                "name": GET_REPORT_TOOL,
+                "description": "Read one minimized, paginated page of a scan job's report.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string" },
+                        "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                        "cursor": { "type": "string" },
+                    },
+                    "required": ["job_id"],
+                },
+            },
+            {
+                "name": CANCEL_JOB_TOOL,
+                "description": "Request cancellation of a running scan job by handle.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "job_id": { "type": "string" } },
+                    "required": ["job_id"],
+                },
+            },
+        ]
+    })
+}
+
+/// The `arguments` object of a `tools/call` request (empty object when
+/// absent or not an object — callers validate the members they need).
+fn tool_arguments(request: &Value) -> Value {
+    request
+        .pointer("/params/arguments")
+        .cloned()
+        .filter(|arguments| arguments.is_object())
+        .unwrap_or_else(|| json!({}))
+}
+
+/// Argument keys that would turn a profile start into an arbitrary path
+/// scope. Hosts name profiles only; Sweeper owns every path decision.
+const PATH_SCOPE_KEYS: [&str; 5] = ["path", "paths", "root", "roots", "scope"];
+
+fn has_path_scope_argument(arguments: &Value) -> bool {
+    PATH_SCOPE_KEYS
+        .iter()
+        .any(|key| arguments.get(*key).is_some())
+}
+
+fn job_id_argument(arguments: &Value) -> Option<&str> {
+    arguments
+        .get("job_id")
+        .and_then(Value::as_str)
+        .filter(|job_id| !job_id.is_empty())
+}
+
+/// Parse `limit` (default 50, valid range 1..=200) and `cursor` (an opaque
+/// decimal offset previously returned as `next_cursor`).
+fn pagination_arguments(arguments: &Value) -> Result<(usize, usize), &'static str> {
+    let limit = match arguments.get("limit") {
+        None | Some(Value::Null) => 50,
+        Some(value) => value
+            .as_u64()
+            .filter(|limit| (1..=200).contains(limit))
+            .ok_or("invalid limit")? as usize,
+    };
+    let offset = match arguments.get("cursor") {
+        None | Some(Value::Null) => 0,
+        Some(Value::String(cursor)) => cursor.parse::<usize>().map_err(|_| "invalid cursor")?,
+        Some(_) => return Err("invalid cursor"),
+    };
+    Ok((limit, offset))
+}
+
+fn job_error_response(id: &Value, error: JobError) -> (u16, Value) {
+    match error {
+        JobError::NotFound => jsonrpc_error(id, -32004, "scan job not found"),
+        JobError::PersistFailed | JobError::RandomUnavailable => internal_error_body(id.clone()),
+    }
+}
+
+fn insufficient_scope_body(id: Value) -> (u16, Value) {
+    (
+        403,
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32001, "message": "insufficient scope" },
+        }),
+    )
+}
+
+fn internal_error_body(id: Value) -> (u16, Value) {
+    (
+        500,
+        json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": -32603, "message": "internal error" },
+        }),
+    )
+}
+
+fn tool_result(structured: Value) -> Value {
+    json!({
+        "content": [{ "type": "text", "text": structured.to_string() }],
+        "structuredContent": structured,
+        "isError": false,
     })
 }
 

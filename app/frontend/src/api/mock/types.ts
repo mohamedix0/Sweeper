@@ -1,4 +1,4 @@
-import type { AnalyzerNodeDto, ContractError, Pairing, Settings } from '../client';
+import type { AnalyzerNodeDto, ContractError, Pairing, ScanJob, ScanReportPage, Settings } from '../client';
 import type { ScanItemInfo } from './data';
 
 export type ScanSessionState = {
@@ -44,6 +44,9 @@ export type LogEntry = { id: string; name: string; modifiedUnixSecs: string; siz
 /** Mock pairing with its one-time code retained in-memory only (never listed). */
 export type MockPairing = Pairing & { code: string };
 
+/** Mock scan job with its minimized report items retained in-memory only. */
+export type MockJob = ScanJob & { reportItems: ScanReportPage['items'] };
+
 export type MockCtx = {
   state: { nowMs: number; settingsGeneration: number; scanSeq: number; analyzerSeq: number; logSeq: number };
   previewSeq: { value: number };
@@ -59,6 +62,7 @@ export type MockCtx = {
   previews: Map<string, PreviewState>;
   logs: LogEntry[];
   pairings: MockPairing[];
+  jobs: MockJob[];
   revalidation: Map<string, RevalidationEntry>;
   bumpSettings: () => void;
 };
