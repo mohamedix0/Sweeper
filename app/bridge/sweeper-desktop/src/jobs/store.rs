@@ -60,6 +60,18 @@ pub(crate) struct LockedStateContext {
     pub(crate) lock_deadline: Option<Instant>,
 }
 
+/// Parameters for one job-metadata read (the non-`self` arguments of
+/// `get_inner`): the handle and owning pairing, the caller's lock
+/// deadline when it carries one, and whether a recovered store first
+/// flushes retained terminals (`true` for client reads,
+/// `false` for internal non-flushing polls).
+struct GetJobQuery<'a> {
+    job_id: &'a str,
+    pairing_id: Option<&'a str>,
+    lock_deadline: Option<Instant>,
+    flush: bool,
+}
+
 /// Parameters for one locked terminal-persist attempt (the non-`self`
 /// arguments of `persist_terminal_attempt`).
 pub(crate) struct PersistTerminalAttempt<'a> {
@@ -360,7 +372,12 @@ impl JobStore {
         pairing_id: Option<&str>,
         lock_deadline: Option<Instant>,
     ) -> Result<StoredJob, JobError> {
-        self.get_inner(job_id, pairing_id, lock_deadline, true)
+        self.get_inner(GetJobQuery {
+            job_id,
+            pairing_id,
+            lock_deadline,
+            flush: true,
+        })
     }
 
     /// Overlay-aware read WITHOUT the flush-at-start: the internal
@@ -378,20 +395,25 @@ impl JobStore {
         job_id: &str,
         pairing_id: Option<&str>,
     ) -> Result<StoredJob, JobError> {
-        self.get_inner(job_id, pairing_id, Some(bounded_lock_deadline(None)), false)
+        self.get_inner(GetJobQuery {
+            job_id,
+            pairing_id,
+            lock_deadline: Some(bounded_lock_deadline(None)),
+            flush: false,
+        })
     }
 
-    fn get_inner(
-        &self,
-        job_id: &str,
-        pairing_id: Option<&str>,
-        lock_deadline: Option<Instant>,
-        flush_at_start: bool,
-    ) -> Result<StoredJob, JobError> {
+    fn get_inner(&self, query: GetJobQuery<'_>) -> Result<StoredJob, JobError> {
+        let GetJobQuery {
+            job_id,
+            pairing_id,
+            lock_deadline,
+            flush,
+        } = query;
         // Flush attempt at the start of the operation (same process): a
         // recovered store persists retained terminals on this poll.
         // Skipped for internal reads (see `get_without_flush`).
-        if flush_at_start {
+        if flush {
             let _ = self.flush_pending_terminals_bounded(lock_deadline);
         }
         let (mut job, pending) = self.with_locked_state(

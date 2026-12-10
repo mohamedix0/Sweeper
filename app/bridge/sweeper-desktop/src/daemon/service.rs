@@ -953,15 +953,10 @@ mod tests {
         assert_recovery_flushes_failed_terminal(&ctx);
     }
 
-    /// A panicking runner must not strand the job: the worker converts the
-    /// panic into the same terminal `Failed` path, releases the cancel
-    /// registry, stops the watcher, and an equivalent start is not deduped
-    /// onto the dead handle (it runs to `Completed`).
-    #[test]
-    fn panicking_runner_reaches_failed_terminal_and_cleans_up() {
+    /// Service whose runner panics on its first call and succeeds after.
+    fn panicking_runner_service() -> DaemonService<crate::clock::FixedClock> {
         use std::sync::atomic::AtomicUsize;
 
-        let jobs = Arc::new(JobStore::new_in_memory());
         let runner_calls = Arc::new(AtomicUsize::new(0));
         let runner: ScanRunner = Arc::new({
             let runner_calls = Arc::clone(&runner_calls);
@@ -976,60 +971,58 @@ mod tests {
                 })
             }
         });
-        let service = DaemonService::<crate::clock::FixedClock>::with_job_components(
+        DaemonService::<crate::clock::FixedClock>::with_job_components(
             Arc::new(PairingStore::new_in_memory()),
             crate::clock::FixedClock::new(1000),
             JobComponents {
-                jobs: Arc::clone(&jobs),
+                jobs: Arc::new(JobStore::new_in_memory()),
                 runner,
                 settings_provider: Arc::new(SweeperSettings::default),
                 spawner: production_thread_spawner(),
             },
-        );
-        let principal = spawn_failure_principal();
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        let first = service
-            .start_profile_scan(&principal, "full", deadline)
-            .expect("start panicking scan");
-        assert!(!first.deduped);
-        let first_id = first.job.job_id.clone();
+        )
+    }
 
-        // Poll to the terminal Failed state (a stranded job would time out).
+    /// Shared arrange context for the panicking-runner assertions below.
+    struct PanickingRunnerContext<'a> {
+        service: &'a DaemonService<crate::clock::FixedClock>,
+        principal: &'a AuthenticatedPrincipal,
+        first_id: &'a str,
+        deadline: Instant,
+    }
+
+    /// Poll one job until it reaches `expected` status (5 s budget; a
+    /// stranded job would time out).
+    fn poll_until_status(ctx: &PanickingRunnerContext<'_>, job_id: &str, expected: &str) -> Value {
         let poll_deadline = Instant::now() + std::time::Duration::from_secs(5);
         loop {
-            let polled = service
-                .get_scan_job(&principal, &first_id, deadline)
-                .expect("poll panicked job");
-            if polled["status"] == "failed" {
-                assert_eq!(polled["failure_reason"], "scan_failed");
-                break;
+            let polled = ctx
+                .service
+                .get_scan_job(ctx.principal, job_id, ctx.deadline)
+                .expect("poll job");
+            if polled["status"] == expected {
+                return polled;
             }
             assert!(
                 Instant::now() < poll_deadline,
-                "panicked job never reached a terminal state: {polled}"
+                "job never reached {expected}: {polled}"
             );
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
 
-        // Cancel after the panic is a prompt idempotent no-op, and the
-        // cancel registry entry is released (the watcher was joined on the
-        // same path that persisted the terminal outcome).
-        let cancel_started = Instant::now();
-        let cancelled = service
-            .cancel_scan_job(&principal, &first_id, deadline)
-            .expect("cancel after panic");
-        assert!(
-            cancel_started.elapsed() < std::time::Duration::from_secs(2),
-            "cancel after panic must return promptly"
-        );
-        assert_eq!(cancelled["status"], "failed");
+    /// Poll until the cancel registry releases `job_id` (2 s budget).
+    fn assert_cancel_registry_cleared_after_panic(
+        service: &DaemonService<crate::clock::FixedClock>,
+        job_id: &str,
+    ) {
         let registry_deadline = Instant::now() + std::time::Duration::from_secs(2);
         loop {
             let still_registered = service
                 .cancels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains_key(&first_id);
+                .contains_key(job_id);
             if !still_registered {
                 break;
             }
@@ -1039,29 +1032,63 @@ mod tests {
             );
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
+    }
 
-        // An equivalent start must not dedupe onto the dead handle; the
-        // fresh worker (runner no longer panics) completes.
-        let second = service
-            .start_profile_scan(&principal, "full", deadline)
+    /// The panicked job reaches the terminal Failed state, a cancel
+    /// after the panic is a prompt idempotent no-op, and the cancel
+    /// registry entry is released (the watcher was joined on the same
+    /// path that persisted the terminal outcome).
+    fn assert_panicked_job_failed_terminal(ctx: &PanickingRunnerContext<'_>) {
+        let polled = poll_until_status(ctx, ctx.first_id, "failed");
+        assert_eq!(polled["failure_reason"], "scan_failed");
+        let cancel_started = Instant::now();
+        let cancelled = ctx
+            .service
+            .cancel_scan_job(ctx.principal, ctx.first_id, ctx.deadline)
+            .expect("cancel after panic");
+        assert!(
+            cancel_started.elapsed() < std::time::Duration::from_secs(2),
+            "cancel after panic must return promptly"
+        );
+        assert_eq!(cancelled["status"], "failed");
+        assert_cancel_registry_cleared_after_panic(ctx.service, ctx.first_id);
+    }
+
+    /// An equivalent start must not dedupe onto the dead handle; the
+    /// fresh worker (runner no longer panics) completes.
+    fn assert_fresh_start_completes(ctx: &PanickingRunnerContext<'_>) {
+        let second = ctx
+            .service
+            .start_profile_scan(ctx.principal, "full", ctx.deadline)
             .expect("equivalent start after panic");
         assert!(!second.deduped, "dead handle must not be resurrected");
-        assert_ne!(second.job.job_id, first_id);
-        let second_id = second.job.job_id.clone();
-        let poll_deadline = Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let polled = service
-                .get_scan_job(&principal, &second_id, deadline)
-                .expect("poll second job");
-            if polled["status"] == "completed" {
-                break;
-            }
-            assert!(
-                Instant::now() < poll_deadline,
-                "second job never completed: {polled}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
+        assert_ne!(second.job.job_id, ctx.first_id);
+        let polled = poll_until_status(ctx, &second.job.job_id, "completed");
+        assert_eq!(polled["status"], "completed");
+    }
+
+    /// A panicking runner must not strand the job: the worker converts the
+    /// panic into the same terminal `Failed` path, releases the cancel
+    /// registry, stops the watcher, and an equivalent start is not deduped
+    /// onto the dead handle (it runs to `Completed`).
+    #[test]
+    fn panicking_runner_reaches_failed_terminal_and_cleans_up() {
+        let service = panicking_runner_service();
+        let principal = spawn_failure_principal();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let first = service
+            .start_profile_scan(&principal, "full", deadline)
+            .expect("start panicking scan");
+        assert!(!first.deduped);
+        let first_id = first.job.job_id.clone();
+        let ctx = PanickingRunnerContext {
+            service: &service,
+            principal: &principal,
+            first_id: &first_id,
+            deadline,
+        };
+        assert_panicked_job_failed_terminal(&ctx);
+        assert_fresh_start_completes(&ctx);
     }
 
     #[test]

@@ -38,6 +38,17 @@ struct ItemsPageQuery<'a> {
     lock_deadline: Option<Instant>,
 }
 
+/// Parameters for one locked snapshot choice (the non-`self` arguments
+/// of `locked_snapshot_for_job`): the found job and its retained
+/// outcome, snapshotted inside the caller-held lock, plus the page
+/// window the snapshot is resolved for.
+struct LockedSnapshotQuery<'a> {
+    state: &'a JobsState,
+    job: StoredJob,
+    pending: Option<PendingTerminal>,
+    window: PageWindow,
+}
+
 /// Where a report page's items come from, decided INSIDE the locked
 /// section (metadata, ownership, retained snapshot, and the metadata
 /// item count) and resolved OUTSIDE it: the committed items file is
@@ -230,15 +241,15 @@ impl JobStore {
                 let Some(found) = find_owned(state, query.job_id, query.pairing_id) else {
                     return (Err(JobError::NotFound), false);
                 };
-                let snapshot = self.locked_snapshot_for_job(
+                let snapshot = self.locked_snapshot_for_job(LockedSnapshotQuery {
                     state,
-                    found.clone(),
+                    job: found.clone(),
                     pending,
-                    PageWindow {
+                    window: PageWindow {
                         offset: query.offset,
                         limit: query.limit,
                     },
-                );
+                });
                 (snapshot, false)
             },
         )
@@ -304,11 +315,14 @@ impl JobStore {
     /// malformed or missing — is never touched for such a page).
     fn locked_snapshot_for_job(
         &self,
-        state: &JobsState,
-        job: StoredJob,
-        pending: Option<PendingTerminal>,
-        window: PageWindow,
+        query: LockedSnapshotQuery<'_>,
     ) -> Result<LockedReportSnapshot, JobError> {
+        let LockedSnapshotQuery {
+            state,
+            job,
+            pending,
+            window,
+        } = query;
         if let Some(pending) = pending {
             // Total from the outcome in place (no window clone under the
             // lock); the snapshot moves once into the locked snapshot and
