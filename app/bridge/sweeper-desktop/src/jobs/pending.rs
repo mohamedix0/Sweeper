@@ -48,6 +48,24 @@ impl JobStore {
             .insert(job_id.to_string(), pending.clone());
     }
 
+    /// Retain the spawn-failure outcome in memory WITHOUT any durable
+    /// write attempt: the daemon start-request thread must return the
+    /// persisted job handle within the caller's deadline even when the
+    /// store is failing, so durable reconciliation is deferred to the
+    /// existing flush-on-next-operation / recovery flush. Polling
+    /// reaches the terminal `Failed` state through the retained overlay
+    /// and dedupe never resurrects the dead handle meanwhile.
+    pub(crate) fn retain_spawn_failure(&self, job_id: &str, now_unix_secs: u64) {
+        self.retain_pending(
+            job_id,
+            &PendingTerminal {
+                outcome: JobOutcome::Failed("worker_unavailable"),
+                progress: JobProgress::default(),
+                now_unix_secs,
+            },
+        );
+    }
+
     pub(crate) fn clear_pending(&self, job_id: &str) {
         self.pending_terminals
             .lock()
@@ -81,10 +99,13 @@ impl JobStore {
             .collect();
         let mut flushed = 0;
         for (job_id, pending) in &retained {
-            // Stop the loop at the caller's deadline: settlement waits
-            // are capped by it too, so the flush never outlives the
-            // operation that triggered it (remaining outcomes stay
-            // retained for the next operation).
+            // The deadline caps file-lock waits and prevents a NEW
+            // flush attempt from starting after expiry; it does not
+            // bound a flush already in progress — an attempt that
+            // acquired its lock just before the deadline still loads
+            // and writes, and the retained-map snapshot above may
+            // precede this check (remaining outcomes stay retained
+            // for the next operation).
             if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 break;
             }

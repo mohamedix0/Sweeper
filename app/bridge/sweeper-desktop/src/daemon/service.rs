@@ -403,18 +403,15 @@ pub enum JobStartError {
 }
 
 /// Record the terminal outcome for a job whose worker thread could not be
-/// spawned. Uses the same bounded-retry finish as the normal worker path:
-/// when every attempt fails transiently, the store retains the Failed
-/// outcome in memory — polling reaches the terminal state, dedupe never
-/// resurrects the dead handle, and a later flush reconciles it — so the
-/// error here is deliberately discarded only after that retention.
+/// spawned by retaining it in memory ONLY: this runs on the start-request
+/// thread, which must return the persisted job handle within the caller's
+/// deadline even when the store is failing — a durable retry here could
+/// stall the request for seconds. Polling reaches the terminal `Failed`
+/// state through the retained overlay, dedupe never resurrects the dead
+/// handle, and the existing flush-on-next-operation / recovery flush
+/// reconciles it durably once the store recovers.
 fn record_spawn_failure(jobs: &JobStore, job_id: &str, now_unix_secs: u64) {
-    let _ = jobs.finish_with_retry(FinishJobParams {
-        job_id,
-        outcome: JobOutcome::Failed("worker_unavailable"),
-        progress: JobProgress::default(),
-        now_unix_secs,
-    });
+    jobs.retain_spawn_failure(job_id, now_unix_secs);
 }
 
 struct ScanWorker<'a> {
@@ -695,10 +692,10 @@ mod tests {
         // gitignored target-fallback tree, like the sandbox fixtures.
     }
 
-    /// The spawn-failure terminal write gets the same recovery as the
-    /// normal worker finish: with the store failing, the Failed outcome is
-    /// retained (polling shows terminal, dedupe does not resurrect the dead
-    /// handle) and flushes once the store recovers.
+    /// The spawn-failure outcome is retained in memory on the request
+    /// path without any durable write attempt: polling shows the
+    /// terminal overlay, dedupe does not resurrect the dead handle, and
+    /// a later flush reconciles it once the store recovers.
     #[test]
     fn spawn_failure_terminal_write_is_retained_when_store_failing() {
         let jobs = Arc::new(JobStore::new_in_memory());
@@ -869,9 +866,19 @@ mod tests {
         let service = spawn_failure_service(&jobs);
         let principal = spawn_failure_principal();
         jobs.inject_finish_failures(100);
+        // The request thread must return the persisted handle within the
+        // caller deadline budget: with a failing store, durable terminal
+        // retry (backoff sleeps alone exceed this budget) stays off the
+        // request path and the Failed outcome is retained in memory.
+        let start_deadline = Instant::now() + std::time::Duration::from_millis(500);
+        let started_at = Instant::now();
+        let first_id = start_with_failing_spawner(&service, &principal, start_deadline);
+        let elapsed = started_at.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "spawn-failure start must return within the caller deadline budget, took {elapsed:?}"
+        );
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
-
-        let first_id = start_with_failing_spawner(&service, &principal, deadline);
         let ctx = SpawnFailureContext {
             service: &service,
             principal: &principal,

@@ -68,16 +68,35 @@ pub(crate) struct PersistTerminalAttempt<'a> {
     pub(crate) progress: JobProgress,
     pub(crate) now: u64,
     pub(crate) lock_deadline: Option<Instant>,
+    /// Whether a retained outcome already existed when the attempt's
+    /// pre-read snapshot was taken (then the provisional outcome passed
+    /// in already derives from it and needs no lock-side override).
+    pub(crate) had_pre_existing: bool,
 }
 
 /// Parameters for settling one finished terminal-persist attempt: the
-/// job, its retained outcome, and the caller's original lock deadline
+/// job, its provisional retained outcome (selected by the pre-read
+/// snapshot at attempt start), and the caller's original lock deadline
 /// (when it carries one), which caps every settlement lock wait so a
-/// failed attempt never outlives its operation.
+/// failed attempt never outlives its operation. When the locked
+/// transaction selected a different outcome than the provisional one,
+/// settlement replaces `retained.outcome` with that lock-selected
+/// outcome before retaining on failure.
 pub(crate) struct TerminalSettlement<'a> {
     pub(crate) job_id: &'a str,
-    pub(crate) retained: &'a PendingTerminal,
+    pub(crate) retained: PendingTerminal,
     pub(crate) lock_deadline: Option<Instant>,
+}
+
+/// Result of one locked terminal-persist attempt: the persist result
+/// plus, when the outcome selected INSIDE the exclusive transaction
+/// differs from the attempt's provisional outcome, that lock-selected
+/// outcome (`None` keeps the provisional). Threaded out of the
+/// transaction so a failed write retains exactly what the locked
+/// section selected.
+pub(crate) struct TerminalPersistOutcome {
+    pub(crate) result: Result<(), JobError>,
+    pub(crate) selected_override: Option<JobOutcome>,
 }
 
 /// The lock-wait deadline for one bounded store check: the caller's
@@ -593,22 +612,23 @@ impl JobStore {
             progress,
             now_unix_secs: now,
         } = params;
-        // Preserve the ordering decided when THIS attempt starts: a
-        // cancellation already persisted before any retained outcome
-        // exists wins over a completion — in the retained overlay on a
-        // failed write and in the durable retry alike. A retained
-        // outcome from an earlier attempt wins over everything after it
-        // (round-7), and a cancel landing after retention never
-        // rewrites it.
+        // Provisional ordering at attempt start (round-7 retained wins;
+        // pre-persisted cancel converts a completion). A cancel landing
+        // between this pre-read and the locked transaction is re-selected
+        // under that lock and overrides this provisional outcome in
+        // settlement. Selection is by MOVE (clone only a retained prior;
+        // the one remaining deep copy is the retained overlay below).
         let pre_existing = self.pending_terminal(job_id);
-        let mut effective_outcome = outcome.clone();
-        if let Some(previous) = &pre_existing {
-            effective_outcome = previous.outcome.clone();
+        let had_pre_existing = pre_existing.is_some();
+        let effective_outcome = if let Some(previous) = &pre_existing {
+            previous.outcome.clone()
         } else if matches!(outcome, JobOutcome::Completed { .. })
             && self.persisted_cancel_requested(job_id, lock_deadline)
         {
-            effective_outcome = JobOutcome::Cancelled;
-        }
+            JobOutcome::Cancelled
+        } else {
+            outcome
+        };
         let retained = PendingTerminal {
             outcome: effective_outcome.clone(),
             progress: progress.clone(),
@@ -616,20 +636,21 @@ impl JobStore {
         };
         let settlement = TerminalSettlement {
             job_id,
-            retained: &retained,
+            retained,
             lock_deadline,
         };
         if self.consume_injected_finish_failure() {
             return self.retain_unless_persisted_terminal(settlement);
         }
-        let result = self.persist_terminal_attempt(PersistTerminalAttempt {
+        let persist_outcome = self.persist_terminal_attempt(PersistTerminalAttempt {
             job_id,
             outcome: effective_outcome,
             progress,
             now,
             lock_deadline,
+            had_pre_existing,
         });
-        self.settle_finish_attempt(settlement, result)
+        self.settle_finish_attempt(settlement, persist_outcome)
     }
 
     /// Retain `retained` for later reconciliation — unless the PERSISTED
@@ -644,24 +665,30 @@ impl JobStore {
             self.clear_pending(settlement.job_id);
             return Ok(());
         }
-        self.retain_pending(settlement.job_id, settlement.retained);
+        self.retain_pending(settlement.job_id, &settlement.retained);
         Err(JobError::PersistFailed)
     }
 
     /// One locked terminal-persist attempt under the bounded deadline.
+    /// The outcome is (re-)selected inside the exclusive transaction
+    /// (`select_lock_outcome`); a differing selection is threaded out
+    /// via a cell (a failed write discards the transaction's return
+    /// value) so settlement retains the lock-selected outcome.
     fn persist_terminal_attempt(
         &self,
         attempt: PersistTerminalAttempt<'_>,
-    ) -> Result<(), JobError> {
+    ) -> TerminalPersistOutcome {
         let PersistTerminalAttempt {
             job_id,
             outcome,
             progress,
             now,
             lock_deadline,
+            had_pre_existing,
         } = attempt;
         let deadline = bounded_lock_deadline(lock_deadline);
-        self.with_locked_state(
+        let lock_selected = std::cell::RefCell::new(None);
+        let result = self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
                 lock_deadline: Some(deadline),
@@ -680,34 +707,54 @@ impl JobStore {
                 if !job.status.is_active() {
                     return (Ok(()), false);
                 }
-                // Retained-outcome snapshot INSIDE the lock: an outcome
-                // retained by an earlier failed attempt (runner already
-                // returned) wins over a cancel flag persisted afterwards.
-                let retained_wins = self.pending_terminal(job_id).is_some();
+                // Retained-outcome snapshot INSIDE the lock (round-7):
+                // re-select under the lock and thread any differing
+                // lock-selected outcome out for settlement.
+                let retained_at_lock = self.pending_terminal(job_id);
+                let (selected, retained_wins, selected_override) = select_lock_outcome(
+                    outcome,
+                    retained_at_lock,
+                    job.cancel_requested,
+                    had_pre_existing,
+                );
+                if selected_override.is_some() {
+                    *lock_selected.borrow_mut() = selected_override;
+                }
                 job.updated_at_unix_secs = now;
                 job.progress = progress;
-                let event = apply_outcome(job, outcome, items_by_job, retained_wins);
+                let event = apply_outcome(job, selected, items_by_job, retained_wins);
                 let snapshot = job.clone();
                 Self::record(state, now, event, &snapshot);
                 (Ok(()), true)
             },
-        )
+        );
+        TerminalPersistOutcome {
+            result,
+            selected_override: lock_selected.into_inner(),
+        }
     }
 
     /// Settle one terminal-persist attempt: success clears any retained
     /// outcome; a persist failure retains it (subject to the
-    /// persisted-is-terminal check); other errors pass through.
+    /// persisted-is-terminal check), substituting the outcome selected
+    /// inside the locked transaction when it differs from the
+    /// provisional pre-read outcome; other errors pass through.
     fn settle_finish_attempt(
         &self,
-        settlement: TerminalSettlement<'_>,
-        result: Result<(), JobError>,
+        mut settlement: TerminalSettlement<'_>,
+        persist_outcome: TerminalPersistOutcome,
     ) -> Result<(), JobError> {
-        match result {
+        match persist_outcome.result {
             Ok(()) => {
                 self.clear_pending(settlement.job_id);
                 Ok(())
             }
-            Err(JobError::PersistFailed) => self.retain_unless_persisted_terminal(settlement),
+            Err(JobError::PersistFailed) => {
+                if let Some(selected) = persist_outcome.selected_override {
+                    settlement.retained.outcome = selected;
+                }
+                self.retain_unless_persisted_terminal(settlement)
+            }
             Err(error) => Err(error),
         }
     }
@@ -774,6 +821,34 @@ impl JobStore {
                 (Ok(()), dirty)
             },
         )
+    }
+}
+
+/// Re-select the terminal outcome inside the exclusive transaction:
+/// a retained outcome present at lock time wins (round-7), else a
+/// persisted cancel flag converts a completion to `Cancelled`, else
+/// the attempt outcome stands. Returns the outcome to apply, whether
+/// a retained outcome wins, and — when the lock selection differs
+/// from the provisional pre-read outcome — that selection as an
+/// override for settlement to retain on failure.
+fn select_lock_outcome(
+    outcome: JobOutcome,
+    retained_at_lock: Option<PendingTerminal>,
+    cancel_requested: bool,
+    had_pre_existing: bool,
+) -> (JobOutcome, bool, Option<JobOutcome>) {
+    if let Some(retained) = retained_at_lock {
+        if had_pre_existing {
+            (outcome, true, None)
+        } else {
+            let selected = retained.outcome.clone();
+            let selected_override = selected.clone();
+            (selected, true, Some(selected_override))
+        }
+    } else if matches!(outcome, JobOutcome::Completed { .. }) && cancel_requested {
+        (JobOutcome::Cancelled, false, Some(JobOutcome::Cancelled))
+    } else {
+        (outcome, false, None)
     }
 }
 
@@ -1017,6 +1092,119 @@ mod tests {
             matches!(pending.outcome, JobOutcome::Cancelled),
             "pre-finish cancel must win in the retained overlay"
         );
+        assert_eq!(store.flush_pending_terminals(), 1);
+        let flushed = store.get(&job.job_id, None).expect("flushed job");
+        assert_eq!(flushed.status, JobStatus::Cancelled);
+        let page = store
+            .report_page_query(crate::jobs::ReportPageQuery {
+                job_id: &job.job_id,
+                pairing_id: None,
+                offset: 0,
+                limit: 50,
+                lock_deadline: None,
+            })
+            .expect("report page");
+        assert!(page.items.is_empty(), "cancelled flush keeps no items");
+        assert_eq!(page.total_item_count, 0);
+    }
+
+    /// Persist `cancel_requested` for one job directly in the metadata
+    /// file (a stand-in for a locked cancel write), then make the file
+    /// read-only so the next metadata rename fails. Returns the file's
+    /// original permissions for later restoration.
+    #[cfg(windows)]
+    fn persist_cancel_flag_readonly(path: &Path, job_id: &str) -> std::fs::Permissions {
+        let mut doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).expect("read jobs file"))
+                .expect("parse jobs file");
+        let entries = doc
+            .get_mut("jobs")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("jobs array");
+        let entry = entries
+            .iter_mut()
+            .find(|entry| entry.get("job_id").and_then(serde_json::Value::as_str) == Some(job_id))
+            .expect("job entry present");
+        entry["cancel_requested"] = serde_json::Value::Bool(true);
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(&doc).expect("render jobs file"),
+        )
+        .expect("persist cancel flag");
+        let original = std::fs::metadata(path)
+            .expect("jobs file metadata")
+            .permissions();
+        let mut permissions = original.clone();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(path, permissions).expect("make jobs file read-only");
+        original
+    }
+
+    /// Lock-selected retention (round-12): a cancel persisted AFTER the
+    /// finish pre-read but BEFORE the exclusive terminal-write transaction
+    /// selects `Cancelled` inside that transaction; when the write then
+    /// fails, the retained outcome must be that lock-selected `Cancelled`
+    /// (never the pre-read `Completed` snapshot), and the later flush
+    /// persists `Cancelled` with an empty report page.
+    ///
+    /// Deterministic interleave against the real file lock: the test
+    /// thread holds the exclusive store lock, so the spawned finish
+    /// thread's pre-read (bounded 250 ms shared-lock wait) times out
+    /// before it can observe any cancellation. While still holding the
+    /// lock, the test persists the cancel flag directly in the metadata
+    /// file and makes that file read-only, then releases the lock inside
+    /// the finish thread's second bounded window (the exclusive
+    /// terminal-write wait). The transaction therefore runs, selects
+    /// `Cancelled` under the lock, and its metadata write fails at the
+    /// rename over the read-only destination (Windows semantics). This
+    /// test is Windows-gated for exactly that rename behaviour.
+    #[cfg(windows)]
+    #[test]
+    fn cancel_between_preread_and_write_retains_lock_selected_cancelled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = std::sync::Arc::new(JobStore::with_path(path.clone()));
+        let job = create_running_job(&store);
+        let held_lock =
+            crate::pairing::acquire_file_lock(&path, true, None).expect("hold store lock");
+
+        let finish_store = std::sync::Arc::clone(&store);
+        let finish_job_id = job.job_id.clone();
+        let spawned_at = Instant::now();
+        let finish_thread = std::thread::spawn(move || {
+            finish_store.finish(FinishJobParams {
+                job_id: &finish_job_id,
+                outcome: completed_outcome(),
+                progress: JobProgress::default(),
+                now_unix_secs: 1001,
+            })
+        });
+
+        // Persist the cancel flag (direct locked-section stand-in) and
+        // make the metadata write fail, all while the finish thread is
+        // still blocked out of its pre-read by the held lock.
+        let original_permissions = persist_cancel_flag_readonly(&path, &job.job_id);
+
+        // Drop the lock in the middle of the second bounded window:
+        // after the pre-read's 250 ms wait expires, before the terminal
+        // write's own 250 ms wait expires.
+        let drop_at = spawned_at + Duration::from_millis(375);
+        std::thread::sleep(drop_at.saturating_duration_since(Instant::now()));
+        drop(held_lock);
+
+        let first = finish_thread.join().expect("finish thread");
+        assert_eq!(first, Err(JobError::PersistFailed));
+        let pending = store
+            .pending_terminal(&job.job_id)
+            .expect("outcome retained after failed write");
+        assert!(
+            matches!(pending.outcome, JobOutcome::Cancelled),
+            "lock-selected outcome must be retained on failure, got {:?}",
+            pending.outcome
+        );
+
+        std::fs::set_permissions(&path, original_permissions)
+            .expect("restore jobs file permissions");
         assert_eq!(store.flush_pending_terminals(), 1);
         let flushed = store.get(&job.job_id, None).expect("flushed job");
         assert_eq!(flushed.status, JobStatus::Cancelled);
