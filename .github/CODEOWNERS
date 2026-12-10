@@ -1,0 +1,13 @@
+# Sweeper ownership: every path is owner-reviewed. Sensitive areas are listed
+# explicitly so they stay visible even if the catch-all below changes.
+* @mohamedix0
+
+.github/workflows/ @mohamedix0
+.github/CODEOWNERS @mohamedix0
+scripts/ @mohamedix0
+AGENTS.md @mohamedix0
+docs/DELEGATION.md @mohamedix0
+app/Cargo.lock @mohamedix0
+app/Cargo.toml @mohamedix0
+app/frontend/package.json @mohamedix0
+app/frontend/pnpm-lock.yaml @mohamedix0
