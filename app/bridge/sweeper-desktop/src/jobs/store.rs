@@ -241,13 +241,9 @@ impl JobStore {
     ) -> Result<(StoredJob, bool), JobError> {
         let job_id = random_hex(16).map_err(|_| JobError::RandomUnavailable)?;
         let profile_name = params.profile.name.to_string();
-        let retained: std::collections::HashSet<String> = self
-            .pending_terminals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .keys()
-            .cloned()
-            .collect();
+        // Flush attempt at the start of the operation (same process): a
+        // recovered store persists retained terminals before dedupe reads.
+        let _ = self.flush_pending_terminals_bounded(lock_deadline);
         self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
@@ -255,6 +251,17 @@ impl JobStore {
                 preload_items_for: None,
             },
             |state| {
+                // Snapshot retained outcomes INSIDE the locked section so
+                // dedupe decides against the same instant as the persisted
+                // records (a retain landing after an outside snapshot
+                // could otherwise resurrect the dead handle).
+                let retained: std::collections::HashSet<String> = self
+                    .pending_terminals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .keys()
+                    .cloned()
+                    .collect();
                 if let Some(existing) = state.jobs.iter().find(|job| {
                     job.pairing_id == params.pairing_id
                         && job.profile == profile_name
@@ -312,22 +319,26 @@ impl JobStore {
         pairing_id: Option<&str>,
         lock_deadline: Option<Instant>,
     ) -> Result<StoredJob, JobError> {
-        let mut job = self.with_locked_state(
+        // Flush attempt at the start of the operation (same process): a
+        // recovered store persists retained terminals on this poll.
+        let _ = self.flush_pending_terminals_bounded(lock_deadline);
+        let (mut job, pending) = self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
                 lock_deadline,
                 preload_items_for: None,
             },
             |state| {
-                (
-                    find_owned(state, job_id, pairing_id)
-                        .cloned()
-                        .ok_or(JobError::NotFound),
-                    false,
-                )
+                // Snapshot the retained outcome INSIDE the locked section
+                // so the overlay matches the persisted record read here.
+                let pending = self.pending_terminal(job_id);
+                let found = find_owned(state, job_id, pairing_id)
+                    .cloned()
+                    .ok_or(JobError::NotFound);
+                (found.map(|job| (job, pending)), false)
             },
         )?;
-        if let Some(pending) = self.pending_terminal(&job.job_id) {
+        if let Some(pending) = pending {
             apply_pending_overlay(&mut job, &pending);
         }
         Ok(job)
@@ -336,21 +347,24 @@ impl JobStore {
     /// List every job's metadata, newest first (GUI surface). Items are
     /// never loaded or cloned here — only totals ride along.
     pub fn list(&self) -> Result<Vec<StoredJob>, JobError> {
-        let pending: HashMap<String, PendingTerminal> = self
-            .pending_terminals
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let mut jobs = self.with_locked_state(
+        // Flush attempt at the start of the operation (same process).
+        let _ = self.flush_pending_terminals_bounded(None);
+        let (mut jobs, pending) = self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
                 lock_deadline: None,
                 preload_items_for: None,
             },
             |state| {
+                // Snapshot retained outcomes INSIDE the locked section.
+                let pending: HashMap<String, PendingTerminal> = self
+                    .pending_terminals
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 let mut jobs = state.jobs.clone();
                 jobs.reverse();
-                (Ok(jobs), false)
+                (Ok((jobs, pending)), false)
             },
         )?;
         for job in &mut jobs {
@@ -456,7 +470,11 @@ impl JobStore {
             now_unix_secs: now,
             lock_deadline,
         } = request;
-        let pending = self.pending_terminal(job_id);
+        // Flush attempt at the start of the operation (same process): if
+        // the retained outcome persists now, the locked section below sees
+        // the durable terminal record; if it still cannot, the retained
+        // snapshot inside the lock makes this cancel a no-op.
+        let _ = self.flush_pending_terminals_bounded(lock_deadline);
         self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
@@ -464,6 +482,10 @@ impl JobStore {
                 preload_items_for: None,
             },
             |state| {
+                // Snapshot the retained outcome INSIDE the locked section:
+                // a finish that retained after an outside snapshot must
+                // not be overridden by a cancel flag persisted here.
+                let pending = self.pending_terminal(job_id);
                 let Some(job) = find_mut_owned(state, job_id, pairing_id) else {
                     return (Err(JobError::NotFound), false);
                 };
@@ -489,12 +511,55 @@ impl JobStore {
 
     /// Record the worker's terminal outcome (one attempt). A completion
     /// that raced a cancellation request lands as `Cancelled` with no
-    /// report items. The lock wait per attempt is short (250 ms) so a
+    /// report items, unless an earlier attempt already retained the
+    /// outcome (then the retained completion wins; see `apply_outcome`).
+    /// A late attempt over an already-terminal persisted record is a
+    /// no-op success and never re-retains a stale overlay. The lock wait
+    /// per attempt is short (250 ms) so a
     /// wedged peer cannot stall the worker: on `PersistFailed` the outcome
     /// is retained in memory (consulted by polling/report/dedupe) and the
     /// caller reconciles it via [`Self::finish_with_retry`] or
     /// [`Self::flush_pending_terminals`] once the store recovers.
     pub fn finish(&self, params: FinishJobParams<'_>) -> Result<(), JobError> {
+        self.finish_inner(params, None)
+    }
+
+    /// [`Self::finish`] with the caller's original operation deadline
+    /// capping the per-attempt lock wait (used by the flush-at-start of
+    /// job operations so a flush never outlives its operation).
+    pub(crate) fn finish_with_deadline(
+        &self,
+        params: FinishJobParams<'_>,
+        lock_deadline: Option<Instant>,
+    ) -> Result<(), JobError> {
+        self.finish_inner(params, lock_deadline)
+    }
+
+    /// Whether the PERSISTED record for `job_id` is already terminal,
+    /// read without any retained overlay. Bounded shared-lock wait; any
+    /// failure reads as "not terminal" so callers retain conservatively.
+    fn persisted_is_terminal(&self, job_id: &str) -> bool {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        self.with_locked_state(
+            LockedStateContext {
+                exclusive: false,
+                lock_deadline: Some(deadline),
+                preload_items_for: None,
+            },
+            |state| {
+                let terminal =
+                    find_owned(state, job_id, None).is_some_and(|job| !job.status.is_active());
+                (Ok(terminal), false)
+            },
+        )
+        .unwrap_or(false)
+    }
+
+    fn finish_inner(
+        &self,
+        params: FinishJobParams<'_>,
+        lock_deadline: Option<Instant>,
+    ) -> Result<(), JobError> {
         let FinishJobParams {
             job_id,
             outcome,
@@ -502,6 +567,13 @@ impl JobStore {
             now_unix_secs: now,
         } = params;
         if self.consume_injected_finish_failure() {
+            // A late attempt whose persisted job is ALREADY terminal (e.g.
+            // a flush won the race) is a no-op success, never a stale
+            // re-retained overlay.
+            if self.persisted_is_terminal(job_id) {
+                self.clear_pending(job_id);
+                return Ok(());
+            }
             self.retain_pending(
                 job_id,
                 &PendingTerminal {
@@ -518,7 +590,8 @@ impl JobStore {
             now_unix_secs: now,
         };
         let owned_job_id = job_id.to_string();
-        let deadline = Instant::now() + Duration::from_millis(250);
+        let own_deadline = Instant::now() + Duration::from_millis(250);
+        let deadline = lock_deadline.map_or(own_deadline, |deadline| deadline.min(own_deadline));
         let result = self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
@@ -539,9 +612,13 @@ impl JobStore {
                 if !job.status.is_active() {
                     return (Ok(()), false);
                 }
+                // Retained-outcome snapshot INSIDE the lock: an outcome
+                // retained by an earlier failed attempt (runner already
+                // returned) wins over a cancel flag persisted afterwards.
+                let retained_wins = self.pending_terminal(job_id).is_some();
                 job.updated_at_unix_secs = now;
                 job.progress = progress;
-                let event = apply_outcome(job, outcome, items_by_job);
+                let event = apply_outcome(job, outcome, items_by_job, retained_wins);
                 let snapshot = job.clone();
                 Self::record(state, now, event, &snapshot);
                 (Ok(()), true)
@@ -553,6 +630,13 @@ impl JobStore {
                 Ok(())
             }
             Err(JobError::PersistFailed) => {
+                // Never retain a stale overlay over an already-terminal
+                // persisted record: a lock/contention failure on a late
+                // attempt after a successful flush is a no-op success.
+                if self.persisted_is_terminal(&owned_job_id) {
+                    self.clear_pending(&owned_job_id);
+                    return Ok(());
+                }
                 self.retain_pending(&owned_job_id, &retained);
                 Err(JobError::PersistFailed)
             }
@@ -630,9 +714,14 @@ fn apply_outcome(
     job: &mut StoredJob,
     outcome: JobOutcome,
     items_by_job: &mut HashMap<String, Vec<StoredReportItem>>,
+    retained_wins: bool,
 ) -> &'static str {
     match outcome {
-        JobOutcome::Completed { categories, items } if !job.cancel_requested => {
+        // A completion with no retained predecessor still loses to a
+        // cancel persisted during the scan; once an earlier finish attempt
+        // retained this outcome (runner already returned), it wins over a
+        // cancel flag persisted afterwards.
+        JobOutcome::Completed { categories, items } if !job.cancel_requested || retained_wins => {
             job.total_size_bytes = categories.iter().map(|c| c.size_bytes).sum();
             job.total_skipped_count = categories.iter().map(|c| c.skipped_count).sum();
             job.total_item_count = items.len() as u64;
@@ -743,5 +832,188 @@ mod tests {
             store.list().expect("list jobs").is_empty(),
             "expired-deadline create must not persist a job"
         );
+    }
+
+    fn create_running_job(store: &JobStore) -> StoredJob {
+        let (job, deduped) = store
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        assert!(!deduped);
+        store.mark_running(&job.job_id, 1000).expect("mark running");
+        job
+    }
+
+    fn completed_outcome() -> JobOutcome {
+        JobOutcome::Completed {
+            categories: Vec::new(),
+            items: vec![StoredReportItem {
+                item_id: "item-1".to_string(),
+                category: "user-temp".to_string(),
+                label: "Temp".to_string(),
+                risk: "Safe".to_string(),
+                size_bytes: 10,
+                reason_codes: vec!["eligible".to_string()],
+                eligible: true,
+                local_path: "fixture.tmp".to_string(),
+            }],
+        }
+    }
+
+    /// Retained-terminal-wins (#code-review B): a completion whose durable
+    /// write failed transiently (outcome retained after the runner already
+    /// returned) must not be converted to Cancelled by a cancel flag that
+    /// lands afterwards; the flush persists the retained completion. A
+    /// cancel persisted BEFORE any finish attempt (no retained outcome)
+    /// still converts a completion to Cancelled — covered by
+    /// `cancel_before_any_finish_attempt_still_wins_over_completion`.
+    #[test]
+    fn retained_completion_wins_over_late_cancel_flag_on_flush() {
+        let store = JobStore::new_in_memory();
+        let job = create_running_job(&store);
+        store.inject_finish_failures(1);
+        let first = store.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: completed_outcome(),
+            progress: JobProgress::default(),
+            now_unix_secs: 1001,
+        });
+        assert_eq!(first, Err(JobError::PersistFailed));
+        assert_eq!(store.pending_terminal_count(), 1);
+
+        // Simulate the racy cancel that slipped in after the failed finish
+        // attempt retained the outcome (direct locked mutation stands in
+        // for the interleave the snapshot-inside-lock fix narrows).
+        store
+            .with_locked_state(
+                LockedStateContext {
+                    exclusive: true,
+                    lock_deadline: None,
+                    preload_items_for: None,
+                },
+                |state| {
+                    let found = find_mut(state, &job.job_id).expect("job present");
+                    found.cancel_requested = true;
+                    found.updated_at_unix_secs = 1002;
+                    (Ok(()), true)
+                },
+            )
+            .expect("set cancel flag");
+
+        assert_eq!(store.flush_pending_terminals(), 1);
+        let flushed = store.get(&job.job_id, None).expect("flushed job");
+        assert_eq!(flushed.status, JobStatus::Completed);
+        let page = store
+            .report_page_query(crate::jobs::ReportPageQuery {
+                job_id: &job.job_id,
+                pairing_id: None,
+                offset: 0,
+                limit: 50,
+                lock_deadline: None,
+            })
+            .expect("report page");
+        assert_eq!(page.items.len(), 1, "retained completion keeps its items");
+    }
+
+    #[test]
+    fn cancel_before_any_finish_attempt_still_wins_over_completion() {
+        let store = JobStore::new_in_memory();
+        let job = create_running_job(&store);
+        store
+            .request_cancel(&job.job_id, Some("pairing-1"), 1001)
+            .expect("persist cancel");
+        store
+            .finish(FinishJobParams {
+                job_id: &job.job_id,
+                outcome: completed_outcome(),
+                progress: JobProgress::default(),
+                now_unix_secs: 1002,
+            })
+            .expect("finish");
+        let finished = store.get(&job.job_id, None).expect("finished job");
+        assert_eq!(finished.status, JobStatus::Cancelled);
+    }
+
+    /// Snapshot-inside-lock (a): with a retained terminal outcome present,
+    /// an equivalent create must skip the dead handle even though the
+    /// persisted record still reads active.
+    #[test]
+    fn create_after_retained_terminal_does_not_dedupe_dead_handle() {
+        let store = JobStore::new_in_memory();
+        let job = create_running_job(&store);
+        store.inject_finish_failures(1);
+        let _ = store.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: completed_outcome(),
+            progress: JobProgress::default(),
+            now_unix_secs: 1001,
+        });
+        let (second, deduped) = store
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1003,
+            })
+            .expect("equivalent start");
+        assert!(!deduped, "dead handle must not be resurrected");
+        assert_ne!(second.job_id, job.job_id);
+    }
+
+    /// Snapshot-inside-lock (b) at the request surface: cancelling after a
+    /// retained completion returns the terminal overlay and persists no
+    /// cancel flag, so the later flush lands the completion untouched.
+    #[test]
+    fn cancel_after_retained_completion_is_noop_returning_terminal() {
+        let store = JobStore::new_in_memory();
+        let job = create_running_job(&store);
+        store.inject_finish_failures(1);
+        let _ = store.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: completed_outcome(),
+            progress: JobProgress::default(),
+            now_unix_secs: 1001,
+        });
+        let cancelled = store
+            .request_cancel(&job.job_id, Some("pairing-1"), 1002)
+            .expect("cancel after retained completion");
+        assert_eq!(cancelled.status, JobStatus::Completed);
+        assert!(!cancelled.cancel_requested);
+    }
+
+    /// `mark_running` fallback semantics: when the Queued -> Running write
+    /// is dropped transiently, progress callbacks still land (active
+    /// includes Queued) instead of aborting the scan.
+    #[test]
+    fn progress_lands_while_job_still_queued() {
+        let store = JobStore::new_in_memory();
+        let (job, _) = store
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        let progress = JobProgress {
+            completed_targets: 1,
+            total_targets: 2,
+            scanned_items: 5,
+            scanned_bytes: 50,
+            current_target_name: Some("User Temp".to_string()),
+        };
+        store
+            .update_progress(&job.job_id, progress.clone(), 1001)
+            .expect("progress on queued job");
+        let stored = store.get(&job.job_id, None).expect("stored job");
+        assert_eq!(stored.status, JobStatus::Queued);
+        assert_eq!(stored.progress, progress);
     }
 }

@@ -59,12 +59,6 @@ mod tests {
         drop(reacquired);
     }
 
-    /// A caller-supplied connection deadline must bound the job-store lock
-    /// wait itself: with the store lock held by another holder, a request
-    /// whose original deadline is ~200 ms out fails at that deadline — not
-    /// after a fresh multi-second window — and an already-expired deadline
-    /// fails immediately without creating anything.
-
     #[test]
     fn singleton_guard_fails_closed_without_a_file_backing() {
         assert_eq!(

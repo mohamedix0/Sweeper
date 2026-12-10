@@ -37,6 +37,7 @@ mod store;
 pub use model::{
     CancelJobRequest, CategorySummary, CreateJobParams, FinishJobParams, JobError, JobOutcome,
     JobProgress, JobStatus, ReportPage, ReportPageQuery, StoredJob, StoredReportItem,
+    DEFAULT_REPORT_LIMIT, MAX_REPORT_LIMIT,
 };
 pub use profile::{
     config_fingerprint, effective_settings, profile_by_name, ScanProfile, SCAN_PROFILES,

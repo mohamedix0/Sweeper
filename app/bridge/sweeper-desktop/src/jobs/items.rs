@@ -1,10 +1,12 @@
 //! Per-job report items storage: the items directory/file layout beside
 //! the metadata file, the handle-safety predicate for caller-supplied
-//! ids, and bounded paged report reads.
+//! ids, and paged report reads delivering one bounded PAGE slice (the
+//! job's own items file is loaded to slice it; within-job streaming is
+//! out of scope).
 
 use std::path::{Path, PathBuf};
 
-use super::model::{JobError, ReportPage, ReportPageQuery};
+use super::model::{JobError, ReportPage, ReportPageQuery, MAX_REPORT_LIMIT};
 use super::pending::{apply_pending_overlay, pending_items};
 use super::store::{find_owned, JobStore, LockedStateContext};
 
@@ -40,6 +42,8 @@ impl JobStore {
     /// One bounded report page for a job: metadata plus only the requested
     /// slice `[offset, offset + limit)` of its per-job items (loaded from
     /// that job's items file alone, or from a retained terminal outcome).
+    /// The store enforces the page bound itself (`1..=200`, else
+    /// `InvalidInput`) regardless of caller.
     pub fn report_page_query(&self, query: ReportPageQuery<'_>) -> Result<ReportPage, JobError> {
         let ReportPageQuery {
             job_id,
@@ -48,14 +52,21 @@ impl JobStore {
             limit,
             lock_deadline,
         } = query;
-        let pending = self.pending_terminal(job_id);
-        let (mut job, all_items) = self.with_locked_state(
+        if limit == 0 || limit > MAX_REPORT_LIMIT {
+            return Err(JobError::InvalidInput);
+        }
+        // Flush attempt at the start of the operation (same process).
+        let _ = self.flush_pending_terminals_bounded(lock_deadline);
+        let (mut job, all_items, pending) = self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
                 lock_deadline,
                 preload_items_for: Some(job_id),
             },
             |state| {
+                // Snapshot the retained outcome INSIDE the locked section
+                // so items/overlay match the persisted record read here.
+                let pending = self.pending_terminal(job_id);
                 let Some(found) = find_owned(state, job_id, pairing_id) else {
                     return (Err(JobError::NotFound), false);
                 };
@@ -68,7 +79,7 @@ impl JobStore {
                         .cloned()
                         .unwrap_or_default(),
                 };
-                (Ok((job, items)), false)
+                (Ok((job, items, pending)), false)
             },
         )?;
         if let Some(pending) = &pending {

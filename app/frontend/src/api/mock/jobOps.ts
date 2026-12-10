@@ -36,36 +36,45 @@ function isValidOffset(value: number): boolean {
 function parseCursor(cursor: string | null): number {
   if (cursor == null) return 0;
   // Mirror the desktop parser: the whole string must be a decimal offset
-  // (a trailing suffix such as "12abc" is invalid, not offset 12).
+  // (a trailing suffix such as "12abc" is invalid, not offset 12). Like
+  // Rust's `usize` parse, arbitrarily large digit strings are ACCEPTED
+  // (a past-end offset yields an empty page), so values past the safe
+  // JS integer range clamp to MAX_SAFE_INTEGER instead of rejecting.
   if (!/^\+?\d+$/.test(cursor)) err({ code: 'invalidInput', reason: 'invalid cursor' });
-  const offset = Number(cursor);
-  if (!Number.isSafeInteger(offset) || !isValidOffset(offset)) {
-    err({ code: 'invalidInput', reason: 'invalid cursor' });
-  }
+  const parsed = BigInt(cursor);
+  const offset =
+    parsed > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(parsed);
+  if (!isValidOffset(offset)) err({ code: 'invalidInput', reason: 'invalid cursor' });
   return offset;
 }
 
 function reportPage(job: MockJob, offset: number, limit: number): ScanReportPage {
-  const items = job.reportItems.slice(offset, offset + limit);
+  // Desktop parity: report items exist only once a job completes; every
+  // other status reports a well-formed empty page (total 0).
+  const visibleItems = job.status === 'Completed' ? job.reportItems : [];
+  const items = visibleItems.slice(offset, offset + limit);
   const nextOffset = offset + items.length;
   return {
     jobId: job.jobId,
     status: job.status,
     items: items.map((item) => ({ ...item })),
-    nextCursor: nextOffset < job.reportItems.length ? String(nextOffset) : null,
-    totalItemCount: String(job.reportItems.length),
+    nextCursor: nextOffset < visibleItems.length ? String(nextOffset) : null,
+    totalItemCount: String(visibleItems.length),
   };
 }
 
 export function buildJobApi(ctx: MockCtx) {
   return {
     async listScanJobs() {
-      return ctx.jobs.map(toScanJob);
+      // Store parity: newest first (jobs are seeded oldest-first).
+      return [...ctx.jobs].reverse().map(toScanJob);
     },
     async getScanJobReport(jobId: string, limit: number, cursor: string | null): Promise<ScanReportPage> {
-      const job = findJob(ctx, jobId);
+      // Desktop parity: pagination validation runs BEFORE the job lookup
+      // (daemon_jobs / MCP validate limit+cursor first).
       const limitValue = effectiveLimit(limit);
       const offset = parseCursor(cursor);
+      const job = findJob(ctx, jobId);
       return reportPage(job, offset, limitValue);
     },
     async cancelScanJob(jobId: string) {

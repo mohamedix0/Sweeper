@@ -44,6 +44,13 @@ export function buildTestApi(ctx: MockCtx) {
     seedScanJob(job: MockJob) {
       ctx.jobs.push(job);
     },
+    // Mock-only transition seam for E2E cache-refresh coverage: flips a
+    // seeded job's status in place (Running -> Completed) so the real
+    // component poll/transition wiring can be exercised end to end.
+    setScanJobStatus(jobId: string, status: MockJob['status']) {
+      const job = ctx.jobs.find((candidate) => candidate.jobId === jobId);
+      if (job) job.status = status;
+    },
     invalidateItem(itemId: string, options?: { reason?: string; abort?: boolean }) {
       ctx.revalidation.set(itemId, {
         reason: options?.reason ?? 'failed re-validation',

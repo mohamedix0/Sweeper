@@ -170,6 +170,13 @@ jobs:
           New-Item -ItemType Directory -Force -Path $cargoBin | Out-Null
           $zip = Join-Path $env:RUNNER_TEMP "cargo-mutants-x86_64-pc-windows-msvc.zip"
           Invoke-WebRequest -Uri $url -OutFile $zip
+          # SHA-256 pin for the v27.1.0 windows-msvc zip asset, recorded
+          # 2026-12-10 from the release download (verified locally).
+          $expectedSha256 = "2A2F00E47D4B458262A41501B0820AA26015FD35779903D2C8B30B2993F36791"
+          $actualSha256 = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash
+          if ($actualSha256 -ne $expectedSha256) {
+            throw "cargo-mutants zip checksum mismatch: expected $expectedSha256, got $actualSha256"
+          }
           $extractDir = Join-Path $env:RUNNER_TEMP "cargo-mutants-extract"
           Expand-Archive -LiteralPath $zip -DestinationPath $extractDir -Force
           Copy-Item -LiteralPath (Join-Path $extractDir "cargo-mutants.exe") -Destination $cargoBin -Force

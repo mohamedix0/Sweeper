@@ -57,20 +57,28 @@ pub fn profile_by_name(name: &str) -> Option<ScanProfile> {
 /// (minimum age, elevation targets) are preserved for `full`; downstream
 /// Protected Path / allowlist rules still apply inside the scanner.
 pub fn effective_settings(profile: ScanProfile, settings: &SweeperSettings) -> SweeperSettings {
-    if profile.name == "developer-caches" {
-        let mut effective = settings.clone();
-        effective.enable_tier1 = false;
-        effective.enable_tier2 = true;
-        effective.enable_tier3 = false;
-        effective.enable_elevation_targets = false;
-        effective.custom_paths.clear();
-        effective
-    } else {
-        let mut effective = settings.clone();
-        effective.enable_tier1 = true;
-        effective.enable_tier2 = true;
-        effective.enable_tier3 = true;
-        effective
+    // Explicit arms only: an unrecognized profile name must NEVER fall
+    // through to the `full` tier-forcing behavior. (`profile_by_name`
+    // gates unknown names at the service boundary before this is called;
+    // the safe fallback here keeps the contract honest regardless.)
+    match profile.name {
+        "full" => {
+            let mut effective = settings.clone();
+            effective.enable_tier1 = true;
+            effective.enable_tier2 = true;
+            effective.enable_tier3 = true;
+            effective
+        }
+        "developer-caches" => {
+            let mut effective = settings.clone();
+            effective.enable_tier1 = false;
+            effective.enable_tier2 = true;
+            effective.enable_tier3 = false;
+            effective.enable_elevation_targets = false;
+            effective.custom_paths.clear();
+            effective
+        }
+        _ => settings.clone(),
     }
 }
 
@@ -80,21 +88,86 @@ pub fn effective_settings(profile: ScanProfile, settings: &SweeperSettings) -> S
 pub fn config_fingerprint(profile: &str, settings: &SweeperSettings) -> String {
     let mut hasher = Sha256::new();
     hasher.update(profile.as_bytes());
+    // `allow_delete_unknown` is deliberately excluded: it governs analyzer
+    // selection, not scan scope, so it must not split dedupe.
     hasher.update(
         format!(
-            "|t1={}|t2={}|t3={}|elev={}|age={}|unknown={}|stale={}",
+            "|t1={}|t2={}|t3={}|elev={}|age={}|stale={}",
             settings.enable_tier1,
             settings.enable_tier2,
             settings.enable_tier3,
             settings.enable_elevation_targets,
             settings.min_age_hours,
-            settings.allow_delete_unknown,
             settings.stale_project_days,
         )
         .as_bytes(),
     );
-    for path in &settings.custom_paths {
+    // Custom Paths enter sorted, so the same path set in a different order
+    // fingerprints identically (order-insensitive dedupe).
+    let mut sorted_paths: Vec<&str> = settings.custom_paths.iter().map(String::as_str).collect();
+    sorted_paths.sort_unstable();
+    for path in sorted_paths {
         hasher.update(hash_hex(path).as_bytes());
     }
     hex::encode(hasher.finalize())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings_with_tiers_off_and_paths(paths: &[&str]) -> SweeperSettings {
+        SweeperSettings {
+            enable_tier1: false,
+            enable_tier2: false,
+            enable_tier3: false,
+            enable_elevation_targets: false,
+            custom_paths: paths.iter().map(|path| path.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn unknown_profile_effective_settings_are_unchanged() {
+        // `profile_by_name` gates unknown names at the service boundary, but
+        // the settings contract itself must never force tiers (or clear
+        // Custom Paths) for a profile it does not explicitly recognize.
+        let unknown = ScanProfile {
+            name: "unknown-future",
+            required_scope: "scan:unknown",
+            includes_c_scan: false,
+            scope_labels: &[],
+        };
+        let settings = settings_with_tiers_off_and_paths(&["alpha", "beta"]);
+        let effective = effective_settings(unknown, &settings);
+        assert_eq!(effective, settings);
+    }
+
+    #[test]
+    fn fingerprint_is_custom_path_order_insensitive() {
+        let forward = settings_with_tiers_off_and_paths(&["alpha", "beta", "gamma"]);
+        let reversed = settings_with_tiers_off_and_paths(&["gamma", "beta", "alpha"]);
+        assert_eq!(
+            config_fingerprint("full", &forward),
+            config_fingerprint("full", &reversed),
+            "same Custom Path set in a different order must dedupe together"
+        );
+    }
+
+    #[test]
+    fn fingerprint_excludes_allow_delete_unknown() {
+        let denied = SweeperSettings {
+            allow_delete_unknown: false,
+            ..settings_with_tiers_off_and_paths(&["alpha"])
+        };
+        let allowed = SweeperSettings {
+            allow_delete_unknown: true,
+            ..settings_with_tiers_off_and_paths(&["alpha"])
+        };
+        assert_eq!(
+            config_fingerprint("full", &denied),
+            config_fingerprint("full", &allowed),
+            "allow_delete_unknown is not part of the dedupe fingerprint shape"
+        );
+    }
 }

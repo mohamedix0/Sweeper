@@ -40,6 +40,23 @@ pub type ScanRunner = Arc<
 /// settings (the daemon reloads the GUI `settings.json` on every start).
 pub type SettingsProvider = Arc<dyn Fn() -> SweeperSettings + Send + Sync>;
 
+/// Injected worker-thread spawner seam: production uses the real
+/// `std::thread::Builder`; tests inject a failing spawner to drive the
+/// genuine `spawned.is_err()` arm of `spawn_worker`. The job body arrives
+/// boxed so a failing spawner can drop it without running it.
+pub type ThreadSpawner = Arc<
+    dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>> + Send + Sync,
+>;
+
+/// The production spawner: a real named worker thread per scan job.
+pub fn production_thread_spawner() -> ThreadSpawner {
+    Arc::new(|job| {
+        std::thread::Builder::new()
+            .name("sweeper-scan-job".to_string())
+            .spawn(job)
+    })
+}
+
 /// Settings provider reading one explicit settings file through the existing
 /// validated loader (missing/invalid file yields safe defaults).
 pub fn settings_provider_for_path(path: std::path::PathBuf) -> SettingsProvider {
@@ -92,6 +109,9 @@ pub struct JobComponents {
     pub runner: ScanRunner,
     /// Settings source sampled when a job starts.
     pub settings_provider: SettingsProvider,
+    /// Worker-thread spawner seam (real threads in production; a failing
+    /// spawner in the spawn-failure test).
+    pub spawner: ThreadSpawner,
 }
 
 /// Request for one minimized, paginated report page of an owned job.
@@ -118,6 +138,7 @@ pub struct DaemonService<C: Clock> {
     jobs: Arc<JobStore>,
     runner: ScanRunner,
     settings_provider: SettingsProvider,
+    spawner: ThreadSpawner,
     cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
@@ -134,6 +155,7 @@ impl<C: Clock> DaemonService<C> {
                 jobs: Arc::new(JobStore::new_in_memory()),
                 runner: production_scan_runner(),
                 settings_provider: Arc::new(SweeperSettings::default),
+                spawner: production_thread_spawner(),
             },
         )
     }
@@ -149,6 +171,7 @@ impl<C: Clock> DaemonService<C> {
             jobs,
             runner,
             settings_provider,
+            spawner,
         } = components;
         Self {
             store,
@@ -156,6 +179,7 @@ impl<C: Clock> DaemonService<C> {
             jobs,
             runner,
             settings_provider,
+            spawner,
             cancels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -343,22 +367,20 @@ impl<C: Clock> DaemonService<C> {
         }
         let cancels = Arc::clone(&self.cancels);
         let worker_job_id = job_id.clone();
-        let spawned = std::thread::Builder::new()
-            .name("sweeper-scan-job".to_string())
-            .spawn(move || {
-                run_scan_worker(ScanWorker {
-                    job_id: &worker_job_id,
-                    jobs: Arc::clone(&jobs),
-                    runner: &runner,
-                    settings: &settings,
-                    cancel,
-                    now: Arc::clone(&tick),
-                });
-                cancels
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&worker_job_id);
+        let spawned = (self.spawner)(Box::new(move || {
+            run_scan_worker(ScanWorker {
+                job_id: &worker_job_id,
+                jobs: Arc::clone(&jobs),
+                runner: &runner,
+                settings: &settings,
+                cancel,
+                now: Arc::clone(&tick),
             });
+            cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&worker_job_id);
+        }));
         if spawned.is_err() {
             record_spawn_failure(&self.jobs, &job_id, self.clock.now_unix_secs());
             self.cancels
@@ -445,11 +467,20 @@ fn spawn_cancellation_watcher(
 /// even during progress-silent stretches.
 fn run_scan_worker(worker: ScanWorker<'_>) {
     let now_fn = Arc::clone(&worker.now);
+    // Best-effort Queued -> Running: if this write is dropped transiently
+    // the job stays Queued, progress callbacks still land
+    // (`update_progress` accepts any active state, Queued included) and
+    // the terminal finish records the outcome — a dropped mark_running
+    // must never abort the scan, so the discard is deliberate here.
     let _ = worker.jobs.mark_running(worker.job_id, now_fn());
     let jobs = Arc::clone(&worker.jobs);
     let job_id = worker.job_id.to_string();
     let cancel_flag = Arc::clone(&worker.cancel);
     let cb_now = Arc::clone(&now_fn);
+    // In-hand copy of the latest progress: the fallback for
+    // `summarize_outcome` if re-reading the job record fails there.
+    let last_progress: Arc<Mutex<JobProgress>> = Arc::new(Mutex::new(JobProgress::default()));
+    let cb_last_progress = Arc::clone(&last_progress);
     let progress_cb: ScanProgressCallback = Arc::new(move |progress| {
         if jobs.is_cancel_requested(&job_id) {
             cancel_flag.store(true, Ordering::Relaxed);
@@ -461,6 +492,7 @@ fn run_scan_worker(worker: ScanWorker<'_>) {
             scanned_bytes: progress.scanned_bytes,
             current_target_name: progress.current_target_name.clone(),
         };
+        *cb_last_progress.lock().unwrap_or_else(|e| e.into_inner()) = mapped.clone();
         let _ = jobs.update_progress(&job_id, mapped, cb_now());
     });
     let watcher_stop = Arc::new(AtomicBool::new(false));
@@ -475,7 +507,12 @@ fn run_scan_worker(worker: ScanWorker<'_>) {
     if let Some(watcher) = watcher {
         let _ = watcher.join();
     }
-    let (outcome, final_progress) = summarize_outcome(&worker.jobs, worker.job_id, result);
+    let fallback_progress = last_progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let (outcome, final_progress) =
+        summarize_outcome(&worker.jobs, worker.job_id, result, fallback_progress);
     // Bounded retry/backoff on the terminal write happens HERE, inside the
     // worker, before ownership (the cancel registry entry) is released by
     // the spawner. If every attempt still fails transiently, the store
@@ -493,11 +530,14 @@ fn summarize_outcome(
     jobs: &JobStore,
     job_id: &str,
     result: Result<ScanReport, ScanError>,
+    fallback_progress: JobProgress,
 ) -> (JobOutcome, JobProgress) {
-    let progress = jobs
-        .get(job_id, None)
-        .map(|job| job.progress)
-        .unwrap_or_default();
+    // Prefer the persisted record; if re-reading it fails, fall back to
+    // the worker's in-hand latest progress instead of losing it entirely.
+    let progress = match jobs.get(job_id, None) {
+        Ok(job) => job.progress,
+        Err(_) => fallback_progress,
+    };
     match result {
         Ok(report) => {
             let completed = completed_report(&report);
@@ -692,6 +732,109 @@ mod tests {
         assert_eq!(jobs.flush_pending_terminals(), 1);
         let persisted = jobs.get(&job.job_id, None).expect("persisted job");
         assert_eq!(persisted.status, crate::jobs::JobStatus::Failed);
+    }
+
+    /// The REAL `spawned.is_err()` arm (not just the helper): with a
+    /// failing spawner seam and a failing store, `start_profile_scan`
+    /// records the terminal Failed outcome (retained, never stuck
+    /// Queued), cleans the cancel registry, and does not resurrect the
+    /// dead handle on an equivalent start; once the store recovers, the
+    /// next normal status op flushes the retained outcome to disk.
+    #[test]
+    fn spawn_failure_arm_records_terminal_and_cleans_cancel_registry() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let failing_spawner: ThreadSpawner = Arc::new(|_job| {
+            Err(std::io::Error::other("test spawn failure"))
+        });
+        let service = DaemonService::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(1000),
+            JobComponents {
+                jobs: Arc::clone(&jobs),
+                runner: production_scan_runner(),
+                settings_provider: Arc::new(SweeperSettings::default),
+                spawner: failing_spawner,
+            },
+        );
+        let principal = AuthenticatedPrincipal {
+            principal_name: "Host".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            scopes: vec!["scan:full".to_string(), "status".to_string()],
+        };
+        jobs.inject_finish_failures(100);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+
+        let started = service
+            .start_profile_scan(&principal, "full", deadline)
+            .expect("start returns a handle even when spawning fails");
+        assert!(!started.deduped);
+        let first_id = started.job.job_id.clone();
+        assert!(
+            !service
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(&first_id),
+            "cancel registry entry must be cleaned on spawn failure"
+        );
+        let polled = service
+            .get_scan_job(&principal, &first_id, deadline)
+            .expect("poll spawned-failed job");
+        assert_eq!(polled["status"], "failed", "job must not stick Queued");
+        assert_eq!(polled["failure_reason"], "worker_unavailable");
+        assert_eq!(jobs.pending_terminal_count(), 1, "outcome retained");
+
+        // Equivalent start must not resurrect the dead handle.
+        let second = service
+            .start_profile_scan(&principal, "full", deadline)
+            .expect("equivalent start");
+        assert!(!second.deduped, "dead handle must not be resurrected");
+        assert_ne!(second.job.job_id, first_id);
+
+        // Store recovers: a NORMAL status op flushes (no manual flush).
+        jobs.inject_finish_failures(0);
+        let recovered = service
+            .get_scan_job(&principal, &first_id, deadline)
+            .expect("poll after recovery");
+        assert_eq!(recovered["status"], "failed");
+        assert_eq!(
+            jobs.pending_terminal_count(),
+            0,
+            "status op must have flushed retained terminals"
+        );
+        let persisted = jobs.get(&first_id, None).expect("persisted job");
+        assert_eq!(persisted.status, crate::jobs::JobStatus::Failed);
+        assert_eq!(
+            persisted.failure_reason.as_deref(),
+            Some("worker_unavailable")
+        );
+        assert!(
+            service
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "no cancel registry entries may leak from failed spawns"
+        );
+    }
+
+    #[test]
+    fn summarize_outcome_falls_back_to_in_hand_progress_when_reread_fails() {
+        let fallback = JobProgress {
+            completed_targets: 2,
+            total_targets: 3,
+            scanned_items: 7,
+            scanned_bytes: 70,
+            current_target_name: Some("User Temp".to_string()),
+        };
+        let (outcome, progress) = summarize_outcome(
+            &JobStore::unconfigured(),
+            "missing-job",
+            Err(ScanError::Cancelled),
+            fallback.clone(),
+        );
+        assert!(matches!(outcome, JobOutcome::Cancelled));
+        assert_eq!(progress, fallback);
     }
 
     /// Persisted (GUI) cancellation must reach a worker whose runner is

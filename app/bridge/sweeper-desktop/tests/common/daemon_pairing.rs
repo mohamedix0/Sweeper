@@ -318,6 +318,7 @@ pub fn make_job_fixture_with_provider(
             jobs: Arc::clone(&jobs),
             runner,
             settings_provider,
+            spawner: sweeper_desktop::daemon::production_thread_spawner(),
         },
     );
     let (addr, _join) = spawn_loopback(service).expect("daemon binds loopback");

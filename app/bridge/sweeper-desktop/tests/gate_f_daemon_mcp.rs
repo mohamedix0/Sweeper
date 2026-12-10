@@ -9,6 +9,27 @@ mod common;
 use common::*;
 use sweeper_desktop::commands_impl;
 
+/// Whether `needle` occurs in `text` without an immediately preceding
+/// negation word, so a description that says a tool "never deletes"
+/// does not trip the dangerous-capability scan (round-7 Nit 8b).
+fn contains_unnegated(text: &str, needle: &str) -> bool {
+    let hay = text.to_lowercase();
+    let mut start = 0;
+    while let Some(relative) = hay[start..].find(needle) {
+        let index = start + relative;
+        let prefix = hay[..index].trim_end();
+        let previous_word = prefix
+            .rsplit(|c: char| !c.is_ascii_alphabetic())
+            .next()
+            .unwrap_or("");
+        if !matches!(previous_word, "no" | "never" | "not" | "cannot") {
+            return true;
+        }
+        start = index + needle.len();
+    }
+    false
+}
+
 #[test]
 fn tools_list_returns_status_and_scan_job_tools_only() {
     let fx = make_fixture();
@@ -42,12 +63,34 @@ fn tools_list_returns_status_and_scan_job_tools_only() {
         "exactly the status and scan-job tools may be listed: {body}"
     );
     // No decision-execution or deletion capability is advertised (#194 owns
-    // decisions/execution; #193 is read-only scan + report + cancel).
+    // decisions/execution; #193 is read-only scan + report + cancel). The
+    // scan covers DESCRIPTIONS as well as names, with negation-aware
+    // matching so honest "never deletes"-style wording cannot false-trip.
+    let descriptions: Vec<&str> = tools
+        .iter()
+        .map(|tool| {
+            let description = tool["description"]
+                .as_str()
+                .expect("tool description present for the scan");
+            assert!(
+                !description.trim().is_empty(),
+                "description must be scannable: {tool}"
+            );
+            description
+        })
+        .collect();
     for dangerous in ["clean", "delete", "execute", "approve", "decision"] {
         assert!(
             !names.iter().any(|name| name.contains(dangerous)),
             "tools/list must not advertise a {dangerous} capability: {names:?}"
         );
+        for (name, description) in names.iter().zip(&descriptions) {
+            let advertised = format!("{name} {description}");
+            assert!(
+                !contains_unnegated(&advertised, dangerous),
+                "tools/list must not advertise a {dangerous} capability in {name}: {description}"
+            );
+        }
     }
 
     // Authenticated discovery exposes the same tool surface.

@@ -187,6 +187,14 @@ pub struct FinishJobParams<'a> {
     pub now_unix_secs: u64,
 }
 
+/// Default report page size when a caller does not name one (single
+/// source for the MCP and GUI pagination parsers).
+pub const DEFAULT_REPORT_LIMIT: usize = 50;
+
+/// Maximum report page size accepted by the store, MCP, and GUI parsers
+/// (single source; enforced in the store layer regardless of caller).
+pub const MAX_REPORT_LIMIT: usize = 200;
+
 /// Job-store errors. Messages are fixed categories only: no paths, secrets,
 /// or OS detail ever cross this boundary.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -194,6 +202,9 @@ pub enum JobError {
     /// No job with that id exists for the requesting principal.
     #[error("scan job not found")]
     NotFound,
+    /// Caller-supplied input failed validation (fixed category only).
+    #[error("invalid limit")]
+    InvalidInput,
     /// Persistence failed (sanitized).
     #[error("failed to persist scan job state")]
     PersistFailed,
@@ -214,7 +225,7 @@ pub struct ReportPageQuery<'a> {
     pub pairing_id: Option<&'a str>,
     /// Zero-based item offset.
     pub offset: usize,
-    /// Maximum items on the page.
+    /// Maximum items on the page (validated by the store: `1..=200`).
     pub limit: usize,
     /// Absolute lock-wait deadline, when the caller carries one.
     pub lock_deadline: Option<Instant>,

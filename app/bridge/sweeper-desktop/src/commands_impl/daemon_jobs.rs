@@ -13,17 +13,22 @@ use crate::clock::Clock;
 use crate::jobs::{JobError, JobStatus, ReportPageQuery, StoredJob};
 use crate::AppState;
 
-/// Maximum report page size accepted by the GUI command (mirrors the MCP
-/// report tool bound).
-pub const MAX_REPORT_LIMIT: u32 = 200;
+/// Maximum report page size accepted by the GUI command. Single source
+/// lives in the jobs model (`crate::jobs::MAX_REPORT_LIMIT`); this `u32`
+/// alias keeps the command-layer shape.
+pub const MAX_REPORT_LIMIT: u32 = crate::jobs::MAX_REPORT_LIMIT as u32;
 
-/// Default report page size when the caller passes `0`.
-pub const DEFAULT_REPORT_LIMIT: u32 = 50;
+/// Default report page size when the caller passes `0` (single source in
+/// the jobs model).
+pub const DEFAULT_REPORT_LIMIT: u32 = crate::jobs::DEFAULT_REPORT_LIMIT as u32;
 
 fn map_error(err: JobError) -> ContractError {
     match err {
         JobError::NotFound => ContractError::NotFound {
             reason: "scan job not found".into(),
+        },
+        JobError::InvalidInput => ContractError::InvalidInput {
+            reason: "invalid limit".into(),
         },
         JobError::PersistFailed => ContractError::Internal {
             reason: "failed to persist scan jobs".into(),
@@ -179,4 +184,42 @@ pub fn cancel_scan_job<C: Clock>(
         .request_cancel(&job_id, None, now)
         .map_err(map_error)?;
     Ok(job_dto(&job))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagination_zero_limit_selects_default_and_bounds_are_inclusive() {
+        assert_eq!(parse_pagination(0, None), Ok((50, 0)));
+        assert_eq!(parse_pagination(1, Some("0".to_string())), Ok((1, 0)));
+        assert_eq!(
+            parse_pagination(MAX_REPORT_LIMIT, Some("199".to_string())),
+            Ok((200, 199))
+        );
+    }
+
+    #[test]
+    fn pagination_rejects_oversized_limit_with_invalid_input() {
+        assert_eq!(
+            parse_pagination(MAX_REPORT_LIMIT + 1, None),
+            Err(ContractError::InvalidInput {
+                reason: "invalid limit".into()
+            })
+        );
+    }
+
+    #[test]
+    fn pagination_rejects_invalid_cursor_with_invalid_input() {
+        for cursor in ["abc", "1.5", "-1", "", " 1"] {
+            assert_eq!(
+                parse_pagination(50, Some(cursor.to_string())),
+                Err(ContractError::InvalidInput {
+                    reason: "invalid cursor".into()
+                }),
+                "cursor {cursor:?} must be rejected"
+            );
+        }
+    }
 }

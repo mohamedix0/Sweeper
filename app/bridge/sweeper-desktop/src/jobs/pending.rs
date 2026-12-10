@@ -2,6 +2,8 @@
 //! outcome is kept in memory here — polling/report reads overlay it and
 //! dedupe ignores the dead handle until a flush reconciles it to disk.
 
+use std::time::Instant;
+
 use super::model::{
     FinishJobParams, JobOutcome, JobProgress, JobStatus, StoredJob, StoredReportItem,
 };
@@ -57,6 +59,19 @@ impl JobStore {
     /// each; returns how many were flushed to durable storage. Retained
     /// outcomes whose write still fails stay retained.
     pub fn flush_pending_terminals(&self) -> usize {
+        self.flush_pending_terminals_bounded(None)
+    }
+
+    /// [`Self::flush_pending_terminals`] bounded by the caller's original
+    /// operation deadline: job operations attempt this at their start so a
+    /// recovered store persists retained terminals on the next normal
+    /// operation (no manual/test-only flush needed). An already-expired
+    /// deadline skips the attempt entirely; a live one caps every finish
+    /// lock wait. With nothing retained this is a cheap no-op.
+    pub(crate) fn flush_pending_terminals_bounded(&self, lock_deadline: Option<Instant>) -> usize {
+        if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return 0;
+        }
         let retained: Vec<(String, PendingTerminal)> = self
             .pending_terminals
             .lock()
@@ -67,12 +82,15 @@ impl JobStore {
         let mut flushed = 0;
         for (job_id, pending) in &retained {
             if self
-                .finish(FinishJobParams {
-                    job_id,
-                    outcome: pending.outcome.clone(),
-                    progress: pending.progress.clone(),
-                    now_unix_secs: pending.now_unix_secs,
-                })
+                .finish_with_deadline(
+                    FinishJobParams {
+                        job_id,
+                        outcome: pending.outcome.clone(),
+                        progress: pending.progress.clone(),
+                        now_unix_secs: pending.now_unix_secs,
+                    },
+                    lock_deadline,
+                )
                 .is_ok()
             {
                 flushed += 1;
@@ -83,13 +101,17 @@ impl JobStore {
 }
 
 /// Overlay a retained terminal outcome onto a persisted job record so
-/// reads observe the terminal state before the durable write lands. Mirrors
-/// [`apply_outcome`]'s semantics, including the cancellation race.
+/// reads observe the terminal state before the durable write lands. A
+/// retained outcome only exists AFTER a finish attempt determined the
+/// outcome (the runner already returned), so it wins over a cancel flag
+/// persisted afterwards — mirroring the flush-side rule in
+/// `apply_outcome` (a cancel persisted before ANY finish attempt, with
+/// nothing retained, still converts a completion via that path).
 pub(crate) fn apply_pending_overlay(job: &mut StoredJob, pending: &PendingTerminal) {
     job.progress = pending.progress.clone();
     job.updated_at_unix_secs = pending.now_unix_secs;
     match &pending.outcome {
-        JobOutcome::Completed { categories, items } if !job.cancel_requested => {
+        JobOutcome::Completed { categories, items } => {
             job.total_size_bytes = categories.iter().map(|c| c.size_bytes).sum();
             job.total_skipped_count = categories.iter().map(|c| c.skipped_count).sum();
             job.total_item_count = items.len() as u64;
@@ -97,7 +119,7 @@ pub(crate) fn apply_pending_overlay(job: &mut StoredJob, pending: &PendingTermin
             job.failure_reason = None;
             job.status = JobStatus::Completed;
         }
-        JobOutcome::Completed { .. } | JobOutcome::Cancelled => {
+        JobOutcome::Cancelled => {
             job.status = JobStatus::Cancelled;
         }
         JobOutcome::Failed(reason) => {
@@ -107,12 +129,12 @@ pub(crate) fn apply_pending_overlay(job: &mut StoredJob, pending: &PendingTermin
     }
 }
 
-/// The items a retained outcome contributes to a report read: the completed
-/// items, unless the completion raced a cancellation (then none, exactly
-/// like the durable path).
-pub(crate) fn pending_items(pending: &PendingTerminal, job: &StoredJob) -> Vec<StoredReportItem> {
+/// The items a retained outcome contributes to a report read: the
+/// completed items (a retained outcome wins over a later-persisted cancel
+/// flag, exactly like the flush path; see [`apply_pending_overlay`]).
+pub(crate) fn pending_items(pending: &PendingTerminal, _job: &StoredJob) -> Vec<StoredReportItem> {
     match &pending.outcome {
-        JobOutcome::Completed { items, .. } if !job.cancel_requested => items.clone(),
+        JobOutcome::Completed { items, .. } => items.clone(),
         _ => Vec::new(),
     }
 }

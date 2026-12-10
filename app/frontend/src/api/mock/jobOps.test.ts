@@ -39,9 +39,13 @@ function apiWith(job: MockJob) {
   return buildJobApi({ jobs: [job] } as unknown as MockCtx);
 }
 
+function apiWithJobs(jobs: MockJob[]) {
+  return buildJobApi({ jobs } as unknown as MockCtx);
+}
+
 describe('mock jobOps report cursor', () => {
   it('accepts a null cursor and a valid decimal cursor', async () => {
-    const api = apiWith(makeJob());
+    const api = apiWith(makeJob({ status: 'Completed' }));
     const first = await api.getScanJobReport('job-1', 2, null);
     expect(first.items.map((item) => item.itemId)).toEqual(['item-1', 'item-2']);
     expect(first.nextCursor).toBe('2');
@@ -52,13 +56,76 @@ describe('mock jobOps report cursor', () => {
   });
 
   it('rejects cursors that are not complete decimals like the desktop parser', async () => {
-    const api = apiWith(makeJob());
+    const api = apiWith(makeJob({ status: 'Completed' }));
     for (const cursor of ['12abc', '', '1.5', ' 1', '1 ']) {
       await expect(api.getScanJobReport('job-1', 50, cursor)).rejects.toMatchObject({
         code: 'invalidInput',
         details: { reason: 'invalid cursor' },
       });
     }
+  });
+
+  it('accepts cursors at and beyond 2^53 like the Rust usize parser (past-end empty page)', async () => {
+    const api = apiWith(makeJob({ status: 'Completed' }));
+    for (const cursor of ['9007199254740992', '9007199254740993', '18446744073709551615']) {
+      const page = await api.getScanJobReport('job-1', 50, cursor);
+      expect(page.items).toEqual([]);
+      expect(page.totalItemCount).toBe('3');
+      expect(page.nextCursor).toBeNull();
+    }
+  });
+
+  it('defaults limit 0 to the 50-item page like the GUI parser', async () => {
+    const api = apiWith(makeJob({ status: 'Completed' }));
+    const page = await api.getScanJobReport('job-1', 0, null);
+    expect(page.items.map((item) => item.itemId)).toEqual(['item-1', 'item-2', 'item-3']);
+    expect(page.nextCursor).toBeNull();
+  });
+});
+
+describe('mock jobOps desktop parity', () => {
+  it('validates limit and cursor BEFORE job lookup like the GUI command', async () => {
+    const api = apiWith(makeJob({ status: 'Completed' }));
+    // Unknown job + invalid limit: the invalid-input error wins.
+    await expect(api.getScanJobReport('no-such-job', 201, null)).rejects.toMatchObject({
+      code: 'invalidInput',
+      details: { reason: 'invalid limit' },
+    });
+    // Unknown job + invalid cursor: cursor error wins over notFound too.
+    await expect(api.getScanJobReport('no-such-job', 50, 'abc')).rejects.toMatchObject({
+      code: 'invalidInput',
+      details: { reason: 'invalid cursor' },
+    });
+    // Unknown job + valid pagination: notFound.
+    await expect(api.getScanJobReport('no-such-job', 50, null)).rejects.toMatchObject({
+      code: 'notFound',
+    });
+  });
+
+  it('lists jobs newest-first like the store', async () => {
+    const older = makeJob({ jobId: 'job-old' });
+    const newer = makeJob({ jobId: 'job-new', status: 'Completed' });
+    const api = apiWithJobs([older, newer]);
+    const listed = await api.listScanJobs();
+    expect(listed.map((job) => job.jobId)).toEqual(['job-new', 'job-old']);
+  });
+
+  it('exposes report items only for Completed jobs (empty page otherwise)', async () => {
+    const running = await apiWith(makeJob()).getScanJobReport('job-1', 50, null);
+    expect(running.status).toBe('Running');
+    expect(running.items).toEqual([]);
+    expect(running.totalItemCount).toBe('0');
+    expect(running.nextCursor).toBeNull();
+
+    const cancelled = await apiWith(makeJob({ status: 'Cancelled' })).getScanJobReport(
+      'job-1',
+      50,
+      null,
+    );
+    expect(cancelled.status).toBe('Cancelled');
+    expect(cancelled.items).toEqual([]);
+    expect(cancelled.totalItemCount).toBe('0');
+    expect(cancelled.nextCursor).toBeNull();
   });
 });
 

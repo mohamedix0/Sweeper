@@ -74,7 +74,11 @@ impl<C: Clock> DaemonService<C> {
             START_SCAN_TOOL => self.call_start_scan_tool(call),
             GET_JOB_TOOL => self.call_get_job_tool(call),
             GET_REPORT_TOOL => self.call_get_report_tool(call),
-            _ => self.call_cancel_job_tool(call),
+            CANCEL_JOB_TOOL => self.call_cancel_job_tool(call),
+            // Unreachable behind the KNOWN_TOOLS guard above; fail closed
+            // with an internal error rather than ever routing an unknown
+            // tool name to the cancel handler.
+            _ => jsonrpc_error(call.id, -32603, "internal error"),
         }
     }
 
@@ -316,14 +320,16 @@ fn job_id_argument(arguments: &Value) -> Option<&str> {
         .filter(|job_id| !job_id.is_empty())
 }
 
-/// Parse `limit` (default 50, valid range 1..=200) and `cursor` (an opaque
-/// decimal offset previously returned as `next_cursor`).
+/// Parse `limit` (default `DEFAULT_REPORT_LIMIT`, valid range
+/// `1..=MAX_REPORT_LIMIT` — single source in the jobs model) and
+/// `cursor` (an opaque decimal offset previously returned as
+/// `next_cursor`).
 fn pagination_arguments(arguments: &Value) -> Result<(usize, usize), &'static str> {
     let limit = match arguments.get("limit") {
-        None | Some(Value::Null) => 50,
+        None | Some(Value::Null) => crate::jobs::DEFAULT_REPORT_LIMIT,
         Some(value) => value
             .as_u64()
-            .filter(|limit| (1..=200).contains(limit))
+            .filter(|limit| (1..=(crate::jobs::MAX_REPORT_LIMIT as u64)).contains(limit))
             .ok_or("invalid limit")? as usize,
     };
     let offset = match arguments.get("cursor") {
@@ -337,6 +343,7 @@ fn pagination_arguments(arguments: &Value) -> Result<(usize, usize), &'static st
 fn job_error_response(id: &Value, error: JobError) -> (u16, Value) {
     match error {
         JobError::NotFound => jsonrpc_error(id, -32004, "scan job not found"),
+        JobError::InvalidInput => jsonrpc_error(id, -32602, "invalid limit"),
         JobError::PersistFailed | JobError::RandomUnavailable => internal_error_body(id.clone()),
     }
 }
@@ -388,4 +395,55 @@ fn unauthorized_body(id: Value) -> Value {
         "id": id,
         "error": { "code": -32001, "message": "authentication required" },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagination_defaults_absent_limit_and_cursor() {
+        assert_eq!(pagination_arguments(&json!({})), Ok((50, 0)));
+        assert_eq!(
+            pagination_arguments(&json!({ "limit": null, "cursor": null })),
+            Ok((50, 0))
+        );
+    }
+
+    #[test]
+    fn pagination_rejects_zero_oversized_and_non_integer_limits() {
+        for limit in [json!(0), json!(201), json!(-1), json!(1.5), json!("50")] {
+            let arguments = json!({ "limit": limit });
+            assert_eq!(
+                pagination_arguments(&arguments),
+                Err("invalid limit"),
+                "limit {limit} must be rejected"
+            );
+        }
+        assert_eq!(pagination_arguments(&json!({ "limit": 1 })), Ok((1, 0)));
+        assert_eq!(pagination_arguments(&json!({ "limit": 200 })), Ok((200, 0)));
+    }
+
+    #[test]
+    fn pagination_rejects_invalid_cursors() {
+        for cursor in [
+            json!("abc"),
+            json!("1.5"),
+            json!("-1"),
+            json!(""),
+            json!(" 1"),
+            json!(5),
+        ] {
+            let arguments = json!({ "limit": 10, "cursor": cursor });
+            assert_eq!(
+                pagination_arguments(&arguments),
+                Err("invalid cursor"),
+                "cursor {cursor} must be rejected"
+            );
+        }
+        assert_eq!(
+            pagination_arguments(&json!({ "limit": 10, "cursor": "50" })),
+            Ok((10, 50))
+        );
+    }
 }

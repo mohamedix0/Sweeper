@@ -166,6 +166,27 @@ fn poll_until_terminal(
     }
 }
 
+/// Bounded wait for retained terminals to drain to zero. Each iteration
+/// performs a normal store `get` (itself a flush-at-start operation), so
+/// this also proves recovery through ordinary ops rather than a manual
+/// flush call. Polling tolerates late worker retries landing after a
+/// flush (the round-7 Major-1 race) instead of asserting instantaneously.
+fn wait_pending_zero(jobs: &sweeper_desktop::jobs::JobStore, poke_job_id: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let _ = jobs.get(poke_job_id, None);
+        let remaining = jobs.pending_terminal_count();
+        if remaining == 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "retained terminals did not drain in time; remaining {remaining}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Act helper: start a profile scan and return the structured job payload.
 fn start_profile_scan(fx: &JobFixture, credential: &str, profile: &str) -> serde_json::Value {
     let (status, body) = call_tool_args(
@@ -687,6 +708,7 @@ fn completed_job_survives_service_restart_over_same_files() {
             jobs: Arc::new(reopened),
             runner: canned_runner(),
             settings_provider: Arc::new(sweeper_core::settings::SweeperSettings::default),
+            spawner: sweeper_desktop::daemon::production_thread_spawner(),
         },
     );
     let (addr2, _join) =
@@ -1050,16 +1072,254 @@ fn report_pages_are_bounded_slices_without_item_clones_in_metadata() {
         }),
         Err(sweeper_desktop::jobs::JobError::NotFound)
     ));
+
+    // The metadata file itself carries NO report items: items live in the
+    // per-job items file, so no local item path may appear in metadata.
+    let metadata = std::fs::read_to_string(&fx.job_path).expect("metadata readable");
+    assert!(
+        !metadata.contains("SandboxFixture"),
+        "metadata file must not carry item local paths"
+    );
+    assert!(
+        !metadata.contains(".tmp"),
+        "metadata file must not carry report items: {metadata}"
+    );
+}
+
+/// Store-layer limit enforcement: the store rejects `0` and oversized
+/// limits with `InvalidInput` regardless of caller (MCP/GUI parsers still
+/// validate first for their own error shapes).
+#[test]
+fn store_report_page_rejects_zero_and_oversized_limits() {
+    let fx = make_job_fixture(canned_runner());
+    let credential = redeem_paired_host(&fx);
+    let started = start_profile_scan(&fx, &credential, "full");
+    let job_id = assert_started_full_handle(&started);
+    assert_eq!(
+        poll_until_terminal(fx.addr, &credential, &job_id)["status"],
+        "completed"
+    );
+    for limit in [0usize, 201, 10_000] {
+        assert_eq!(
+            store_report_page(StoreReportPageRequest {
+                jobs: &fx.jobs,
+                job_id: &job_id,
+                pairing_id: None,
+                offset: 0,
+                limit,
+            })
+            .err(),
+            Some(sweeper_desktop::jobs::JobError::InvalidInput),
+            "limit {limit} must be rejected by the store"
+        );
+    }
+    let page = store_report_page(StoreReportPageRequest {
+        jobs: &fx.jobs,
+        job_id: &job_id,
+        pairing_id: None,
+        offset: 0,
+        limit: 200,
+    })
+    .expect("max in-bound limit");
+    assert_eq!(page.items.len(), 3);
+}
+
+fn canned_report_with_item_count(count: usize) -> ScanReport {
+    let items = (0..count)
+        .map(|index| ScanItem {
+            id: format!("user-temp::item-{index}"),
+            target_id: "user-temp".to_string(),
+            path: sandbox_fixture_path(&format!("item-{index}.tmp")),
+            file_identity: None,
+            size: 10,
+            mtime_unix_secs: 1_700_000_000,
+            age_eligible: true,
+        })
+        .collect();
+    ScanReport {
+        started_unix_secs: 1_800_000_000,
+        min_age_hours: 24,
+        targets: vec![TargetScanResult {
+            target_id: "user-temp".to_string(),
+            target_name: "User Temp".to_string(),
+            tier: Tier::Tier1,
+            risk: Risk::Safe,
+            resolved_paths: vec![sandbox_fixture_path("Temp")],
+            scanned: true,
+            status_reason: None,
+            total_bytes: 10 * count as u64,
+            eligible_bytes: 10 * count as u64,
+            file_count: count as u64,
+            eligible_count: count as u64,
+            skipped_count: 0,
+            skipped_reasons: BTreeMap::new(),
+            skipped_diagnostics: Vec::new(),
+            items,
+        }],
+    }
+}
+
+fn runner_with_item_count(count: usize) -> sweeper_desktop::daemon::ScanRunner {
+    Arc::new(move |_settings, cancel: Arc<AtomicBool>, _progress| {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(sweeper_core::scanner::ScanError::Cancelled);
+        }
+        Ok(canned_report_with_item_count(count))
+    })
+}
+
+/// Real-path 51-item boundary: through the actual desktop pagination and
+/// store (GUI command + MCP report tool), page 1 holds 50 items with
+/// `next_cursor = "50"` and page 2 holds the last item with no cursor;
+/// an exactly-50 report ends on page 1.
+#[test]
+fn report_pages_at_51_item_boundary_and_exactly_50() {
+    let mut fx = make_job_fixture(runner_with_item_count(51));
+    fx.state.jobs = Arc::new(sweeper_desktop::jobs::JobStore::with_path(
+        fx.job_path.clone(),
+    ));
+    let credential = redeem_paired_host(&fx);
+    let started = start_profile_scan(&fx, &credential, "full");
+    let job_id = assert_started_full_handle(&started);
+    assert_eq!(
+        poll_until_terminal(fx.addr, &credential, &job_id)["status"],
+        "completed"
+    );
+
+    // GUI desktop path (parse + store + cursor derivation).
+    let gui_page1 = commands_impl::get_scan_job_report(&fx.state, job_id.clone(), 50, None)
+        .expect("gui page 1");
+    assert_eq!(gui_page1.items.len(), 50);
+    assert_eq!(gui_page1.next_cursor.as_deref(), Some("50"));
+    assert_eq!(gui_page1.total_item_count.0, 51);
+    let gui_page2 =
+        commands_impl::get_scan_job_report(&fx.state, job_id.clone(), 50, Some("50".to_string()))
+            .expect("gui page 2");
+    assert_eq!(gui_page2.items.len(), 1);
+    assert_eq!(gui_page2.next_cursor, None);
+    assert_eq!(gui_page2.total_item_count.0, 51);
+
+    // GUI default limit: 0 selects the 50-item default page.
+    let gui_default = commands_impl::get_scan_job_report(&fx.state, job_id.clone(), 0, None)
+        .expect("gui default-limit page");
+    assert_eq!(gui_default.items.len(), 50);
+    assert_eq!(gui_default.next_cursor.as_deref(), Some("50"));
+
+    // MCP service path over the same store.
+    let mcp_page1 = fetch_report_page(
+        &fx,
+        &credential,
+        serde_json::json!({ "job_id": job_id, "limit": 50 }),
+    );
+    assert_eq!(mcp_page1["items"].as_array().expect("mcp page1").len(), 50);
+    assert_eq!(mcp_page1["next_cursor"], "50");
+    assert_eq!(mcp_page1["total_item_count"], "51");
+    let mcp_page2 = fetch_report_page(
+        &fx,
+        &credential,
+        serde_json::json!({ "job_id": job_id, "limit": 50, "cursor": "50" }),
+    );
+    assert_eq!(mcp_page2["items"].as_array().expect("mcp page2").len(), 1);
+    assert_eq!(mcp_page2["next_cursor"], serde_json::Value::Null);
+
+    // Exactly 50 items: page 1 is also the last page.
+    let mut fx50 = make_job_fixture(runner_with_item_count(50));
+    fx50.state.jobs = Arc::new(sweeper_desktop::jobs::JobStore::with_path(
+        fx50.job_path.clone(),
+    ));
+    let credential50 = redeem_paired_host(&fx50);
+    let started50 = start_profile_scan(&fx50, &credential50, "full");
+    let job_id50 = assert_started_full_handle(&started50);
+    assert_eq!(
+        poll_until_terminal(fx50.addr, &credential50, &job_id50)["status"],
+        "completed"
+    );
+    let only_page = commands_impl::get_scan_job_report(&fx50.state, job_id50, 50, None)
+        .expect("exactly-50 page");
+    assert_eq!(only_page.items.len(), 50);
+    assert_eq!(only_page.next_cursor, None);
+    assert_eq!(only_page.total_item_count.0, 50);
+}
+
+/// A blocking runner that NEVER emits progress: the scanner cancellation
+/// flag is its only exit, so persisted-cancel delivery depends entirely
+/// on the worker's watcher thread polling the store.
+fn no_progress_blocking_runner(
+    released: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    entered: Arc<AtomicBool>,
+) -> sweeper_desktop::daemon::ScanRunner {
+    Arc::new(move |_settings, cancel, _progress| {
+        entered.store(true, Ordering::Relaxed);
+        let (lock, gate) = &*released;
+        let mut done = lock.lock().expect("gate lock");
+        while !*done {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(sweeper_core::scanner::ScanError::Cancelled);
+            }
+            let (guard, _) = gate
+                .wait_timeout(done, Duration::from_millis(10))
+                .expect("gate wait");
+            done = guard;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Err(sweeper_core::scanner::ScanError::Cancelled);
+        }
+        Ok(canned_report())
+    })
+}
+
+/// Integration cancel discrimination: a GUI-side cancel (separate store
+/// instance over the same file, so NO same-process cancel signal exists)
+/// against a worker whose runner emits no progress must still land
+/// Cancelled — only the watcher thread can deliver it. (The existing
+/// progress-emitting cancel test above covers the progress-callback
+/// fast path; this variant isolates the watcher.)
+#[test]
+fn gui_cancel_without_progress_events_is_honored_by_watcher_thread() {
+    let released = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let entered = Arc::new(AtomicBool::new(false));
+    let mut fx = make_job_fixture(no_progress_blocking_runner(
+        Arc::clone(&released),
+        Arc::clone(&entered),
+    ));
+    // GUI side: its OWN store instance over the same durable file.
+    fx.state.jobs = Arc::new(sweeper_desktop::jobs::JobStore::with_path(
+        fx.job_path.clone(),
+    ));
+    let credential = redeem_paired_host(&fx);
+    let (status, body) = call_tool_args(
+        fx.addr,
+        Some(&credential),
+        START_TOOL,
+        serde_json::json!({ "profile": "full" }),
+    );
+    assert_eq!(status, 200, "start body: {body}");
+    let job_id = structured(&body)["job_id"].as_str().unwrap().to_string();
+    wait_entered(&entered);
+
+    let cancelled = commands_impl::cancel_scan_job(&fx.state, job_id.clone()).expect("gui cancel");
+    assert!(cancelled.cancel_requested);
+    let terminal = poll_until_terminal(fx.addr, &credential, &job_id);
+    assert_eq!(terminal["status"], "cancelled", "cancelled job: {terminal}");
+    release_gate(&released);
 }
 
 /// Terminal-write retention (#3): when every bounded `finish` attempt fails
 /// transiently, the outcome is retained in memory — polling reaches the
 /// terminal state, an equivalent start does NOT resurrect the dead handle,
 /// and once the store recovers the retained outcomes flush to disk.
+/// Recovery is proven TWO ways (round-7 + code-review): first via a
+/// normal status poll with NO manual flush call (the flush-at-start of
+/// job operations), then via an explicit manual flush for a third job.
+/// Pending-count assertions poll with a bounded deadline so a late
+/// worker retry cannot flake the verdict (Major-1).
 #[test]
 fn terminal_write_failure_is_retained_and_does_not_resurrect_dead_handle() {
     let fx = make_job_fixture(canned_runner());
-    fx.jobs.inject_finish_failures(100);
+    // Large pool: flush-at-start inside every poll also consumes an
+    // injected failure per retained job, and the pool must outlast the
+    // whole failing window for both workers.
+    fx.jobs.inject_finish_failures(100_000);
     let credential = redeem_paired_host(&fx);
 
     let first = start_profile_scan(&fx, &credential, "full");
@@ -1082,14 +1342,24 @@ fn terminal_write_failure_is_retained_and_does_not_resurrect_dead_handle() {
     );
     assert_eq!(fx.jobs.pending_terminal_count(), 2);
 
-    // Store recovers: retained outcomes reconcile onto disk.
+    // Store recovers: a NORMAL status poll (no manual flush call anywhere
+    // in this phase) flushes-at-start and persists both retained outcomes.
     fx.jobs.inject_finish_failures(0);
-    assert_eq!(fx.jobs.flush_pending_terminals(), 2);
+    let recovered = poll_until_terminal(fx.addr, &credential, &first_id);
+    assert_eq!(recovered["status"], "completed");
+    wait_pending_zero(&fx.jobs, &first_id);
     assert_eq!(fx.jobs.pending_terminal_count(), 0);
 
     let reopened = sweeper_desktop::jobs::JobStore::with_path(fx.job_path.clone());
     let stored = reopened.get(&first_id, None).expect("first job persisted");
     assert_eq!(stored.status, sweeper_desktop::jobs::JobStatus::Completed);
+    let second_stored = reopened
+        .get(&second_id, None)
+        .expect("second job persisted by the same poll flush");
+    assert_eq!(
+        second_stored.status,
+        sweeper_desktop::jobs::JobStatus::Completed
+    );
     let page = store_report_page(StoreReportPageRequest {
         jobs: &reopened,
         job_id: &first_id,
@@ -1099,4 +1369,29 @@ fn terminal_write_failure_is_retained_and_does_not_resurrect_dead_handle() {
     })
     .expect("persisted page");
     assert_eq!(page.items.len(), 3);
+
+    // Manual-flush reconciliation coverage (kept): a third job retained
+    // under a fresh failing window flushes via the explicit call.
+    fx.jobs.inject_finish_failures(100_000);
+    let third = start_profile_scan(&fx, &credential, "full");
+    let third_id = assert_started_full_handle(&third);
+    assert_eq!(
+        poll_until_terminal(fx.addr, &credential, &third_id)["status"],
+        "completed"
+    );
+    assert_eq!(fx.jobs.pending_terminal_count(), 1);
+    fx.jobs.inject_finish_failures(0);
+    let flushed = fx.jobs.flush_pending_terminals();
+    assert!(
+        flushed >= 1,
+        "manual flush must reconcile the retained outcome"
+    );
+    wait_pending_zero(&fx.jobs, &third_id);
+    let third_stored = reopened
+        .get(&third_id, None)
+        .expect("third job persisted by manual flush");
+    assert_eq!(
+        third_stored.status,
+        sweeper_desktop::jobs::JobStatus::Completed
+    );
 }

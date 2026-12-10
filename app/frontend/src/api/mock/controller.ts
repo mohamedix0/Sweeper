@@ -30,6 +30,7 @@ export function createMockController(): SweeperClient & {
   setRelaunchResult: (result: { launched: boolean } | { error: ContractError }) => void;
   invalidateItem: (itemId: string, options?: { reason?: string; abort?: boolean }) => void;
   seedScanJob: (job: import('./types').MockJob) => void;
+  setScanJobStatus: (jobId: string, status: import('./types').MockJob['status']) => void;
   reset: () => void;
 } {
   const init = initialInit();

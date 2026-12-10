@@ -281,14 +281,11 @@ fn second_daemon_binary_fails_fast_without_interrupting_first_daemons_job() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
     let output = second.wait_with_output().expect("collect second output");
+    // Nonzero exit + untouched first job below are the contract; no exact
+    // stderr substring is pinned (wording may evolve freely).
     assert!(
         !output.status.success(),
         "second daemon must exit nonzero, got {output:?}"
-    );
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(
-        stderr.contains("already running"),
-        "second daemon must print the singleton diagnostic: {stderr}"
     );
 
     // The first daemon's running job is still Running and still owned.

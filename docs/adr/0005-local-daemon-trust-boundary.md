@@ -79,7 +79,8 @@ starts an agent session, and runs without administrator rights.
 ## Extension for profile scan jobs (#193)
 
 - **Profiles are server-side names, never paths.** `sweeper_start_profile_scan` accepts only a
-  profile name (`full`, `developer-caches`); any path-shaped argument is rejected. Starting a
+  profile name (`full`, `developer-caches`): the argument object may contain only the `profile`
+  key, and ANY extra key is rejected — not only path-shaped ones. Starting a
   profile additionally requires the matching stored scope (`scan:full` /
   `scan:developer-caches`), granted by default to pairings created since #193; older pairings
   keep exactly their stored scopes. `full` always includes the C: scan plus the user's configured
@@ -87,12 +88,21 @@ starts an agent session, and runs without administrator rights.
 - **Jobs are durable and principal-bound.** A job runs on a daemon worker thread independent of
   any client connection, under a high-entropy handle bound to the owning pairing; another
   principal cannot read, report, or cancel it (the handle is indistinguishable from unknown).
-  Job records, progress, category summaries, and report items persist in a sibling
-  `daemon-jobs.json` beside `daemon-state.json` under the same lock/atomic-save discipline, so
-  the GUI lists jobs and its persisted cancel flag is honored by the worker. Equivalent
-  concurrent starts (same principal, profile, and configuration fingerprint — Custom Paths enter
-  the fingerprint only as hashes) return the active job. On daemon startup, jobs left active by
-  a previous process are marked interrupted, never blindly resumed.
+  Job records, progress, and category summaries persist as metadata only in a sibling
+  `daemon-jobs.json` beside `daemon-state.json` under the same lock/atomic-save discipline;
+  report items persist separately in per-job files (`daemon-jobs-items/<job_id>.json` in the
+  same directory), so the GUI lists jobs and its persisted cancel flag is honored by the
+  worker. Equivalent concurrent starts (same principal, profile, and configuration
+  fingerprint — Custom Paths enter the fingerprint only as hashes) return the active job. One
+  exception: when a terminal durable write fails transiently, the daemon retains the outcome
+  in memory in that process — polling reaches the terminal state through the overlay, an
+  equivalent start does NOT dedupe onto the retained (dead) handle (it creates a fresh job
+  instead), and the next job operation in the same process
+  (create/get/list/report/cancel) attempts a flush first so a recovered store persists the
+  retained terminal with no manual flush. Retained outcomes are process-local: if the daemon
+  exits before a flush succeeds they are lost, and the startup sweep below then marks the
+  still-active persisted record interrupted. On daemon startup, jobs left active by a
+  previous process are marked interrupted, never blindly resumed.
 - **Reports are minimized.** Agent- and GUI-visible items carry only a stable opaque item id,
   category, non-sensitive label, Risk, size, and reason codes, paginated by opaque cursor. Full
   local paths remain only in the local job store (for the GUI/audit and later tickets) and never
