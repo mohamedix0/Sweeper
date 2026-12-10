@@ -154,10 +154,27 @@ jobs:
       - name: Run mutation script self-tests
         run: pwsh ./scripts/run-cargo-mutants.ps1 -SelfTest
 
+      # taiki-e/install-action needs `unzip` on PATH, which the
+      # windows-2025-vs2026 runner image no longer provides. Install the
+      # pinned release with PowerShell's built-in Expand-Archive instead,
+      # so this step depends on no runner-image unzip binary.
       - name: Install cargo-mutants
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-mutants
+        run: |
+          $version = "27.1.0"
+          $url = "https://github.com/sourcefrog/cargo-mutants/releases/download/v$version/cargo-mutants-x86_64-pc-windows-msvc.zip"
+          if ($env:CARGO_HOME) {
+            $cargoBin = Join-Path $env:CARGO_HOME "bin"
+          } else {
+            $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+          }
+          New-Item -ItemType Directory -Force -Path $cargoBin | Out-Null
+          $zip = Join-Path $env:RUNNER_TEMP "cargo-mutants-x86_64-pc-windows-msvc.zip"
+          Invoke-WebRequest -Uri $url -OutFile $zip
+          $extractDir = Join-Path $env:RUNNER_TEMP "cargo-mutants-extract"
+          Expand-Archive -LiteralPath $zip -DestinationPath $extractDir -Force
+          Copy-Item -LiteralPath (Join-Path $extractDir "cargo-mutants.exe") -Destination $cargoBin -Force
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $cargoBin -Encoding utf8
+          & (Join-Path $cargoBin "cargo-mutants.exe") --version
 
       - name: Print cargo-mutants version
         run: cargo mutants --version

@@ -216,19 +216,35 @@ pub fn call_tool(
     extra_headers: &[(&str, &str)],
     tool: &str,
 ) -> (u16, serde_json::Value) {
-    post_tool_call(addr, credential, extra_headers, tool, serde_json::json!({}))
+    post_tool_call(ToolCallRequest {
+        addr,
+        credential,
+        extra_headers,
+        tool,
+        arguments: serde_json::json!({}),
+    })
+}
+
+/// Parameters for [`post_tool_call`].
+pub struct ToolCallRequest<'a> {
+    pub addr: SocketAddr,
+    pub credential: Option<&'a str>,
+    pub extra_headers: &'a [(&'a str, &'a str)],
+    pub tool: &'a str,
+    pub arguments: serde_json::Value,
 }
 
 /// The single `tools/call` entry point behind [`call_tool`] and
 /// [`call_tool_args`]: one envelope construction (test-internal id 7) for
 /// both the empty-arguments and explicit-arguments shapes.
-fn post_tool_call(
-    addr: SocketAddr,
-    credential: Option<&str>,
-    extra_headers: &[(&str, &str)],
-    tool: &str,
-    arguments: serde_json::Value,
-) -> (u16, serde_json::Value) {
+fn post_tool_call(request: ToolCallRequest<'_>) -> (u16, serde_json::Value) {
+    let ToolCallRequest {
+        addr,
+        credential,
+        extra_headers,
+        tool,
+        arguments,
+    } = request;
     call_mcp_method(
         addr,
         McpRequestParams {
@@ -289,7 +305,13 @@ pub fn call_tool_args(
     tool: &str,
     arguments: serde_json::Value,
 ) -> (u16, serde_json::Value) {
-    post_tool_call(addr, credential, &[], tool, arguments)
+    post_tool_call(ToolCallRequest {
+        addr,
+        credential,
+        extra_headers: &[],
+        tool,
+        arguments,
+    })
 }
 
 pub fn call_initialize(addr: SocketAddr, requested_version: &str) -> (u16, serde_json::Value) {
