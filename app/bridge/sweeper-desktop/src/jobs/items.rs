@@ -12,10 +12,42 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use super::model::{
-    JobError, JobStatus, ReportPage, ReportPageQuery, StoredReportItem, MAX_REPORT_LIMIT,
+    JobError, JobStatus, ReportPage, ReportPageQuery, StoredJob, StoredReportItem, MAX_REPORT_LIMIT,
 };
-use super::pending::{apply_pending_overlay, pending_page};
-use super::store::{find_owned, Backend, JobStore, LockedStateContext};
+use super::pending::{apply_pending_overlay, pending_page, PendingTerminal};
+use super::store::{find_owned, Backend, JobStore, JobsState, LockedStateContext};
+
+/// One bounded page window `[offset, offset + limit)`.
+#[derive(Debug, Clone, Copy)]
+struct PageWindow {
+    offset: usize,
+    limit: usize,
+}
+
+/// Parameters for one NDJSON items-page read (the non-`self` arguments
+/// of `read_items_page`).
+struct ItemsPageQuery<'a> {
+    metadata_path: &'a Path,
+    job_id: &'a str,
+    window: PageWindow,
+}
+
+/// A found job plus its retained-outcome snapshot and page window,
+/// carried out of the locked report-page section.
+struct LockedReportJob {
+    job: StoredJob,
+    pending: Option<PendingTerminal>,
+    window: PageWindow,
+}
+
+/// The result of the locked report-page section, before any retained
+/// overlay is applied to the job metadata.
+struct LockedReportPage {
+    job: StoredJob,
+    pending: Option<PendingTerminal>,
+    items: Vec<StoredReportItem>,
+    total_item_count: u64,
+}
 
 impl JobStore {
     /// The per-job items directory belonging to a metadata file.
@@ -59,18 +91,20 @@ impl JobStore {
     /// fails closed as `PersistFailed`.
     fn read_items_page(
         &self,
-        metadata_path: &Path,
-        job_id: &str,
-        offset: usize,
-        limit: usize,
+        query: ItemsPageQuery<'_>,
     ) -> Result<Vec<StoredReportItem>, JobError> {
+        let ItemsPageQuery {
+            metadata_path,
+            job_id,
+            window,
+        } = query;
         let Some(items_path) = Self::items_path_for(metadata_path, job_id) else {
             return Ok(Vec::new());
         };
         let file = std::fs::File::open(&items_path).map_err(|_| JobError::PersistFailed)?;
         let reader = std::io::BufReader::new(file);
         let mut page = Vec::new();
-        for line in reader.lines().skip(offset).take(limit) {
+        for line in reader.lines().skip(window.offset).take(window.limit) {
             let line = line.map_err(|_| JobError::PersistFailed)?;
             page.push(serde_json::from_str(&line).map_err(|_| JobError::PersistFailed)?);
         }
@@ -86,60 +120,17 @@ impl JobStore {
     /// status is `Completed`. The store enforces the page bound itself
     /// (`1..=200`, else `InvalidInput`) regardless of caller.
     pub fn report_page_query(&self, query: ReportPageQuery<'_>) -> Result<ReportPage, JobError> {
-        let ReportPageQuery {
-            job_id,
-            pairing_id,
-            offset,
-            limit,
-            lock_deadline,
-        } = query;
-        if limit == 0 || limit > MAX_REPORT_LIMIT {
+        if query.limit == 0 || query.limit > MAX_REPORT_LIMIT {
             return Err(JobError::InvalidInput);
         }
         // Flush attempt at the start of the operation (same process).
-        let _ = self.flush_pending_terminals_bounded(lock_deadline);
-        let (mut job, pending, items, total_item_count) = self.with_locked_state(
-            LockedStateContext {
-                exclusive: false,
-                lock_deadline,
-            },
-            |state| {
-                // Snapshot the retained outcome INSIDE the locked section
-                // so items/overlay match the persisted record read here.
-                let pending = self.pending_terminal(job_id);
-                let Some(found) = find_owned(state, job_id, pairing_id) else {
-                    return (Err(JobError::NotFound), false);
-                };
-                let job = found.clone();
-                if let Some(pending) = &pending {
-                    let (items, total) = pending_page(pending, offset, limit);
-                    return (Ok((job, Some(pending.clone()), items, total)), false);
-                }
-                if job.status != JobStatus::Completed {
-                    // Never serve disk items for a non-completed committed
-                    // record: an items file orphaned by a partial write
-                    // (metadata never committed Completed) stays invisible.
-                    return (Ok((job, None, Vec::new(), 0)), false);
-                }
-                // Ownership proven and the job is committed Completed:
-                // only now touch this job's items, streaming just the
-                // requested NDJSON window (total from the metadata count).
-                let total = job.total_item_count;
-                let page = match &self.backend {
-                    Backend::File(path) => self.read_items_page(path, &job.job_id, offset, limit),
-                    Backend::Memory(_) => Ok(state
-                        .items_by_job
-                        .get(&job.job_id)
-                        .map(|items| items.iter().skip(offset).take(limit).cloned().collect())
-                        .unwrap_or_default()),
-                    Backend::Unconfigured => Err(JobError::PersistFailed),
-                };
-                match page {
-                    Ok(items) => (Ok((job, None, items, total)), false),
-                    Err(error) => (Err(error), false),
-                }
-            },
-        )?;
+        let _ = self.flush_pending_terminals_bounded(query.lock_deadline);
+        let LockedReportPage {
+            mut job,
+            pending,
+            items,
+            total_item_count,
+        } = self.report_page_locked(query)?;
         if let Some(pending) = &pending {
             apply_pending_overlay(&mut job, pending);
         }
@@ -147,6 +138,103 @@ impl JobStore {
             job,
             items,
             total_item_count,
+        })
+    }
+
+    /// The locked section of [`Self::report_page_query`]: snapshot the
+    /// retained outcome and prove ownership INSIDE the lock before any
+    /// items file is touched, then delegate the page choice.
+    fn report_page_locked(&self, query: ReportPageQuery<'_>) -> Result<LockedReportPage, JobError> {
+        self.with_locked_state(
+            LockedStateContext {
+                exclusive: false,
+                lock_deadline: query.lock_deadline,
+            },
+            |state| {
+                let pending = self.pending_terminal(query.job_id);
+                let Some(found) = find_owned(state, query.job_id, query.pairing_id) else {
+                    return (Err(JobError::NotFound), false);
+                };
+                let locked_job = LockedReportJob {
+                    job: found.clone(),
+                    pending,
+                    window: PageWindow {
+                        offset: query.offset,
+                        limit: query.limit,
+                    },
+                };
+                (self.locked_page_for_job(state, locked_job), false)
+            },
+        )
+    }
+
+    /// Page choice for a found job inside the lock: a retained outcome
+    /// overlays first; otherwise disk items are served only for a
+    /// committed `Completed` record.
+    fn locked_page_for_job(
+        &self,
+        state: &JobsState,
+        locked_job: LockedReportJob,
+    ) -> Result<LockedReportPage, JobError> {
+        if let Some(pending) = &locked_job.pending {
+            let (items, total) =
+                pending_page(pending, locked_job.window.offset, locked_job.window.limit);
+            return Ok(LockedReportPage {
+                job: locked_job.job,
+                pending: locked_job.pending,
+                items,
+                total_item_count: total,
+            });
+        }
+        if locked_job.job.status != JobStatus::Completed {
+            // Never serve disk items for a non-completed committed
+            // record: an items file orphaned by a partial write
+            // (metadata never committed Completed) stays invisible.
+            return Ok(LockedReportPage {
+                job: locked_job.job,
+                pending: None,
+                items: Vec::new(),
+                total_item_count: 0,
+            });
+        }
+        self.committed_disk_page(state, locked_job)
+    }
+
+    /// Disk/memory page for a committed `Completed` job (ownership already
+    /// proven): stream just the requested NDJSON window, total from the
+    /// metadata count.
+    fn committed_disk_page(
+        &self,
+        state: &JobsState,
+        locked_job: LockedReportJob,
+    ) -> Result<LockedReportPage, JobError> {
+        let total = locked_job.job.total_item_count;
+        let window = locked_job.window;
+        let page = match &self.backend {
+            Backend::File(path) => self.read_items_page(ItemsPageQuery {
+                metadata_path: path,
+                job_id: &locked_job.job.job_id,
+                window,
+            }),
+            Backend::Memory(_) => Ok(state
+                .items_by_job
+                .get(&locked_job.job.job_id)
+                .map(|items| {
+                    items
+                        .iter()
+                        .skip(window.offset)
+                        .take(window.limit)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default()),
+            Backend::Unconfigured => Err(JobError::PersistFailed),
+        };
+        Ok(LockedReportPage {
+            job: locked_job.job,
+            pending: locked_job.pending,
+            items: page?,
+            total_item_count: total,
         })
     }
 }

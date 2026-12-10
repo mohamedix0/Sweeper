@@ -60,6 +60,16 @@ pub(crate) struct LockedStateContext {
     pub(crate) lock_deadline: Option<Instant>,
 }
 
+/// Parameters for one locked terminal-persist attempt (the non-`self`
+/// arguments of `persist_terminal_attempt`).
+pub(crate) struct PersistTerminalAttempt<'a> {
+    pub(crate) job_id: &'a str,
+    pub(crate) outcome: JobOutcome,
+    pub(crate) progress: JobProgress,
+    pub(crate) now: u64,
+    pub(crate) lock_deadline: Option<Instant>,
+}
+
 #[derive(Debug)]
 pub(crate) enum Backend {
     File(PathBuf),
@@ -554,7 +564,13 @@ impl JobStore {
         if self.consume_injected_finish_failure() {
             return self.retain_unless_persisted_terminal(job_id, &retained);
         }
-        let result = self.persist_terminal_attempt(job_id, outcome, progress, now, lock_deadline);
+        let result = self.persist_terminal_attempt(PersistTerminalAttempt {
+            job_id,
+            outcome,
+            progress,
+            now,
+            lock_deadline,
+        });
         self.settle_finish_attempt(job_id, &retained, result)
     }
 
@@ -578,12 +594,15 @@ impl JobStore {
     /// One locked terminal-persist attempt under the bounded deadline.
     fn persist_terminal_attempt(
         &self,
-        job_id: &str,
-        outcome: JobOutcome,
-        progress: JobProgress,
-        now: u64,
-        lock_deadline: Option<Instant>,
+        attempt: PersistTerminalAttempt<'_>,
     ) -> Result<(), JobError> {
+        let PersistTerminalAttempt {
+            job_id,
+            outcome,
+            progress,
+            now,
+            lock_deadline,
+        } = attempt;
         let own_deadline = Instant::now() + Duration::from_millis(250);
         let deadline = lock_deadline.map_or(own_deadline, |deadline| deadline.min(own_deadline));
         self.with_locked_state(

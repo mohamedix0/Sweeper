@@ -12,6 +12,24 @@ use std::sync::Arc;
 
 use common::*;
 use sweeper_desktop::commands_impl;
+/// Assert re-fetching page 1 yields the identical first item id.
+fn assert_report_refetch_stable(
+    fx: &JobFixture,
+    credential: &str,
+    job_id: &str,
+    first_item_id: &str,
+) {
+    let again = fetch_report_page(
+        fx,
+        credential,
+        serde_json::json!({ "job_id": job_id, "limit": 2 }),
+    );
+    assert_eq!(
+        again["items"][0]["item_id"], first_item_id,
+        "report item ids must be stable across fetches"
+    );
+}
+
 #[test]
 fn full_profile_scan_returns_durable_handle_and_minimized_paginated_report() {
     let fx = make_job_fixture(canned_runner());
@@ -43,48 +61,42 @@ fn full_profile_scan_returns_durable_handle_and_minimized_paginated_report() {
     );
     assert_second_report_page(&page2);
 
-    // Stable ids: re-fetching page 1 yields the identical first item id.
-    let again = fetch_report_page(
-        &fx,
-        &credential,
-        serde_json::json!({ "job_id": job_id, "limit": 2 }),
-    );
-    assert_eq!(
-        again["items"][0]["item_id"],
-        first_item_id.as_str(),
-        "report item ids must be stable across fetches"
-    );
+    assert_report_refetch_stable(&fx, &credential, &job_id, &first_item_id);
 
     // Minimization: no full local path (item or resolved root) crosses MCP.
     assert_reports_minimized(&[&page1, &page2], &job);
 }
 
-#[test]
-fn completed_job_survives_service_restart_over_same_files() {
-    let fx = make_job_fixture(canned_runner());
-    let credential = redeem_paired_host(&fx);
+/// Arrange: start a Full scan through the tool seam and poll it to
+/// completion; returns the job handle.
+fn start_completed_job_via_tool(fx: &JobFixture, credential: &str) -> String {
     let (status, body) = call_tool_args(
         fx.addr,
-        Some(&credential),
+        Some(credential),
         START_TOOL,
         serde_json::json!({ "profile": "full" }),
     );
     assert_eq!(status, 200);
     let job_id = structured(&body)["job_id"].as_str().unwrap().to_string();
     assert_eq!(
-        poll_until_terminal(fx.addr, &credential, &job_id)["status"],
+        poll_until_terminal(fx.addr, credential, &job_id)["status"],
         "completed"
     );
+    job_id
+}
 
-    // Fresh store instance over the same file sees the durable job + items
-    // (local paths exist only here, never in MCP/GUI projections). Items are
-    // read through the bounded per-job report page, never via job metadata.
+/// Assert a fresh store over the same file sees the durable completed job
+/// and its local-path items; returns that reopened store.
+fn assert_reopened_completed_store(
+    fx: &JobFixture,
+    job_id: &str,
+) -> sweeper_desktop::jobs::JobStore {
     let reopened = sweeper_desktop::jobs::JobStore::with_path(fx.job_path.clone());
-    let stored = reopened.get(&job_id, None).expect("job persisted");
+    let stored = reopened.get(job_id, None).expect("job persisted");
     assert_eq!(stored.status, sweeper_desktop::jobs::JobStatus::Completed);
     let stored_page = store_report_page(StoreReportPageRequest {
         jobs: &reopened,
-        job_id: &job_id,
+        job_id,
         pairing_id: None,
         offset: 0,
         limit: 50,
@@ -99,8 +111,17 @@ fn completed_job_survives_service_restart_over_same_files() {
         "local store keeps paths for the local UI/audit: {:?}",
         stored_page.items[0].local_path
     );
+    reopened
+}
 
-    // A brand-new daemon service on a new port answers from the same files.
+/// Act: a brand-new daemon service on a new port answers the report from
+/// the reopened store's files; returns the response body.
+fn restarted_daemon_report_body(
+    fx: &JobFixture,
+    credential: &str,
+    job_id: &str,
+    reopened: sweeper_desktop::jobs::JobStore,
+) -> serde_json::Value {
     let daemon_store = Arc::new(sweeper_desktop::pairing::PairingStore::with_path(
         fx.state_path.clone(),
     ));
@@ -118,15 +139,92 @@ fn completed_job_survives_service_restart_over_same_files() {
         sweeper_desktop::daemon::spawn_loopback(service).expect("second daemon binds");
     let (status, body) = call_tool_args(
         addr2,
-        Some(&credential),
+        Some(credential),
         GET_REPORT_TOOL,
         serde_json::json!({ "job_id": job_id, "limit": 50 }),
     );
     assert_eq!(status, 200, "restarted report body: {body}");
-    assert_eq!(structured(&body)["total_item_count"], "3");
+    body
+}
+
+/// Assert the restarted report carries the total and stays minimized.
+fn assert_restarted_report_minimized(body: &serde_json::Value) {
+    assert_eq!(structured(body)["total_item_count"], "3");
     assert!(
         !body.to_string().contains("SandboxFixture"),
         "restarted report must stay minimized: {body}"
+    );
+}
+
+#[test]
+fn completed_job_survives_service_restart_over_same_files() {
+    let fx = make_job_fixture(canned_runner());
+    let credential = redeem_paired_host(&fx);
+    let job_id = start_completed_job_via_tool(&fx, &credential);
+    let reopened = assert_reopened_completed_store(&fx, &job_id);
+    let body = restarted_daemon_report_body(&fx, &credential, &job_id, reopened);
+    assert_restarted_report_minimized(&body);
+}
+
+/// Assert the bounded store pages for the canned 3-item job: page 1,
+/// page 2, a past-end page, and another principal's `NotFound`.
+fn assert_bounded_store_pages(fx: &JobFixture, job_id: &str) {
+    let page1 = store_report_page(StoreReportPageRequest {
+        jobs: &fx.jobs,
+        job_id,
+        pairing_id: None,
+        offset: 0,
+        limit: 2,
+    })
+    .expect("page 1");
+    assert_eq!(page1.items.len(), 2);
+    assert_eq!(page1.total_item_count, 3);
+    assert_eq!(page1.job.job_id, job_id);
+
+    let page2 = store_report_page(StoreReportPageRequest {
+        jobs: &fx.jobs,
+        job_id,
+        pairing_id: None,
+        offset: 2,
+        limit: 2,
+    })
+    .expect("page 2");
+    assert_eq!(page2.items.len(), 1);
+    assert_eq!(page2.items[0].category, "npm-cache");
+
+    let past_end = store_report_page(StoreReportPageRequest {
+        jobs: &fx.jobs,
+        job_id,
+        pairing_id: None,
+        offset: 99,
+        limit: 2,
+    })
+    .expect("past end");
+    assert!(past_end.items.is_empty());
+    assert_eq!(past_end.total_item_count, 3);
+
+    assert!(matches!(
+        store_report_page(StoreReportPageRequest {
+            jobs: &fx.jobs,
+            job_id,
+            pairing_id: Some("other-pairing"),
+            offset: 0,
+            limit: 2,
+        }),
+        Err(sweeper_desktop::jobs::JobError::NotFound)
+    ));
+}
+
+/// Assert the metadata file itself carries no report items or local paths.
+fn assert_metadata_has_no_report_items(fx: &JobFixture) {
+    let metadata = std::fs::read_to_string(&fx.job_path).expect("metadata readable");
+    assert!(
+        !metadata.contains("SandboxFixture"),
+        "metadata file must not carry item local paths"
+    );
+    assert!(
+        !metadata.contains(".tmp"),
+        "metadata file must not carry report items: {metadata}"
     );
 }
 
@@ -149,63 +247,8 @@ fn report_pages_are_bounded_slices_without_item_clones_in_metadata() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].total_item_count, 3);
 
-    let page1 = store_report_page(StoreReportPageRequest {
-        jobs: &fx.jobs,
-        job_id: &job_id,
-        pairing_id: None,
-        offset: 0,
-        limit: 2,
-    })
-    .expect("page 1");
-    assert_eq!(page1.items.len(), 2);
-    assert_eq!(page1.total_item_count, 3);
-    assert_eq!(page1.job.job_id, job_id);
-
-    let page2 = store_report_page(StoreReportPageRequest {
-        jobs: &fx.jobs,
-        job_id: &job_id,
-        pairing_id: None,
-        offset: 2,
-        limit: 2,
-    })
-    .expect("page 2");
-    assert_eq!(page2.items.len(), 1);
-    assert_eq!(page2.items[0].category, "npm-cache");
-
-    let past_end = store_report_page(StoreReportPageRequest {
-        jobs: &fx.jobs,
-        job_id: &job_id,
-        pairing_id: None,
-        offset: 99,
-        limit: 2,
-    })
-    .expect("past end");
-    assert!(past_end.items.is_empty());
-    assert_eq!(past_end.total_item_count, 3);
-
-    // Another principal still cannot read the page.
-    assert!(matches!(
-        store_report_page(StoreReportPageRequest {
-            jobs: &fx.jobs,
-            job_id: &job_id,
-            pairing_id: Some("other-pairing"),
-            offset: 0,
-            limit: 2,
-        }),
-        Err(sweeper_desktop::jobs::JobError::NotFound)
-    ));
-
-    // The metadata file itself carries NO report items: items live in the
-    // per-job items file, so no local item path may appear in metadata.
-    let metadata = std::fs::read_to_string(&fx.job_path).expect("metadata readable");
-    assert!(
-        !metadata.contains("SandboxFixture"),
-        "metadata file must not carry item local paths"
-    );
-    assert!(
-        !metadata.contains(".tmp"),
-        "metadata file must not carry report items: {metadata}"
-    );
+    assert_bounded_store_pages(&fx, &job_id);
+    assert_metadata_has_no_report_items(&fx);
 }
 
 /// Store-layer limit enforcement: the store rejects `0` and oversized
@@ -246,13 +289,10 @@ fn store_report_page_rejects_zero_and_oversized_limits() {
     assert_eq!(page.items.len(), 3);
 }
 
-/// Real-path 51-item boundary: through the actual desktop pagination and
-/// store (GUI command + MCP report tool), page 1 holds 50 items with
-/// `next_cursor = "50"` and page 2 holds the last item with no cursor;
-/// an exactly-50 report ends on page 1.
-#[test]
-fn report_pages_at_51_item_boundary_and_exactly_50() {
-    let mut fx = make_job_fixture(runner_with_item_count(51));
+/// Arrange: a completed job with exactly `count` items on a fresh
+/// file-backed fixture; returns the fixture, credential, and job handle.
+fn completed_job_with_item_count(count: usize) -> (JobFixture, String, String) {
+    let mut fx = make_job_fixture(runner_with_item_count(count));
     fx.state.jobs = Arc::new(sweeper_desktop::jobs::JobStore::with_path(
         fx.job_path.clone(),
     ));
@@ -263,86 +303,92 @@ fn report_pages_at_51_item_boundary_and_exactly_50() {
         poll_until_terminal(fx.addr, &credential, &job_id)["status"],
         "completed"
     );
+    (fx, credential, job_id)
+}
 
-    // GUI desktop path (parse + store + cursor derivation).
-    let gui_page1 = commands_impl::get_scan_job_report(&fx.state, job_id.clone(), 50, None)
+/// GUI desktop path at the 51 boundary, plus the 0-limit default page.
+fn assert_gui_51_boundary_pages(fx: &JobFixture, job_id: &str) {
+    let gui_page1 = commands_impl::get_scan_job_report(&fx.state, job_id.to_string(), 50, None)
         .expect("gui page 1");
     assert_eq!(gui_page1.items.len(), 50);
     assert_eq!(gui_page1.next_cursor.as_deref(), Some("50"));
     assert_eq!(gui_page1.total_item_count.0, 51);
-    let gui_page2 =
-        commands_impl::get_scan_job_report(&fx.state, job_id.clone(), 50, Some("50".to_string()))
-            .expect("gui page 2");
+    let gui_page2 = commands_impl::get_scan_job_report(
+        &fx.state,
+        job_id.to_string(),
+        50,
+        Some("50".to_string()),
+    )
+    .expect("gui page 2");
     assert_eq!(gui_page2.items.len(), 1);
     assert_eq!(gui_page2.next_cursor, None);
     assert_eq!(gui_page2.total_item_count.0, 51);
 
-    // GUI default limit: 0 selects the 50-item default page.
-    let gui_default = commands_impl::get_scan_job_report(&fx.state, job_id.clone(), 0, None)
+    let gui_default = commands_impl::get_scan_job_report(&fx.state, job_id.to_string(), 0, None)
         .expect("gui default-limit page");
     assert_eq!(gui_default.items.len(), 50);
     assert_eq!(gui_default.next_cursor.as_deref(), Some("50"));
+}
 
-    // MCP service path over the same store.
+/// MCP service path at the 51 boundary over the same store.
+fn assert_mcp_51_boundary_pages(fx: &JobFixture, credential: &str, job_id: &str) {
     let mcp_page1 = fetch_report_page(
-        &fx,
-        &credential,
+        fx,
+        credential,
         serde_json::json!({ "job_id": job_id, "limit": 50 }),
     );
     assert_eq!(mcp_page1["items"].as_array().expect("mcp page1").len(), 50);
     assert_eq!(mcp_page1["next_cursor"], "50");
     assert_eq!(mcp_page1["total_item_count"], "51");
     let mcp_page2 = fetch_report_page(
-        &fx,
-        &credential,
+        fx,
+        credential,
         serde_json::json!({ "job_id": job_id, "limit": 50, "cursor": "50" }),
     );
     assert_eq!(mcp_page2["items"].as_array().expect("mcp page2").len(), 1);
     assert_eq!(mcp_page2["next_cursor"], serde_json::Value::Null);
+}
 
-    // Exactly 50 items: page 1 is also the last page.
-    let mut fx50 = make_job_fixture(runner_with_item_count(50));
-    fx50.state.jobs = Arc::new(sweeper_desktop::jobs::JobStore::with_path(
-        fx50.job_path.clone(),
-    ));
-    let credential50 = redeem_paired_host(&fx50);
-    let started50 = start_profile_scan(&fx50, &credential50, "full");
-    let job_id50 = assert_started_full_handle(&started50);
-    assert_eq!(
-        poll_until_terminal(fx50.addr, &credential50, &job_id50)["status"],
-        "completed"
-    );
-    let only_page = commands_impl::get_scan_job_report(&fx50.state, job_id50, 50, None)
+/// Exactly 50 items: page 1 is also the last page.
+fn assert_exactly_50_page(fx: &JobFixture, job_id: &str) {
+    let only_page = commands_impl::get_scan_job_report(&fx.state, job_id.to_string(), 50, None)
         .expect("exactly-50 page");
     assert_eq!(only_page.items.len(), 50);
     assert_eq!(only_page.next_cursor, None);
     assert_eq!(only_page.total_item_count.0, 50);
 }
 
-/// Drive-relative job ids (round-8): a caller-supplied id shaped like a
-/// drive-relative path must be indistinguishable from an unknown handle —
-/// in particular a malformed canary planted where the OLD path join would
-/// resolve it must NOT surface as a parse/persist failure (that oracle
-/// distinguishes missing from unparseable foreign files). The canary is
-/// planted on the current drive (derived at runtime; no drive literal in
-/// source) and removed on drop.
+/// Real-path 51-item boundary: through the actual desktop pagination and
+/// store (GUI command + MCP report tool), page 1 holds 50 items with
+/// `next_cursor = "50"` and page 2 holds the last item with no cursor;
+/// an exactly-50 report ends on page 1.
 #[test]
-fn drive_relative_report_id_is_not_found_like_unknown_handle() {
-    // The canary lives outside any temp dir (drive-relative resolution),
-    // so the guard renames it into a stash TempDir on drop — whose own
-    // cleanup then deletes it (no direct removal primitive in test code).
-    struct CanaryGuard {
-        canary: std::path::PathBuf,
-        stash: tempfile::TempDir,
-    }
-    impl Drop for CanaryGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::rename(&self.canary, self.stash.path().join("canary.json"));
-        }
-    }
+fn report_pages_at_51_item_boundary_and_exactly_50() {
+    let (fx, credential, job_id) = completed_job_with_item_count(51);
+    assert_gui_51_boundary_pages(&fx, &job_id);
+    assert_mcp_51_boundary_pages(&fx, &credential, &job_id);
 
-    let cwd = std::env::current_dir().expect("current dir");
-    let drive = cwd
+    let (fx50, _credential50, job_id50) = completed_job_with_item_count(50);
+    assert_exactly_50_page(&fx50, &job_id50);
+}
+
+/// Guard for the drive-relative canary: renames it into a stash TempDir
+/// on drop, whose own cleanup then deletes it.
+struct CanaryGuard {
+    canary: std::path::PathBuf,
+    stash: tempfile::TempDir,
+}
+
+impl Drop for CanaryGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::rename(&self.canary, self.stash.path().join("canary.json"));
+    }
+}
+
+/// The current drive prefix, derived at runtime (no drive literal in source).
+fn current_drive_prefix() -> String {
+    std::env::current_dir()
+        .expect("current dir")
         .components()
         .next()
         .and_then(|component| match component {
@@ -351,34 +397,35 @@ fn drive_relative_report_id_is_not_found_like_unknown_handle() {
             }
             _ => None,
         })
-        .expect("current dir has a drive prefix");
-    let unique = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("clock after epoch")
-            .as_nanos()
-    );
-    let drive_relative_id = format!("{drive}probe-{unique}");
-    let items_base = cwd.join("daemon-jobs-items");
-    let canary_path = items_base.join(format!("{drive_relative_id}.json"));
+        .expect("current dir has a drive prefix")
+}
+
+/// Plant the canary where the OLD drive-relative join would resolve it;
+/// the stash TempDir lives on the same drive under `cwd` so the drop-time
+/// rename stays same-volume.
+fn plant_drive_canary(
+    cwd: &std::path::Path,
+    drive_relative_id: &str,
+) -> (std::path::PathBuf, CanaryGuard) {
+    let canary_path = cwd
+        .join("daemon-jobs-items")
+        .join(format!("{drive_relative_id}.json"));
     std::fs::write(&canary_path, "canary: definitely not json").expect("plant canary");
-    // The stash lives on the same drive as the canary (a tempdir under
-    // the current directory) so the drop-time rename stays same-volume.
-    let _canary = CanaryGuard {
-        canary: canary_path,
+    let guard = CanaryGuard {
+        canary: canary_path.clone(),
         stash: tempfile::Builder::new()
             .prefix("canary-stash-")
-            .tempdir_in(&cwd)
+            .tempdir_in(cwd)
             .expect("canary stash"),
     };
+    (canary_path, guard)
+}
 
-    let dir = tempfile::tempdir().expect("tempdir");
-    let jobs = sweeper_desktop::jobs::JobStore::with_path(dir.path().join("daemon-jobs.json"));
+/// Drive-relative and unknown handles must be indistinguishable `NotFound`s.
+fn assert_drive_id_not_found_like_unknown(jobs: &sweeper_desktop::jobs::JobStore, drive_id: &str) {
     let drive_err = store_report_page(StoreReportPageRequest {
-        jobs: &jobs,
-        job_id: &drive_relative_id,
+        jobs,
+        job_id: drive_id,
         pairing_id: Some("foreign-pairing"),
         offset: 0,
         limit: 50,
@@ -386,7 +433,7 @@ fn drive_relative_report_id_is_not_found_like_unknown_handle() {
     .err();
     let unknown_id = "0".repeat(32);
     let unknown_err = store_report_page(StoreReportPageRequest {
-        jobs: &jobs,
+        jobs,
         job_id: &unknown_id,
         pairing_id: Some("foreign-pairing"),
         offset: 0,
@@ -402,6 +449,47 @@ fn drive_relative_report_id_is_not_found_like_unknown_handle() {
         drive_err, unknown_err,
         "drive-relative and unknown handles must be indistinguishable"
     );
+}
+
+/// Drive-relative job ids (round-8): a caller-supplied id shaped like a
+/// drive-relative path must be indistinguishable from an unknown handle —
+/// in particular a malformed canary planted where the OLD path join would
+/// resolve it must NOT surface as a parse/persist failure (that oracle
+/// distinguishes missing from unparseable foreign files). The canary is
+/// planted on the current drive (derived at runtime; no drive literal in
+/// source) and removed on drop.
+#[test]
+fn drive_relative_report_id_is_not_found_like_unknown_handle() {
+    let cwd = std::env::current_dir().expect("current dir");
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock after epoch")
+            .as_nanos()
+    );
+    let drive_relative_id = format!("{}probe-{unique}", current_drive_prefix());
+    let (_canary_path, _canary) = plant_drive_canary(&cwd, &drive_relative_id);
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let jobs = sweeper_desktop::jobs::JobStore::with_path(dir.path().join("daemon-jobs.json"));
+    assert_drive_id_not_found_like_unknown(&jobs, &drive_relative_id);
+}
+
+/// Arrange: rewrite the committed metadata as Cancelled with zero items,
+/// leaving the items file orphaned on disk.
+fn cancel_committed_metadata(fx: &JobFixture) {
+    let metadata_text = std::fs::read_to_string(&fx.job_path).expect("metadata readable");
+    let mut metadata: serde_json::Value =
+        serde_json::from_str(&metadata_text).expect("metadata parses");
+    metadata["jobs"][0]["status"] = serde_json::json!("cancelled");
+    metadata["jobs"][0]["total_item_count"] = serde_json::json!(0);
+    std::fs::write(
+        &fx.job_path,
+        serde_json::to_string_pretty(&metadata).expect("serialize"),
+    )
+    .expect("metadata writable");
 }
 
 /// Orphan items (round-8): if an items write lands but the terminal
@@ -430,18 +518,7 @@ fn orphaned_disk_items_are_not_served_for_cancelled_job() {
     assert_eq!(completed_page.items.len(), 3);
     assert_eq!(completed_page.total_item_count, 3);
 
-    // Simulate the partial write: items file stays on disk while the
-    // committed metadata becomes Cancelled with zero items.
-    let metadata_text = std::fs::read_to_string(&fx.job_path).expect("metadata readable");
-    let mut metadata: serde_json::Value =
-        serde_json::from_str(&metadata_text).expect("metadata parses");
-    metadata["jobs"][0]["status"] = serde_json::json!("cancelled");
-    metadata["jobs"][0]["total_item_count"] = serde_json::json!(0);
-    std::fs::write(
-        &fx.job_path,
-        serde_json::to_string_pretty(&metadata).expect("serialize"),
-    )
-    .expect("metadata writable");
+    cancel_committed_metadata(&fx);
 
     let reopened = sweeper_desktop::jobs::JobStore::with_path(fx.job_path.clone());
     let orphan_page = store_report_page(StoreReportPageRequest {
@@ -463,21 +540,9 @@ fn orphaned_disk_items_are_not_served_for_cancelled_job() {
     assert_eq!(orphan_page.total_item_count, 0);
 }
 
-/// Page-only reads (round-8): items are stored one JSON object per line
-/// and a page read deserializes only its own window — a corrupt trailing
-/// line beyond the requested page (and beyond the metadata item count)
-/// must not break page 1.
-#[test]
-fn corrupt_trailing_items_line_beyond_page_does_not_break_page_one() {
-    let fx = make_job_fixture(canned_runner());
-    let credential = redeem_paired_host(&fx);
-    let started = start_profile_scan(&fx, &credential, "full");
-    let job_id = assert_started_full_handle(&started);
-    assert_eq!(
-        poll_until_terminal(fx.addr, &credential, &job_id)["status"],
-        "completed"
-    );
-
+/// Arrange: append one corrupt (non-JSON) trailing line to the sole
+/// per-job items file of the completed canned job in `fx`.
+fn append_corrupt_items_tail(fx: &JobFixture) {
     let items_dir = fx
         .job_path
         .parent()
@@ -496,10 +561,13 @@ fn corrupt_trailing_items_line_beyond_page_does_not_break_page_one() {
     }
     content.push_str("this trailing line is not json\n");
     std::fs::write(&items_file, content).expect("corrupt tail writable");
+}
 
+/// Assert page 1 still serves its window despite the corrupt tail.
+fn assert_page_one_ignores_corrupt_tail(fx: &JobFixture, job_id: &str) {
     let page = store_report_page(StoreReportPageRequest {
         jobs: &fx.jobs,
-        job_id: &job_id,
+        job_id,
         pairing_id: None,
         offset: 0,
         limit: 2,
@@ -507,4 +575,23 @@ fn corrupt_trailing_items_line_beyond_page_does_not_break_page_one() {
     .expect("page 1 must not deserialize the corrupt trailing line");
     assert_eq!(page.items.len(), 2);
     assert_eq!(page.total_item_count, 3);
+}
+
+/// Page-only reads (round-8): items are stored one JSON object per line
+/// and a page read deserializes only its own window — a corrupt trailing
+/// line beyond the requested page (and beyond the metadata item count)
+/// must not break page 1.
+#[test]
+fn corrupt_trailing_items_line_beyond_page_does_not_break_page_one() {
+    let fx = make_job_fixture(canned_runner());
+    let credential = redeem_paired_host(&fx);
+    let started = start_profile_scan(&fx, &credential, "full");
+    let job_id = assert_started_full_handle(&started);
+    assert_eq!(
+        poll_until_terminal(fx.addr, &credential, &job_id)["status"],
+        "completed"
+    );
+
+    append_corrupt_items_tail(&fx);
+    assert_page_one_ignores_corrupt_tail(&fx, &job_id);
 }

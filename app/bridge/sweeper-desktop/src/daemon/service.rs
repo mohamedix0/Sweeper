@@ -786,20 +786,25 @@ mod tests {
         first_id
     }
 
-    /// Polling reaches the retained Failed terminal (never stuck Queued).
-    fn assert_spawn_failure_retained_failed(
-        service: &DaemonService<crate::clock::FixedClock>,
-        principal: &AuthenticatedPrincipal,
-        first_id: &str,
+    /// Shared arrange context for the spawn-failure assertions below.
+    #[derive(Clone, Copy)]
+    struct SpawnFailureContext<'a> {
+        service: &'a DaemonService<crate::clock::FixedClock>,
+        principal: &'a AuthenticatedPrincipal,
+        first_id: &'a str,
         deadline: Instant,
-        jobs: &JobStore,
-    ) {
-        let polled = service
-            .get_scan_job(principal, first_id, deadline)
+        jobs: &'a JobStore,
+    }
+
+    /// Polling reaches the retained Failed terminal (never stuck Queued).
+    fn assert_spawn_failure_retained_failed(ctx: &SpawnFailureContext<'_>) {
+        let polled = ctx
+            .service
+            .get_scan_job(ctx.principal, ctx.first_id, ctx.deadline)
             .expect("poll spawned-failed job");
         assert_eq!(polled["status"], "failed", "job must not stick Queued");
         assert_eq!(polled["failure_reason"], "worker_unavailable");
-        assert_eq!(jobs.pending_terminal_count(), 1, "outcome retained");
+        assert_eq!(ctx.jobs.pending_terminal_count(), 1, "outcome retained");
     }
 
     /// Equivalent start must not resurrect the dead handle.
@@ -818,13 +823,14 @@ mod tests {
 
     /// Store recovers: a NORMAL status op flushes (no manual flush) and
     /// the persisted record + cancel registry are exactly as expected.
-    fn assert_recovery_flushes_failed_terminal(
-        service: &DaemonService<crate::clock::FixedClock>,
-        principal: &AuthenticatedPrincipal,
-        first_id: &str,
-        deadline: Instant,
-        jobs: &JobStore,
-    ) {
+    fn assert_recovery_flushes_failed_terminal(ctx: &SpawnFailureContext<'_>) {
+        let SpawnFailureContext {
+            service,
+            principal,
+            first_id,
+            deadline,
+            jobs,
+        } = *ctx;
         jobs.inject_finish_failures(0);
         let recovered = service
             .get_scan_job(principal, first_id, deadline)
@@ -866,9 +872,16 @@ mod tests {
         let deadline = Instant::now() + std::time::Duration::from_secs(10);
 
         let first_id = start_with_failing_spawner(&service, &principal, deadline);
-        assert_spawn_failure_retained_failed(&service, &principal, &first_id, deadline, &jobs);
+        let ctx = SpawnFailureContext {
+            service: &service,
+            principal: &principal,
+            first_id: &first_id,
+            deadline,
+            jobs: &jobs,
+        };
+        assert_spawn_failure_retained_failed(&ctx);
         assert_equivalent_start_does_not_resurrect(&service, &principal, &first_id, deadline);
-        assert_recovery_flushes_failed_terminal(&service, &principal, &first_id, deadline, &jobs);
+        assert_recovery_flushes_failed_terminal(&ctx);
     }
 
     #[test]
