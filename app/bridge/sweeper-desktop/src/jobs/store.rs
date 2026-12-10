@@ -15,8 +15,8 @@ use serde::{Deserialize, Serialize};
 use crate::pairing::{acquire_file_lock, load_json_from_path, persist_json, random_hex};
 
 use super::model::{
-    CreateJobParams, FinishJobParams, JobError, JobOutcome, JobProgress, JobStatus, StoredJob,
-    StoredReportItem,
+    CancelJobRequest, CreateJobParams, FinishJobParams, JobError, JobOutcome, JobProgress,
+    JobStatus, StoredJob, StoredReportItem,
 };
 use super::pending::{apply_pending_overlay, PendingTerminal};
 
@@ -436,18 +436,26 @@ impl JobStore {
         pairing_id: Option<&str>,
         now: u64,
     ) -> Result<StoredJob, JobError> {
-        self.request_cancel_with_deadline(job_id, pairing_id, now, None)
+        self.request_cancel_with_deadline(CancelJobRequest {
+            job_id,
+            pairing_id,
+            now_unix_secs: now,
+            lock_deadline: None,
+        })
     }
 
     /// [`Self::request_cancel`] with the caller's original absolute lock
     /// deadline carried into the store lock wait instead of a fresh window.
     pub fn request_cancel_with_deadline(
         &self,
-        job_id: &str,
-        pairing_id: Option<&str>,
-        now: u64,
-        lock_deadline: Option<Instant>,
+        request: CancelJobRequest<'_>,
     ) -> Result<StoredJob, JobError> {
+        let CancelJobRequest {
+            job_id,
+            pairing_id,
+            now_unix_secs: now,
+            lock_deadline,
+        } = request;
         let pending = self.pending_terminal(job_id);
         self.with_locked_state(
             LockedStateContext {

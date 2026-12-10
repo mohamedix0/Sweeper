@@ -35,8 +35,8 @@ mod singleton;
 mod store;
 
 pub use model::{
-    CategorySummary, CreateJobParams, FinishJobParams, JobError, JobOutcome, JobProgress,
-    JobStatus, ReportPage, ReportPageQuery, StoredJob, StoredReportItem,
+    CancelJobRequest, CategorySummary, CreateJobParams, FinishJobParams, JobError, JobOutcome,
+    JobProgress, JobStatus, ReportPage, ReportPageQuery, StoredJob, StoredReportItem,
 };
 pub use profile::{
     config_fingerprint, effective_settings, profile_by_name, ScanProfile, SCAN_PROFILES,

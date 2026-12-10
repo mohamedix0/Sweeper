@@ -228,15 +228,28 @@ fn fetch_report_page(
     structured(&body)
 }
 
+/// Parameters for [`store_report_page`], mirroring the store's
+/// `ReportPageQuery` shape (plus the store to read from).
+struct StoreReportPageRequest<'a> {
+    jobs: &'a sweeper_desktop::jobs::JobStore,
+    job_id: &'a str,
+    pairing_id: Option<&'a str>,
+    offset: usize,
+    limit: usize,
+}
+
 /// Direct store report-page read through the query API (no deadline: the
 /// local test caller carries no MCP connection deadline).
 fn store_report_page(
-    jobs: &sweeper_desktop::jobs::JobStore,
-    job_id: &str,
-    pairing_id: Option<&str>,
-    offset: usize,
-    limit: usize,
+    request: StoreReportPageRequest<'_>,
 ) -> Result<sweeper_desktop::jobs::ReportPage, sweeper_desktop::jobs::JobError> {
+    let StoreReportPageRequest {
+        jobs,
+        job_id,
+        pairing_id,
+        offset,
+        limit,
+    } = request;
     jobs.report_page_query(sweeper_desktop::jobs::ReportPageQuery {
         job_id,
         pairing_id,
@@ -645,8 +658,14 @@ fn completed_job_survives_service_restart_over_same_files() {
     let reopened = sweeper_desktop::jobs::JobStore::with_path(fx.job_path.clone());
     let stored = reopened.get(&job_id, None).expect("job persisted");
     assert_eq!(stored.status, sweeper_desktop::jobs::JobStatus::Completed);
-    let stored_page =
-        store_report_page(&reopened, &job_id, None, 0, 50).expect("stored report page");
+    let stored_page = store_report_page(StoreReportPageRequest {
+        jobs: &reopened,
+        job_id: &job_id,
+        pairing_id: None,
+        offset: 0,
+        limit: 50,
+    })
+    .expect("stored report page");
     assert_eq!(stored_page.items.len(), 3);
     assert!(
         stored_page
@@ -986,22 +1005,49 @@ fn report_pages_are_bounded_slices_without_item_clones_in_metadata() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].total_item_count, 3);
 
-    let page1 = store_report_page(&fx.jobs, &job_id, None, 0, 2).expect("page 1");
+    let page1 = store_report_page(StoreReportPageRequest {
+        jobs: &fx.jobs,
+        job_id: &job_id,
+        pairing_id: None,
+        offset: 0,
+        limit: 2,
+    })
+    .expect("page 1");
     assert_eq!(page1.items.len(), 2);
     assert_eq!(page1.total_item_count, 3);
     assert_eq!(page1.job.job_id, job_id);
 
-    let page2 = store_report_page(&fx.jobs, &job_id, None, 2, 2).expect("page 2");
+    let page2 = store_report_page(StoreReportPageRequest {
+        jobs: &fx.jobs,
+        job_id: &job_id,
+        pairing_id: None,
+        offset: 2,
+        limit: 2,
+    })
+    .expect("page 2");
     assert_eq!(page2.items.len(), 1);
     assert_eq!(page2.items[0].category, "npm-cache");
 
-    let past_end = store_report_page(&fx.jobs, &job_id, None, 99, 2).expect("past end");
+    let past_end = store_report_page(StoreReportPageRequest {
+        jobs: &fx.jobs,
+        job_id: &job_id,
+        pairing_id: None,
+        offset: 99,
+        limit: 2,
+    })
+    .expect("past end");
     assert!(past_end.items.is_empty());
     assert_eq!(past_end.total_item_count, 3);
 
     // Another principal still cannot read the page.
     assert!(matches!(
-        store_report_page(&fx.jobs, &job_id, Some("other-pairing"), 0, 2),
+        store_report_page(StoreReportPageRequest {
+            jobs: &fx.jobs,
+            job_id: &job_id,
+            pairing_id: Some("other-pairing"),
+            offset: 0,
+            limit: 2,
+        }),
         Err(sweeper_desktop::jobs::JobError::NotFound)
     ));
 }
@@ -1044,6 +1090,13 @@ fn terminal_write_failure_is_retained_and_does_not_resurrect_dead_handle() {
     let reopened = sweeper_desktop::jobs::JobStore::with_path(fx.job_path.clone());
     let stored = reopened.get(&first_id, None).expect("first job persisted");
     assert_eq!(stored.status, sweeper_desktop::jobs::JobStatus::Completed);
-    let page = store_report_page(&reopened, &first_id, None, 0, 50).expect("persisted page");
+    let page = store_report_page(StoreReportPageRequest {
+        jobs: &reopened,
+        job_id: &first_id,
+        pairing_id: None,
+        offset: 0,
+        limit: 50,
+    })
+    .expect("persisted page");
     assert_eq!(page.items.len(), 3);
 }

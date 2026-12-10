@@ -15,8 +15,8 @@ use sweeper_core::settings::SweeperSettings;
 use crate::clock::Clock;
 use crate::jobs::{
     config_fingerprint, effective_settings, job_json, minimized_item_json, profile_by_name,
-    CategorySummary, CreateJobParams, FinishJobParams, JobError, JobOutcome, JobProgress, JobStore,
-    ReportPageQuery, StoredReportItem,
+    CancelJobRequest, CategorySummary, CreateJobParams, FinishJobParams, JobError, JobOutcome,
+    JobProgress, JobStore, ReportPageQuery, StoredReportItem,
 };
 use crate::pairing::{AuthenticatedPrincipal, PairingError, PairingStore};
 
@@ -314,12 +314,12 @@ impl<C: Clock> DaemonService<C> {
         lock_deadline: Instant,
     ) -> Result<Value, JobError> {
         let now = self.clock.now_unix_secs();
-        let job = self.jobs.request_cancel_with_deadline(
+        let job = self.jobs.request_cancel_with_deadline(CancelJobRequest {
             job_id,
-            Some(&principal.pairing_id),
-            now,
-            Some(lock_deadline),
-        )?;
+            pairing_id: Some(&principal.pairing_id),
+            now_unix_secs: now,
+            lock_deadline: Some(lock_deadline),
+        })?;
         self.signal_cancel(job_id);
         Ok(job_json(&job, false))
     }

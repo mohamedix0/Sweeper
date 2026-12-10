@@ -220,6 +220,23 @@ pub struct ReportPageQuery<'a> {
     pub lock_deadline: Option<Instant>,
 }
 
+/// Parameters for requesting cancellation of one job. `lock_deadline`
+/// carries the caller's original absolute deadline (the MCP connection
+/// deadline when the cancel arrives over MCP) so the store lock wait is
+/// bounded by it instead of a fresh window; `None` keeps the store's own
+/// budget.
+#[derive(Debug, Clone, Copy)]
+pub struct CancelJobRequest<'a> {
+    /// Durable job handle to cancel.
+    pub job_id: &'a str,
+    /// Owning-principal restriction (`None` is the local GUI user).
+    pub pairing_id: Option<&'a str>,
+    /// Request time (unix seconds).
+    pub now_unix_secs: u64,
+    /// Absolute lock-wait deadline, when the caller carries one.
+    pub lock_deadline: Option<Instant>,
+}
+
 /// One bounded report page: the job metadata plus only the requested slice
 /// of its items and the job's total item count.
 #[derive(Debug, Clone)]
