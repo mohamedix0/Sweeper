@@ -75,6 +75,16 @@ describe('mock jobOps report cursor', () => {
     }
   });
 
+  it('rejects cursors above the desktop usize range instead of clamping', async () => {
+    const api = apiWith(makeJob({ status: 'Completed' }));
+    for (const cursor of ['18446744073709551616', '999999999999999999999999999999']) {
+      await expect(api.getScanJobReport('job-1', 50, cursor)).rejects.toMatchObject({
+        code: 'invalidInput',
+        details: { reason: 'invalid cursor' },
+      });
+    }
+  });
+
   it('defaults limit 0 to the 50-item page like the GUI parser', async () => {
     const api = apiWith(makeJob({ status: 'Completed' }));
     const page = await api.getScanJobReport('job-1', 0, null);

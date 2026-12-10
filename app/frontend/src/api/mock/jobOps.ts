@@ -33,15 +33,20 @@ function isValidOffset(value: number): boolean {
   return value >= 0;
 }
 
+/** Desktop `usize::MAX` on the 64-bit desktop parser. */
+const MAX_CURSOR = 18446744073709551615n;
+
 function parseCursor(cursor: string | null): number {
   if (cursor == null) return 0;
   // Mirror the desktop parser: the whole string must be a decimal offset
-  // (a trailing suffix such as "12abc" is invalid, not offset 12). Like
-  // Rust's `usize` parse, arbitrarily large digit strings are ACCEPTED
-  // (a past-end offset yields an empty page), so values past the safe
-  // JS integer range clamp to MAX_SAFE_INTEGER instead of rejecting.
+  // (a trailing suffix such as "12abc" is invalid, not offset 12). Values
+  // up to `usize::MAX` are ACCEPTED like Rust's `usize` parse (a past-end
+  // offset yields an empty page) and clamp to MAX_SAFE_INTEGER for JS
+  // slicing; anything above that range is rejected, exactly as the
+  // desktop parser rejects it.
   if (!/^\+?\d+$/.test(cursor)) err({ code: 'invalidInput', reason: 'invalid cursor' });
   const parsed = BigInt(cursor);
+  if (parsed > MAX_CURSOR) err({ code: 'invalidInput', reason: 'invalid cursor' });
   const offset =
     parsed > BigInt(Number.MAX_SAFE_INTEGER) ? Number.MAX_SAFE_INTEGER : Number(parsed);
   if (!isValidOffset(offset)) err({ code: 'invalidInput', reason: 'invalid cursor' });

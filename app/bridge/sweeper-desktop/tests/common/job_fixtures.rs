@@ -247,6 +247,36 @@ pub fn fetch_report_page(
     structured(&body)
 }
 
+/// Bundled daemon-call context (fixture + credential) shared by the
+/// report helpers, so call sites pass one typed context instead of
+/// repeating raw string arguments.
+pub struct DaemonContext<'a> {
+    pub fx: &'a JobFixture,
+    pub credential: &'a str,
+}
+
+/// Bundled job-call context (fixture + credential + job handle) shared
+/// by the report helpers once a job handle exists.
+pub struct JobContext<'a> {
+    pub fx: &'a JobFixture,
+    pub credential: &'a str,
+    pub job_id: &'a str,
+}
+
+/// Request to plant the drive-relative canary file for one
+/// caller-supplied id shape.
+pub struct DriveCanaryRequest<'a> {
+    pub cwd: &'a std::path::Path,
+    pub drive_relative_id: &'a str,
+}
+
+/// Indistinguishability check inputs: the store to read from and the
+/// drive-relative id that must read like an unknown handle.
+pub struct UnknownHandleCheck<'a> {
+    pub jobs: &'a sweeper_desktop::jobs::JobStore,
+    pub drive_id: &'a str,
+}
+
 /// Parameters for [`store_report_page`], mirroring the store's
 /// `ReportPageQuery` shape (plus the store to read from).
 pub struct StoreReportPageRequest<'a> {

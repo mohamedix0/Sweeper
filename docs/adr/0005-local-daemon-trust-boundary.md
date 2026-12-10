@@ -90,7 +90,8 @@ starts an agent session, and runs without administrator rights.
   principal cannot read, report, or cancel it (the handle is indistinguishable from unknown).
   Job records, progress, and category summaries persist as metadata only in a sibling
   `daemon-jobs.json` beside `daemon-state.json` under the same lock/atomic-save discipline;
-  report items persist separately in per-job files (`daemon-jobs-items/<job_id>.json` in the
+  report items persist separately in per-job NDJSON files
+  (`daemon-jobs-items/<job_id>.ndjson`, one JSON item per line, in the
   same directory), so the GUI lists jobs and its persisted cancel flag is honored by the
   worker. Equivalent concurrent starts (same principal, profile, and configuration
   fingerprint — Custom Paths enter the fingerprint only as hashes) return the active job. One

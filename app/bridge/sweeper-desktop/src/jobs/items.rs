@@ -49,6 +49,35 @@ struct LockedReportPage {
     total_item_count: u64,
 }
 
+/// The store's own page bound (`1..=200`, else `InvalidInput`), checked
+/// before any flush or lock work so an out-of-bound caller fails fast.
+fn validate_report_limit(limit: usize) -> Result<(), JobError> {
+    if limit == 0 || limit > MAX_REPORT_LIMIT {
+        return Err(JobError::InvalidInput);
+    }
+    Ok(())
+}
+
+/// Assemble the caller-visible page from the locked section's result:
+/// apply the retained-outcome overlay (snapshotted inside the lock) to
+/// the job metadata, then hand back metadata, items, and total.
+fn assemble_report_page(locked: LockedReportPage) -> ReportPage {
+    let LockedReportPage {
+        mut job,
+        pending,
+        items,
+        total_item_count,
+    } = locked;
+    if let Some(pending) = &pending {
+        apply_pending_overlay(&mut job, pending);
+    }
+    ReportPage {
+        job,
+        items,
+        total_item_count,
+    }
+}
+
 impl JobStore {
     /// The per-job items directory belonging to a metadata file.
     pub(crate) fn items_dir_for(metadata_path: &Path) -> PathBuf {
@@ -120,25 +149,10 @@ impl JobStore {
     /// status is `Completed`. The store enforces the page bound itself
     /// (`1..=200`, else `InvalidInput`) regardless of caller.
     pub fn report_page_query(&self, query: ReportPageQuery<'_>) -> Result<ReportPage, JobError> {
-        if query.limit == 0 || query.limit > MAX_REPORT_LIMIT {
-            return Err(JobError::InvalidInput);
-        }
+        validate_report_limit(query.limit)?;
         // Flush attempt at the start of the operation (same process).
         let _ = self.flush_pending_terminals_bounded(query.lock_deadline);
-        let LockedReportPage {
-            mut job,
-            pending,
-            items,
-            total_item_count,
-        } = self.report_page_locked(query)?;
-        if let Some(pending) = &pending {
-            apply_pending_overlay(&mut job, pending);
-        }
-        Ok(ReportPage {
-            job,
-            items,
-            total_item_count,
-        })
+        Ok(assemble_report_page(self.report_page_locked(query)?))
     }
 
     /// The locked section of [`Self::report_page_query`]: snapshot the

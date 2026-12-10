@@ -81,6 +81,13 @@ impl JobStore {
             .collect();
         let mut flushed = 0;
         for (job_id, pending) in &retained {
+            // Stop the loop at the caller's deadline: settlement waits
+            // are capped by it too, so the flush never outlives the
+            // operation that triggered it (remaining outcomes stay
+            // retained for the next operation).
+            if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                break;
+            }
             if self
                 .finish_with_deadline(
                     FinishJobParams {

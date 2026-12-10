@@ -70,6 +70,25 @@ pub(crate) struct PersistTerminalAttempt<'a> {
     pub(crate) lock_deadline: Option<Instant>,
 }
 
+/// Parameters for settling one finished terminal-persist attempt: the
+/// job, its retained outcome, and the caller's original lock deadline
+/// (when it carries one), which caps every settlement lock wait so a
+/// failed attempt never outlives its operation.
+pub(crate) struct TerminalSettlement<'a> {
+    pub(crate) job_id: &'a str,
+    pub(crate) retained: &'a PendingTerminal,
+    pub(crate) lock_deadline: Option<Instant>,
+}
+
+/// The lock-wait deadline for one bounded store check: the caller's
+/// original deadline capped at a fresh 250 ms budget, so deadline-less
+/// callers keep the store's own window and deadline-carrying callers
+/// never start a second one.
+fn bounded_lock_deadline(lock_deadline: Option<Instant>) -> Instant {
+    let own_deadline = Instant::now() + Duration::from_millis(250);
+    lock_deadline.map_or(own_deadline, |deadline| deadline.min(own_deadline))
+}
+
 #[derive(Debug)]
 pub(crate) enum Backend {
     File(PathBuf),
@@ -527,19 +546,39 @@ impl JobStore {
     }
 
     /// Whether the PERSISTED record for `job_id` is already terminal,
-    /// read without any retained overlay. Bounded shared-lock wait; any
-    /// failure reads as "not terminal" so callers retain conservatively.
-    fn persisted_is_terminal(&self, job_id: &str) -> bool {
-        let deadline = Instant::now() + Duration::from_millis(250);
+    /// read without any retained overlay. The shared-lock wait is capped
+    /// by the caller's original deadline (never a fresh budget when one
+    /// is carried); any failure reads as "not terminal" so callers
+    /// retain conservatively.
+    fn persisted_is_terminal(&self, job_id: &str, lock_deadline: Option<Instant>) -> bool {
         self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
-                lock_deadline: Some(deadline),
+                lock_deadline: Some(bounded_lock_deadline(lock_deadline)),
             },
             |state| {
                 let terminal =
                     find_owned(state, job_id, None).is_some_and(|job| !job.status.is_active());
                 (Ok(terminal), false)
+            },
+        )
+        .unwrap_or(false)
+    }
+
+    /// Whether a cancellation was already PERSISTED for `job_id` when a
+    /// finish attempt starts, read without any retained overlay and
+    /// capped by the caller's original deadline. Any failure reads as
+    /// "not requested" so the normal persist path decides.
+    fn persisted_cancel_requested(&self, job_id: &str, lock_deadline: Option<Instant>) -> bool {
+        self.with_locked_state(
+            LockedStateContext {
+                exclusive: false,
+                lock_deadline: Some(bounded_lock_deadline(lock_deadline)),
+            },
+            |state| {
+                let requested =
+                    find_owned(state, job_id, None).is_some_and(|job| job.cancel_requested);
+                (Ok(requested), false)
             },
         )
         .unwrap_or(false)
@@ -556,22 +595,43 @@ impl JobStore {
             progress,
             now_unix_secs: now,
         } = params;
+        // Preserve the ordering decided when THIS attempt starts: a
+        // cancellation already persisted before any retained outcome
+        // exists wins over a completion — in the retained overlay on a
+        // failed write and in the durable retry alike. A retained
+        // outcome from an earlier attempt wins over everything after it
+        // (round-7), and a cancel landing after retention never
+        // rewrites it.
+        let pre_existing = self.pending_terminal(job_id);
+        let mut effective_outcome = outcome.clone();
+        if let Some(previous) = &pre_existing {
+            effective_outcome = previous.outcome.clone();
+        } else if matches!(outcome, JobOutcome::Completed { .. })
+            && self.persisted_cancel_requested(job_id, lock_deadline)
+        {
+            effective_outcome = JobOutcome::Cancelled;
+        }
         let retained = PendingTerminal {
-            outcome: outcome.clone(),
+            outcome: effective_outcome.clone(),
             progress: progress.clone(),
             now_unix_secs: now,
         };
+        let settlement = TerminalSettlement {
+            job_id,
+            retained: &retained,
+            lock_deadline,
+        };
         if self.consume_injected_finish_failure() {
-            return self.retain_unless_persisted_terminal(job_id, &retained);
+            return self.retain_unless_persisted_terminal(settlement);
         }
         let result = self.persist_terminal_attempt(PersistTerminalAttempt {
             job_id,
-            outcome,
+            outcome: effective_outcome,
             progress,
             now,
             lock_deadline,
         });
-        self.settle_finish_attempt(job_id, &retained, result)
+        self.settle_finish_attempt(settlement, result)
     }
 
     /// Retain `retained` for later reconciliation — unless the PERSISTED
@@ -580,14 +640,13 @@ impl JobStore {
     /// overlay.
     fn retain_unless_persisted_terminal(
         &self,
-        job_id: &str,
-        retained: &PendingTerminal,
+        settlement: TerminalSettlement<'_>,
     ) -> Result<(), JobError> {
-        if self.persisted_is_terminal(job_id) {
-            self.clear_pending(job_id);
+        if self.persisted_is_terminal(settlement.job_id, settlement.lock_deadline) {
+            self.clear_pending(settlement.job_id);
             return Ok(());
         }
-        self.retain_pending(job_id, retained);
+        self.retain_pending(settlement.job_id, settlement.retained);
         Err(JobError::PersistFailed)
     }
 
@@ -603,8 +662,7 @@ impl JobStore {
             now,
             lock_deadline,
         } = attempt;
-        let own_deadline = Instant::now() + Duration::from_millis(250);
-        let deadline = lock_deadline.map_or(own_deadline, |deadline| deadline.min(own_deadline));
+        let deadline = bounded_lock_deadline(lock_deadline);
         self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
@@ -643,16 +701,15 @@ impl JobStore {
     /// persisted-is-terminal check); other errors pass through.
     fn settle_finish_attempt(
         &self,
-        job_id: &str,
-        retained: &PendingTerminal,
+        settlement: TerminalSettlement<'_>,
         result: Result<(), JobError>,
     ) -> Result<(), JobError> {
         match result {
             Ok(()) => {
-                self.clear_pending(job_id);
+                self.clear_pending(settlement.job_id);
                 Ok(())
             }
-            Err(JobError::PersistFailed) => self.retain_unless_persisted_terminal(job_id, retained),
+            Err(JobError::PersistFailed) => self.retain_unless_persisted_terminal(settlement),
             Err(error) => Err(error),
         }
     }
@@ -929,6 +986,102 @@ mod tests {
             })
             .expect("report page");
         assert_eq!(page.items.len(), 1, "retained completion keeps its items");
+    }
+
+    /// Cancel-before-finish precedence on a FAILED write: cancellation is
+    /// already persisted when the first finish attempt starts, so the
+    /// retained overlay (and the later flush) must record `Cancelled`,
+    /// never the original `Completed` with report items.
+    #[test]
+    fn cancel_persisted_before_failed_finish_retains_cancelled() {
+        let store = JobStore::new_in_memory();
+        let job = create_running_job(&store);
+        store
+            .request_cancel(&job.job_id, Some("pairing-1"), 1001)
+            .expect("persist cancel");
+        store.inject_finish_failures(1);
+        let first = store.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: completed_outcome(),
+            progress: JobProgress::default(),
+            now_unix_secs: 1002,
+        });
+        assert_eq!(first, Err(JobError::PersistFailed));
+        assert_eq!(store.pending_terminal_count(), 1);
+        // The retained record is what polling/report overlay onto the
+        // persisted job (a `get` here would flush-at-start and persist
+        // it before the explicit flush below), so it must already carry
+        // the pre-finish cancellation decision.
+        let pending = store
+            .pending_terminal(&job.job_id)
+            .expect("outcome retained after failed write");
+        assert!(
+            matches!(pending.outcome, JobOutcome::Cancelled),
+            "pre-finish cancel must win in the retained overlay"
+        );
+        assert_eq!(store.flush_pending_terminals(), 1);
+        let flushed = store.get(&job.job_id, None).expect("flushed job");
+        assert_eq!(flushed.status, JobStatus::Cancelled);
+        let page = store
+            .report_page_query(crate::jobs::ReportPageQuery {
+                job_id: &job.job_id,
+                pairing_id: None,
+                offset: 0,
+                limit: 50,
+                lock_deadline: None,
+            })
+            .expect("report page");
+        assert!(page.items.is_empty(), "cancelled flush keeps no items");
+        assert_eq!(page.total_item_count, 0);
+    }
+
+    /// Deadline through settlement: with the store lock contended and the
+    /// caller deadline already expired, a failed finish attempt must
+    /// settle (persisted-terminal check) within the caller deadline, not
+    /// a fresh 250 ms budget, while still retaining the outcome. The
+    /// no-deadline path keeps its current retaining behavior.
+    #[test]
+    fn failed_finish_settlement_respects_expired_caller_deadline() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let job = create_running_job(&store);
+        let _held_lock =
+            crate::pairing::acquire_file_lock(&path, true, None).expect("hold store lock");
+        store.inject_finish_failures(1);
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("instant arithmetic");
+        let started = Instant::now();
+        let err = store
+            .finish_with_deadline(
+                FinishJobParams {
+                    job_id: &job.job_id,
+                    outcome: completed_outcome(),
+                    progress: JobProgress::default(),
+                    now_unix_secs: 1001,
+                },
+                Some(expired),
+            )
+            .err();
+        let elapsed = started.elapsed();
+        assert_eq!(err, Some(JobError::PersistFailed));
+        assert!(
+            elapsed < Duration::from_millis(150),
+            "settlement must stop at the caller deadline, took {elapsed:?}"
+        );
+        assert_eq!(store.pending_terminal_count(), 1, "outcome still retained");
+        drop(_held_lock);
+
+        store.inject_finish_failures(1);
+        let no_deadline = store.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: completed_outcome(),
+            progress: JobProgress::default(),
+            now_unix_secs: 1002,
+        });
+        assert_eq!(no_deadline, Err(JobError::PersistFailed));
+        assert_eq!(store.pending_terminal_count(), 1);
     }
 
     #[test]

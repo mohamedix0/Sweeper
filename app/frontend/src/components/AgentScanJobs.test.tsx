@@ -362,64 +362,79 @@ describe('AgentScanJobs', () => {
   });
 
   it('retries a failed completion report refresh on the next reload', async () => {
-    const user = userEvent.setup();
-    let phase: 'running' | 'completed' = 'running';
-    let reportCalls = 0;
-    const listScanJobs = vi.fn<SweeperClient['listScanJobs']>(async () =>
-      phase === 'running'
-        ? [makeJob()]
-        : [makeJob({ status: 'Completed', totalItemCount: '1' })],
-    );
-    const getScanJobReport = vi.fn<SweeperClient['getScanJobReport']>(async () => {
-      reportCalls += 1;
-      if (phase === 'running') {
+    // Fake timers freeze the 1s poll for the whole test: the scripted
+    // failing report call can only be consumed by the explicit Reload
+    // clicks below, never by a poll racing the click dispatch.
+    vi.useFakeTimers();
+    try {
+      let phase: 'running' | 'completed' = 'running';
+      let reportCalls = 0;
+      const listScanJobs = vi.fn<SweeperClient['listScanJobs']>(async () =>
+        phase === 'running'
+          ? [makeJob()]
+          : [makeJob({ status: 'Completed', totalItemCount: '1' })],
+      );
+      const getScanJobReport = vi.fn<SweeperClient['getScanJobReport']>(async () => {
+        reportCalls += 1;
+        if (phase === 'running') {
+          return {
+            jobId: JOB_ID,
+            status: 'Running' as const,
+            items: [],
+            nextCursor: null,
+            totalItemCount: '0',
+          };
+        }
+        if (reportCalls === 2) {
+          throw new Error('report refresh failed');
+        }
         return {
           jobId: JOB_ID,
-          status: 'Running' as const,
-          items: [],
+          status: 'Completed' as const,
+          items: [
+            {
+              itemId: 'item-done',
+              category: 'user-temp',
+              label: 'User Temp',
+              risk: 'Safe',
+              sizeBytes: '100',
+              reasonCodes: ['eligible'],
+            } as ScanReportPage['items'][number],
+          ],
           nextCursor: null,
-          totalItemCount: '0',
+          totalItemCount: '1',
         };
-      }
-      if (reportCalls === 2) {
-        throw new Error('report refresh failed');
-      }
-      return {
-        jobId: JOB_ID,
-        status: 'Completed' as const,
-        items: [
-          {
-            itemId: 'item-done',
-            category: 'user-temp',
-            label: 'User Temp',
-            risk: 'Safe',
-            sizeBytes: '100',
-            reasonCodes: ['eligible'],
-          } as ScanReportPage['items'][number],
-        ],
-        nextCursor: null,
-        totalItemCount: '1',
-      };
-    });
-    render(<AgentScanJobs client={clientWith({ listScanJobs, getScanJobReport })} />);
+      });
+      render(<AgentScanJobs client={clientWith({ listScanJobs, getScanJobReport })} />);
+      await act(async () => {});
 
-    expect(await screen.findByText(/Running/)).toBeTruthy();
-    await user.click(screen.getByRole('button', { name: /view report/i }));
-    expect(await screen.findByText(/No report items yet/i)).toBeTruthy();
-    expect(reportCalls).toBe(1);
+      expect(screen.getByText(/Running/)).toBeTruthy();
+      fireEvent.click(screen.getByRole('button', { name: /view report/i }));
+      await act(async () => {});
+      expect(screen.getByText(/No report items yet/i)).toBeTruthy();
+      expect(reportCalls).toBe(1);
 
-    // Completion refresh fails once: the cached Running page stays stale
-    // (and the failure is visible) instead of being marked refreshed.
-    phase = 'completed';
-    await user.click(screen.getByRole('button', { name: /reload jobs/i }));
-    expect(await screen.findByText(/report refresh failed/)).toBeTruthy();
-    expect(screen.queryByText(/item-done/)).toBeNull();
+      // Completion refresh fails once: the cached Running page stays stale
+      // (and the failure is visible) instead of being marked refreshed.
+      // The poll timer is never advanced, so only this Reload click can
+      // consume the scripted failing report call.
+      phase = 'completed';
+      fireEvent.click(screen.getByRole('button', { name: /reload jobs/i }));
+      await act(async () => {});
+      expect(screen.getByText(/report refresh failed/)).toBeTruthy();
+      expect(screen.queryByText(/item-done/)).toBeNull();
+      expect(reportCalls).toBe(2);
 
-    // The next successful poll retries because the cached page status
-    // still differs from the terminal job status.
-    await user.click(screen.getByRole('button', { name: /reload jobs/i }));
-    expect(await screen.findByText(/item-done/)).toBeTruthy();
-    expect(reportCalls).toBeGreaterThanOrEqual(3);
+      // The next reload retries because the cached page status still
+      // differs from the terminal job status, and success clears the error.
+      fireEvent.click(screen.getByRole('button', { name: /reload jobs/i }));
+      await act(async () => {});
+      expect(screen.queryByText(/report refresh failed/)).toBeNull();
+      expect(screen.getByText(/item-done/)).toBeTruthy();
+      expect(reportCalls).toBe(3);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('discards a late running report response that resolves after completion', async () => {
