@@ -174,7 +174,7 @@ jobs:
           Expand-Archive -LiteralPath $zip -DestinationPath $extractDir -Force
           Copy-Item -LiteralPath (Join-Path $extractDir "cargo-mutants.exe") -Destination $cargoBin -Force
           Add-Content -LiteralPath $env:GITHUB_PATH -Value $cargoBin -Encoding utf8
-          & (Join-Path $cargoBin "cargo-mutants.exe") --version
+          & (Join-Path $cargoBin "cargo-mutants.exe") mutants --version
 
       - name: Print cargo-mutants version
         run: cargo mutants --version

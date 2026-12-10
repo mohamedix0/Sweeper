@@ -216,13 +216,7 @@ pub fn call_tool(
     extra_headers: &[(&str, &str)],
     tool: &str,
 ) -> (u16, serde_json::Value) {
-    post_tool_call(ToolCallRequest {
-        addr,
-        credential,
-        extra_headers,
-        tool,
-        arguments: serde_json::json!({}),
-    })
+    dispatch_tool_call(addr, credential, extra_headers, tool, serde_json::json!({}))
 }
 
 /// Parameters for [`post_tool_call`].
@@ -232,6 +226,26 @@ pub struct ToolCallRequest<'a> {
     pub extra_headers: &'a [(&'a str, &'a str)],
     pub tool: &'a str,
     pub arguments: serde_json::Value,
+}
+
+/// The single [`ToolCallRequest`] construction site behind [`call_tool`]
+/// and [`call_tool_args`]: both helpers delegate here with their exact
+/// defaults (empty arguments / no extra headers respectively), so the
+/// struct is built and handed to [`post_tool_call`] in exactly one place.
+fn dispatch_tool_call(
+    addr: SocketAddr,
+    credential: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    tool: &str,
+    arguments: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    post_tool_call(ToolCallRequest {
+        addr,
+        credential,
+        extra_headers,
+        tool,
+        arguments,
+    })
 }
 
 /// The single `tools/call` entry point behind [`call_tool`] and
@@ -305,13 +319,7 @@ pub fn call_tool_args(
     tool: &str,
     arguments: serde_json::Value,
 ) -> (u16, serde_json::Value) {
-    post_tool_call(ToolCallRequest {
-        addr,
-        credential,
-        extra_headers: &[],
-        tool,
-        arguments,
-    })
+    dispatch_tool_call(addr, credential, &[], tool, arguments)
 }
 
 pub fn call_initialize(addr: SocketAddr, requested_version: &str) -> (u16, serde_json::Value) {
