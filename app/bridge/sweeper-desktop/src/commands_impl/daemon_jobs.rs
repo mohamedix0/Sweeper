@@ -204,21 +204,42 @@ mod tests {
     /// (exhaustive `risk_to_dto`) and the MCP JSON projection, for both
     /// category summaries and report items. A future variant cannot be
     /// added without breaking this table (and the exhaustive match).
-    #[test]
-    fn every_risk_variant_maps_identically_on_gui_and_mcp_paths() {
-        use sweeper_core::Risk;
+    struct RiskCase {
+        risk: sweeper_core::Risk,
+        dto: sweeper_contract::RiskDto,
+        label: &'static str,
+    }
 
-        let cases = [
-            (Risk::Safe, sweeper_contract::RiskDto::Safe, "Safe"),
-            (Risk::Caution, sweeper_contract::RiskDto::Caution, "Caution"),
-            (Risk::Unknown, sweeper_contract::RiskDto::Unknown, "Unknown"),
-            (
-                Risk::Protected,
-                sweeper_contract::RiskDto::Protected,
-                "Protected",
-            ),
-        ];
-        let mut job = StoredJob {
+    fn risk_cases() -> [RiskCase; 4] {
+        use sweeper_contract::RiskDto;
+        use sweeper_core::Risk;
+        [
+            RiskCase {
+                risk: Risk::Safe,
+                dto: RiskDto::Safe,
+                label: "Safe",
+            },
+            RiskCase {
+                risk: Risk::Caution,
+                dto: RiskDto::Caution,
+                label: "Caution",
+            },
+            RiskCase {
+                risk: Risk::Unknown,
+                dto: RiskDto::Unknown,
+                label: "Unknown",
+            },
+            RiskCase {
+                risk: Risk::Protected,
+                dto: RiskDto::Protected,
+                label: "Protected",
+            },
+        ]
+    }
+
+    /// Arrange: a completed job whose categories carry every `Risk` case.
+    fn job_with_all_risk_categories(cases: &[RiskCase]) -> StoredJob {
+        StoredJob {
             job_id: "job-1".to_string(),
             pairing_id: "pairing-1".to_string(),
             principal_name: "Host".to_string(),
@@ -232,49 +253,82 @@ mod tests {
             scope_labels: Vec::new(),
             config_fingerprint: "fp".to_string(),
             failure_reason: None,
-            categories: Vec::new(),
+            categories: cases
+                .iter()
+                .map(|case| crate::jobs::CategorySummary {
+                    category: format!("cat-{:?}", case.risk),
+                    label: "Label".to_string(),
+                    risk: case.risk,
+                    size_bytes: 10,
+                    item_count: 1,
+                    skipped_count: 0,
+                    skip_reason_codes: Vec::new(),
+                })
+                .collect(),
             total_item_count: 4,
             total_skipped_count: 0,
             total_size_bytes: 0,
-        };
-        for (risk, _, _) in cases {
-            job.categories.push(crate::jobs::CategorySummary {
-                category: format!("cat-{risk:?}"),
-                label: "Label".to_string(),
-                risk,
-                size_bytes: 10,
-                item_count: 1,
-                skipped_count: 0,
-                skip_reason_codes: Vec::new(),
-            });
         }
+    }
+
+    /// GUI DTO and MCP category JSON inputs for one `Risk` case, bundled
+    /// so the per-variant assertion helper takes one typed context.
+    struct RiskAssertions<'a> {
+        case: &'a RiskCase,
+        index: usize,
+        gui: &'a ScanJobDto,
+        mcp: &'a serde_json::Value,
+    }
+
+    fn assert_gui_and_mcp_category_risk(ctx: &RiskAssertions<'_>) {
+        let case = ctx.case;
+        assert_eq!(
+            ctx.gui.categories[ctx.index].risk, case.dto,
+            "GUI category risk for {:?}",
+            case.risk
+        );
+        assert_eq!(
+            ctx.mcp["categories"][ctx.index]["risk"],
+            serde_json::json!(case.label),
+            "MCP category risk for {:?}",
+            case.risk
+        );
+    }
+
+    fn assert_mcp_item_risk(case: &RiskCase, index: usize) {
+        let item = crate::jobs::StoredReportItem {
+            item_id: format!("item-{index}"),
+            category: "cat".to_string(),
+            label: "Label".to_string(),
+            risk: case.risk,
+            size_bytes: 10,
+            reason_codes: Vec::new(),
+            eligible: true,
+            local_path: "fixture.tmp".to_string(),
+        };
+        assert_eq!(
+            crate::jobs::minimized_item_json(&item)["risk"],
+            serde_json::json!(case.label),
+            "MCP item risk for {:?}",
+            case.risk
+        );
+    }
+
+    #[test]
+    fn every_risk_variant_maps_identically_on_gui_and_mcp_paths() {
+        let cases = risk_cases();
+        let job = job_with_all_risk_categories(&cases);
         let gui = job_dto(&job);
         let mcp = crate::jobs::job_json(&job, false);
-        for (index, (risk, dto, label)) in cases.iter().enumerate() {
-            assert_eq!(
-                gui.categories[index].risk, *dto,
-                "GUI category risk for {risk:?}"
-            );
-            assert_eq!(
-                mcp["categories"][index]["risk"],
-                serde_json::json!(label),
-                "MCP category risk for {risk:?}"
-            );
-            let item = crate::jobs::StoredReportItem {
-                item_id: format!("item-{index}"),
-                category: "cat".to_string(),
-                label: "Label".to_string(),
-                risk: *risk,
-                size_bytes: 10,
-                reason_codes: Vec::new(),
-                eligible: true,
-                local_path: "fixture.tmp".to_string(),
+        for (index, case) in cases.iter().enumerate() {
+            let ctx = RiskAssertions {
+                case,
+                index,
+                gui: &gui,
+                mcp: &mcp,
             };
-            assert_eq!(
-                crate::jobs::minimized_item_json(&item)["risk"],
-                serde_json::json!(label),
-                "MCP item risk for {risk:?}"
-            );
+            assert_gui_and_mcp_category_risk(&ctx);
+            assert_mcp_item_risk(case, index);
         }
     }
 
