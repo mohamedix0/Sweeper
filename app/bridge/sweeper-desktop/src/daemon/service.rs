@@ -16,7 +16,7 @@ use crate::clock::Clock;
 use crate::jobs::{
     config_fingerprint, effective_settings, job_json, minimized_item_json, profile_by_name,
     CategorySummary, CreateJobParams, FinishJobParams, JobError, JobOutcome, JobProgress, JobStore,
-    StoredReportItem,
+    ReportPageQuery, StoredReportItem,
 };
 use crate::pairing::{AuthenticatedPrincipal, PairingError, PairingStore};
 
@@ -104,6 +104,9 @@ pub struct ScanReportPageRequest<'a> {
     pub limit: usize,
     /// Zero-based item offset (cursor already decoded by the caller).
     pub offset: usize,
+    /// Original MCP connection deadline: bounds every job-store lock wait
+    /// for this request instead of granting a fresh window per operation.
+    pub lock_deadline: Instant,
 }
 
 /// Daemon application service: pairing redemption + MCP tool calls over the
@@ -224,6 +227,7 @@ impl<C: Clock> DaemonService<C> {
         &self,
         principal: &AuthenticatedPrincipal,
         profile_name: &str,
+        lock_deadline: Instant,
     ) -> Result<StartedScan, JobStartError> {
         let profile = profile_by_name(profile_name).ok_or(JobStartError::InvalidProfile)?;
         if !principal
@@ -238,13 +242,16 @@ impl<C: Clock> DaemonService<C> {
         let now = self.clock.now_unix_secs();
         let (job, deduped) = self
             .jobs
-            .create_or_existing(CreateJobParams {
-                pairing_id: principal.pairing_id.clone(),
-                principal_name: principal.principal_name.clone(),
-                profile,
-                fingerprint,
-                now_unix_secs: now,
-            })
+            .create_or_existing_with_deadline(
+                CreateJobParams {
+                    pairing_id: principal.pairing_id.clone(),
+                    principal_name: principal.principal_name.clone(),
+                    profile,
+                    fingerprint,
+                    now_unix_secs: now,
+                },
+                Some(lock_deadline),
+            )
             .map_err(|_| JobStartError::Internal)?;
         if !deduped {
             self.spawn_worker(job.job_id.clone(), settings);
@@ -257,8 +264,13 @@ impl<C: Clock> DaemonService<C> {
         &self,
         principal: &AuthenticatedPrincipal,
         job_id: &str,
+        lock_deadline: Instant,
     ) -> Result<Value, JobError> {
-        let job = self.jobs.get(job_id, Some(&principal.pairing_id))?;
+        let job = self.jobs.get_with_deadline(
+            job_id,
+            Some(&principal.pairing_id),
+            Some(lock_deadline),
+        )?;
         Ok(job_json(&job, false))
     }
 
@@ -269,12 +281,17 @@ impl<C: Clock> DaemonService<C> {
             job_id,
             limit,
             offset,
+            lock_deadline,
         } = request;
         // Bounded read: the store loads only this job's items and slices
         // the requested page; ownership is enforced inside the store.
-        let page = self
-            .jobs
-            .report_page(job_id, Some(&principal.pairing_id), offset, limit)?;
+        let page = self.jobs.report_page_query(ReportPageQuery {
+            job_id,
+            pairing_id: Some(&principal.pairing_id),
+            offset,
+            limit,
+            lock_deadline: Some(lock_deadline),
+        })?;
         let total = page.total_item_count as usize;
         let items: Vec<Value> = page.items.iter().map(minimized_item_json).collect();
         let next_offset = offset.saturating_add(items.len());
@@ -294,11 +311,15 @@ impl<C: Clock> DaemonService<C> {
         &self,
         principal: &AuthenticatedPrincipal,
         job_id: &str,
+        lock_deadline: Instant,
     ) -> Result<Value, JobError> {
         let now = self.clock.now_unix_secs();
-        let job = self
-            .jobs
-            .request_cancel(job_id, Some(&principal.pairing_id), now)?;
+        let job = self.jobs.request_cancel_with_deadline(
+            job_id,
+            Some(&principal.pairing_id),
+            now,
+            Some(lock_deadline),
+        )?;
         self.signal_cancel(job_id);
         Ok(job_json(&job, false))
     }
@@ -339,12 +360,7 @@ impl<C: Clock> DaemonService<C> {
                     .remove(&worker_job_id);
             });
         if spawned.is_err() {
-            let _ = self.jobs.finish(FinishJobParams {
-                job_id: &job_id,
-                outcome: JobOutcome::Failed("worker_unavailable"),
-                progress: JobProgress::default(),
-                now_unix_secs: self.clock.now_unix_secs(),
-            });
+            record_spawn_failure(&self.jobs, &job_id, self.clock.now_unix_secs());
             self.cancels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -364,6 +380,21 @@ pub enum JobStartError {
     Internal,
 }
 
+/// Record the terminal outcome for a job whose worker thread could not be
+/// spawned. Uses the same bounded-retry finish as the normal worker path:
+/// when every attempt fails transiently, the store retains the Failed
+/// outcome in memory — polling reaches the terminal state, dedupe never
+/// resurrects the dead handle, and a later flush reconciles it — so the
+/// error here is deliberately discarded only after that retention.
+fn record_spawn_failure(jobs: &JobStore, job_id: &str, now_unix_secs: u64) {
+    let _ = jobs.finish_with_retry(FinishJobParams {
+        job_id,
+        outcome: JobOutcome::Failed("worker_unavailable"),
+        progress: JobProgress::default(),
+        now_unix_secs,
+    });
+}
+
 struct ScanWorker<'a> {
     job_id: &'a str,
     jobs: Arc<JobStore>,
@@ -373,10 +404,45 @@ struct ScanWorker<'a> {
     now: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
+/// How often the cancellation watcher re-reads the persisted cancel flag
+/// while a worker runs. Short enough that a GUI cancel lands promptly even
+/// during progress-silent scanner stretches; long enough that the shared
+/// (file-locked) reload stays cheap.
+const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Spawn the independent cancellation watcher for one worker: it polls the
+/// persisted `cancelRequested` flag on its own cadence and sets the
+/// scanner's cancellation flag, so a GUI-side cancel in another process is
+/// honored even while the scanner emits no progress callbacks (e.g. during
+/// stale-project discovery). The watcher stops when `stop` is raised after
+/// the runner returns; spawn failure simply leaves the progress-callback
+/// poll (below) as the fallback path.
+fn spawn_cancellation_watcher(
+    jobs: Arc<JobStore>,
+    job_id: String,
+    cancel_flag: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("sweeper-cancel-watch".to_string())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if jobs.is_cancel_requested(&job_id) {
+                    cancel_flag.store(true, Ordering::Relaxed);
+                    break;
+                }
+                std::thread::sleep(CANCEL_POLL_INTERVAL);
+            }
+        })
+        .ok()
+}
+
 /// Worker body: mark running, scan with progress persisted per callback,
 /// then record the terminal outcome. The persisted cancel flag is polled
-/// on every (already throttled) progress callback so a GUI-side cancel in
-/// another process is honored at the next safe boundary.
+/// on every (already throttled) progress callback as a fast path, and
+/// independently by a watcher thread at [`CANCEL_POLL_INTERVAL`] so a
+/// GUI-side cancel in another process is honored at the next safe boundary
+/// even during progress-silent stretches.
 fn run_scan_worker(worker: ScanWorker<'_>) {
     let now_fn = Arc::clone(&worker.now);
     let _ = worker.jobs.mark_running(worker.job_id, now_fn());
@@ -397,7 +463,18 @@ fn run_scan_worker(worker: ScanWorker<'_>) {
         };
         let _ = jobs.update_progress(&job_id, mapped, cb_now());
     });
+    let watcher_stop = Arc::new(AtomicBool::new(false));
+    let watcher = spawn_cancellation_watcher(
+        Arc::clone(&worker.jobs),
+        worker.job_id.to_string(),
+        Arc::clone(&worker.cancel),
+        Arc::clone(&watcher_stop),
+    );
     let result = (worker.runner)(worker.settings, worker.cancel, Some(progress_cb));
+    watcher_stop.store(true, Ordering::Relaxed);
+    if let Some(watcher) = watcher {
+        let _ = watcher.join();
+    }
     let (outcome, final_progress) = summarize_outcome(&worker.jobs, worker.job_id, result);
     // Bounded retry/backoff on the terminal write happens HERE, inside the
     // worker, before ownership (the cancel registry entry) is released by
@@ -576,5 +653,121 @@ mod tests {
         // No cleanup removal here: Gate A forbids fs removal outside the
         // handle-based remover. The empty fixture dir stays under the
         // gitignored target-fallback tree, like the sandbox fixtures.
+    }
+
+    /// The spawn-failure terminal write gets the same recovery as the
+    /// normal worker finish: with the store failing, the Failed outcome is
+    /// retained (polling shows terminal, dedupe does not resurrect the dead
+    /// handle) and flushes once the store recovers.
+    #[test]
+    fn spawn_failure_terminal_write_is_retained_when_store_failing() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let make_params = || CreateJobParams {
+            pairing_id: "pairing-1".to_string(),
+            principal_name: "Host".to_string(),
+            profile: profile_by_name("full").expect("full profile"),
+            fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+            now_unix_secs: 1000,
+        };
+        let (job, _) = jobs.create_or_existing(make_params()).expect("create job");
+        jobs.inject_finish_failures(100);
+
+        record_spawn_failure(&jobs, &job.job_id, 1001);
+
+        assert_eq!(jobs.pending_terminal_count(), 1, "outcome retained");
+        let overlaid = jobs.get(&job.job_id, None).expect("overlaid job");
+        assert_eq!(overlaid.status, crate::jobs::JobStatus::Failed);
+        assert_eq!(
+            overlaid.failure_reason.as_deref(),
+            Some("worker_unavailable")
+        );
+
+        let (second, deduped) = jobs
+            .create_or_existing(make_params())
+            .expect("equivalent start");
+        assert!(!deduped, "dead handle must not be resurrected");
+        assert_ne!(second.job_id, job.job_id);
+
+        jobs.inject_finish_failures(0);
+        assert_eq!(jobs.flush_pending_terminals(), 1);
+        let persisted = jobs.get(&job.job_id, None).expect("persisted job");
+        assert_eq!(persisted.status, crate::jobs::JobStatus::Failed);
+    }
+
+    /// Persisted (GUI) cancellation must reach a worker whose runner is
+    /// blocked in a long stretch that emits no progress callbacks (the
+    /// stale-project discovery shape) — promptly, without waiting for the
+    /// next progress event.
+    #[test]
+    fn persisted_cancel_reaches_worker_without_progress_events() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let profile = profile_by_name("full").expect("full profile");
+        let (job, deduped) = jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile,
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        assert!(!deduped);
+        jobs.mark_running(&job.job_id, 1000).expect("mark running");
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let runner: ScanRunner = Arc::new({
+            let entered = Arc::clone(&entered);
+            move |_settings, cancel, _progress| {
+                entered.store(true, Ordering::Relaxed);
+                // Blocked discovery: never invoke the progress callback;
+                // only the scanner cancellation flag ends this loop.
+                let deadline = Instant::now() + std::time::Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ScanError::Cancelled);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(ScanError::Targets("never saw cancellation".to_string()))
+            }
+        });
+        let settings = SweeperSettings::default();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let now_fn: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| 1000);
+
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                run_scan_worker(ScanWorker {
+                    job_id: &job.job_id,
+                    jobs: Arc::clone(&jobs),
+                    runner: &runner,
+                    settings: &settings,
+                    cancel: Arc::clone(&cancel_flag),
+                    now: Arc::clone(&now_fn),
+                });
+            });
+            // Wait until the runner is actually blocked, then persist a
+            // cancellation exactly like the GUI cancel path does.
+            let entered_deadline = Instant::now() + std::time::Duration::from_secs(2);
+            while !entered.load(Ordering::Relaxed) {
+                assert!(Instant::now() < entered_deadline, "runner never entered");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            jobs.request_cancel(&job.job_id, Some("pairing-1"), 1001)
+                .expect("persist cancel request");
+            worker.join().expect("worker thread");
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(2500),
+            "cancellation must stop the blocked worker promptly, took {elapsed:?}"
+        );
+        let finished = jobs.get(&job.job_id, None).expect("finished job");
+        assert_eq!(
+            finished.status,
+            crate::jobs::JobStatus::Cancelled,
+            "job must land Cancelled"
+        );
     }
 }

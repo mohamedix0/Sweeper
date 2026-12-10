@@ -136,16 +136,19 @@ impl<C: Clock> DaemonService<C> {
             Err(error) => return error,
         };
         let arguments = tool_arguments(call.request);
-        // A host names a profile, never a path: any path-shaped argument is
-        // rejected outright instead of being interpreted as scan scope.
-        if has_path_scope_argument(&arguments) {
+        // A host names a profile, never a path: the argument object may
+        // contain ONLY the supported `profile` key. Any other key — a
+        // path-shaped name (`directory`, `path`, …) or any unknown key —
+        // is rejected outright instead of being ignored or interpreted as
+        // scan scope.
+        if has_unsupported_start_argument(&arguments) {
             return jsonrpc_error(call.id, -32602, "arbitrary path scope not allowed");
         }
         let profile = arguments
             .get("profile")
             .and_then(Value::as_str)
             .unwrap_or("");
-        match self.start_profile_scan(&principal, profile) {
+        match self.start_profile_scan(&principal, profile, call.lock_deadline) {
             Ok(started) => jsonrpc_ok(
                 call.id,
                 tool_result(job_json(&started.job, started.deduped)),
@@ -157,14 +160,14 @@ impl<C: Clock> DaemonService<C> {
     }
 
     fn call_get_job_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
-        self.with_owned_job_argument(call, |service, principal, job_id| {
-            service.get_scan_job(principal, job_id)
+        self.with_owned_job_argument(call, |service, principal, job_id, lock_deadline| {
+            service.get_scan_job(principal, job_id, lock_deadline)
         })
     }
 
     fn call_cancel_job_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
-        self.with_owned_job_argument(call, |service, principal, job_id| {
-            service.cancel_scan_job(principal, job_id)
+        self.with_owned_job_argument(call, |service, principal, job_id, lock_deadline| {
+            service.cancel_scan_job(principal, job_id, lock_deadline)
         })
     }
 
@@ -186,6 +189,7 @@ impl<C: Clock> DaemonService<C> {
             job_id,
             limit,
             offset,
+            lock_deadline: call.lock_deadline,
         }) {
             Ok(page) => jsonrpc_ok(call.id, tool_result(page)),
             Err(error) => job_error_response(call.id, error),
@@ -196,7 +200,7 @@ impl<C: Clock> DaemonService<C> {
     /// well-formed job_id, then run the ownership-checked operation.
     fn with_owned_job_argument<F>(&self, call: StatusToolCall<'_>, operation: F) -> (u16, Value)
     where
-        F: FnOnce(&Self, &AuthenticatedPrincipal, &str) -> Result<Value, JobError>,
+        F: FnOnce(&Self, &AuthenticatedPrincipal, &str, Instant) -> Result<Value, JobError>,
     {
         let principal = match self.authenticate_tool(&call) {
             Ok(principal) => principal,
@@ -206,7 +210,7 @@ impl<C: Clock> DaemonService<C> {
         let Some(job_id) = job_id_argument(&arguments) else {
             return jsonrpc_error(call.id, -32602, "invalid job_id");
         };
-        match operation(self, &principal, job_id) {
+        match operation(self, &principal, job_id, call.lock_deadline) {
             Ok(payload) => jsonrpc_ok(call.id, tool_result(payload)),
             Err(error) => job_error_response(call.id, error),
         }
@@ -292,14 +296,17 @@ fn tool_arguments(request: &Value) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
-/// Argument keys that would turn a profile start into an arbitrary path
-/// scope. Hosts name profiles only; Sweeper owns every path decision.
-const PATH_SCOPE_KEYS: [&str; 5] = ["path", "paths", "root", "roots", "scope"];
+/// The only argument key a profile-scan start accepts. Hosts name
+/// profiles only; Sweeper owns every path decision.
+const SUPPORTED_START_KEYS: [&str; 1] = ["profile"];
 
-fn has_path_scope_argument(arguments: &Value) -> bool {
-    PATH_SCOPE_KEYS
-        .iter()
-        .any(|key| arguments.get(*key).is_some())
+fn has_unsupported_start_argument(arguments: &Value) -> bool {
+    match arguments.as_object() {
+        Some(object) => object
+            .keys()
+            .any(|key| !SUPPORTED_START_KEYS.contains(&key.as_str())),
+        None => false,
+    }
 }
 
 fn job_id_argument(arguments: &Value) -> Option<&str> {

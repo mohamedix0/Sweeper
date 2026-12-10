@@ -1,0 +1,118 @@
+//! Retained terminal outcomes: when a terminal durable write fails, the
+//! outcome is kept in memory here — polling/report reads overlay it and
+//! dedupe ignores the dead handle until a flush reconciles it to disk.
+
+use super::model::{
+    FinishJobParams, JobOutcome, JobProgress, JobStatus, StoredJob, StoredReportItem,
+};
+use super::store::JobStore;
+
+/// A terminal outcome whose durable write has not yet succeeded. Retained
+/// in memory by the store that attempted the write: status polling and
+/// report reads consult it (so callers reach the terminal state), and
+/// dedupe ignores the job (so an equivalent start spawns a fresh worker
+/// instead of resurrecting the dead handle). A later successful flush —
+/// worker retry, explicit [`JobStore::flush_pending_terminals`], or the
+/// startup sweep — reconciles or clears it.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingTerminal {
+    pub(crate) outcome: JobOutcome,
+    pub(crate) progress: JobProgress,
+    pub(crate) now_unix_secs: u64,
+}
+
+impl JobStore {
+    /// How many terminal outcomes are currently retained in memory awaiting
+    /// a successful durable write.
+    pub fn pending_terminal_count(&self) -> usize {
+        self.pending_terminals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    pub(crate) fn pending_terminal(&self, job_id: &str) -> Option<PendingTerminal> {
+        self.pending_terminals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(job_id)
+            .cloned()
+    }
+
+    pub(crate) fn retain_pending(&self, job_id: &str, pending: &PendingTerminal) {
+        self.pending_terminals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(job_id.to_string(), pending.clone());
+    }
+
+    pub(crate) fn clear_pending(&self, job_id: &str) {
+        self.pending_terminals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(job_id);
+    }
+
+    /// Reconcile every retained terminal outcome with one fresh attempt
+    /// each; returns how many were flushed to durable storage. Retained
+    /// outcomes whose write still fails stay retained.
+    pub fn flush_pending_terminals(&self) -> usize {
+        let retained: Vec<(String, PendingTerminal)> = self
+            .pending_terminals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|(job_id, pending)| (job_id.clone(), pending.clone()))
+            .collect();
+        let mut flushed = 0;
+        for (job_id, pending) in &retained {
+            if self
+                .finish(FinishJobParams {
+                    job_id,
+                    outcome: pending.outcome.clone(),
+                    progress: pending.progress.clone(),
+                    now_unix_secs: pending.now_unix_secs,
+                })
+                .is_ok()
+            {
+                flushed += 1;
+            }
+        }
+        flushed
+    }
+}
+
+/// Overlay a retained terminal outcome onto a persisted job record so
+/// reads observe the terminal state before the durable write lands. Mirrors
+/// [`apply_outcome`]'s semantics, including the cancellation race.
+pub(crate) fn apply_pending_overlay(job: &mut StoredJob, pending: &PendingTerminal) {
+    job.progress = pending.progress.clone();
+    job.updated_at_unix_secs = pending.now_unix_secs;
+    match &pending.outcome {
+        JobOutcome::Completed { categories, items } if !job.cancel_requested => {
+            job.total_size_bytes = categories.iter().map(|c| c.size_bytes).sum();
+            job.total_skipped_count = categories.iter().map(|c| c.skipped_count).sum();
+            job.total_item_count = items.len() as u64;
+            job.categories = categories.clone();
+            job.failure_reason = None;
+            job.status = JobStatus::Completed;
+        }
+        JobOutcome::Completed { .. } | JobOutcome::Cancelled => {
+            job.status = JobStatus::Cancelled;
+        }
+        JobOutcome::Failed(reason) => {
+            job.failure_reason = Some(reason.to_string());
+            job.status = JobStatus::Failed;
+        }
+    }
+}
+
+/// The items a retained outcome contributes to a report read: the completed
+/// items, unless the completion raced a cancellation (then none, exactly
+/// like the durable path).
+pub(crate) fn pending_items(pending: &PendingTerminal, job: &StoredJob) -> Vec<StoredReportItem> {
+    match &pending.outcome {
+        JobOutcome::Completed { items, .. } if !job.cancel_requested => items.clone(),
+        _ => Vec::new(),
+    }
+}

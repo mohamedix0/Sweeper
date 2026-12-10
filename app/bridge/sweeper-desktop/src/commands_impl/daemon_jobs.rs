@@ -10,7 +10,7 @@ use sweeper_contract::{
 };
 
 use crate::clock::Clock;
-use crate::jobs::{JobError, JobStatus, StoredJob};
+use crate::jobs::{JobError, JobStatus, ReportPageQuery, StoredJob};
 use crate::AppState;
 
 /// Maximum report page size accepted by the GUI command (mirrors the MCP
@@ -134,7 +134,13 @@ pub fn get_scan_job_report<C: Clock>(
     // Bounded read: only this job's page slice is loaded and DTO-cloned.
     let page = state
         .jobs
-        .report_page(&job_id, None, offset, limit)
+        .report_page_query(ReportPageQuery {
+            job_id: &job_id,
+            pairing_id: None,
+            offset,
+            limit,
+            lock_deadline: None,
+        })
         .map_err(map_error)?;
     let total = page.total_item_count as usize;
     let items: Vec<ScanReportItemDto> = page

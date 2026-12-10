@@ -34,8 +34,14 @@ function isValidOffset(value: number): boolean {
 }
 
 function parseCursor(cursor: string | null): number {
-  const offset = cursor == null ? 0 : Number.parseInt(cursor, 10);
-  if (!isValidOffset(offset)) err({ code: 'invalidInput', reason: 'invalid cursor' });
+  if (cursor == null) return 0;
+  // Mirror the desktop parser: the whole string must be a decimal offset
+  // (a trailing suffix such as "12abc" is invalid, not offset 12).
+  if (!/^\+?\d+$/.test(cursor)) err({ code: 'invalidInput', reason: 'invalid cursor' });
+  const offset = Number(cursor);
+  if (!Number.isSafeInteger(offset) || !isValidOffset(offset)) {
+    err({ code: 'invalidInput', reason: 'invalid cursor' });
+  }
   return offset;
 }
 
@@ -65,8 +71,10 @@ export function buildJobApi(ctx: MockCtx) {
     async cancelScanJob(jobId: string) {
       const job = findJob(ctx, jobId);
       if (job.status === 'Queued' || job.status === 'Running') {
+        // Mirror the real store: a cancel request only records
+        // `cancelRequested`; the worker completion that lands the terminal
+        // Cancelled status is simulated separately by other fixtures.
         job.cancelRequested = true;
-        job.status = 'Cancelled';
       }
       return toScanJob(job);
     },

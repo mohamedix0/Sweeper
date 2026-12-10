@@ -105,12 +105,17 @@ function JobEntry(props: {
   );
 }
 
-function JobsErrorNotice(props: { error: string | null }) {
-  const { error } = props;
+function JobsErrorNotice(props: { error: string | null; onDismiss?: () => void }) {
+  const { error, onDismiss } = props;
   if (!error) return null;
   return (
     <div role="alert" className="notice error">
-      {error}
+      {error}{' '}
+      {onDismiss ? (
+        <button type="button" aria-label="Dismiss error" onClick={onDismiss}>
+          Dismiss
+        </button>
+      ) : null}
     </div>
   );
 }
@@ -151,10 +156,15 @@ function JobList(props: {
 export function AgentScanJobs(props: { client: SweeperClient }) {
   const { client } = props;
   const [jobs, setJobs] = useState<ScanJob[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  // List-poll and user-action failures are separate: a successful poll
+  // clears only the list error, while an action error survives polls and
+  // clears on retry (see runAction) or explicit dismissal.
+  const [listError, setListError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [reports, setReports] = useState<Record<string, ScanReportPage>>({});
   const reloadGeneration = useRef(0);
+  const reloadInFlight = useRef(false);
   // Mirror of `reports` for use inside async reloads (transition refresh),
   // plus the previous poll's job statuses to spot unfinished -> terminal.
   const reportsRef = useRef<Record<string, ScanReportPage>>({});
@@ -169,6 +179,7 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
     if (typeof client.listScanJobs !== 'function') return;
     reloadGeneration.current += 1;
     const generation = reloadGeneration.current;
+    reloadInFlight.current = true;
     try {
       const result = await client.listScanJobs();
       if (generation !== reloadGeneration.current) return;
@@ -188,7 +199,7 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
       });
       previousStatusRef.current = new Map(result.map((job) => [job.jobId, job.status]));
       setJobs(result);
-      setError(null);
+      setListError(null);
       for (const job of finishedTransitions) {
         try {
           const page = await client.getScanJobReport(job.jobId, 50, null);
@@ -196,12 +207,16 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
           setReport(job.jobId, page);
         } catch (e) {
           if (generation !== reloadGeneration.current) return;
-          setError(formatContractError(e));
+          setListError(formatContractError(e));
         }
       }
     } catch (e) {
       if (generation !== reloadGeneration.current) return;
-      setError(formatContractError(e));
+      setListError(formatContractError(e));
+    } finally {
+      if (generation === reloadGeneration.current) {
+        reloadInFlight.current = false;
+      }
     }
   }, [client, setReport]);
 
@@ -210,50 +225,68 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
   }, [reload]);
 
   // While any job is active, poll so progress/status stay current without
-  // the user reopening the view.
+  // the user reopening the view. The next poll is scheduled only after the
+  // current one settles (timeout-after-settle, single-flight): a slow list
+  // request can never overlap a newer poll that would supersede and discard
+  // every response. The generation check in `reload` still discards
+  // genuinely superseded requests.
   const hasActive = jobs.some(isActive);
   useEffect(() => {
     if (!hasActive) return undefined;
-    const timer = setInterval(() => {
-      void reload();
-    }, 1000);
-    return () => clearInterval(timer);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleNext = () => {
+      timer = setTimeout(() => {
+        if (cancelled) return;
+        if (reloadInFlight.current) {
+          scheduleNext();
+          return;
+        }
+        void reload().then(() => {
+          if (!cancelled) scheduleNext();
+        });
+      }, 1000);
+    };
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
   }, [hasActive, reload]);
 
-  const onCancel = async (jobId: string) => {
+  // Shared runner for the per-job actions: clears any previous action error
+  // on retry, records failures as action errors (never list errors), and
+  // owns the busy flag for exactly the action's duration.
+  const runAction = async (action: () => Promise<void>) => {
     setBusy(true);
-    setError(null);
+    setActionError(null);
     try {
-      await client.cancelScanJob(jobId);
-      await reload();
+      await action();
     } catch (e) {
-      setError(formatContractError(e));
+      setActionError(formatContractError(e));
     } finally {
       setBusy(false);
     }
   };
 
-  const onViewReport = async (jobId: string) => {
-    setBusy(true);
-    setError(null);
-    try {
+  const onCancel = async (jobId: string) =>
+    runAction(async () => {
+      await client.cancelScanJob(jobId);
+      await reload();
+    });
+
+  const onViewReport = async (jobId: string) =>
+    runAction(async () => {
       const page = await client.getScanJobReport(jobId, 50, null);
       setReport(jobId, page);
-    } catch (e) {
-      setError(formatContractError(e));
-    } finally {
-      setBusy(false);
-    }
-  };
+    });
 
   // Continuation: fetch the page after the cached page's nextCursor and
   // append its items (deduplicated by opaque id) to the cached report.
   const onLoadMore = async (jobId: string) => {
     const current = reportsRef.current[jobId];
     if (!current?.nextCursor) return;
-    setBusy(true);
-    setError(null);
-    try {
+    await runAction(async () => {
       const page = await client.getScanJobReport(jobId, 50, current.nextCursor);
       const existing = reportsRef.current[jobId];
       const known = new Set((existing?.items ?? []).map((item) => item.itemId));
@@ -264,11 +297,7 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
           ...page.items.filter((item) => !known.has(item.itemId)),
         ],
       });
-    } catch (e) {
-      setError(formatContractError(e));
-    } finally {
-      setBusy(false);
-    }
+    });
   };
 
   return (
@@ -278,7 +307,8 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
         Profile scans started by paired hosts run as durable background jobs. You can watch their
         progress, read their report summaries, and cancel a running job.
       </p>
-      <JobsErrorNotice error={error} />
+      <JobsErrorNotice error={listError} />
+      <JobsErrorNotice error={actionError} onDismiss={() => setActionError(null)} />
       <button type="button" disabled={busy} onClick={() => void reload()}>
         Reload jobs
       </button>

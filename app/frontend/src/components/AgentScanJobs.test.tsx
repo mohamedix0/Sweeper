@@ -287,6 +287,80 @@ describe('AgentScanJobs', () => {
     expect(screen.getByText(/item-kept/)).toBeTruthy();
   });
 
+  it('keeps an action error visible across a successful list poll', async () => {
+    const user = userEvent.setup();
+    const listScanJobs = vi.fn<SweeperClient['listScanJobs']>(async () => [makeJob()]);
+    const cancelScanJob = vi.fn<SweeperClient['cancelScanJob']>(async () => {
+      throw new Error('cancel request failed');
+    });
+    render(<AgentScanJobs client={clientWith({ listScanJobs, cancelScanJob })} />);
+
+    expect(await screen.findByText(/Running/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /cancel scan job/i }));
+    expect(await screen.findByText('cancel request failed')).toBeTruthy();
+
+    // A successful list poll clears only list errors, never the action error.
+    await user.click(screen.getByRole('button', { name: /reload jobs/i }));
+    await waitFor(() => expect(listScanJobs.mock.calls.length).toBeGreaterThan(1));
+    await act(async () => {});
+    expect(screen.getByText('cancel request failed')).toBeTruthy();
+
+    // The user can dismiss the action error explicitly.
+    await user.click(screen.getByRole('button', { name: /dismiss error/i }));
+    expect(screen.queryByText('cancel request failed')).toBeNull();
+  });
+
+  it('does not overlap list polls while a poll is still in flight', async () => {
+    vi.useFakeTimers();
+    try {
+      const running = makeJob();
+      let resolveFirst: (jobs: ScanJob[]) => void = () => {};
+      const first = new Promise<ScanJob[]>((resolve) => {
+        resolveFirst = resolve;
+      });
+      let resolveSecond: (jobs: ScanJob[]) => void = () => {};
+      const second = new Promise<ScanJob[]>((resolve) => {
+        resolveSecond = resolve;
+      });
+      const listScanJobs = vi
+        .fn<SweeperClient['listScanJobs']>()
+        .mockImplementationOnce(() => first)
+        .mockImplementationOnce(() => second)
+        .mockResolvedValue([running]);
+      render(<AgentScanJobs client={clientWith({ listScanJobs })} />);
+      expect(listScanJobs).toHaveBeenCalledTimes(1);
+
+      // Several poll intervals pass while the first request is pending:
+      // no second list request may start.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(listScanJobs).toHaveBeenCalledTimes(1);
+
+      // Once the in-flight request settles, polling resumes.
+      await act(async () => {
+        resolveFirst([running]);
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(listScanJobs).toHaveBeenCalledTimes(2);
+
+      // While that poll is still pending, further intervals must not start
+      // overlapping list requests.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(listScanJobs).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        resolveSecond([running]);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('shows an empty state when there are no jobs', async () => {
     render(<AgentScanJobs client={clientWith({})} />);
     expect(await screen.findByText(/No scan jobs yet/i)).toBeTruthy();

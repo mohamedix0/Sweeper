@@ -228,6 +228,24 @@ fn fetch_report_page(
     structured(&body)
 }
 
+/// Direct store report-page read through the query API (no deadline: the
+/// local test caller carries no MCP connection deadline).
+fn store_report_page(
+    jobs: &sweeper_desktop::jobs::JobStore,
+    job_id: &str,
+    pairing_id: Option<&str>,
+    offset: usize,
+    limit: usize,
+) -> Result<sweeper_desktop::jobs::ReportPage, sweeper_desktop::jobs::JobError> {
+    jobs.report_page_query(sweeper_desktop::jobs::ReportPageQuery {
+        job_id,
+        pairing_id,
+        offset,
+        limit,
+        lock_deadline: None,
+    })
+}
+
 /// Assert page shape (total, page size, opaque ids); returns cursor + first id.
 fn assert_first_report_page(page: &serde_json::Value) -> (String, String) {
     assert_eq!(page["total_item_count"], "3");
@@ -361,11 +379,16 @@ fn start_scan_rejects_unauthenticated_unknown_profile_and_path_scope() {
         assert_eq!(body["error"]["message"], "invalid profile");
     }
 
-    // A host can never widen scope with a path argument.
+    // A host can never widen scope with a path argument. The start
+    // argument object may contain ONLY the supported `profile` key: any
+    // other key (a path-shaped name such as `directory`, or any unknown
+    // key at all) is rejected instead of being silently ignored.
     for args in [
         serde_json::json!({ "profile": "full", "path": sandbox_fixture_root() }),
         serde_json::json!({ "profile": "full", "root": sandbox_fixture_root() }),
         serde_json::json!({ "profile": "full", "paths": [elsewhere_path()] }),
+        serde_json::json!({ "profile": "full", "directory": elsewhere_path() }),
+        serde_json::json!({ "profile": "full", "bogus": 1 }),
     ] {
         let (status, body) = call_tool_args(fx.addr, Some(&credential), START_TOOL, args);
         assert_eq!(status, 200, "path-scope body: {body}");
@@ -622,9 +645,8 @@ fn completed_job_survives_service_restart_over_same_files() {
     let reopened = sweeper_desktop::jobs::JobStore::with_path(fx.job_path.clone());
     let stored = reopened.get(&job_id, None).expect("job persisted");
     assert_eq!(stored.status, sweeper_desktop::jobs::JobStatus::Completed);
-    let stored_page = reopened
-        .report_page(&job_id, None, 0, 50)
-        .expect("stored report page");
+    let stored_page =
+        store_report_page(&reopened, &job_id, None, 0, 50).expect("stored report page");
     assert_eq!(stored_page.items.len(), 3);
     assert!(
         stored_page
@@ -964,22 +986,22 @@ fn report_pages_are_bounded_slices_without_item_clones_in_metadata() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].total_item_count, 3);
 
-    let page1 = fx.jobs.report_page(&job_id, None, 0, 2).expect("page 1");
+    let page1 = store_report_page(&fx.jobs, &job_id, None, 0, 2).expect("page 1");
     assert_eq!(page1.items.len(), 2);
     assert_eq!(page1.total_item_count, 3);
     assert_eq!(page1.job.job_id, job_id);
 
-    let page2 = fx.jobs.report_page(&job_id, None, 2, 2).expect("page 2");
+    let page2 = store_report_page(&fx.jobs, &job_id, None, 2, 2).expect("page 2");
     assert_eq!(page2.items.len(), 1);
     assert_eq!(page2.items[0].category, "npm-cache");
 
-    let past_end = fx.jobs.report_page(&job_id, None, 99, 2).expect("past end");
+    let past_end = store_report_page(&fx.jobs, &job_id, None, 99, 2).expect("past end");
     assert!(past_end.items.is_empty());
     assert_eq!(past_end.total_item_count, 3);
 
     // Another principal still cannot read the page.
     assert!(matches!(
-        fx.jobs.report_page(&job_id, Some("other-pairing"), 0, 2),
+        store_report_page(&fx.jobs, &job_id, Some("other-pairing"), 0, 2),
         Err(sweeper_desktop::jobs::JobError::NotFound)
     ));
 }
@@ -1022,8 +1044,6 @@ fn terminal_write_failure_is_retained_and_does_not_resurrect_dead_handle() {
     let reopened = sweeper_desktop::jobs::JobStore::with_path(fx.job_path.clone());
     let stored = reopened.get(&first_id, None).expect("first job persisted");
     assert_eq!(stored.status, sweeper_desktop::jobs::JobStatus::Completed);
-    let page = reopened
-        .report_page(&first_id, None, 0, 50)
-        .expect("persisted page");
+    let page = store_report_page(&reopened, &first_id, None, 0, 50).expect("persisted page");
     assert_eq!(page.items.len(), 3);
 }
