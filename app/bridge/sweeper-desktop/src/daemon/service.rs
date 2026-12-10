@@ -516,9 +516,11 @@ fn run_scan_worker(worker: ScanWorker<'_>) {
     let job_id = worker.job_id.to_string();
     let cancel_flag = Arc::clone(&worker.cancel);
     let cb_now = Arc::clone(&now_fn);
-    // In-hand copy of the latest progress: the fallback for
-    // `summarize_outcome` if re-reading the job record fails there.
-    let last_progress: Arc<Mutex<JobProgress>> = Arc::new(Mutex::new(JobProgress::default()));
+    // In-hand copy of the latest progress (`None` until a progress
+    // callback fires): the terminal snapshot `summarize_outcome`
+    // prefers, because the final callback's persist write may have
+    // been dropped transiently while this copy still advanced.
+    let last_progress: Arc<Mutex<Option<JobProgress>>> = Arc::new(Mutex::new(None));
     let cb_last_progress = Arc::clone(&last_progress);
     let progress_cb: ScanProgressCallback = Arc::new(move |progress| {
         if jobs.is_cancel_requested(&job_id) {
@@ -531,7 +533,7 @@ fn run_scan_worker(worker: ScanWorker<'_>) {
             scanned_bytes: progress.scanned_bytes,
             current_target_name: progress.current_target_name.clone(),
         };
-        *cb_last_progress.lock().unwrap_or_else(|e| e.into_inner()) = mapped.clone();
+        *cb_last_progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(mapped.clone());
         let _ = jobs.update_progress(&job_id, mapped, cb_now());
     });
     let watcher_stop = Arc::new(AtomicBool::new(false));
@@ -565,12 +567,12 @@ fn run_scan_worker(worker: ScanWorker<'_>) {
         Err(_) => Err(ScanError::Targets("scan runner panicked".to_string())),
     };
     watcher.stop_and_join();
-    let fallback_progress = last_progress
+    let in_hand_progress = last_progress
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let (outcome, final_progress) =
-        summarize_outcome(&worker.jobs, worker.job_id, result, fallback_progress);
+        summarize_outcome(&worker.jobs, worker.job_id, result, in_hand_progress);
     // Bounded retry/backoff on the terminal write happens HERE, inside the
     // worker, before ownership (the cancel registry entry) is released by
     // the spawner. If every attempt still fails transiently, the store
@@ -588,14 +590,21 @@ fn summarize_outcome(
     jobs: &JobStore,
     job_id: &str,
     result: Result<ScanReport, ScanError>,
-    fallback_progress: JobProgress,
+    in_hand_progress: Option<JobProgress>,
 ) -> (JobOutcome, JobProgress) {
-    // Prefer the persisted record; if re-reading it fails, fall back to
-    // the worker's in-hand latest progress instead of losing it entirely.
-    // Internal worker read: no flush-at-start (see `get_without_flush`).
-    let progress = match jobs.get_without_flush(job_id, None) {
-        Ok(job) => job.progress,
-        Err(_) => fallback_progress,
+    // Prefer the worker's in-hand latest progress whenever a callback
+    // supplied one: the final callback's persist write may have failed
+    // transiently, and a recovered reread would then return the older
+    // persisted snapshot and strand the newer progress. Only scans
+    // that emitted no progress fall back to the persisted record
+    // (internal worker read: no flush-at-start, see
+    // `get_without_flush`); if that reread also fails, default.
+    let progress = match in_hand_progress {
+        Some(progress) => progress,
+        None => match jobs.get_without_flush(job_id, None) {
+            Ok(job) => job.progress,
+            Err(_) => JobProgress::default(),
+        },
     };
     match result {
         Ok(report) => {
@@ -1104,10 +1113,101 @@ mod tests {
             &JobStore::unconfigured(),
             "missing-job",
             Err(ScanError::Cancelled),
-            fallback.clone(),
+            Some(fallback.clone()),
         );
         assert!(matches!(outcome, JobOutcome::Cancelled));
         assert_eq!(progress, fallback);
+    }
+
+    /// Round-19 (CodeRabbit 4879046481): when the FINAL progress
+    /// callback's persist write fails transiently but the store has
+    /// recovered by terminal summarization, the terminal record must
+    /// carry the worker's latest in-hand progress (v2), not the older
+    /// persisted snapshot (v1) the successful reread returns.
+    #[test]
+    fn terminal_progress_prefers_latest_in_hand_when_final_write_failed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let jobs = Arc::new(JobStore::with_path(path.clone()));
+        let profile = profile_by_name("full").expect("full profile");
+        let (job, deduped) = jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile,
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        assert!(!deduped);
+
+        let v1 = JobProgress {
+            completed_targets: 1,
+            total_targets: 3,
+            scanned_items: 7,
+            scanned_bytes: 70,
+            current_target_name: Some("User Temp".to_string()),
+        };
+        let v2 = JobProgress {
+            completed_targets: 2,
+            total_targets: 3,
+            scanned_items: 9,
+            scanned_bytes: 90,
+            current_target_name: Some("Windows Temp".to_string()),
+        };
+        let runner: ScanRunner = Arc::new({
+            let path = path.clone();
+            let v1 = v1.clone();
+            let v2 = v2.clone();
+            move |_settings, _cancel, progress_cb| {
+                let cb = progress_cb.expect("progress callback");
+                let emit = |p: &JobProgress| {
+                    cb(sweeper_core::scanner::ScanProgress {
+                        completed_targets: p.completed_targets,
+                        total_targets: p.total_targets,
+                        current_target_id: None,
+                        current_target_name: p.current_target_name.clone(),
+                        scanned_items: p.scanned_items,
+                        scanned_bytes: p.scanned_bytes,
+                    });
+                };
+                // v1 lands in the persisted record.
+                emit(&v1);
+                // Transient store failure: the backing file is unreadable,
+                // so the v2 callback's persist write is dropped while the
+                // in-hand copy advances to v2.
+                let recovered = std::fs::read(&path).expect("read jobs file");
+                std::fs::write(&path, "not json").expect("corrupt jobs file");
+                emit(&v2);
+                // Store recovers before the worker summarizes: the reread
+                // now succeeds but only sees the older persisted v1.
+                std::fs::write(&path, &recovered).expect("restore jobs file");
+                Ok(ScanReport {
+                    started_unix_secs: 1_800_000_000,
+                    min_age_hours: 24,
+                    targets: Vec::new(),
+                })
+            }
+        });
+        let settings = SweeperSettings::default();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let now_fn: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| 1000);
+
+        run_scan_worker(ScanWorker {
+            job_id: &job.job_id,
+            jobs: Arc::clone(&jobs),
+            runner: &runner,
+            settings: &settings,
+            cancel: Arc::clone(&cancel_flag),
+            now: Arc::clone(&now_fn),
+        });
+
+        let finished = jobs.get(&job.job_id, None).expect("finished job");
+        assert_eq!(finished.status, crate::jobs::JobStatus::Completed);
+        assert_eq!(
+            finished.progress, v2,
+            "terminal progress must be the latest in-hand snapshot, not persisted v1"
+        );
     }
 
     /// Persisted (GUI) cancellation must reach a worker whose runner is
