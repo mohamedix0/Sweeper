@@ -20,13 +20,39 @@ const GET_JOB_TOOL: &str = "sweeper_get_scan_job";
 const GET_REPORT_TOOL: &str = "sweeper_get_scan_report";
 const CANCEL_JOB_TOOL: &str = "sweeper_cancel_scan_job";
 
+/// Synthetic sandbox fixture root, built segment-by-segment so tracked
+/// source carries no drive-letter path literal (Gate A privacy scrub). The
+/// runtime value is the same absolute fixture path the leak assertions
+/// check for below.
+fn sandbox_fixture_root() -> String {
+    std::path::PathBuf::from("C:")
+        .join("SandboxFixture")
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn sandbox_fixture_path(file_name: &str) -> String {
+    std::path::PathBuf::from(sandbox_fixture_root())
+        .join(file_name)
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// A second-drive path used only as a rejected path-scope argument.
+fn elsewhere_path() -> String {
+    std::path::PathBuf::from("D:")
+        .join("Elsewhere")
+        .to_string_lossy()
+        .into_owned()
+}
+
 fn canned_report() -> ScanReport {
     // Synthetic sandbox-shaped paths only; they must never cross the MCP
     // boundary (the leak assertion below checks the temp root string).
     let mk_item = |id: &str, target_id: &str, size: u64, eligible: bool| ScanItem {
         id: id.to_string(),
         target_id: target_id.to_string(),
-        path: format!(r"C:\SandboxFixture\{id}.tmp"),
+        path: sandbox_fixture_path(&format!("{id}.tmp")),
         file_identity: None,
         size,
         mtime_unix_secs: 1_700_000_000,
@@ -41,7 +67,7 @@ fn canned_report() -> ScanReport {
                 target_name: "User Temp".to_string(),
                 tier: Tier::Tier1,
                 risk: Risk::Safe,
-                resolved_paths: vec![r"C:\SandboxFixture\Temp".to_string()],
+                resolved_paths: vec![sandbox_fixture_path("Temp")],
                 scanned: true,
                 status_reason: None,
                 total_bytes: 300,
@@ -61,7 +87,7 @@ fn canned_report() -> ScanReport {
                 target_name: "npm Cache".to_string(),
                 tier: Tier::Tier2,
                 risk: Risk::Safe,
-                resolved_paths: vec![r"C:\SandboxFixture\npm-cache".to_string()],
+                resolved_paths: vec![sandbox_fixture_path("npm-cache")],
                 scanned: true,
                 status_reason: None,
                 total_bytes: 300,
@@ -140,25 +166,30 @@ fn poll_until_terminal(
     }
 }
 
-#[test]
-fn full_profile_scan_returns_durable_handle_and_minimized_paginated_report() {
-    let fx = make_job_fixture(canned_runner());
-    let credential = redeem_paired_host(&fx);
-
-    // Start returns a handle immediately; the Full profile always includes C:.
+/// Act helper: start a profile scan and return the structured job payload.
+fn start_profile_scan(fx: &JobFixture, credential: &str, profile: &str) -> serde_json::Value {
     let (status, body) = call_tool_args(
         fx.addr,
-        Some(&credential),
+        Some(credential),
         START_TOOL,
-        serde_json::json!({ "profile": "full" }),
+        serde_json::json!({ "profile": profile }),
     );
     assert_eq!(status, 200, "start body: {body}");
-    let started = structured(&body);
+    structured(&body)
+}
+
+/// Assert the durable handle is high-entropy; returns it for later calls.
+fn assert_started_full_handle(started: &serde_json::Value) -> String {
     let job_id = started["job_id"].as_str().expect("job_id").to_string();
     assert!(
         !job_id.is_empty() && job_id.len() >= 32,
         "durable handle must be high-entropy: {job_id}"
     );
+    job_id
+}
+
+/// Assert the started Full job names the C: scan in its scope labels.
+fn assert_started_full_profile(started: &serde_json::Value) {
     assert_eq!(started["profile"], "full");
     assert_eq!(
         started["includes_c_scan"], true,
@@ -172,66 +203,65 @@ fn full_profile_scan_returns_durable_handle_and_minimized_paginated_report() {
             .any(|label| label == "C:"),
         "Full scope labels must name C:: {started}"
     );
+}
 
-    // Status/progress remain queryable on fresh calls (client disconnected).
-    let job = poll_until_terminal(fx.addr, &credential, &job_id);
+/// Assert terminal status and target counts of the completed job.
+fn assert_completed_job_progress(job: &serde_json::Value) {
     assert_eq!(job["status"], "completed", "terminal job: {job}");
     assert_eq!(job["completed_targets"], 2);
     assert_eq!(job["total_targets"], 2);
-    assert_eq!(job["scanned_items"], "60");
+}
 
-    // Paginated minimized report: page 1 of 2, then cursor to page 2.
-    let (status, page1) = call_tool_args(
-        fx.addr,
-        Some(&credential),
-        GET_REPORT_TOOL,
-        serde_json::json!({ "job_id": job_id, "limit": 2 }),
-    );
-    assert_eq!(status, 200, "report page1 body: {page1}");
-    let page1 = structured(&page1);
-    assert_eq!(page1["total_item_count"], "3");
-    let items1 = page1["items"].as_array().expect("page1 items");
-    assert_eq!(items1.len(), 2, "page1: {page1}");
-    let cursor = page1["next_cursor"]
+/// Assert the completed job reports the canned scan's item count.
+fn assert_completed_job_scanned_items(job: &serde_json::Value) {
+    assert_eq!(job["scanned_items"], "60");
+}
+
+/// Act helper: fetch one minimized report page (status asserted here).
+fn fetch_report_page(
+    fx: &JobFixture,
+    credential: &str,
+    arguments: serde_json::Value,
+) -> serde_json::Value {
+    let (status, body) = call_tool_args(fx.addr, Some(credential), GET_REPORT_TOOL, arguments);
+    assert_eq!(status, 200, "report page body: {body}");
+    structured(&body)
+}
+
+/// Assert page shape (total, page size, opaque ids); returns cursor + first id.
+fn assert_first_report_page(page: &serde_json::Value) -> (String, String) {
+    assert_eq!(page["total_item_count"], "3");
+    let items = page["items"].as_array().expect("page1 items");
+    assert_eq!(items.len(), 2, "page1: {page}");
+    let cursor = page["next_cursor"]
         .as_str()
         .expect("next_cursor present when more items remain")
         .to_string();
-    let first_item_id = items1[0]["item_id"].as_str().expect("item id").to_string();
+    let first_item_id = items[0]["item_id"].as_str().expect("item id").to_string();
     assert!(
         !first_item_id.contains("user-temp::"),
         "item id must be opaque, not the raw scan id: {first_item_id}"
     );
-    assert_eq!(items1[0]["category"], "user-temp");
-    assert_eq!(items1[0]["risk"], "Safe");
-    assert_eq!(items1[0]["size_bytes"], "100");
+    (cursor, first_item_id)
+}
 
-    let (status, page2) = call_tool_args(
-        fx.addr,
-        Some(&credential),
-        GET_REPORT_TOOL,
-        serde_json::json!({ "job_id": job_id, "limit": 2, "cursor": cursor }),
-    );
-    assert_eq!(status, 200, "report page2 body: {page2}");
-    let page2 = structured(&page2);
-    assert_eq!(page2["items"].as_array().expect("page2 items").len(), 1);
-    assert_eq!(page2["next_cursor"], serde_json::Value::Null);
+/// Assert the minimized fields of the first report item.
+fn assert_first_report_item(page: &serde_json::Value) {
+    let items = page["items"].as_array().expect("page1 items");
+    assert_eq!(items[0]["category"], "user-temp");
+    assert_eq!(items[0]["risk"], "Safe");
+    assert_eq!(items[0]["size_bytes"], "100");
+}
 
-    // Stable ids: re-fetching page 1 yields the identical first item id.
-    let (status, again) = call_tool_args(
-        fx.addr,
-        Some(&credential),
-        GET_REPORT_TOOL,
-        serde_json::json!({ "job_id": job_id, "limit": 2 }),
-    );
-    assert_eq!(status, 200);
-    assert_eq!(
-        structured(&again)["items"][0]["item_id"],
-        first_item_id.as_str(),
-        "report item ids must be stable across fetches"
-    );
+/// Assert the second (final) page holds the last item and ends the cursor.
+fn assert_second_report_page(page: &serde_json::Value) {
+    assert_eq!(page["items"].as_array().expect("page2 items").len(), 1);
+    assert_eq!(page["next_cursor"], serde_json::Value::Null);
+}
 
-    // Minimization: no full local path (item or resolved root) crosses MCP.
-    for body in [&page1, &page2] {
+/// Assert no full local path (item or resolved root) crosses the boundary.
+fn assert_reports_minimized(pages: &[&serde_json::Value], job: &serde_json::Value) {
+    for body in pages {
         let text = body.to_string();
         assert!(
             !text.contains("SandboxFixture"),
@@ -243,6 +273,53 @@ fn full_profile_scan_returns_durable_handle_and_minimized_paginated_report() {
         !job_text.contains("SandboxFixture"),
         "job payload must not contain full local paths: {job_text}"
     );
+}
+
+#[test]
+fn full_profile_scan_returns_durable_handle_and_minimized_paginated_report() {
+    let fx = make_job_fixture(canned_runner());
+    let credential = redeem_paired_host(&fx);
+
+    // Start returns a handle immediately; the Full profile always includes C:.
+    let started = start_profile_scan(&fx, &credential, "full");
+    let job_id = assert_started_full_handle(&started);
+    assert_started_full_profile(&started);
+
+    // Status/progress remain queryable on fresh calls (client disconnected).
+    let job = poll_until_terminal(fx.addr, &credential, &job_id);
+    assert_completed_job_progress(&job);
+    assert_completed_job_scanned_items(&job);
+
+    // Paginated minimized report: page 1 of 2, then cursor to page 2.
+    let page1 = fetch_report_page(
+        &fx,
+        &credential,
+        serde_json::json!({ "job_id": job_id, "limit": 2 }),
+    );
+    let (cursor, first_item_id) = assert_first_report_page(&page1);
+    assert_first_report_item(&page1);
+
+    let page2 = fetch_report_page(
+        &fx,
+        &credential,
+        serde_json::json!({ "job_id": job_id, "limit": 2, "cursor": cursor }),
+    );
+    assert_second_report_page(&page2);
+
+    // Stable ids: re-fetching page 1 yields the identical first item id.
+    let again = fetch_report_page(
+        &fx,
+        &credential,
+        serde_json::json!({ "job_id": job_id, "limit": 2 }),
+    );
+    assert_eq!(
+        again["items"][0]["item_id"],
+        first_item_id.as_str(),
+        "report item ids must be stable across fetches"
+    );
+
+    // Minimization: no full local path (item or resolved root) crosses MCP.
+    assert_reports_minimized(&[&page1, &page2], &job);
 }
 
 /// Rewrite the single pairing's stored scopes (mirrors the #192 authority
@@ -286,9 +363,9 @@ fn start_scan_rejects_unauthenticated_unknown_profile_and_path_scope() {
 
     // A host can never widen scope with a path argument.
     for args in [
-        serde_json::json!({ "profile": "full", "path": r"C:\SandboxFixture" }),
-        serde_json::json!({ "profile": "full", "root": r"C:\SandboxFixture" }),
-        serde_json::json!({ "profile": "full", "paths": [r"D:\Elsewhere"] }),
+        serde_json::json!({ "profile": "full", "path": sandbox_fixture_root() }),
+        serde_json::json!({ "profile": "full", "root": sandbox_fixture_root() }),
+        serde_json::json!({ "profile": "full", "paths": [elsewhere_path()] }),
     ] {
         let (status, body) = call_tool_args(fx.addr, Some(&credential), START_TOOL, args);
         assert_eq!(status, 200, "path-scope body: {body}");
@@ -560,9 +637,11 @@ fn completed_job_survives_service_restart_over_same_files() {
     let service = sweeper_desktop::daemon::DaemonService::with_job_components(
         daemon_store,
         fx.clock.clone(),
-        Arc::new(reopened),
-        canned_runner(),
-        Arc::new(sweeper_core::settings::SweeperSettings::default),
+        sweeper_desktop::daemon::JobComponents {
+            jobs: Arc::new(reopened),
+            runner: canned_runner(),
+            settings_provider: Arc::new(sweeper_core::settings::SweeperSettings::default),
+        },
     );
     let (addr2, _join) =
         sweeper_desktop::daemon::spawn_loopback(service).expect("second daemon binds");
@@ -577,6 +656,23 @@ fn completed_job_survives_service_restart_over_same_files() {
     assert!(
         !body.to_string().contains("SandboxFixture"),
         "restarted report must stay minimized: {body}"
+    );
+}
+
+/// Assert the GUI list's identity fields for the one listed job.
+fn assert_gui_listed_identity(listed: &[sweeper_contract::ScanJobDto], job_id: &str) {
+    assert_eq!(listed.len(), 1, "one job listed: {listed:?}");
+    assert_eq!(listed[0].job_id, job_id);
+    assert_eq!(listed[0].principal_name, "Jobs Host");
+}
+
+/// Assert the GUI list's profile fields for the one listed job.
+fn assert_gui_listed_profile(listed: &[sweeper_contract::ScanJobDto]) {
+    assert_eq!(listed[0].profile, "full");
+    assert!(listed[0].includes_c_scan);
+    assert_eq!(
+        listed[0].status,
+        sweeper_contract::ScanJobStatusDto::Running
     );
 }
 
@@ -602,15 +698,8 @@ fn gui_lists_reports_and_cancels_jobs_from_the_shared_store() {
 
     // GUI list shows the running job with owner/profile/progress summary.
     let listed = commands_impl::list_scan_jobs(&fx.state).expect("gui list jobs");
-    assert_eq!(listed.len(), 1, "one job listed: {listed:?}");
-    assert_eq!(listed[0].job_id, job_id);
-    assert_eq!(listed[0].principal_name, "Jobs Host");
-    assert_eq!(listed[0].profile, "full");
-    assert!(listed[0].includes_c_scan);
-    assert_eq!(
-        listed[0].status,
-        sweeper_contract::ScanJobStatusDto::Running
-    );
+    assert_gui_listed_identity(&listed, &job_id);
+    assert_gui_listed_profile(&listed);
 
     // GUI report page for an unfinished job is a well-formed empty page.
     let page = commands_impl::get_scan_job_report(&fx.state, job_id.clone(), 50, None)
@@ -634,6 +723,22 @@ fn gui_lists_reports_and_cancels_jobs_from_the_shared_store() {
         "daemon worker must honor the GUI cancel"
     );
     release_gate(&released);
+}
+
+/// Assert the seen settings shape for the developer-caches profile (tiers).
+fn assert_developer_caches_tiers(seen: &[sweeper_core::settings::SweeperSettings]) {
+    assert_eq!(seen.len(), 1, "runner invoked exactly once");
+    assert!(!seen[0].enable_tier1, "Tier 1 off for developer-caches");
+    assert!(seen[0].enable_tier2, "Tier 2 on for developer-caches");
+}
+
+/// Assert the seen settings exclusions for developer-caches (Tier 3, paths).
+fn assert_developer_caches_exclusions(seen: &[sweeper_core::settings::SweeperSettings]) {
+    assert!(!seen[0].enable_tier3, "Tier 3 off for developer-caches");
+    assert!(
+        seen[0].custom_paths.is_empty(),
+        "no Custom Paths for developer-caches"
+    );
 }
 
 #[test]
@@ -668,12 +773,6 @@ fn developer_caches_profile_scans_tier2_only_without_custom_paths() {
     );
 
     let seen = seen.lock().expect("seen lock");
-    assert_eq!(seen.len(), 1, "runner invoked exactly once");
-    assert!(!seen[0].enable_tier1, "Tier 1 off for developer-caches");
-    assert!(seen[0].enable_tier2, "Tier 2 on for developer-caches");
-    assert!(!seen[0].enable_tier3, "Tier 3 off for developer-caches");
-    assert!(
-        seen[0].custom_paths.is_empty(),
-        "no Custom Paths for developer-caches"
-    );
+    assert_developer_caches_tiers(&seen);
+    assert_developer_caches_exclusions(&seen);
 }

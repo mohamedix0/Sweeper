@@ -270,6 +270,19 @@ pub struct CreateJobParams {
     pub now_unix_secs: u64,
 }
 
+/// Parameters for recording a worker's terminal outcome.
+#[derive(Debug)]
+pub struct FinishJobParams<'a> {
+    /// Durable handle of the job to finish.
+    pub job_id: &'a str,
+    /// Terminal outcome recorded by the worker.
+    pub outcome: JobOutcome,
+    /// Latest persisted progress at completion.
+    pub progress: JobProgress,
+    /// Completion time (unix seconds).
+    pub now_unix_secs: u64,
+}
+
 /// Job-store errors. Messages are fixed categories only: no paths, secrets,
 /// or OS detail ever cross this boundary.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -456,14 +469,13 @@ impl JobStore {
 
     /// Transition a queued job to running (worker start).
     pub fn mark_running(&self, job_id: &str, now: u64) -> Result<(), JobError> {
-        self.with_locked_state(true, None, |state| match find_mut(state, job_id) {
-            Some(job) if job.status == JobStatus::Queued => {
+        self.update_job(job_id, now, |job| {
+            if job.status == JobStatus::Queued {
                 job.status = JobStatus::Running;
-                job.updated_at_unix_secs = now;
-                (Ok(()), true)
+                true
+            } else {
+                false
             }
-            Some(_) => (Ok(()), false),
-            None => (Err(JobError::NotFound), false),
         })
     }
 
@@ -474,13 +486,34 @@ impl JobStore {
         progress: JobProgress,
         now: u64,
     ) -> Result<(), JobError> {
-        self.with_locked_state(true, None, |state| match find_mut(state, job_id) {
-            Some(job) if job.status.is_active() => {
+        self.update_job(job_id, now, |job| {
+            if job.status.is_active() {
                 job.progress = progress;
-                job.updated_at_unix_secs = now;
-                (Ok(()), true)
+                true
+            } else {
+                false
             }
-            Some(_) => (Ok(()), false),
+        })
+    }
+
+    /// Shared locked mutate-or-miss shape for worker-driven updates: the
+    /// closure reports whether it changed the job; only then is the update
+    /// timestamp stamped and the state persisted. A missing job is
+    /// `NotFound`; an inapplicable job is an unchanged success.
+    fn update_job(
+        &self,
+        job_id: &str,
+        now: u64,
+        update: impl FnOnce(&mut StoredJob) -> bool,
+    ) -> Result<(), JobError> {
+        self.with_locked_state(true, None, |state| match find_mut(state, job_id) {
+            Some(job) => {
+                let dirty = update(job);
+                if dirty {
+                    job.updated_at_unix_secs = now;
+                }
+                (Ok(()), dirty)
+            }
             None => (Err(JobError::NotFound), false),
         })
     }
@@ -519,13 +552,13 @@ impl JobStore {
 
     /// Record the worker's terminal outcome. A completion that raced a
     /// cancellation request lands as `Cancelled` with no report items.
-    pub fn finish(
-        &self,
-        job_id: &str,
-        outcome: JobOutcome,
-        progress: JobProgress,
-        now: u64,
-    ) -> Result<(), JobError> {
+    pub fn finish(&self, params: FinishJobParams<'_>) -> Result<(), JobError> {
+        let FinishJobParams {
+            job_id,
+            outcome,
+            progress,
+            now_unix_secs: now,
+        } = params;
         self.with_locked_state(true, None, |state| {
             let Some(job) = find_mut(state, job_id) else {
                 return (Err(JobError::NotFound), false);
@@ -582,6 +615,13 @@ fn apply_outcome(job: &mut StoredJob, outcome: JobOutcome) -> &'static str {
     }
 }
 
+/// Whether `job` matches the mutable lookup by handle and, when a
+/// principal is named, by owning pairing. `None` names the local GUI user,
+/// who may reach every job.
+fn job_matches(job: &StoredJob, job_id: &str, pairing_id: Option<&str>) -> bool {
+    job.job_id == job_id && pairing_id.is_none_or(|owner| job.pairing_id == owner)
+}
+
 fn find_owned<'a>(
     state: &'a JobsState,
     job_id: &str,
@@ -590,11 +630,11 @@ fn find_owned<'a>(
     state
         .jobs
         .iter()
-        .find(|job| job.job_id == job_id && pairing_id.is_none_or(|owner| job.pairing_id == owner))
+        .find(|job| job_matches(job, job_id, pairing_id))
 }
 
 fn find_mut<'a>(state: &'a mut JobsState, job_id: &str) -> Option<&'a mut StoredJob> {
-    state.jobs.iter_mut().find(|job| job.job_id == job_id)
+    find_mut_owned(state, job_id, None)
 }
 
 fn find_mut_owned<'a>(
@@ -605,7 +645,7 @@ fn find_mut_owned<'a>(
     state
         .jobs
         .iter_mut()
-        .find(|job| job.job_id == job_id && pairing_id.is_none_or(|owner| job.pairing_id == owner))
+        .find(|job| job_matches(job, job_id, pairing_id))
 }
 
 /// JSON projection of a job for MCP/GUI payloads: metadata, progress, and

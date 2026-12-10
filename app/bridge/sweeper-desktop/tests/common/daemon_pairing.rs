@@ -216,6 +216,19 @@ pub fn call_tool(
     extra_headers: &[(&str, &str)],
     tool: &str,
 ) -> (u16, serde_json::Value) {
+    post_tool_call(addr, credential, extra_headers, tool, serde_json::json!({}))
+}
+
+/// The single `tools/call` entry point behind [`call_tool`] and
+/// [`call_tool_args`]: one envelope construction (test-internal id 7) for
+/// both the empty-arguments and explicit-arguments shapes.
+fn post_tool_call(
+    addr: SocketAddr,
+    credential: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    tool: &str,
+    arguments: serde_json::Value,
+) -> (u16, serde_json::Value) {
     call_mcp_method(
         addr,
         McpRequestParams {
@@ -223,7 +236,7 @@ pub fn call_tool(
             extra_headers,
             id: 7,
             method: "tools/call",
-            params: serde_json::json!({ "name": tool, "arguments": {} }),
+            params: serde_json::json!({ "name": tool, "arguments": arguments }),
         },
     )
 }
@@ -252,9 +265,11 @@ pub fn make_job_fixture(runner: ScanRunner) -> JobFixture {
     let service = DaemonService::with_job_components(
         daemon_store,
         clock.clone(),
-        jobs,
-        runner,
-        Arc::new(sweeper_core::settings::SweeperSettings::default),
+        sweeper_desktop::daemon::JobComponents {
+            jobs,
+            runner,
+            settings_provider: Arc::new(sweeper_core::settings::SweeperSettings::default),
+        },
     );
     let (addr, _join) = spawn_loopback(service).expect("daemon binds loopback");
     JobFixture {
@@ -274,16 +289,7 @@ pub fn call_tool_args(
     tool: &str,
     arguments: serde_json::Value,
 ) -> (u16, serde_json::Value) {
-    call_mcp_method(
-        addr,
-        McpRequestParams {
-            credential,
-            extra_headers: &[],
-            id: 7,
-            method: "tools/call",
-            params: serde_json::json!({ "name": tool, "arguments": arguments }),
-        },
-    )
+    post_tool_call(addr, credential, &[], tool, arguments)
 }
 
 pub fn call_initialize(addr: SocketAddr, requested_version: &str) -> (u16, serde_json::Value) {

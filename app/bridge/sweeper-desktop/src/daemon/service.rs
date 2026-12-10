@@ -15,7 +15,7 @@ use sweeper_core::settings::SweeperSettings;
 use crate::clock::Clock;
 use crate::jobs::{
     config_fingerprint, effective_settings, job_json, minimized_item_json, profile_by_name,
-    CategorySummary, CreateJobParams, JobError, JobOutcome, JobProgress, JobStore,
+    CategorySummary, CreateJobParams, FinishJobParams, JobError, JobOutcome, JobProgress, JobStore,
     StoredReportItem,
 };
 use crate::pairing::{AuthenticatedPrincipal, PairingError, PairingStore};
@@ -63,6 +63,30 @@ pub struct StartedScan {
     pub deduped: bool,
 }
 
+/// Injected job-execution components for [`DaemonService::with_job_components`]:
+/// the durable job store, the scan runner, and the settings provider sampled
+/// at each job start.
+pub struct JobComponents {
+    /// Durable (or test in-memory) scan-job store.
+    pub jobs: Arc<JobStore>,
+    /// Scan execution seam (production runner in the daemon binary).
+    pub runner: ScanRunner,
+    /// Settings source sampled when a job starts.
+    pub settings_provider: SettingsProvider,
+}
+
+/// Request for one minimized, paginated report page of an owned job.
+pub struct ScanReportPageRequest<'a> {
+    /// Authenticated principal owning the job.
+    pub principal: &'a AuthenticatedPrincipal,
+    /// Durable job handle.
+    pub job_id: &'a str,
+    /// Maximum items on the page (already range-checked by the caller).
+    pub limit: usize,
+    /// Zero-based item offset (cursor already decoded by the caller).
+    pub offset: usize,
+}
+
 /// Daemon application service: pairing redemption + MCP tool calls over the
 /// shared [`PairingStore`]. Transport-independent at this seam; the HTTP
 /// layer in [`super::http`] is a thin loopback front end.
@@ -84,21 +108,26 @@ impl<C: Clock> DaemonService<C> {
         Self::with_job_components(
             store,
             clock,
-            Arc::new(JobStore::new_in_memory()),
-            production_scan_runner(),
-            Arc::new(SweeperSettings::default),
+            JobComponents {
+                jobs: Arc::new(JobStore::new_in_memory()),
+                runner: production_scan_runner(),
+                settings_provider: Arc::new(SweeperSettings::default),
+            },
         )
     }
 
-    /// Create the service with injected job store, scan runner, and
-    /// settings provider (daemon binary wiring and tests).
+    /// Create the service with injected job components (daemon binary
+    /// wiring and tests).
     pub fn with_job_components(
         store: Arc<PairingStore>,
         clock: C,
-        jobs: Arc<JobStore>,
-        runner: ScanRunner,
-        settings_provider: SettingsProvider,
+        components: JobComponents,
     ) -> Self {
+        let JobComponents {
+            jobs,
+            runner,
+            settings_provider,
+        } = components;
         Self {
             store,
             clock,
@@ -215,13 +244,13 @@ impl<C: Clock> DaemonService<C> {
     }
 
     /// One minimized, paginated report page for an owned job.
-    pub fn scan_report_page(
-        &self,
-        principal: &AuthenticatedPrincipal,
-        job_id: &str,
-        limit: usize,
-        offset: usize,
-    ) -> Result<Value, JobError> {
+    pub fn scan_report_page(&self, request: ScanReportPageRequest<'_>) -> Result<Value, JobError> {
+        let ScanReportPageRequest {
+            principal,
+            job_id,
+            limit,
+            offset,
+        } = request;
         let job = self.jobs.get(job_id, Some(&principal.pairing_id))?;
         let total = job.items.len();
         let page: Vec<Value> = job
@@ -293,12 +322,12 @@ impl<C: Clock> DaemonService<C> {
                     .remove(&worker_job_id);
             });
         if spawned.is_err() {
-            let _ = self.jobs.finish(
-                &job_id,
-                JobOutcome::Failed("worker_unavailable"),
-                JobProgress::default(),
-                self.clock.now_unix_secs(),
-            );
+            let _ = self.jobs.finish(FinishJobParams {
+                job_id: &job_id,
+                outcome: JobOutcome::Failed("worker_unavailable"),
+                progress: JobProgress::default(),
+                now_unix_secs: self.clock.now_unix_secs(),
+            });
             self.cancels
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -353,9 +382,12 @@ fn run_scan_worker(worker: ScanWorker<'_>) {
     });
     let result = (worker.runner)(worker.settings, worker.cancel, Some(progress_cb));
     let (outcome, final_progress) = summarize_outcome(&worker.jobs, worker.job_id, result);
-    let _ = worker
-        .jobs
-        .finish(worker.job_id, outcome, final_progress, now_fn());
+    let _ = worker.jobs.finish(FinishJobParams {
+        job_id: worker.job_id,
+        outcome,
+        progress: final_progress,
+        now_unix_secs: now_fn(),
+    });
 }
 
 fn summarize_outcome(

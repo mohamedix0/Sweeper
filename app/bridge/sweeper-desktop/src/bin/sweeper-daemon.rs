@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use sweeper_desktop::clock::Clock;
-use sweeper_desktop::daemon::{production_scan_runner, serve, DaemonService};
+use sweeper_desktop::daemon::{production_scan_runner, serve, DaemonService, JobComponents};
 use sweeper_desktop::jobs::JobStore;
 use sweeper_desktop::pairing::PairingStore;
 use sweeper_desktop::SystemClock;
@@ -96,9 +96,11 @@ fn main() {
     let service = DaemonService::with_job_components(
         store,
         clock,
-        jobs,
-        production_scan_runner(),
-        settings_provider_for(&state_path),
+        JobComponents {
+            jobs,
+            runner: production_scan_runner(),
+            settings_provider: settings_provider_for(&state_path),
+        },
     );
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind loopback daemon port");
     if let Ok(addr) = listener.local_addr() {

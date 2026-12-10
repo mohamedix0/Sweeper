@@ -83,6 +83,43 @@ function JobEntry(props: {
   );
 }
 
+function JobsErrorNotice(props: { error: string | null }) {
+  const { error } = props;
+  if (!error) return null;
+  return (
+    <div role="alert" className="notice error">
+      {error}
+    </div>
+  );
+}
+
+function JobList(props: {
+  jobs: ScanJob[];
+  busy: boolean;
+  reports: Record<string, ScanReportPage>;
+  onCancel: (jobId: string) => void;
+  onViewReport: (jobId: string) => void;
+}) {
+  const { jobs, busy, reports, onCancel, onViewReport } = props;
+  if (jobs.length === 0) {
+    return <p>No scan jobs yet.</p>;
+  }
+  return (
+    <ul aria-label="Scan job list">
+      {jobs.map((job) => (
+        <JobEntry
+          key={job.jobId}
+          job={job}
+          busy={busy}
+          report={reports[job.jobId]}
+          onCancel={onCancel}
+          onViewReport={onViewReport}
+        />
+      ))}
+    </ul>
+  );
+}
+
 // Durable profile-scan jobs started by paired agent hosts (#193): the GUI
 // shows job state + report summaries and can cancel a running job. Older
 // client stubs without the job methods render the empty state instead of
@@ -158,30 +195,17 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
         Profile scans started by paired hosts run as durable background jobs. You can watch their
         progress, read their report summaries, and cancel a running job.
       </p>
-      {error ? (
-        <div role="alert" className="notice error">
-          {error}
-        </div>
-      ) : null}
+      <JobsErrorNotice error={error} />
       <button type="button" disabled={busy} onClick={() => void reload()}>
         Reload jobs
       </button>
-      {jobs.length === 0 ? (
-        <p>No scan jobs yet.</p>
-      ) : (
-        <ul aria-label="Scan job list">
-          {jobs.map((job) => (
-            <JobEntry
-              key={job.jobId}
-              job={job}
-              busy={busy}
-              report={reports[job.jobId]}
-              onCancel={(jobId) => void onCancel(jobId)}
-              onViewReport={(jobId) => void onViewReport(jobId)}
-            />
-          ))}
-        </ul>
-      )}
+      <JobList
+        jobs={jobs}
+        busy={busy}
+        reports={reports}
+        onCancel={(jobId) => void onCancel(jobId)}
+        onViewReport={(jobId) => void onViewReport(jobId)}
+      />
     </section>
   );
 }

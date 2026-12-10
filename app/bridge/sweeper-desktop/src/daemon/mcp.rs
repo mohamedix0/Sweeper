@@ -12,7 +12,7 @@ use crate::clock::Clock;
 use crate::jobs::{job_json, JobError};
 use crate::pairing::AuthenticatedPrincipal;
 
-use super::service::{DaemonService, JobStartError};
+use super::service::{DaemonService, JobStartError, ScanReportPageRequest};
 use super::{
     CANCEL_JOB_TOOL, GET_JOB_TOOL, GET_REPORT_TOOL, KNOWN_TOOLS, START_SCAN_TOOL, STATUS_TOOL,
     SUPPORTED_PROTOCOL_VERSION,
@@ -181,7 +181,12 @@ impl<C: Clock> DaemonService<C> {
             Ok(pair) => pair,
             Err(message) => return jsonrpc_error(call.id, -32602, message),
         };
-        match self.scan_report_page(&principal, job_id, limit, offset) {
+        match self.scan_report_page(ScanReportPageRequest {
+            principal: &principal,
+            job_id,
+            limit,
+            offset,
+        }) {
             Ok(page) => jsonrpc_ok(call.id, tool_result(page)),
             Err(error) => job_error_response(call.id, error),
         }
