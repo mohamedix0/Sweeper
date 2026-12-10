@@ -545,43 +545,41 @@ impl JobStore {
         self.finish_inner(params, lock_deadline)
     }
 
-    /// Whether the PERSISTED record for `job_id` is already terminal,
-    /// read without any retained overlay. The shared-lock wait is capped
-    /// by the caller's original deadline (never a fresh budget when one
-    /// is carried); any failure reads as "not terminal" so callers
-    /// retain conservatively.
-    fn persisted_is_terminal(&self, job_id: &str, lock_deadline: Option<Instant>) -> bool {
+    /// The persisted record for `job_id`, cloned inside the shared lock
+    /// and read without any retained overlay. The lock wait is capped by
+    /// the caller's original deadline via `bounded_lock_deadline` (never
+    /// a fresh budget when one is carried); any failure reads as
+    /// `None`, so callers fall back to their conservative default.
+    fn load_persisted_job(
+        &self,
+        job_id: &str,
+        lock_deadline: Option<Instant>,
+    ) -> Option<StoredJob> {
         self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
                 lock_deadline: Some(bounded_lock_deadline(lock_deadline)),
             },
-            |state| {
-                let terminal =
-                    find_owned(state, job_id, None).is_some_and(|job| !job.status.is_active());
-                (Ok(terminal), false)
-            },
+            |state| (Ok(find_owned(state, job_id, None).cloned()), false),
         )
-        .unwrap_or(false)
+        .ok()
+        .flatten()
+    }
+
+    /// Whether the PERSISTED record for `job_id` is already terminal;
+    /// any failure reads as "not terminal" so callers retain
+    /// conservatively.
+    fn persisted_is_terminal(&self, job_id: &str, lock_deadline: Option<Instant>) -> bool {
+        self.load_persisted_job(job_id, lock_deadline)
+            .is_some_and(|job| !job.status.is_active())
     }
 
     /// Whether a cancellation was already PERSISTED for `job_id` when a
-    /// finish attempt starts, read without any retained overlay and
-    /// capped by the caller's original deadline. Any failure reads as
-    /// "not requested" so the normal persist path decides.
+    /// finish attempt starts; any failure reads as "not requested" so
+    /// the normal persist path decides.
     fn persisted_cancel_requested(&self, job_id: &str, lock_deadline: Option<Instant>) -> bool {
-        self.with_locked_state(
-            LockedStateContext {
-                exclusive: false,
-                lock_deadline: Some(bounded_lock_deadline(lock_deadline)),
-            },
-            |state| {
-                let requested =
-                    find_owned(state, job_id, None).is_some_and(|job| job.cancel_requested);
-                (Ok(requested), false)
-            },
-        )
-        .unwrap_or(false)
+        self.load_persisted_job(job_id, lock_deadline)
+            .is_some_and(|job| job.cancel_requested)
     }
 
     fn finish_inner(
