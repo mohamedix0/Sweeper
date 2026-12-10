@@ -10,11 +10,14 @@
 
 use std::io::BufRead;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use super::model::{
     JobError, JobStatus, ReportPage, ReportPageQuery, StoredJob, StoredReportItem, MAX_REPORT_LIMIT,
 };
-use super::pending::{apply_pending_overlay, pending_page, PendingTerminal};
+use super::pending::{
+    apply_pending_overlay, pending_items_window, pending_total_count, PendingTerminal,
+};
 use super::store::{find_owned, Backend, JobStore, JobsState, LockedStateContext};
 
 /// One bounded page window `[offset, offset + limit)`.
@@ -25,11 +28,14 @@ struct PageWindow {
 }
 
 /// Parameters for one NDJSON items-page read (the non-`self` arguments
-/// of `read_items_page`).
+/// of `read_items_page`): the operation deadline threads into the
+/// unlocked stream so a read that outlives its caller aborts instead of
+/// returning a late partial page.
 struct ItemsPageQuery<'a> {
     metadata_path: &'a Path,
     job_id: &'a str,
     window: PageWindow,
+    lock_deadline: Option<Instant>,
 }
 
 /// Where a report page's items come from, decided INSIDE the locked
@@ -39,11 +45,10 @@ struct ItemsPageQuery<'a> {
 /// under the lock would only stall every other store operation behind
 /// the scan (a huge past-end cursor used to worsen that scan).
 enum ReportPageSource {
-    /// Retained outcome snapshot: slice it in memory after the lock.
-    Pending {
-        pending: PendingTerminal,
-        window: PageWindow,
-    },
+    /// Retained outcome: the single snapshot clone taken inside the lock
+    /// rides in `LockedReportSnapshot::pending` and is sliced (window
+    /// only) after the lock — no second deep clone of the retained items.
+    Pending,
     /// In-memory backend: the bounded slice was taken inside the lock
     /// (the state only exists there; just the window is cloned).
     Memory(Vec<StoredReportItem>),
@@ -156,6 +161,7 @@ impl JobStore {
             metadata_path,
             job_id,
             window,
+            lock_deadline,
         } = query;
         let Some(items_path) = Self::items_path_for(metadata_path, job_id) else {
             return Ok(Vec::new());
@@ -163,7 +169,22 @@ impl JobStore {
         let file = std::fs::File::open(&items_path).map_err(|_| JobError::PersistFailed)?;
         let reader = std::io::BufReader::new(file);
         let mut page = Vec::new();
-        for line in reader.lines().skip(window.offset).take(window.limit) {
+        for (index, line) in reader.lines().enumerate() {
+            // The stream runs unlocked after the lock section, so the
+            // operation deadline is re-checked here every ~1024 lines: an
+            // expired deadline aborts the read (no partial page reaches
+            // the caller) with the same PersistFailed shape as a lock
+            // timeout. `None` (deadline-less local reads) never aborts.
+            if index % 1024 == 0 && lock_deadline.is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                return Err(JobError::PersistFailed);
+            }
+            if index < window.offset {
+                continue;
+            }
+            if page.len() >= window.limit {
+                break;
+            }
             let line = line.map_err(|_| JobError::PersistFailed)?;
             page.push(serde_json::from_str(&line).map_err(|_| JobError::PersistFailed)?);
         }
@@ -183,10 +204,11 @@ impl JobStore {
     /// (`1..=200`, else `InvalidInput`) regardless of caller.
     pub fn report_page_query(&self, query: ReportPageQuery<'_>) -> Result<ReportPage, JobError> {
         validate_report_limit(query.limit)?;
+        let lock_deadline = query.lock_deadline;
         // Flush attempt at the start of the operation (same process).
-        let _ = self.flush_pending_terminals_bounded(query.lock_deadline);
+        let _ = self.flush_pending_terminals_bounded(lock_deadline);
         let snapshot = self.report_snapshot_locked(query)?;
-        let locked = self.resolve_report_snapshot(snapshot)?;
+        let locked = self.resolve_report_snapshot(snapshot, lock_deadline)?;
         Ok(assemble_report_page(locked))
     }
 
@@ -230,6 +252,7 @@ impl JobStore {
     fn resolve_report_snapshot(
         &self,
         snapshot: LockedReportSnapshot,
+        lock_deadline: Option<Instant>,
     ) -> Result<LockedReportPage, JobError> {
         let LockedReportSnapshot {
             job,
@@ -239,8 +262,17 @@ impl JobStore {
             total_item_count,
         } = snapshot;
         let (items, total_item_count) = match source {
-            ReportPageSource::Pending { pending, window } => {
-                pending_page(&pending, window.offset, window.limit)
+            // Slice the single in-lock snapshot clone (borrowed window,
+            // cloned once into the owned page); the snapshot itself then
+            // moves into the locked page for the retained overlay.
+            ReportPageSource::Pending => {
+                let items = pending
+                    .as_ref()
+                    .map(|pending| {
+                        pending_items_window(pending, window.offset, window.limit).to_vec()
+                    })
+                    .unwrap_or_default();
+                (items, total_item_count)
             }
             ReportPageSource::Memory(items) => (items, total_item_count),
             ReportPageSource::Disk {
@@ -251,6 +283,7 @@ impl JobStore {
                     metadata_path: &metadata_path,
                     job_id: &job_id,
                     window,
+                    lock_deadline,
                 })?;
                 (items, total_item_count)
             }
@@ -276,15 +309,15 @@ impl JobStore {
         pending: Option<PendingTerminal>,
         window: PageWindow,
     ) -> Result<LockedReportSnapshot, JobError> {
-        if let Some(pending) = &pending {
-            let (_, total) = pending_page(pending, window.offset, window.limit);
+        if let Some(pending) = pending {
+            // Total from the outcome in place (no window clone under the
+            // lock); the snapshot moves once into the locked snapshot and
+            // is sliced after the lock by `resolve_report_snapshot`.
+            let total = pending_total_count(&pending);
             return Ok(LockedReportSnapshot {
-                source: ReportPageSource::Pending {
-                    pending: pending.clone(),
-                    window,
-                },
+                source: ReportPageSource::Pending,
                 job,
-                pending: Some(pending.clone()),
+                pending: Some(pending),
                 window,
                 total_item_count: total,
             });
@@ -346,7 +379,7 @@ impl JobStore {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::JobStore;
+    use super::{ItemsPageQuery, JobStore, PageWindow};
     use crate::jobs::{
         config_fingerprint, profile_by_name, CreateJobParams, FinishJobParams, JobOutcome,
         JobProgress, ReportPageQuery, StoredReportItem,
@@ -491,6 +524,133 @@ mod tests {
                 job.job_id
             );
         }
+    }
+
+    /// Retained-report parity: a multi-item retained (not yet flushed)
+    /// completion serves exactly the items the persisted NDJSON page serves
+    /// after the flush — same window, same total, same overlay status.
+    #[test]
+    fn retained_page_matches_persisted_page_for_multi_item_job() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let (job, deduped) = store
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        assert!(!deduped);
+        store.mark_running(&job.job_id, 1000).expect("mark running");
+        store.inject_finish_failures(1);
+        let outcomes = vec![stored_item(1), stored_item(2), stored_item(3)];
+        let failed = store.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: crate::jobs::JobOutcome::Completed {
+                categories: Vec::new(),
+                items: outcomes.clone(),
+            },
+            progress: crate::jobs::JobProgress::default(),
+            now_unix_secs: 1001,
+        });
+        assert_eq!(failed, Err(crate::jobs::JobError::PersistFailed));
+        assert_eq!(store.pending_terminal_count(), 1);
+        // Keep the store failing so the report read's flush-at-start cannot
+        // reconcile the retained outcome before the page is served.
+        store.inject_finish_failures(100);
+
+        let retained_page = store
+            .report_page_query(ReportPageQuery {
+                job_id: &job.job_id,
+                pairing_id: None,
+                offset: 1,
+                limit: 1,
+                lock_deadline: None,
+            })
+            .expect("retained report page");
+        assert_eq!(retained_page.items, vec![stored_item(2)]);
+        assert_eq!(retained_page.total_item_count, 3);
+        assert_eq!(retained_page.job.status, crate::jobs::JobStatus::Completed);
+        assert_eq!(
+            store.pending_terminal_count(),
+            1,
+            "page served from retention"
+        );
+
+        store.inject_finish_failures(0);
+        assert_eq!(store.flush_pending_terminals(), 1);
+        let persisted_page = store
+            .report_page_query(ReportPageQuery {
+                job_id: &job.job_id,
+                pairing_id: None,
+                offset: 1,
+                limit: 1,
+                lock_deadline: None,
+            })
+            .expect("persisted report page");
+        assert_eq!(persisted_page.items, retained_page.items);
+        assert_eq!(persisted_page.items, vec![stored_item(2)]);
+        assert_eq!(persisted_page.total_item_count, 3);
+
+        let full_page = store
+            .report_page_query(ReportPageQuery {
+                job_id: &job.job_id,
+                pairing_id: None,
+                offset: 0,
+                limit: 50,
+                lock_deadline: None,
+            })
+            .expect("persisted full page");
+        assert_eq!(full_page.items, outcomes);
+    }
+
+    /// The unlocked NDJSON stream must honor the operation deadline: with
+    /// an already-expired deadline, a page read deep into a large items
+    /// file aborts with `PersistFailed` instead of returning a partial
+    /// page assembled after the caller gave up.
+    #[test]
+    fn expired_deadline_aborts_ndjson_stream_without_partial_page() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let (job, deduped) = store
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        assert!(!deduped);
+        store.mark_running(&job.job_id, 1000).expect("mark running");
+        store
+            .finish(FinishJobParams {
+                job_id: &job.job_id,
+                outcome: crate::jobs::JobOutcome::Completed {
+                    categories: Vec::new(),
+                    items: (0..3000).map(stored_item).collect(),
+                },
+                progress: crate::jobs::JobProgress::default(),
+                now_unix_secs: 1001,
+            })
+            .expect("finish job");
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("instant arithmetic");
+        let result = store.read_items_page(ItemsPageQuery {
+            metadata_path: &path,
+            job_id: &job.job_id,
+            window: PageWindow {
+                offset: 2500,
+                limit: 10,
+            },
+            lock_deadline: Some(expired),
+        });
+        assert_eq!(result.err(), Some(crate::jobs::JobError::PersistFailed));
     }
 
     /// Only Sweeper-generated handles pass: `random_hex(16)` in the create

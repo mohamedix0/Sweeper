@@ -105,7 +105,7 @@ A named, Sweeper-owned scan scope a paired host may start by name (for example `
 _Avoid_: Scan preset, path scope
 
 **Cleanup Job**:
-A durable background scan started from a Cleanup Profile, identified by a high-entropy principal-bound handle. Its status and progress stay queryable after the requesting client disconnects, equivalent concurrent scans coalesce onto the active job, and cancellation is honored at safe boundaries.
+A durable background scan started from a Cleanup Profile, identified by a high-entropy principal-bound handle. Its status and progress stay queryable after the requesting client disconnects, equivalent concurrent scans coalesce onto the active job — except that an equivalent start never coalesces onto a job whose terminal outcome is retained in memory after a failed terminal write; that start creates a fresh job instead (see ADR 0005) — and cancellation is honored at safe boundaries.
 _Avoid_: Scan session (the GUI's in-memory Scan), task
 
 **Trust Policy** (planned — no trust-policy surface exists in the #192 daemon-pairing tracer):

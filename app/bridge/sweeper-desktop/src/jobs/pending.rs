@@ -157,20 +157,31 @@ pub(crate) fn apply_pending_overlay(job: &mut StoredJob, pending: &PendingTermin
     }
 }
 
-/// The page slice (and total) a retained outcome contributes to a
-/// report read: the completed items window (a retained outcome wins
-/// over a later-persisted cancel flag, exactly like the flush path; see
-/// [`apply_pending_overlay`]). Only the requested window is cloned.
-pub(crate) fn pending_page(
+/// The total item count a retained outcome contributes to a report
+/// read, computed from the outcome in place (no item clone). A retained
+/// outcome wins over a later-persisted cancel flag, exactly like the
+/// flush path (see [`apply_pending_overlay`]).
+pub(crate) fn pending_total_count(pending: &PendingTerminal) -> u64 {
+    match &pending.outcome {
+        JobOutcome::Completed { items, .. } => items.len() as u64,
+        _ => 0,
+    }
+}
+
+/// The page window a retained outcome contributes to a report read, as a
+/// borrowed slice of the retained items (no clone): callers clone only
+/// the returned window when materializing the owned page.
+pub(crate) fn pending_items_window(
     pending: &PendingTerminal,
     offset: usize,
     limit: usize,
-) -> (Vec<StoredReportItem>, u64) {
+) -> &[StoredReportItem] {
     match &pending.outcome {
-        JobOutcome::Completed { items, .. } => (
-            items.iter().skip(offset).take(limit).cloned().collect(),
-            items.len() as u64,
-        ),
-        _ => (Vec::new(), 0),
+        JobOutcome::Completed { items, .. } => {
+            let start = offset.min(items.len());
+            let end = start.saturating_add(limit).min(items.len());
+            &items[start..end]
+        }
+        _ => &[],
     }
 }

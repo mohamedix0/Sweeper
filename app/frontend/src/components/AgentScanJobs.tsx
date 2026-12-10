@@ -191,13 +191,16 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
   // still reporting an active status for a job that has since reached a
   // terminal state predates the completion — discard it and refetch once
   // (a second stale page is dropped; the cached-status-vs-job-status
-  // check on the next poll keeps it retryable).
+  // check on the next poll keeps it retryable). The discriminated result
+  // keeps supersession (a newer fetch — usually a poll refresh — owns the
+  // cache and will land the fresh page) distinct from stale exhaustion,
+  // so only the latter is surfaced to the user as an action error.
   const fetchFreshReport = useCallback(
-    async (jobId: string): Promise<boolean> => {
+    async (jobId: string): Promise<'applied' | 'superseded' | 'stale'> => {
       let seq = beginReportRequest(jobId);
       for (let attempt = 0; attempt < 2; attempt += 1) {
         const page = await client.getScanJobReport(jobId, 50, null);
-        if (reportRequestSeqRef.current.get(jobId) !== seq) return false;
+        if (reportRequestSeqRef.current.get(jobId) !== seq) return 'superseded';
         const currentJob = jobsRef.current.find((job) => job.jobId === jobId);
         const stale =
           currentJob !== undefined &&
@@ -205,11 +208,11 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
           isActiveStatus(page.status);
         if (!stale) {
           setReport(jobId, page);
-          return true;
+          return 'applied';
         }
         seq = beginReportRequest(jobId);
       }
-      return false;
+      return 'stale';
     },
     [beginReportRequest, client, setReport],
   );
@@ -318,10 +321,12 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
       // Sequenced + status-guarded inside fetchFreshReport: a response
       // that resolves after the job completed (stale Running page) is
       // discarded and refetched instead of sticking as the report.
-      // Exhaustion (or supersession) resolves false: surface it as a
-      // retryable action error instead of an apparent no-op.
-      const applied = await fetchFreshReport(jobId);
-      if (!applied) {
+      // Stale exhaustion surfaces as a retryable action error instead of
+      // an apparent no-op; supersession does not — the newer fetch that
+      // superseded this one (e.g. a poll refresh) owns the cache and
+      // lands the fresh page, so an error banner would be stale too.
+      const result = await fetchFreshReport(jobId);
+      if (result === 'stale') {
         setActionError('Report changed — try View report again');
       }
     });

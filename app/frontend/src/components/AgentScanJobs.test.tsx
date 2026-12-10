@@ -498,8 +498,8 @@ describe('AgentScanJobs', () => {
     const user = userEvent.setup();
     const completed = makeJob({ status: 'Completed', totalItemCount: '1' });
     // Every fetch returns a stale Running page for a Completed job, so the
-    // sequenced refetch is exhausted and fetchFreshReport resolves false:
-    // the user must see a retryable notice instead of a silent no-op.
+    // sequenced refetch is exhausted and fetchFreshReport resolves
+    // 'stale': the user must see a retryable notice instead of a no-op.
     const getScanJobReport = vi.fn<SweeperClient['getScanJobReport']>(async () => ({
       jobId: JOB_ID,
       status: 'Running' as const,
@@ -520,6 +520,74 @@ describe('AgentScanJobs', () => {
     await user.click(screen.getByRole('button', { name: /view report/i }));
     expect(await screen.findByText(/Report changed — try View report again/)).toBeTruthy();
     expect(getScanJobReport.mock.calls.length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('does not surface an error when a poll supersedes the user report fetch', async () => {
+    // True supersession: a Running page is already cached, the user starts
+    // a new View-report fetch that stays pending, and a list poll lands in
+    // between (job now Completed, cached page stale) — the poll's own
+    // refresh supersedes the user's sequence and applies the fresh
+    // Completed page. The user's late response must resolve as superseded:
+    // no "Report changed" action-error banner, and the fresh page stays.
+    let phase: 'running' | 'completed' = 'running';
+    let resolveSlow: (page: ScanReportPage) => void = () => {};
+    const slowPage = new Promise<ScanReportPage>((resolve) => {
+      resolveSlow = resolve;
+    });
+    const runningPage: ScanReportPage = {
+      jobId: JOB_ID,
+      status: 'Running',
+      items: [],
+      nextCursor: null,
+      totalItemCount: '0',
+    };
+    const completedPage: ScanReportPage = {
+      jobId: JOB_ID,
+      status: 'Completed',
+      items: [
+        {
+          itemId: 'item-done',
+          category: 'user-temp',
+          label: 'User Temp',
+          risk: 'Safe',
+          sizeBytes: '100',
+          reasonCodes: ['eligible'],
+        } as ScanReportPage['items'][number],
+      ],
+      nextCursor: null,
+      totalItemCount: '1',
+    };
+    const listScanJobs = vi.fn<SweeperClient['listScanJobs']>(async () =>
+      phase === 'running'
+        ? [makeJob()]
+        : [makeJob({ status: 'Completed', totalItemCount: '1' })],
+    );
+    const getScanJobReport = vi
+      .fn<SweeperClient['getScanJobReport']>()
+      .mockImplementationOnce(async () => runningPage)
+      .mockImplementationOnce(() => slowPage)
+      .mockResolvedValue(completedPage);
+    render(<AgentScanJobs client={clientWith({ listScanJobs, getScanJobReport })} />);
+
+    expect(await screen.findByText(/Running/)).toBeTruthy();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: /view report/i }));
+    expect(await screen.findByText(/No report items yet/i)).toBeTruthy();
+    expect(getScanJobReport).toHaveBeenCalledTimes(1);
+
+    // Start the slow user fetch (stays pending), then the job completes
+    // and the poll refresh runs while it is still in flight.
+    fireEvent.click(screen.getByRole('button', { name: /view report/i }));
+    phase = 'completed';
+    await waitFor(() => expect(screen.getByText(/item-done/)).toBeTruthy(), { timeout: 5000 });
+
+    // The superseded user response resolves late: no stale-failure banner,
+    // and the poll-applied fresh page is not displaced.
+    resolveSlow(runningPage);
+    await act(async () => {});
+    expect(screen.queryByText(/Report changed — try View report again/)).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText(/item-done/)).toBeTruthy();
   });
 
   it('shows an empty state when there are no jobs', async () => {

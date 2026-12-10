@@ -235,14 +235,12 @@ impl JobStore {
                 // Invariant (#193/#cg6): `items_by_job` only ever holds ids
                 // minted by the create path (`random_hex(16)` — exactly 32
                 // lowercase hex chars), which always resolve to an items
-                // path. Reaching here means that invariant broke; assert
-                // it in debug builds, but skip silently in release so the
-                // finish error semantics stay unchanged.
-                debug_assert!(
-                    Self::items_path_for(path, job_id).is_some(),
-                    "persist_items: minted job id must resolve to an items path"
-                );
-                continue;
+                // path. An id that does not resolve can only come from a
+                // handcrafted/corrupt metadata record; fail the persist
+                // (the caller retains the terminal outcome for retry)
+                // rather than silently committing terminal metadata whose
+                // items were never written.
+                return Err(JobError::PersistFailed);
             };
             let mut text = String::new();
             for item in items {
@@ -368,15 +366,19 @@ impl JobStore {
     /// Overlay-aware read WITHOUT the flush-at-start: the internal
     /// watcher/progress polls use this so a retained terminal on a
     /// failing store cannot stall them with a flush attempt on every
-    /// 50 ms poll. Client operations keep [`Self::get_with_deadline`]'s
-    /// flush-on-op. The retained overlay still applies, so internal
-    /// readers observe the same terminal state.
+    /// 50 ms poll. The lock wait is capped at the bounded 250 ms budget
+    /// ([`bounded_lock_deadline`]) instead of the store's fresh 10 s
+    /// window, so a watcher join at terminal finish can never stall
+    /// behind a contended lock. Client operations keep
+    /// [`Self::get_with_deadline`]'s flush-on-op and caller deadlines.
+    /// The retained overlay still applies, so internal readers observe
+    /// the same terminal state.
     pub(crate) fn get_without_flush(
         &self,
         job_id: &str,
         pairing_id: Option<&str>,
     ) -> Result<StoredJob, JobError> {
-        self.get_inner(job_id, pairing_id, None, false)
+        self.get_inner(job_id, pairing_id, Some(bounded_lock_deadline(None)), false)
     }
 
     fn get_inner(
@@ -416,12 +418,20 @@ impl JobStore {
     /// List every job's metadata, newest first (GUI surface). Items are
     /// never loaded or cloned here — only totals ride along.
     pub fn list(&self) -> Result<Vec<StoredJob>, JobError> {
-        // Flush attempt at the start of the operation (same process).
-        let _ = self.flush_pending_terminals_bounded(None);
+        // Bounded flush attempt at the start of the operation (same
+        // process): GUI polling must not stall unbounded on a failing
+        // store. The whole list path gets an internal 1 s deadline —
+        // the flush-at-start is capped by it, and the read's lock wait
+        // by the bounded 250 ms budget capped at the same deadline.
+        // Outcomes the flush could not persist stay retained and are
+        // reconciled by the flush-on-next-operation once the store
+        // recovers.
+        let list_deadline = Instant::now() + Duration::from_secs(1);
+        let _ = self.flush_pending_terminals_bounded(Some(list_deadline));
         let (mut jobs, pending) = self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
-                lock_deadline: None,
+                lock_deadline: Some(bounded_lock_deadline(Some(list_deadline))),
             },
             |state| {
                 // Snapshot retained outcomes INSIDE the locked section.
@@ -1468,5 +1478,143 @@ mod tests {
         let recovered = store.get(&watcher_job.job_id, None).expect("client get");
         assert_eq!(recovered.status, JobStatus::Completed);
         assert_eq!(store.pending_terminal_count(), 0);
+    }
+
+    /// Internal watcher/progress reads (`get_without_flush`) must use the
+    /// bounded 250 ms lock budget, not the store's fresh 10 s window: under
+    /// a contended lock they fail closed promptly so a watcher join at
+    /// terminal finish cannot stall. Client ops keep caller deadlines.
+    #[test]
+    fn internal_reads_return_promptly_under_lock_contention() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let job = create_running_job(&store);
+        let _held_lock =
+            crate::pairing::acquire_file_lock(&path, true, None).expect("hold store lock");
+
+        let started = Instant::now();
+        let err = store.get_without_flush(&job.job_id, None).err();
+        let elapsed = started.elapsed();
+        assert_eq!(err, Some(JobError::PersistFailed));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "internal read must fail within its bounded budget, took {elapsed:?}"
+        );
+
+        // Client op with a caller deadline behaves as before: waits until
+        // that deadline, then fails closed.
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let started = Instant::now();
+        let err = store
+            .get_with_deadline(&job.job_id, None, Some(deadline))
+            .err();
+        let elapsed = started.elapsed();
+        assert_eq!(err, Some(JobError::PersistFailed));
+        assert!(
+            elapsed < Duration::from_secs(2) && elapsed >= Duration::from_millis(100),
+            "client deadline semantics changed: {elapsed:?}"
+        );
+        drop(_held_lock);
+
+        let recovered = store
+            .get_without_flush(&job.job_id, None)
+            .expect("internal read after lock release");
+        assert_eq!(recovered.job_id, job.job_id);
+    }
+
+    /// `list()` (GUI poll path) must not stall unbounded on a failing,
+    /// contended store: its flush-at-start is bounded by an internal 1 s
+    /// deadline and its read lock wait by the 250 ms bounded budget, so a
+    /// retained terminal plus a held lock returns (fails closed) promptly
+    /// instead of waiting out the store's 10 s window. Once the store
+    /// recovers, the next list flushes the retained outcome.
+    #[test]
+    fn list_returns_promptly_with_retained_outcome_and_contended_lock() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let job = create_running_job(&store);
+        store.inject_finish_failures(1);
+        let failed = store.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: completed_outcome(),
+            progress: JobProgress::default(),
+            now_unix_secs: 1001,
+        });
+        assert_eq!(failed, Err(JobError::PersistFailed));
+        assert_eq!(store.pending_terminal_count(), 1);
+        store.inject_finish_failures(100);
+
+        let _held_lock =
+            crate::pairing::acquire_file_lock(&path, true, None).expect("hold store lock");
+        let started = Instant::now();
+        let result = store.list();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "list must return within its bounded window, took {elapsed:?}"
+        );
+        assert_eq!(result.err(), Some(JobError::PersistFailed));
+        drop(_held_lock);
+
+        store.inject_finish_failures(0);
+        let listed = store.list().expect("list after recovery");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].job_id, job.job_id);
+        assert_eq!(listed[0].status, JobStatus::Completed);
+        assert_eq!(store.pending_terminal_count(), 0);
+    }
+
+    /// A job id that cannot resolve to an items path (only reachable via a
+    /// handcrafted/corrupt metadata record — minted ids always resolve)
+    /// must fail the terminal persist and retain the outcome, never commit
+    /// `Completed` metadata whose items were silently skipped (#cg6).
+    #[test]
+    fn invalid_items_path_at_finish_retains_without_committing_metadata() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let job = create_running_job(&store);
+        let bad_id = "handcrafted-bad-id".to_string();
+        store
+            .with_locked_state(
+                LockedStateContext {
+                    exclusive: true,
+                    lock_deadline: None,
+                },
+                |state| {
+                    let found = find_mut(state, &job.job_id).expect("job present");
+                    found.job_id = bad_id.clone();
+                    (Ok(()), true)
+                },
+            )
+            .expect("corrupt job id in metadata");
+
+        let result = store.finish(FinishJobParams {
+            job_id: &bad_id,
+            outcome: completed_outcome(),
+            progress: JobProgress::default(),
+            now_unix_secs: 1001,
+        });
+        assert_eq!(result, Err(JobError::PersistFailed));
+        assert_eq!(
+            store.pending_terminal_count(),
+            1,
+            "outcome retained for retry"
+        );
+
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).expect("read jobs file"))
+                .expect("parse jobs file");
+        let entries = doc["jobs"].as_array().expect("jobs array");
+        let entry = entries
+            .iter()
+            .find(|entry| entry["job_id"] == bad_id)
+            .expect("handcrafted job present");
+        assert_eq!(
+            entry["status"], "running",
+            "metadata must not commit completed without persisted items"
+        );
     }
 }

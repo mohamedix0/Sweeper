@@ -57,6 +57,19 @@ jobs:
       - name: cargo test (workspace, Gates B-F coverage)
         run: cargo test --manifest-path app/Cargo.toml --workspace --locked
 
+      # Release-profile panic containment (#193): the shipped daemon must
+      # reach the terminal Failed path when a scan runner panics, which
+      # only holds under panic=unwind in the release profile — the
+      # dev-profile workspace test above cannot see a profile regression
+      # back to panic=abort, under which catch_unwind never runs.
+      - name: cargo test --release (panicking-runner containment)
+        run: cargo test --release --manifest-path app/Cargo.toml -p sweeper-desktop --lib panicking_runner
+
+      # Same release binary, sibling arm: a failed worker spawn records
+      # the retained terminal Failed outcome instead of stranding the job.
+      - name: cargo test --release (spawn-failure arm)
+        run: cargo test --release --manifest-path app/Cargo.toml -p sweeper-desktop --lib spawn_failure_arm
+
       - name: cargo check (locked fuzz targets)
         run: cargo check --manifest-path app/fuzz/Cargo.toml --locked
 
