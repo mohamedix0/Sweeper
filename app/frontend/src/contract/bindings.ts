@@ -147,6 +147,30 @@ async resetPendingClose() : Promise<Result<null, ContractError>> {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async createPairing(args: { name: string }) : Promise<Result<{ pairingId: string; name: string; code: string; expiresAtUnixSecs: string }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("create_pairing", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listPairings() : Promise<Result<({ pairingId: string; name: string; status: PairingStatusDto; createdAtUnixSecs: string; expiresAtUnixSecs: string | null; scopes: string[] })[], ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_pairings") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async revokePairing(args: { pairingId: string }) : Promise<Result<null, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("revoke_pairing", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -310,6 +334,27 @@ reason: string } } |
  * Session identifier that was cancelled.
  */
 session_id: string } }
+
+/**
+ * Lifecycle state of a named host pairing (daemon pairing tracer, #192).
+ */
+export type PairingStatusDto = 
+/**
+ * Created in the GUI; the one-time code has not been redeemed yet.
+ */
+"PendingRedeem" | 
+/**
+ * A test host redeemed the one-time code exactly once.
+ */
+"Redeemed" | 
+/**
+ * Revoked by the user in the GUI; credentials are rejected immediately.
+ */
+"Revoked" | 
+/**
+ * The one-time code expired before redemption.
+ */
+"Expired"
 
 /**
  * Per-target breakdown entry in preview.

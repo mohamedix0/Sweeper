@@ -82,6 +82,9 @@ fn register_types(type_map: &mut TypeCollection) {
     let _ = <PreviewConfirmationsDto as NamedType>::definition_named_data_type(type_map);
     let _ = <PreviewTargetBreakdownDto as NamedType>::definition_named_data_type(type_map);
     let _ = <SkippedReasonDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <PairingDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <CreatePairingResponse as NamedType>::definition_named_data_type(type_map);
+    let _ = <PairingStatusDto as NamedType>::definition_named_data_type(type_map);
 }
 
 fn strip_specta_typescript_headers(s: &str) -> String {
@@ -114,6 +117,7 @@ fn render_commands(
     commands.extend(analyzer_and_settings_commands(cfg, type_map)?);
     commands.extend(logs_and_elevation_commands(cfg, type_map)?);
     commands.extend(host_lifecycle_commands(cfg, type_map)?);
+    commands.extend(daemon_pairing_commands(cfg, type_map)?);
     Ok(format!(
         "export const commands = {{\n{}\n}}",
         commands.join(",\n")
@@ -268,6 +272,36 @@ fn host_lifecycle_commands(
                 invoke: "reset_pending_close",
             },
             &[],
+        )?,
+    ])
+}
+
+// Daemon pairing management (#192): the GUI creates named pairings with a
+// short-lived one-time code and lists/revokes them. The one-time code is
+// returned exactly once by `create_pairing`; no command accepts a path.
+fn daemon_pairing_commands(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(vec![
+        cmd_one::<CreatePairingResponse, String>(
+            cfg,
+            type_map,
+            CmdOneSpec::new(
+                "createPairing",
+                "create_pairing",
+                ("name", Some(ArgTy::Str)),
+            ),
+        )?,
+        cmd_noarg::<Vec<PairingDto>>(cfg, type_map, "listPairings", "list_pairings")?,
+        cmd_null_result(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "revokePairing",
+                invoke: "revoke_pairing",
+            },
+            &[("pairing_id", "string".to_string())],
         )?,
     ])
 }

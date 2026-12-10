@@ -2,6 +2,7 @@ import { commands, events } from '../contract/bindings';
 import type {
   AnalyzerNodeDto,
   ContractError,
+  PairingStatusDto,
   RiskDto,
   ScanItemDto,
   SkippedReasonDto,
@@ -31,6 +32,22 @@ export type ExecuteCleanResponse = {
   logId: string | null;
   journalErrors?: string[];
 };
+
+// Pairing DTOs come from the generated contract bindings (the command
+// signatures in `contract/bindings`), never hand-mirrored here: the
+// generated `PairingStatusDto` is the lifecycle union, and the pairing /
+// create-result shapes are the `listPairings` / `createPairing` payloads.
+export type PairingStatus = PairingStatusDto;
+
+export type Pairing = Extract<
+  Awaited<ReturnType<typeof commands.listPairings>>,
+  { status: 'ok' }
+>['data'][number];
+
+export type CreatePairingResult = Extract<
+  Awaited<ReturnType<typeof commands.createPairing>>,
+  { status: 'ok' }
+>['data'];
 
 export type ElevationStatus = { isElevated: boolean };
 export type RelaunchResult = { launched: boolean };
@@ -125,6 +142,9 @@ export interface SweeperClient {
   validateCustomPath(path: string): Promise<{ path: string; allowed: boolean; reason: string }>;
   listLogs(): Promise<{ id: string; name: string; modifiedUnixSecs: string | null; sizeBytes: string | null }[]>;
   readLog(logId: string): Promise<{ id: string; content: string }>;
+  createPairing(name: string): Promise<CreatePairingResult>;
+  listPairings(): Promise<Pairing[]>;
+  revokePairing(pairingId: string): Promise<void>;
 }
 
 function isTauriRuntime(): boolean {
@@ -211,6 +231,9 @@ export function createTauriClient(): SweeperClient {
     validateCustomPath: async (path) => unwrap(await commands.validateCustomPath({ path })),
     listLogs: async () => unwrap(await commands.listLogs()),
     readLog: async (logId) => unwrap(await commands.readLog({ logId })),
+    createPairing: async (name) => unwrap(await commands.createPairing({ name })),
+    listPairings: async () => unwrap(await commands.listPairings()),
+    revokePairing: async (pairingId) => { unwrap(await commands.revokePairing({ pairingId })); },
   };
 }
 

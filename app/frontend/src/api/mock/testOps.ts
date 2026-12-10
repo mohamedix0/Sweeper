@@ -18,6 +18,7 @@ export function resetMockCtx(ctx: MockCtx) {
   ctx.mutable.relaunchResult = { launched: true };
   ctx.mutable.scanStepDelayMs = 0;
   ctx.revalidation.clear();
+  ctx.pairings.length = 0;
   ctx.logs.length = 0;
   ctx.logs.push(...defaultSeedLogs({ nowMs: ctx.state.nowMs }));
 }

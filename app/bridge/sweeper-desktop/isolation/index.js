@@ -25,6 +25,9 @@ const ALLOWED_COMMANDS = new Set([
   'resolve_close',
   'notify_close_listener_ready',
   'reset_pending_close',
+  'create_pairing',
+  'list_pairings',
+  'revoke_pairing',
 ]);
 
 // Tauri's event-plugin messages carry progress events emitted by the backend.
@@ -82,6 +85,9 @@ const ARGUMENT_SHAPES = {
   resolve_close: { approved: isBoolean, requestId: isString },
   notify_close_listener_ready: {},
   reset_pending_close: {},
+  create_pairing: { name: isString },
+  list_pairings: {},
+  revoke_pairing: { pairingId: isString },
 };
 
 function hasValidArguments(cmd, payload) {

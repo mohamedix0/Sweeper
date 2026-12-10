@@ -77,3 +77,29 @@ _Avoid_: Failed, ignored
 **Link Point**:
 A symlink or junction. The tool never follows one; if found inside a Target, only the link itself may be removed, never what it points to.
 _Avoid_: Shortcut, reparse point
+
+### Agent access
+
+**Daemon**:
+The per-user local background process that serves paired agent hosts over loopback HTTP while the GUI is closed. It runs without administrator rights and never initiates contact with an agent.
+_Avoid_: Service (for the Windows SYSTEM sense), server process
+
+**Pairing**:
+A named, revocable trust relationship between Sweeper and one agent host installation, created by the user in the GUI. Each pairing defines one Agent Principal.
+_Avoid_: Connection, registration
+
+**Pairing Code**:
+The short-lived one-time code shown once when a pairing is created. A host redeems it exactly once to receive its credential; replayed, expired, or revoked codes are rejected.
+_Avoid_: Invite link, token
+
+**Agent Principal**:
+The authenticated identity a paired host acts as, named by its pairing. Status operations report the principal name and its effective scopes; the principal can never widen its own scopes.
+_Avoid_: Client, user account
+
+**Scope**:
+A named permission granted to a pairing (for example `status`). Effective scopes are read from stored pairing state, never from client self-descriptions.
+_Avoid_: Role, capability token
+
+**Trust Policy** (planned — no trust-policy surface exists in the #192 daemon-pairing tracer):
+The user-only policy deciding whether an agent's approval is sufficient for a category of item. Agent principals may read their effective permissions but can never modify the Trust Policy.
+_Avoid_: Agent settings, permissions file
