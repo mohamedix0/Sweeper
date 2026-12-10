@@ -1119,28 +1119,9 @@ mod tests {
         assert_eq!(progress, fallback);
     }
 
-    /// Round-19 (CodeRabbit 4879046481): when the FINAL progress
-    /// callback's persist write fails transiently but the store has
-    /// recovered by terminal summarization, the terminal record must
-    /// carry the worker's latest in-hand progress (v2), not the older
-    /// persisted snapshot (v1) the successful reread returns.
-    #[test]
-    fn terminal_progress_prefers_latest_in_hand_when_final_write_failed() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("daemon-jobs.json");
-        let jobs = Arc::new(JobStore::with_path(path.clone()));
-        let profile = profile_by_name("full").expect("full profile");
-        let (job, deduped) = jobs
-            .create_or_existing(CreateJobParams {
-                pairing_id: "pairing-1".to_string(),
-                principal_name: "Host".to_string(),
-                profile,
-                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
-                now_unix_secs: 1000,
-            })
-            .expect("create job");
-        assert!(!deduped);
-
+    /// Progress snapshots for the final-write-failure scenario: `v1` is
+    /// persisted, `v2` is the worker's latest in-hand snapshot.
+    fn latest_in_hand_progress_pair() -> (JobProgress, JobProgress) {
         let v1 = JobProgress {
             completed_targets: 1,
             total_targets: 3,
@@ -1155,59 +1136,106 @@ mod tests {
             scanned_bytes: 90,
             current_target_name: Some("Windows Temp".to_string()),
         };
-        let runner: ScanRunner = Arc::new({
-            let path = path.clone();
-            let v1 = v1.clone();
-            let v2 = v2.clone();
-            move |_settings, _cancel, progress_cb| {
-                let cb = progress_cb.expect("progress callback");
-                let emit = |p: &JobProgress| {
-                    cb(sweeper_core::scanner::ScanProgress {
-                        completed_targets: p.completed_targets,
-                        total_targets: p.total_targets,
-                        current_target_id: None,
-                        current_target_name: p.current_target_name.clone(),
-                        scanned_items: p.scanned_items,
-                        scanned_bytes: p.scanned_bytes,
-                    });
-                };
-                // v1 lands in the persisted record.
-                emit(&v1);
-                // Transient store failure: the backing file is unreadable,
-                // so the v2 callback's persist write is dropped while the
-                // in-hand copy advances to v2.
-                let recovered = std::fs::read(&path).expect("read jobs file");
-                std::fs::write(&path, "not json").expect("corrupt jobs file");
-                emit(&v2);
-                // Store recovers before the worker summarizes: the reread
-                // now succeeds but only sees the older persisted v1.
-                std::fs::write(&path, &recovered).expect("restore jobs file");
-                Ok(ScanReport {
-                    started_unix_secs: 1_800_000_000,
-                    min_age_hours: 24,
-                    targets: Vec::new(),
-                })
-            }
+        (v1, v2)
+    }
+
+    /// Emit one `JobProgress` snapshot through the scanner callback.
+    fn emit_progress_snapshot(callback: &ScanProgressCallback, progress: &JobProgress) {
+        callback(sweeper_core::scanner::ScanProgress {
+            completed_targets: progress.completed_targets,
+            total_targets: progress.total_targets,
+            current_target_id: None,
+            current_target_name: progress.current_target_name.clone(),
+            scanned_items: progress.scanned_items,
+            scanned_bytes: progress.scanned_bytes,
         });
+    }
+
+    /// Runner emitting `v1`, then `v2` while the jobs file is corrupted
+    /// (so the v2 persist write is dropped), then restoring the file
+    /// before returning, so terminal summarization rereads only `v1`.
+    fn runner_with_final_write_failure(
+        path: std::path::PathBuf,
+        v1: JobProgress,
+        v2: JobProgress,
+    ) -> ScanRunner {
+        Arc::new(move |_settings, _cancel, progress_cb| {
+            let callback = progress_cb.expect("progress callback");
+            // v1 lands in the persisted record.
+            emit_progress_snapshot(&callback, &v1);
+            // Transient store failure: the backing file is unreadable, so
+            // the v2 callback's persist write is dropped while the in-hand
+            // copy advances to v2.
+            let recovered = std::fs::read(&path).expect("read jobs file");
+            std::fs::write(&path, "not json").expect("corrupt jobs file");
+            emit_progress_snapshot(&callback, &v2);
+            // Store recovers before the worker summarizes: the reread now
+            // succeeds but only sees the older persisted v1.
+            std::fs::write(&path, &recovered).expect("restore jobs file");
+            Ok(ScanReport {
+                started_unix_secs: 1_800_000_000,
+                min_age_hours: 24,
+                targets: Vec::new(),
+            })
+        })
+    }
+
+    /// Create the job in the file-backed store the runner corrupts, then
+    /// drive the worker synchronously; returns the job id and the latest
+    /// in-hand progress (`v2`).
+    fn drive_latest_in_hand_scenario(
+        jobs: &Arc<JobStore>,
+        path: &std::path::Path,
+    ) -> (String, JobProgress) {
+        let profile = profile_by_name("full").expect("full profile");
+        let (job, deduped) = jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile,
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        assert!(!deduped);
+        let (v1, v2) = latest_in_hand_progress_pair();
+        let runner = runner_with_final_write_failure(path.to_path_buf(), v1, v2.clone());
         let settings = SweeperSettings::default();
         let cancel_flag = Arc::new(AtomicBool::new(false));
         let now_fn: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| 1000);
-
         run_scan_worker(ScanWorker {
             job_id: &job.job_id,
-            jobs: Arc::clone(&jobs),
+            jobs: Arc::clone(jobs),
             runner: &runner,
             settings: &settings,
             cancel: Arc::clone(&cancel_flag),
             now: Arc::clone(&now_fn),
         });
+        (job.job_id, v2)
+    }
 
-        let finished = jobs.get(&job.job_id, None).expect("finished job");
+    /// Terminal record must carry the latest in-hand progress (`v2`).
+    fn assert_terminal_progress_is_latest(jobs: &JobStore, job_id: &str, latest: &JobProgress) {
+        let finished = jobs.get(job_id, None).expect("finished job");
         assert_eq!(finished.status, crate::jobs::JobStatus::Completed);
         assert_eq!(
-            finished.progress, v2,
+            &finished.progress, latest,
             "terminal progress must be the latest in-hand snapshot, not persisted v1"
         );
+    }
+
+    /// Round-19 (CodeRabbit 4879046481): when the FINAL progress
+    /// callback's persist write fails transiently but the store has
+    /// recovered by terminal summarization, the terminal record must
+    /// carry the worker's latest in-hand progress (v2), not the older
+    /// persisted snapshot (v1) the successful reread returns.
+    #[test]
+    fn terminal_progress_prefers_latest_in_hand_when_final_write_failed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let jobs = Arc::new(JobStore::with_path(path.clone()));
+        let (job_id, latest) = drive_latest_in_hand_scenario(&jobs, &path);
+        assert_terminal_progress_is_latest(&jobs, &job_id, &latest);
     }
 
     /// Persisted (GUI) cancellation must reach a worker whose runner is
