@@ -459,7 +459,7 @@ mod tests {
             item_id: format!("item-{n}"),
             category: "user-temp".to_string(),
             label: "Temp".to_string(),
-            risk: "Safe".to_string(),
+            risk: sweeper_core::Risk::Safe,
             size_bytes: 10,
             reason_codes: vec!["eligible".to_string()],
             eligible: true,

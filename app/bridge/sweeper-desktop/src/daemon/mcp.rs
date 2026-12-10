@@ -1,8 +1,11 @@
 //! MCP JSON-RPC surface of the daemon service: method dispatch for
-//! `initialize`, notifications, `ping`, `tools/list`, and the
-//! `sweeper_status` tool call. Authorization is delegated to
-//! [`super::service::DaemonService::authenticate`]; client
-//! self-descriptions (`clientInfo`) are never consulted.
+//! `initialize`, notifications, `ping`, `tools/list`, and the five tool
+//! calls (`sweeper_status`, `sweeper_start_profile_scan`,
+//! `sweeper_get_scan_job`, `sweeper_get_scan_report`,
+//! `sweeper_cancel_scan_job`) — the status operation plus the durable
+//! profile-scan job operations over the shared job store. Authorization
+//! is delegated to [`super::service::DaemonService::authenticate`];
+//! client self-descriptions (`clientInfo`) are never consulted.
 
 use std::time::Instant;
 
@@ -91,14 +94,7 @@ impl<C: Clock> DaemonService<C> {
     ) -> Result<AuthenticatedPrincipal, (u16, Value)> {
         match self.authenticate(call.authorization, call.lock_deadline) {
             Ok(principal) => Ok(principal),
-            Err((500, _)) => Err((
-                500,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": call.id,
-                    "error": { "code": -32603, "message": "internal error" },
-                }),
-            )),
+            Err((500, _)) => Err(internal_error_body(call.id.clone())),
             Err((status, _)) => Err((status, unauthorized_body(call.id.clone()))),
         }
     }
@@ -113,14 +109,7 @@ impl<C: Clock> DaemonService<C> {
         } else {
             // Authenticated but not authorized: the tool is never
             // dispatched, with the shared insufficient-scope shape.
-            Err((
-                403,
-                json!({
-                    "jsonrpc": "2.0",
-                    "id": id,
-                    "error": { "code": -32001, "message": "insufficient scope" },
-                }),
-            ))
+            Err(insufficient_scope_body(id.clone()))
         }
     }
 
@@ -221,12 +210,7 @@ impl<C: Clock> DaemonService<C> {
     }
 
     fn status_tool_result(&self, principal: &AuthenticatedPrincipal) -> Value {
-        let structured = self.call_status(principal);
-        json!({
-            "content": [{ "type": "text", "text": structured.to_string() }],
-            "structuredContent": structured,
-            "isError": false,
-        })
+        tool_result(self.call_status(principal))
     }
 }
 

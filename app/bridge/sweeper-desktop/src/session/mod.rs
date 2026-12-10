@@ -24,6 +24,7 @@ use crate::clock::Clock;
 
 pub(crate) use clean::PreviewCleanRequest;
 pub(crate) use mapping::map_analyzer_error_pub;
+pub(crate) use mapping::risk_to_dto;
 // Public so integration tests can register in-flight scans through the same
 // seam the command uses (session-scoped cancellation, #94).
 pub use scan::ScanBeginRequest;

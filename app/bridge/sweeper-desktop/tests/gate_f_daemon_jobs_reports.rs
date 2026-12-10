@@ -395,6 +395,63 @@ fn report_pages_at_51_item_boundary_and_exactly_50() {
     assert_exactly_50_page(&ctx50);
 }
 
+/// Arrange: inflate the committed metadata total to 10 while the items
+/// file still holds the canned 3 items (a truncated report store).
+fn inflate_metadata_total(fx: &JobFixture) {
+    let metadata_text = std::fs::read_to_string(&fx.job_path).expect("metadata readable");
+    let mut metadata: serde_json::Value =
+        serde_json::from_str(&metadata_text).expect("metadata parses");
+    metadata["jobs"][0]["total_item_count"] = serde_json::json!(10);
+    std::fs::write(
+        &fx.job_path,
+        serde_json::to_string_pretty(&metadata).expect("serialize"),
+    )
+    .expect("metadata writable");
+}
+
+/// A short page (fewer items than the requested limit) against metadata
+/// claiming more items must end pagination with a null cursor on BOTH the
+/// GUI and MCP paths — re-emitting `offset + len` would loop a client
+/// forever (the follow-up page is empty at the same offset).
+#[test]
+fn short_page_against_inflated_total_has_null_next_cursor_on_gui_and_mcp() {
+    let mut fx = make_job_fixture(canned_runner());
+    fx.state.jobs = Arc::new(sweeper_desktop::jobs::JobStore::with_path(
+        fx.job_path.clone(),
+    ));
+    let credential = redeem_paired_host(&fx);
+    let started = start_profile_scan(&fx, &credential, "full");
+    let job_id = assert_started_full_handle(&started);
+    assert_eq!(
+        poll_until_terminal(fx.addr, &credential, &job_id)["status"],
+        "completed"
+    );
+
+    inflate_metadata_total(&fx);
+
+    let gui_page = commands_impl::get_scan_job_report(&fx.state, job_id.clone(), 50, None)
+        .expect("gui short page");
+    assert_eq!(gui_page.items.len(), 3);
+    assert_eq!(gui_page.total_item_count.0, 10);
+    assert_eq!(
+        gui_page.next_cursor, None,
+        "GUI short page must not emit a cursor"
+    );
+
+    let mcp_page = fetch_report_page(
+        &fx,
+        &credential,
+        serde_json::json!({ "job_id": job_id, "limit": 50 }),
+    );
+    assert_eq!(mcp_page["items"].as_array().expect("mcp items").len(), 3);
+    assert_eq!(mcp_page["total_item_count"], "10");
+    assert_eq!(
+        mcp_page["next_cursor"],
+        serde_json::Value::Null,
+        "MCP short page must not emit a cursor: {mcp_page}"
+    );
+}
+
 /// Guard for the drive-relative canary: renames it into a stash TempDir
 /// on drop, whose own cleanup then deletes it.
 struct CanaryGuard {

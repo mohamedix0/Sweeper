@@ -5,6 +5,7 @@
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
+use sweeper_core::Risk;
 
 use super::profile::ScanProfile;
 
@@ -67,8 +68,9 @@ pub struct CategorySummary {
     pub category: String,
     /// Non-sensitive label (the Target name).
     pub label: String,
-    /// Risk classification label (`Safe`, `Caution`, `Unknown`, `Protected`).
-    pub risk: String,
+    /// Typed risk classification (serde wire form is the variant name,
+    /// e.g. `Safe` — unchanged from the former string label).
+    pub risk: Risk,
     /// Eligible bytes in this category.
     pub size_bytes: u64,
     /// Item count in this category.
@@ -90,8 +92,8 @@ pub struct StoredReportItem {
     pub category: String,
     /// Non-sensitive label (the Target name).
     pub label: String,
-    /// Risk classification label.
-    pub risk: String,
+    /// Typed risk classification (serde wire form is the variant name).
+    pub risk: Risk,
     /// Item size in bytes.
     pub size_bytes: u64,
     /// Machine-readable reason codes (e.g. `eligible`, `minimum_age`).
@@ -194,6 +196,26 @@ pub const DEFAULT_REPORT_LIMIT: usize = 50;
 /// Maximum report page size accepted by the store, MCP, and GUI parsers
 /// (single source; enforced in the store layer regardless of caller).
 pub const MAX_REPORT_LIMIT: usize = 200;
+
+/// The `next_cursor` for a report page, fail-closed: a cursor is emitted
+/// only when a FULL page (`returned == limit`, hence non-empty for any
+/// valid limit) was returned AND more items remain (`offset + returned <
+/// total`). A short or empty page against a metadata total claiming more
+/// items (truncated/corrupt items store) yields `None` instead of
+/// re-emitting the same offset forever. Single source for the GUI and
+/// MCP derivations.
+pub fn next_report_cursor(
+    offset: usize,
+    returned: usize,
+    limit: usize,
+    total: usize,
+) -> Option<String> {
+    if returned == 0 || returned < limit {
+        return None;
+    }
+    let next_offset = offset.saturating_add(returned);
+    (next_offset < total).then(|| next_offset.to_string())
+}
 
 /// Job-store errors. Messages are fixed categories only: no paths, secrets,
 /// or OS detail ever cross this boundary.

@@ -38,6 +38,7 @@ mod projection;
 mod singleton;
 mod store;
 
+pub(crate) use model::next_report_cursor;
 pub use model::{
     CancelJobRequest, CategorySummary, CreateJobParams, FinishJobParams, JobError, JobOutcome,
     JobProgress, JobStatus, ReportPage, ReportPageQuery, StoredJob, StoredReportItem,

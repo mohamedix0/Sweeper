@@ -1,5 +1,8 @@
 //! Application service over the shared [`PairingStore`]: pairing-code
-//! redemption, bearer authentication, and the status payload. Transport
+//! redemption, bearer authentication, the status payload, and the
+//! durable profile-scan job operations (`sweeper_start_profile_scan`,
+//! `sweeper_get_scan_job`, `sweeper_get_scan_report`,
+//! `sweeper_cancel_scan_job`) over the shared [`JobStore`]. Transport
 //! independent; the HTTP layer in [`super::http`] is a thin loopback
 //! front end over this seam.
 
@@ -318,8 +321,7 @@ impl<C: Clock> DaemonService<C> {
         })?;
         let total = page.total_item_count as usize;
         let items: Vec<Value> = page.items.iter().map(minimized_item_json).collect();
-        let next_offset = offset.saturating_add(items.len());
-        let next_cursor = (next_offset < total).then(|| next_offset.to_string());
+        let next_cursor = crate::jobs::next_report_cursor(offset, items.len(), limit, total);
         Ok(json!({
             "job_id": page.job.job_id,
             "status": page.job.status.label(),
@@ -636,7 +638,7 @@ fn completed_report(report: &ScanReport) -> CompletedReport {
         categories.push(CategorySummary {
             category: target.target_id.clone(),
             label: target.target_name.clone(),
-            risk: format!("{:?}", target.risk),
+            risk: target.risk,
             size_bytes: target.eligible_bytes,
             item_count: target.items.len() as u64,
             skipped_count: target.skipped_count,
@@ -647,7 +649,7 @@ fn completed_report(report: &ScanReport) -> CompletedReport {
                 item_id: opaque_item_id(target, item),
                 category: target.target_id.clone(),
                 label: target.target_name.clone(),
-                risk: format!("{:?}", target.risk),
+                risk: target.risk,
                 size_bytes: item.size,
                 reason_codes: item_reason_codes(item.age_eligible),
                 eligible: item.age_eligible,

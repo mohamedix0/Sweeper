@@ -5,7 +5,7 @@
 //! daemon worker at its next safe boundary. No command accepts a path.
 
 use sweeper_contract::{
-    ContractError, RiskDto, ScanJobCategoryDto, ScanJobDto, ScanJobStatusDto, ScanReportItemDto,
+    ContractError, ScanJobCategoryDto, ScanJobDto, ScanJobStatusDto, ScanReportItemDto,
     ScanReportPageDto, U64String,
 };
 
@@ -36,15 +36,6 @@ fn map_error(err: JobError) -> ContractError {
         JobError::RandomUnavailable => ContractError::Internal {
             reason: "secure randomness unavailable".into(),
         },
-    }
-}
-
-fn risk_dto(label: &str) -> RiskDto {
-    match label {
-        "Safe" => RiskDto::Safe,
-        "Caution" => RiskDto::Caution,
-        "Protected" => RiskDto::Protected,
-        _ => RiskDto::Unknown,
     }
 }
 
@@ -84,7 +75,7 @@ fn job_dto(job: &StoredJob) -> ScanJobDto {
             .map(|category| ScanJobCategoryDto {
                 category: category.category.clone(),
                 label: category.label.clone(),
-                risk: risk_dto(&category.risk),
+                risk: crate::session::risk_to_dto(category.risk),
                 size_bytes: U64String(category.size_bytes),
                 item_count: U64String(category.item_count),
                 skipped_count: U64String(category.skipped_count),
@@ -155,13 +146,12 @@ pub fn get_scan_job_report<C: Clock>(
             item_id: item.item_id.clone(),
             category: item.category.clone(),
             label: item.label.clone(),
-            risk: risk_dto(&item.risk),
+            risk: crate::session::risk_to_dto(item.risk),
             size_bytes: U64String(item.size_bytes),
             reason_codes: item.reason_codes.clone(),
         })
         .collect();
-    let next_offset = offset.saturating_add(items.len());
-    let next_cursor = (next_offset < total).then(|| next_offset.to_string());
+    let next_cursor = crate::jobs::next_report_cursor(offset, items.len(), limit, total);
     Ok(ScanReportPageDto {
         job_id: page.job.job_id.clone(),
         status: status_dto(page.job.status),
@@ -208,6 +198,100 @@ mod tests {
                 reason: "invalid limit".into()
             })
         );
+    }
+
+    /// Every `Risk` variant must map identically on the GUI DTO path
+    /// (exhaustive `risk_to_dto`) and the MCP JSON projection, for both
+    /// category summaries and report items. A future variant cannot be
+    /// added without breaking this table (and the exhaustive match).
+    #[test]
+    fn every_risk_variant_maps_identically_on_gui_and_mcp_paths() {
+        use sweeper_core::Risk;
+
+        let cases = [
+            (Risk::Safe, sweeper_contract::RiskDto::Safe, "Safe"),
+            (Risk::Caution, sweeper_contract::RiskDto::Caution, "Caution"),
+            (Risk::Unknown, sweeper_contract::RiskDto::Unknown, "Unknown"),
+            (
+                Risk::Protected,
+                sweeper_contract::RiskDto::Protected,
+                "Protected",
+            ),
+        ];
+        let mut job = StoredJob {
+            job_id: "job-1".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            principal_name: "Host".to_string(),
+            profile: "full".to_string(),
+            status: JobStatus::Completed,
+            created_at_unix_secs: 1000,
+            updated_at_unix_secs: 1000,
+            progress: Default::default(),
+            cancel_requested: false,
+            includes_c_scan: true,
+            scope_labels: Vec::new(),
+            config_fingerprint: "fp".to_string(),
+            failure_reason: None,
+            categories: Vec::new(),
+            total_item_count: 4,
+            total_skipped_count: 0,
+            total_size_bytes: 0,
+        };
+        for (risk, _, _) in cases {
+            job.categories.push(crate::jobs::CategorySummary {
+                category: format!("cat-{risk:?}"),
+                label: "Label".to_string(),
+                risk,
+                size_bytes: 10,
+                item_count: 1,
+                skipped_count: 0,
+                skip_reason_codes: Vec::new(),
+            });
+        }
+        let gui = job_dto(&job);
+        let mcp = crate::jobs::job_json(&job, false);
+        for (index, (risk, dto, label)) in cases.iter().enumerate() {
+            assert_eq!(
+                gui.categories[index].risk, *dto,
+                "GUI category risk for {risk:?}"
+            );
+            assert_eq!(
+                mcp["categories"][index]["risk"],
+                serde_json::json!(label),
+                "MCP category risk for {risk:?}"
+            );
+            let item = crate::jobs::StoredReportItem {
+                item_id: format!("item-{index}"),
+                category: "cat".to_string(),
+                label: "Label".to_string(),
+                risk: *risk,
+                size_bytes: 10,
+                reason_codes: Vec::new(),
+                eligible: true,
+                local_path: "fixture.tmp".to_string(),
+            };
+            assert_eq!(
+                crate::jobs::minimized_item_json(&item)["risk"],
+                serde_json::json!(label),
+                "MCP item risk for {risk:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn next_report_cursor_is_null_for_short_or_empty_pages() {
+        // Short page against an inflated total: no cursor (no loop).
+        assert_eq!(crate::jobs::next_report_cursor(0, 3, 50, 10), None);
+        // Empty page: no cursor, even with items supposedly remaining.
+        assert_eq!(crate::jobs::next_report_cursor(3, 0, 50, 10), None);
+        assert_eq!(crate::jobs::next_report_cursor(0, 0, 50, 0), None);
+        // Full page with more remaining advances; full final page ends.
+        assert_eq!(
+            crate::jobs::next_report_cursor(0, 50, 50, 51).as_deref(),
+            Some("50")
+        );
+        assert_eq!(crate::jobs::next_report_cursor(50, 1, 50, 51), None);
+        assert_eq!(crate::jobs::next_report_cursor(0, 50, 50, 50), None);
     }
 
     #[test]
