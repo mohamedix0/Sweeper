@@ -393,7 +393,7 @@ impl JobStore {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{ItemsPageQuery, JobStore, PageWindow};
+    use super::{ItemsPageQuery, JobStore, PageWindow, ReportPage};
     use crate::jobs::{
         config_fingerprint, profile_by_name, CreateJobParams, FinishJobParams, JobOutcome,
         JobProgress, ReportPageQuery, StoredReportItem,
@@ -540,14 +540,16 @@ mod tests {
         }
     }
 
-    /// Retained-report parity: a multi-item retained (not yet flushed)
-    /// completion serves exactly the items the persisted NDJSON page serves
-    /// after the flush — same window, same total, same overlay status.
-    #[test]
-    fn retained_page_matches_persisted_page_for_multi_item_job() {
+    /// Arrange: a file-backed store whose multi-item completion failed
+    /// to persist once, so the terminal outcome is retained in memory.
+    /// The store keeps failing (100 injected failures) so a report
+    /// read's flush-at-start cannot reconcile the retained outcome
+    /// before the page is served. Returns the tempdir guard, the
+    /// store, the job handle, and the expected items.
+    fn retained_multi_item_job() -> (tempfile::TempDir, JobStore, String, Vec<StoredReportItem>) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("daemon-jobs.json");
-        let store = JobStore::with_path(path.clone());
+        let store = JobStore::with_path(path);
         let (job, deduped) = store
             .create_or_existing(CreateJobParams {
                 pairing_id: "pairing-1".to_string(),
@@ -572,19 +574,30 @@ mod tests {
         });
         assert_eq!(failed, Err(crate::jobs::JobError::PersistFailed));
         assert_eq!(store.pending_terminal_count(), 1);
-        // Keep the store failing so the report read's flush-at-start cannot
-        // reconcile the retained outcome before the page is served.
         store.inject_finish_failures(100);
+        (dir, store, job.job_id, outcomes)
+    }
 
-        let retained_page = store
+    fn report_page(store: &JobStore, job_id: &str, offset: usize, limit: usize) -> ReportPage {
+        store
             .report_page_query(ReportPageQuery {
-                job_id: &job.job_id,
+                job_id,
                 pairing_id: None,
-                offset: 1,
-                limit: 1,
+                offset,
+                limit,
                 lock_deadline: None,
             })
-            .expect("retained report page");
+            .expect("report page")
+    }
+
+    /// Retained-report parity: a multi-item retained (not yet flushed)
+    /// completion serves exactly the items the persisted NDJSON page serves
+    /// after the flush — same window, same total, same overlay status.
+    #[test]
+    fn retained_page_matches_persisted_page_for_multi_item_job() {
+        let (_dir, store, job_id, outcomes) = retained_multi_item_job();
+
+        let retained_page = report_page(&store, &job_id, 1, 1);
         assert_eq!(retained_page.items, vec![stored_item(2)]);
         assert_eq!(retained_page.total_item_count, 3);
         assert_eq!(retained_page.job.status, crate::jobs::JobStatus::Completed);
@@ -596,29 +609,12 @@ mod tests {
 
         store.inject_finish_failures(0);
         assert_eq!(store.flush_pending_terminals(), 1);
-        let persisted_page = store
-            .report_page_query(ReportPageQuery {
-                job_id: &job.job_id,
-                pairing_id: None,
-                offset: 1,
-                limit: 1,
-                lock_deadline: None,
-            })
-            .expect("persisted report page");
+        let persisted_page = report_page(&store, &job_id, 1, 1);
         assert_eq!(persisted_page.items, retained_page.items);
         assert_eq!(persisted_page.items, vec![stored_item(2)]);
         assert_eq!(persisted_page.total_item_count, 3);
-
-        let full_page = store
-            .report_page_query(ReportPageQuery {
-                job_id: &job.job_id,
-                pairing_id: None,
-                offset: 0,
-                limit: 50,
-                lock_deadline: None,
-            })
-            .expect("persisted full page");
-        assert_eq!(full_page.items, outcomes);
+        assert_eq!(persisted_page.job.status, retained_page.job.status);
+        assert_eq!(report_page(&store, &job_id, 0, 50).items, outcomes);
     }
 
     /// The unlocked NDJSON stream must honor the operation deadline: with

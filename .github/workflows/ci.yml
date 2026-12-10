@@ -57,6 +57,29 @@ jobs:
       - name: cargo test (workspace, Gates B-F coverage)
         run: cargo test --manifest-path app/Cargo.toml --workspace --locked
 
+      # Gate A release panic-strategy assert (#193): the --release tests
+      # below cannot detect a panic=abort regression, because the cargo
+      # test harness always unwinds and the profile panic setting is
+      # ignored for test builds. cargo metadata does not expose the
+      # panic strategy, so this lightweight source-config assert (a
+      # tolerant parse of [profile.release] panic in app/Cargo.toml)
+      # fails unless the effective non-test release strategy is unwind.
+      - name: Gate A release panic strategy is unwind (source-config assert; cargo metadata does not expose panic strategy)
+        run: |
+          $cargoToml = Get-Content -LiteralPath "app/Cargo.toml" -Raw
+          $section = [regex]::Match($cargoToml, '(?ms)^\[profile\.release\]\s*\r?\n(.*?)(?=^\[|\z)')
+          if (-not $section.Success) {
+            throw "Gate A: [profile.release] section missing from app/Cargo.toml; release panic strategy must be explicitly set to unwind"
+          }
+          $panic = [regex]::Match($section.Groups[1].Value, '(?m)^\s*panic\s*=\s*["'']([^"'']+)["'']')
+          if (-not $panic.Success) {
+            throw "Gate A: panic setting missing from [profile.release] in app/Cargo.toml; release panic strategy must be explicitly set to unwind"
+          }
+          if ($panic.Groups[1].Value -ne "unwind") {
+            throw "Gate A: effective release panic strategy is '$($panic.Groups[1].Value)' in app/Cargo.toml [profile.release]; expected 'unwind' so catch_unwind containment reaches the terminal Failed path"
+          }
+          Write-Host "Gate A: release panic strategy (source-config assert) is unwind"
+
       # Release-profile panic containment (#193): the shipped daemon must
       # reach the terminal Failed path when a scan runner panics, which
       # only holds under panic=unwind in the release profile — the
