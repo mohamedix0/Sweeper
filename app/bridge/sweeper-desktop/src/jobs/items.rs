@@ -62,8 +62,7 @@ enum ReportPageSource {
     /// rides in `LockedReportSnapshot::pending` and is sliced (window
     /// only) after the lock — no second deep clone of the retained items.
     Pending,
-    /// In-memory backend: the bounded slice was taken inside the lock
-    /// (the state only exists there; just the window is cloned).
+    /// In-memory backend: the bounded slice was taken inside the lock.
     Memory(Vec<StoredReportItem>),
     /// File backend, completed job, in-range offset: stream the NDJSON
     /// window from disk after the lock is released.
@@ -340,10 +339,9 @@ impl JobStore {
         self.persisted_snapshot(query, total)
     }
 
-    /// Retained-outcome snapshot: total from the outcome in place (no
-    /// window clone under the lock); the single snapshot clone moves
-    /// once into the locked snapshot and is sliced after the lock by
-    /// `resolve_report_snapshot`. The deadline rides along unchanged.
+    /// Retained-outcome snapshot: total from the outcome in place; the
+    /// single snapshot clone moves once into the locked snapshot and
+    /// is sliced after the lock by `resolve_report_snapshot`.
     fn pending_snapshot(query: LockedSnapshotQuery<'_>) -> LockedReportSnapshot {
         let LockedSnapshotQuery {
             job,
@@ -365,7 +363,7 @@ impl JobStore {
 
     /// Empty snapshot for a non-completed record (total 0) or a
     /// past-end offset (total from metadata): the items file is never
-    /// touched for such a page. The deadline rides along unchanged.
+    /// touched for such a page.
     fn empty_snapshot(
         query: LockedSnapshotQuery<'_>,
         total_item_count: u64,
@@ -388,7 +386,7 @@ impl JobStore {
 
     /// Committed snapshot for an in-range `Completed` record: disk
     /// pages stream after the lock, memory pages slice the window
-    /// inside it. The deadline rides along unchanged.
+    /// inside it.
     fn persisted_snapshot(
         &self,
         query: LockedSnapshotQuery<'_>,
@@ -447,7 +445,9 @@ fn memory_items_window(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{ItemsPageQuery, JobStore, PageWindow, ReportPage};
+    use super::{
+        ItemsPageQuery, JobStore, LockedReportSnapshot, PageWindow, ReportPage, ReportPageSource,
+    };
     use crate::jobs::{
         config_fingerprint, profile_by_name, CreateJobParams, FinishJobParams, JobOutcome,
         JobProgress, ReportPageQuery, StoredReportItem,
@@ -568,7 +568,7 @@ mod tests {
         }
     }
 
-    /// Pin the `persist_items` invariant (#cg6): handles minted by the
+    /// Pin the `persist_items` invariant: handles minted by the
     /// real create path always resolve to an items path, so the skip on
     /// `items_path_for(..) == None` there is unreachable today.
     #[test]
@@ -798,6 +798,54 @@ mod tests {
             limit: 10,
             lock_deadline: Some(deadline),
         });
+        assert_eq!(result.err(), Some(crate::jobs::JobError::PersistFailed));
+    }
+
+    /// Deterministic pin for the stream-gate attribution above: a
+    /// persisted-source snapshot whose `lock_deadline` is already
+    /// expired must fail `resolve_report_snapshot` with
+    /// `PersistFailed` with no timing involved, while the identical
+    /// snapshot without a deadline resolves normally — so the expired
+    /// deadline is the only thing that can produce the failure. The
+    /// items file holds valid NDJSON here, so no parse/open failure
+    /// can stand in for the deadline gate.
+    #[test]
+    fn expired_snapshot_deadline_fails_resolve_deterministically() {
+        let (_dir, store, path, job_id) = completed_job_with_malformed_items_file();
+        let items_path = JobStore::items_path_for(&path, &job_id).expect("items path");
+        let valid: Vec<String> = (1..=3)
+            .map(|n| serde_json::to_string(&stored_item(n)).expect("serialize item"))
+            .collect();
+        std::fs::write(&items_path, valid.join("\n")).expect("write valid items file");
+
+        let snapshot = |lock_deadline: Option<Instant>| {
+            let job = store.get(&job_id, None).expect("completed job");
+            LockedReportSnapshot {
+                job,
+                pending: None,
+                window: PageWindow {
+                    offset: 0,
+                    limit: 2,
+                },
+                lock_deadline,
+                source: ReportPageSource::Disk {
+                    metadata_path: path.clone(),
+                    job_id: job_id.clone(),
+                },
+                total_item_count: 3,
+            }
+        };
+
+        let control = store
+            .resolve_report_snapshot(snapshot(None))
+            .expect("deadline-less snapshot must resolve");
+        assert_eq!(control.items.len(), 2);
+        assert_eq!(control.total_item_count, 3);
+
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("expired deadline constructible");
+        let result = store.resolve_report_snapshot(snapshot(Some(expired)));
         assert_eq!(result.err(), Some(crate::jobs::JobError::PersistFailed));
     }
 

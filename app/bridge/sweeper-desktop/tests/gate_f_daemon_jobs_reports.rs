@@ -1,7 +1,7 @@
 //! Gate F profile scan job reports (#193): paginated, minimized report
 //! reads over the durable store — bounded slices, the 51-item boundary,
 //! store-layer limit enforcement, service-restart durability, and the
-//! round-8 report-serving invariants (drive-relative ids, orphaned disk
+//! report-serving invariants (drive-relative ids, orphaned disk
 //! items, page-only NDJSON reads). The lifecycle theme lives in
 //! `tests/gate_f_daemon_jobs.rs`; shared helpers live in
 //! `common::job_fixtures`.
@@ -473,7 +473,7 @@ fn assert_drive_id_not_found_like_unknown(check: &UnknownHandleCheck<'_>) {
     );
 }
 
-/// Drive-relative job ids (round-8): a caller-supplied id shaped like a
+/// Drive-relative job ids: a caller-supplied id shaped like a
 /// drive-relative path must be indistinguishable from an unknown handle —
 /// in particular a malformed canary planted where the OLD path join would
 /// resolve it must NOT surface as a parse/persist failure (that oracle
@@ -520,7 +520,7 @@ fn cancel_committed_metadata(fx: &JobFixture) {
     .expect("metadata writable");
 }
 
-/// Orphan items (round-8): if an items write lands but the terminal
+/// Orphan items: if an items write lands but the terminal
 /// metadata write fails, a later Cancelled record (zero items in metadata)
 /// must NOT resurrect the orphaned disk items. Disk items are served only
 /// for a committed Completed job; the same file serves normally while the
@@ -605,7 +605,7 @@ fn assert_page_one_ignores_corrupt_tail(ctx: &JobContext<'_>) {
     assert_eq!(page.total_item_count, 3);
 }
 
-/// Page-only reads (round-8): items are stored one JSON object per line
+/// Page-only reads: items are stored one JSON object per line
 /// and a page read deserializes only its own window — a corrupt trailing
 /// line beyond the requested page (and beyond the metadata item count)
 /// must not break page 1.

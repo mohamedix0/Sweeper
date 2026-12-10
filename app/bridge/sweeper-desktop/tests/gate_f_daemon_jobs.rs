@@ -464,11 +464,11 @@ fn gui_cancel_without_progress_events_is_honored_by_watcher_thread() {
 /// transiently, the outcome is retained in memory — polling reaches the
 /// terminal state, an equivalent start does NOT resurrect the dead handle,
 /// and once the store recovers the retained outcomes flush to disk.
-/// Recovery is proven TWO ways (round-7 + code-review): first via a
+/// Recovery is proven two ways: first via a
 /// normal status poll with NO manual flush call (the flush-at-start of
 /// job operations), then via an explicit manual flush for a third job.
 /// Pending-count assertions poll with a bounded deadline so a late
-/// worker retry cannot flake the verdict (Major-1).
+/// worker retry cannot flake the verdict.
 #[test]
 fn terminal_write_failure_is_retained_and_does_not_resurrect_dead_handle() {
     let fx = make_job_fixture(canned_runner());

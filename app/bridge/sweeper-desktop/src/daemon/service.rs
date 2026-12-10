@@ -1139,7 +1139,6 @@ mod tests {
         (v1, v2)
     }
 
-    /// Emit one `JobProgress` snapshot through the scanner callback.
     fn emit_progress_snapshot(callback: &ScanProgressCallback, progress: &JobProgress) {
         callback(sweeper_core::scanner::ScanProgress {
             completed_targets: progress.completed_targets,
@@ -1214,7 +1213,6 @@ mod tests {
         (job.job_id, v2)
     }
 
-    /// Terminal record must carry the latest in-hand progress (`v2`).
     fn assert_terminal_progress_is_latest(jobs: &JobStore, job_id: &str, latest: &JobProgress) {
         let finished = jobs.get(job_id, None).expect("finished job");
         assert_eq!(finished.status, crate::jobs::JobStatus::Completed);
@@ -1224,7 +1222,7 @@ mod tests {
         );
     }
 
-    /// Round-19 (CodeRabbit 4879046481): when the FINAL progress
+    /// When the FINAL progress
     /// callback's persist write fails transiently but the store has
     /// recovered by terminal summarization, the terminal record must
     /// carry the worker's latest in-hand progress (v2), not the older

@@ -11,7 +11,7 @@ use sweeper_desktop::commands_impl;
 
 /// Whether `needle` occurs in `text` without an immediately preceding
 /// negation word, so a description that says a tool "never deletes"
-/// does not trip the dangerous-capability scan (round-7 Nit 8b).
+/// does not trip the dangerous-capability scan.
 fn contains_unnegated(text: &str, needle: &str) -> bool {
     let hay = text.to_lowercase();
     let mut start = 0;

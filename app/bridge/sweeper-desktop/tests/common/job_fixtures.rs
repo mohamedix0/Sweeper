@@ -2,7 +2,7 @@
 //! (#193): `tests/gate_f_daemon_jobs.rs` (lifecycle/dedupe/cancel/
 //! retention) and `tests/gate_f_daemon_jobs_reports.rs` (pagination/
 //! report/minimization/boundary). Extracted verbatim from the original
-//! combined suite when it was split by theme (round-8).
+//! combined suite when it was split by theme.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -168,7 +168,7 @@ pub fn poll_until_terminal(
 /// performs a normal store `get` (itself a flush-at-start operation), so
 /// this also proves recovery through ordinary ops rather than a manual
 /// flush call. Polling tolerates late worker retries landing after a
-/// flush (the round-7 Major-1 race) instead of asserting instantaneously.
+/// flush instead of asserting instantaneously.
 pub fn wait_pending_zero(jobs: &sweeper_desktop::jobs::JobStore, poke_job_id: &str) {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
