@@ -244,7 +244,7 @@ impl JobStore {
     fn persist_items(path: &Path, state: &JobsState) -> Result<(), JobError> {
         for (job_id, items) in &state.items_by_job {
             let Some(items_path) = Self::items_path_for(path, job_id) else {
-                // Invariant (#193/#cg6): `items_by_job` only ever holds ids
+                // Invariant: `items_by_job` only ever holds ids
                 // minted by the create path (`random_hex(16)` — exactly 32
                 // lowercase hex chars), which always resolve to an items
                 // path. An id that does not resolve can only come from a
@@ -683,7 +683,7 @@ impl JobStore {
             progress,
             now_unix_secs: now,
         } = params;
-        // Provisional ordering at attempt start (round-7 retained wins;
+        // Provisional ordering at attempt start (a retained outcome wins;
         // pre-persisted cancel converts a completion). A cancel landing
         // between this pre-read and the locked transaction is re-selected
         // under that lock and overrides this provisional outcome in
@@ -778,7 +778,7 @@ impl JobStore {
                 if !job.status.is_active() {
                     return (Ok(()), false);
                 }
-                // Retained-outcome snapshot INSIDE the lock (round-7):
+                // Retained-outcome snapshot INSIDE the lock:
                 // re-select under the lock and thread any differing
                 // lock-selected outcome out for settlement.
                 let retained_at_lock = self.pending_terminal(job_id);
@@ -896,7 +896,7 @@ impl JobStore {
 }
 
 /// Re-select the terminal outcome inside the exclusive transaction:
-/// a retained outcome present at lock time wins (round-7), else a
+/// a retained outcome present at lock time wins, else a
 /// persisted cancel flag converts a completion to `Cancelled`, else
 /// the attempt outcome stands. Returns the outcome to apply, whether
 /// a retained outcome wins, and — when the lock selection differs
@@ -1211,7 +1211,7 @@ mod tests {
         original
     }
 
-    /// Lock-selected retention (round-12): a cancel persisted AFTER the
+    /// Lock-selected retention: a cancel persisted AFTER the
     /// finish pre-read but BEFORE the exclusive terminal-write transaction
     /// selects `Cancelled` inside that transaction; when the write then
     /// fails, the retained outcome must be that lock-selected `Cancelled`
@@ -1591,7 +1591,7 @@ mod tests {
     /// A job id that cannot resolve to an items path (only reachable via a
     /// handcrafted/corrupt metadata record — minted ids always resolve)
     /// must fail the terminal persist and retain the outcome, never commit
-    /// `Completed` metadata whose items were silently skipped (#cg6).
+    /// `Completed` metadata whose items were silently skipped.
     #[test]
     fn invalid_items_path_at_finish_retains_without_committing_metadata() {
         let dir = tempfile::tempdir().expect("tempdir");

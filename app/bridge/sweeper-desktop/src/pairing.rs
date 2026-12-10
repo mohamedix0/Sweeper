@@ -212,7 +212,7 @@ impl PairingStore {
         match &self.backend {
             Backend::File(path) => {
                 let _lock = acquire_file_lock(path, exclusive, lock_deadline)?;
-                let mut state = load_from_path(path)?;
+                let mut state = load_json_from_path(path)?;
                 let (result, dirty) = f(&mut state);
                 if dirty {
                     persist_json(path, &state)?;
@@ -590,17 +590,10 @@ fn is_lock_contention(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::WouldBlock || error.raw_os_error() == Some(33)
 }
 
-/// Load state from `path`, failing closed: a missing file is an empty
-/// store, but any other read error or unparseable content is
-/// [`PairingError::PersistFailed`] (never a silent empty reset, and callers
-/// must not save over a file this function rejected).
-fn load_from_path(path: &Path) -> Result<DaemonState, PairingError> {
-    load_json_from_path(path)
-}
-
 /// Load typed JSON state from `path`, failing closed: a missing file is the
 /// default value; any other read error or unparseable content is
-/// [`PairingError::PersistFailed`] (never a silent empty reset).
+/// [`PairingError::PersistFailed`] (never a silent empty reset, and callers
+/// must not save over a file this function rejected).
 pub(crate) fn load_json_from_path<T>(path: &Path) -> Result<T, PairingError>
 where
     T: serde::de::DeserializeOwned + Default,

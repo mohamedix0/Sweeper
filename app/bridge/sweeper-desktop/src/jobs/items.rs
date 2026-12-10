@@ -41,12 +41,14 @@ struct ItemsPageQuery<'a> {
 /// Parameters for one locked snapshot choice (the non-`self` arguments
 /// of `locked_snapshot_for_job`): the found job and its retained
 /// outcome, snapshotted inside the caller-held lock, plus the page
-/// window the snapshot is resolved for.
+/// window the snapshot is resolved for and the operation deadline the
+/// snapshot carries into the unlocked stream stage.
 struct LockedSnapshotQuery<'a> {
     state: &'a JobsState,
     job: StoredJob,
     pending: Option<PendingTerminal>,
     window: PageWindow,
+    lock_deadline: Option<Instant>,
 }
 
 /// Where a report page's items come from, decided INSIDE the locked
@@ -82,6 +84,10 @@ struct LockedReportSnapshot {
     job: StoredJob,
     pending: Option<PendingTerminal>,
     window: PageWindow,
+    /// The operation deadline, carried out of the locked section so the
+    /// unlocked NDJSON stream honors the same deadline the lock and
+    /// flush steps used — one field flow, no separate threading param.
+    lock_deadline: Option<Instant>,
     source: ReportPageSource,
     total_item_count: u64,
 }
@@ -219,7 +225,7 @@ impl JobStore {
         // Flush attempt at the start of the operation (same process).
         let _ = self.flush_pending_terminals_bounded(lock_deadline);
         let snapshot = self.report_snapshot_locked(query)?;
-        let locked = self.resolve_report_snapshot(snapshot, lock_deadline)?;
+        let locked = self.resolve_report_snapshot(snapshot)?;
         Ok(assemble_report_page(locked))
     }
 
@@ -245,6 +251,7 @@ impl JobStore {
                     state,
                     job: found.clone(),
                     pending,
+                    lock_deadline: query.lock_deadline,
                     window: PageWindow {
                         offset: query.offset,
                         limit: query.limit,
@@ -263,12 +270,12 @@ impl JobStore {
     fn resolve_report_snapshot(
         &self,
         snapshot: LockedReportSnapshot,
-        lock_deadline: Option<Instant>,
     ) -> Result<LockedReportPage, JobError> {
         let LockedReportSnapshot {
             job,
             pending,
             window,
+            lock_deadline,
             source,
             total_item_count,
         } = snapshot;
@@ -322,6 +329,7 @@ impl JobStore {
             job,
             pending,
             window,
+            lock_deadline,
         } = query;
         if let Some(pending) = pending {
             // Total from the outcome in place (no window clone under the
@@ -333,6 +341,7 @@ impl JobStore {
                 job,
                 pending: Some(pending),
                 window,
+                lock_deadline,
                 total_item_count: total,
             });
         }
@@ -344,6 +353,7 @@ impl JobStore {
                 job,
                 pending: None,
                 window,
+                lock_deadline,
                 source: ReportPageSource::Empty,
                 total_item_count: 0,
             });
@@ -354,6 +364,7 @@ impl JobStore {
                 job,
                 pending: None,
                 window,
+                lock_deadline,
                 source: ReportPageSource::Empty,
                 total_item_count: total,
             });
@@ -383,6 +394,7 @@ impl JobStore {
             job,
             pending: None,
             window,
+            lock_deadline,
             source,
             total_item_count: total,
         })
@@ -659,6 +671,90 @@ mod tests {
                 limit: 10,
             },
             lock_deadline: Some(expired),
+        });
+        assert_eq!(result.err(), Some(crate::jobs::JobError::PersistFailed));
+    }
+
+    /// Threading pin through the PUBLIC report path: the query deadline
+    /// must reach the unlocked NDJSON stream, not just lock acquisition.
+    /// The metadata file is inflated with audit events so the locked
+    /// load (which runs after the lock-acquisition deadline check) takes
+    /// far longer than the 10 ms deadline below: expiry therefore lands
+    /// after the lock check but before the stream's first deadline
+    /// check. Dropping the deadline threading into `read_items_page`
+    /// would return a page here instead of `PersistFailed`. The
+    /// no-deadline control proves the same deep page serves normally.
+    #[test]
+    fn report_page_query_deadline_reaches_ndjson_stream() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let (job, deduped) = store
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        assert!(!deduped);
+        store.mark_running(&job.job_id, 1000).expect("mark running");
+        store
+            .finish(FinishJobParams {
+                job_id: &job.job_id,
+                outcome: crate::jobs::JobOutcome::Completed {
+                    categories: Vec::new(),
+                    items: (0..3000).map(stored_item).collect(),
+                },
+                progress: crate::jobs::JobProgress::default(),
+                now_unix_secs: 1001,
+            })
+            .expect("finish job");
+
+        // Inflate the metadata audit log: parsing it inside the locked
+        // section outlasts the short deadline below, while the
+        // lock-acquisition check (the first deadline gate) still sees
+        // a live deadline.
+        let metadata = std::fs::read_to_string(&path).expect("read metadata");
+        let mut value: serde_json::Value = serde_json::from_str(&metadata).expect("parse metadata");
+        let fixture = serde_json::json!({
+            "ts_unix_secs": 1000,
+            "event": "fixture",
+            "job_id": "fixture",
+            "pairing_id": "fixture",
+        });
+        let audit = value
+            .get_mut("audit")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("audit array");
+        audit.extend((0..200_000).map(|_| fixture.clone()));
+        std::fs::write(
+            &path,
+            serde_json::to_string(&value).expect("serialize metadata"),
+        )
+        .expect("rewrite metadata");
+
+        // Control: with no deadline the same deep page serves normally.
+        let control = store
+            .report_page_query(ReportPageQuery {
+                job_id: &job.job_id,
+                pairing_id: None,
+                offset: 2500,
+                limit: 10,
+                lock_deadline: None,
+            })
+            .expect("control page");
+        assert_eq!(control.items.len(), 10);
+        assert_eq!(control.total_item_count, 3000);
+
+        let deadline = Instant::now() + Duration::from_millis(10);
+        let result = store.report_page_query(ReportPageQuery {
+            job_id: &job.job_id,
+            pairing_id: None,
+            offset: 2500,
+            limit: 10,
+            lock_deadline: Some(deadline),
         });
         assert_eq!(result.err(), Some(crate::jobs::JobError::PersistFailed));
     }

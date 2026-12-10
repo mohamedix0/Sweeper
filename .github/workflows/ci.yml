@@ -57,7 +57,7 @@ jobs:
       - name: cargo test (workspace, Gates B-F coverage)
         run: cargo test --manifest-path app/Cargo.toml --workspace --locked
 
-      # Gate A release panic-strategy assert (#193): the --release tests
+      # Gate A release panic-strategy assert: the --release tests
       # below cannot detect a panic=abort regression, because the cargo
       # test harness always unwinds and the profile panic setting is
       # ignored for test builds. cargo metadata does not expose the
@@ -80,18 +80,40 @@ jobs:
           }
           Write-Host "Gate A: release panic strategy (source-config assert) is unwind"
 
-      # Release-profile panic containment (#193): the shipped daemon must
-      # reach the terminal Failed path when a scan runner panics, which
-      # only holds under panic=unwind in the release profile — the
-      # dev-profile workspace test above cannot see a profile regression
-      # back to panic=abort, under which catch_unwind never runs.
+      # Release-profile worker-behavior checks: the panic=unwind
+      # source-config assert above is the strategy guard (the test
+      # harness always unwinds, so --release tests cannot detect a
+      # panic=abort regression). These steps guard the worker
+      # behavior itself under the release profile: the shipped daemon
+      # must reach the terminal Failed path when a scan runner panics,
+      # and a failed worker spawn must record the retained terminal
+      # Failed outcome instead of stranding the job. Each step runs
+      # one exact test and asserts the captured output shows exactly
+      # 1 passed / 0 failed, so a rename matching zero tests fails
+      # instead of passing green.
       - name: cargo test --release (panicking-runner containment)
-        run: cargo test --release --manifest-path app/Cargo.toml -p sweeper-desktop --lib panicking_runner
+        run: |
+          $output = & cargo test --release --manifest-path app/Cargo.toml -p sweeper-desktop --lib -- --exact daemon::service::tests::panicking_runner_reaches_failed_terminal_and_cleans_up 2>&1
+          $output | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release panicking-runner test failed (exit $LASTEXITCODE)"
+          }
+          if (($output -join "`n") -notmatch 'test result: ok\. 1 passed; 0 failed;') {
+            throw "Expected exactly 1 passed / 0 failed for daemon::service::tests::panicking_runner_reaches_failed_terminal_and_cleans_up; a renamed or filtered-out test must not pass green"
+          }
 
       # Same release binary, sibling arm: a failed worker spawn records
       # the retained terminal Failed outcome instead of stranding the job.
       - name: cargo test --release (spawn-failure arm)
-        run: cargo test --release --manifest-path app/Cargo.toml -p sweeper-desktop --lib spawn_failure_arm
+        run: |
+          $output = & cargo test --release --manifest-path app/Cargo.toml -p sweeper-desktop --lib -- --exact daemon::service::tests::spawn_failure_arm_records_terminal_and_cleans_cancel_registry 2>&1
+          $output | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release spawn-failure test failed (exit $LASTEXITCODE)"
+          }
+          if (($output -join "`n") -notmatch 'test result: ok\. 1 passed; 0 failed;') {
+            throw "Expected exactly 1 passed / 0 failed for daemon::service::tests::spawn_failure_arm_records_terminal_and_cleans_cancel_registry; a renamed or filtered-out test must not pass green"
+          }
 
       - name: cargo check (locked fuzz targets)
         run: cargo check --manifest-path app/fuzz/Cargo.toml --locked
