@@ -1815,29 +1815,13 @@ mod tests {
 
         let lacking = decision_principal(&["decisions"]);
         let err = service
-            .execute_plan(
-                &lacking,
-                ExecutePlanRequest {
-                    job_id: &job_id,
-                    expected_plan_version: 2,
-                    idempotency_key: "exec-1",
-                    lock_deadline: deadline,
-                },
-            )
+            .execute_plan(&lacking, execute_request(&job_id, 2, "exec-1", deadline))
             .unwrap_err();
         assert_eq!(err, DecisionServiceError::InsufficientScope);
 
         let executor = decision_principal(&["execute"]);
         let stale = service
-            .execute_plan(
-                &executor,
-                ExecutePlanRequest {
-                    job_id: &job_id,
-                    expected_plan_version: 1,
-                    idempotency_key: "exec-1",
-                    lock_deadline: deadline,
-                },
-            )
+            .execute_plan(&executor, execute_request(&job_id, 1, "exec-1", deadline))
             .unwrap_err();
         assert_eq!(
             stale,
@@ -1845,13 +1829,30 @@ mod tests {
         );
     }
 
-    #[test]
-    fn decisions_then_execute_end_to_end_raw_settings_gate_tier() {
-        // End-to-end at the service level (the dispatch the MCP tools call):
-        // submit decisions, then execute. The job is a `full` plan whose
-        // item is Tier3/Caution; the RAW settings have Tier3 disabled, so
-        // execution must skip target_disabled even though the scan-time
-        // profile forcing would enable every tier.
+    fn execute_request<'a>(
+        job_id: &'a str,
+        version: u64,
+        key: &'a str,
+        deadline: Instant,
+    ) -> ExecutePlanRequest<'a> {
+        ExecutePlanRequest {
+            job_id,
+            expected_plan_version: version,
+            idempotency_key: key,
+            lock_deadline: deadline,
+        }
+    }
+
+    /// On-disk Tier3/Caution job with a trust rule, for the raw-settings
+    /// gate test: the tempdir, file, store, and job handle stay together.
+    struct TierGateFixture {
+        _dir: tempfile::TempDir,
+        file: std::path::PathBuf,
+        jobs: Arc<JobStore>,
+        job_id: String,
+    }
+
+    fn tier_gate_fixture() -> TierGateFixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().join("cache-root");
         std::fs::create_dir_all(&root).expect("root");
@@ -1907,11 +1908,18 @@ mod tests {
             1500,
         )
         .expect("rules");
+        TierGateFixture {
+            _dir: dir,
+            file,
+            jobs,
+            job_id: job.job_id,
+        }
+    }
 
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let runner_calls = Arc::clone(&calls);
-        let clean_runner: CleanRunner = Arc::new(move |items, _opts| {
-            runner_calls.fetch_add(items.len(), std::sync::atomic::Ordering::SeqCst);
+    /// A clean runner that reports every item deleted and counts them.
+    fn tier_gate_clean_runner(calls: Arc<std::sync::atomic::AtomicUsize>) -> CleanRunner {
+        Arc::new(move |items, _opts| {
+            calls.fetch_add(items.len(), std::sync::atomic::Ordering::SeqCst);
             Ok(sweeper_core::remover::CleanReport {
                 items: items
                     .into_iter()
@@ -1929,64 +1937,93 @@ mod tests {
                 abort_reason: None,
                 journal_errors: Vec::new(),
             })
-        });
-        let make_service = |tier3: bool, jobs: Arc<JobStore>, runner: CleanRunner| {
-            DaemonService::<crate::clock::FixedClock>::with_job_components(
-                Arc::new(PairingStore::new_in_memory()),
-                crate::clock::FixedClock::new(2000),
-                JobComponents {
-                    jobs,
-                    runner: production_scan_runner(),
-                    settings_provider: Arc::new(move || SweeperSettings {
-                        enable_tier3: tier3,
-                        ..Default::default()
-                    }),
-                    spawner: production_thread_spawner(),
-                    system_anchor_provider: Arc::new(|| None),
-                },
-            )
-            .with_clean_runner(runner)
-        };
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
-        let service = make_service(false, Arc::clone(&jobs), Arc::clone(&clean_runner));
-        let submitter = decision_principal(&["decisions"]);
-        let submitted = service
-            .submit_decisions(
-                &submitter,
-                submit_request(&job.job_id, 1, "weeks-1", deadline),
-            )
-            .expect("submit decisions");
-        assert_eq!(submitted["plan_version"], 2);
-        let executor = decision_principal(&["execute"]);
-        let execute_request = |version: u64, key: &'static str| ExecutePlanRequest {
-            job_id: &job.job_id,
-            expected_plan_version: version,
-            idempotency_key: key,
-            lock_deadline: deadline,
-        };
-        let executed = service
-            .execute_plan(&executor, execute_request(2, "exec-tier-off"))
-            .expect("execute tier off");
-        assert_eq!(executed["results"][0]["status"], "skipped");
-        assert_eq!(executed["results"][0]["reason"], "target_disabled");
+        })
+    }
+
+    /// The service under test with RAW settings (Tier3 forced on/off).
+    fn tier_gate_service(
+        tier3: bool,
+        jobs: Arc<JobStore>,
+        runner: CleanRunner,
+    ) -> DaemonService<crate::clock::FixedClock> {
+        DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(2000),
+            JobComponents {
+                jobs,
+                runner: production_scan_runner(),
+                settings_provider: Arc::new(move || SweeperSettings {
+                    enable_tier3: tier3,
+                    ..Default::default()
+                }),
+                spawner: production_thread_spawner(),
+                system_anchor_provider: Arc::new(|| None),
+            },
+        )
+        .with_clean_runner(runner)
+    }
+
+    /// Tier3-off execution left the file and the runner untouched.
+    fn assert_tier_off_left_file_intact(
+        calls: &std::sync::atomic::AtomicUsize,
+        file: &std::path::Path,
+    ) {
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(
             file.exists(),
             "file intact when Tier3 disabled at execution"
         );
+    }
+
+    #[test]
+    fn decisions_then_execute_end_to_end_raw_settings_gate_tier() {
+        // End-to-end at the service level (the dispatch the MCP tools call):
+        // submit decisions, then execute. The job is a `full` plan whose
+        // item is Tier3/Caution; the RAW settings have Tier3 disabled, so
+        // execution must skip target_disabled even though the scan-time
+        // profile forcing would enable every tier.
+        let fixture = tier_gate_fixture();
+        let jobs = &fixture.jobs;
+        let job_id = &fixture.job_id;
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let clean_runner = tier_gate_clean_runner(Arc::clone(&calls));
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let service = tier_gate_service(false, Arc::clone(jobs), Arc::clone(&clean_runner));
+        let submitter = decision_principal(&["decisions"]);
+        let submitted = service
+            .submit_decisions(&submitter, submit_request(job_id, 1, "weeks-1", deadline))
+            .expect("submit decisions");
+        assert_eq!(submitted["plan_version"], 2);
+        let executor = decision_principal(&["execute"]);
+        let executed = service
+            .execute_plan(
+                &executor,
+                execute_request(job_id, 2, "exec-tier-off", deadline),
+            )
+            .expect("execute tier off");
+        assert_eq!(executed["results"][0]["status"], "skipped");
+        assert_eq!(executed["results"][0]["reason"], "target_disabled");
+        assert_tier_off_left_file_intact(&calls, &fixture.file);
 
         // Replay of the completed execution ignores the presented version.
         let replayed = service
-            .execute_plan(&executor, execute_request(999, "exec-tier-off"))
+            .execute_plan(
+                &executor,
+                execute_request(job_id, 999, "exec-tier-off", deadline),
+            )
             .expect("replay");
         assert_eq!(replayed["replayed"], true);
         assert_eq!(replayed["plan_version"], 2);
 
         // With Tier3 enabled in the RAW settings the same plan proceeds.
-        let service_on = make_service(true, Arc::clone(&jobs), Arc::clone(&clean_runner));
-        let current = jobs.plan_version(&job.job_id).expect("version");
+        let service_on = tier_gate_service(true, Arc::clone(jobs), Arc::clone(&clean_runner));
+        let current = jobs.plan_version(job_id).expect("version");
         let executed_on = service_on
-            .execute_plan(&executor, execute_request(current, "exec-tier-on"))
+            .execute_plan(
+                &executor,
+                execute_request(job_id, current, "exec-tier-on", deadline),
+            )
             .expect("execute tier on");
         assert_eq!(executed_on["results"][0]["status"], "deleted");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);

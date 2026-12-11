@@ -1,6 +1,6 @@
 import type { PendingNotification, PlanExecutionResult, TrustRule } from '../client';
 import { err } from './helpers';
-import type { MockCtx } from './types';
+import type { MockCtx, MockJob } from './types';
 
 function cloneRule(rule: TrustRule): TrustRule {
   return { ...rule };
@@ -13,6 +13,50 @@ function clonePending(pending: PendingNotification): PendingNotification {
 function bumpPlanVersion(ctx: MockCtx, jobId: string): void {
   const job = ctx.jobs.find((candidate) => candidate.jobId === jobId);
   if (job) job.planVersion = String(Number(job.planVersion ?? 0) + 1);
+}
+
+function cloneResults(
+  results: PlanExecutionResult['results'],
+): PlanExecutionResult['results'] {
+  return results.map((r) => ({ ...r }));
+}
+
+function findMockJob(ctx: MockCtx, jobId: string): MockJob {
+  const job = ctx.jobs.find((candidate) => candidate.jobId === jobId);
+  if (!job) err({ code: 'notFound', reason: 'scan job not found' });
+  return job;
+}
+
+function assertJobExecutable(job: MockJob, planVersion: string): void {
+  if (job.status !== 'Completed') {
+    err({ code: 'invalidInput', reason: 'scan job is not completed' });
+  }
+  if (job.planVersion !== undefined && job.planVersion !== planVersion) {
+    err({
+      code: 'invalidInput',
+      reason: `stale plan: current plan version is ${job.planVersion}; re-read the report and resubmit`,
+    });
+  }
+}
+
+function mockExecutionResults(
+  ctx: MockCtx,
+  jobId: string,
+  items: MockJob['reportItems'],
+): PlanExecutionResult['results'] {
+  return items.map((item) => {
+    const pending = ctx.pendingNotifications.some(
+      (candidate) =>
+        candidate.jobId === jobId &&
+        candidate.itemId === item.itemId &&
+        candidate.status === 'pending',
+    );
+    return {
+      itemId: item.itemId,
+      status: 'skipped' as const,
+      reason: pending ? 'pending_local_confirmation' : 'no_approval',
+    };
+  });
 }
 
 /** Mock #194 decision/trust/execution surface. Mirrors the desktop store:
@@ -66,38 +110,17 @@ export function buildDecisionApi(ctx: MockCtx) {
       planVersion: string,
       idempotencyKey: string,
     ): Promise<PlanExecutionResult> {
-      const job = ctx.jobs.find((candidate) => candidate.jobId === jobId);
-      if (!job) err({ code: 'notFound', reason: 'scan job not found' });
+      const job = findMockJob(ctx, jobId);
       const recordKey = `${jobId}:${idempotencyKey}`;
       const recorded = ctx.planExecutions.get(recordKey);
       if (recorded) {
         // Completed-record replay: key + job is the identity; the recorded
         // version/results return regardless of the presented version.
-        return { ...recorded, replayed: true, results: recorded.results.map((r) => ({ ...r })) };
+        return { ...recorded, replayed: true, results: cloneResults(recorded.results) };
       }
-      if (job.status !== 'Completed') {
-        err({ code: 'invalidInput', reason: 'scan job is not completed' });
-      }
-      if (job.planVersion !== undefined && job.planVersion !== planVersion) {
-        err({
-          code: 'invalidInput',
-          reason: `stale plan: current plan version is ${job.planVersion}; re-read the report and resubmit`,
-        });
-      }
+      assertJobExecutable(job, planVersion);
       const items = job.status === 'Completed' ? job.reportItems : [];
-      const results = items.map((item) => {
-        const pending = ctx.pendingNotifications.some(
-          (candidate) =>
-            candidate.jobId === jobId &&
-            candidate.itemId === item.itemId &&
-            candidate.status === 'pending',
-        );
-        return {
-          itemId: item.itemId,
-          status: 'skipped',
-          reason: pending ? 'pending_local_confirmation' : 'no_approval',
-        };
-      });
+      const results = mockExecutionResults(ctx, jobId, items);
       const result: PlanExecutionResult = {
         jobId,
         planVersion,
@@ -105,7 +128,7 @@ export function buildDecisionApi(ctx: MockCtx) {
         replayed: false,
         results,
       };
-      ctx.planExecutions.set(recordKey, { ...result, results: results.map((r) => ({ ...r })) });
+      ctx.planExecutions.set(recordKey, { ...result, results: cloneResults(results) });
       bumpPlanVersion(ctx, jobId);
       return result;
     },

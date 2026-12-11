@@ -912,6 +912,21 @@ fn apply_submission(
     submission_outcomes(state, params, job, items)
 }
 
+/// Whether a record is the execution claim for one job/owner/key (the
+/// replay/claim identity shared by every claim lookup).
+fn execution_record_matches_claim(
+    record: &ExecutionRecord,
+    job_id: &str,
+    pairing_id: &str,
+    idempotency_key: &str,
+) -> bool {
+    (
+        record.job_id.as_str(),
+        record.pairing_id.as_str(),
+        record.idempotency_key.as_str(),
+    ) == (job_id, pairing_id, idempotency_key)
+}
+
 /// The recorded execution for one job/owner/key, when one exists.
 fn find_execution_record<'a>(
     state: &'a JobsState,
@@ -919,9 +934,7 @@ fn find_execution_record<'a>(
     owner: &str,
 ) -> Option<&'a ExecutionRecord> {
     state.executions.iter().find(|record| {
-        record.job_id == params.job_id
-            && record.pairing_id == owner
-            && record.idempotency_key == params.idempotency_key
+        execution_record_matches_claim(record, params.job_id, owner, params.idempotency_key)
     })
 }
 
@@ -1103,9 +1116,7 @@ impl JobStore {
         // retry after recovery); its recorded version is refreshed to the
         // version actually being claimed.
         if let Some(record) = state.executions.iter_mut().find(|record| {
-            record.job_id == params.job_id
-                && record.pairing_id == owner
-                && record.idempotency_key == params.idempotency_key
+            execution_record_matches_claim(record, params.job_id, &owner, params.idempotency_key)
                 && record.state == ExecutionState::Abandoned
         }) {
             record.state = ExecutionState::InProgress;
@@ -1151,9 +1162,7 @@ impl JobStore {
             },
             |state| {
                 let Some(record) = state.executions.iter_mut().find(|record| {
-                    record.job_id == job_id
-                        && record.pairing_id == pairing_id
-                        && record.idempotency_key == idempotency_key
+                    execution_record_matches_claim(record, &job_id, &pairing_id, &idempotency_key)
                         && record.state == ExecutionState::InProgress
                 }) else {
                     return (Err(JobError::NotFound), false);
@@ -1216,9 +1225,7 @@ impl JobStore {
             |state| {
                 let mut changed = false;
                 for record in &mut state.executions {
-                    if record.job_id == job_id
-                        && record.pairing_id == pairing_id
-                        && record.idempotency_key == idempotency_key
+                    if execution_record_matches_claim(record, job_id, pairing_id, idempotency_key)
                         && record.state == ExecutionState::InProgress
                     {
                         record.state = ExecutionState::Abandoned;
@@ -1640,6 +1647,79 @@ mod tests {
         )
     }
 
+    /// The outcome assertions shared by a first submission that approved
+    /// the single item (kept out of the test body so its own assertion
+    /// block stays small).
+    fn assert_single_approve_outcome(result: &super::DecisionSubmissionResult) {
+        assert_eq!(result.outcomes.len(), 1);
+        assert_eq!(result.outcomes[0].effective, "approve");
+    }
+
+    /// The Unknown-gate assertion pair for one trust-sufficiency query.
+    fn assert_unknown_gated_by_setting(query: &impl Fn(Risk, bool) -> bool) {
+        assert!(
+            !query(Risk::Unknown, false),
+            "Unknown gated without setting"
+        );
+        assert!(query(Risk::Unknown, true), "Unknown allowed with setting");
+    }
+
+    /// The reopened-store trust-rule assertions (one allow rule survived).
+    fn assert_reopened_trust_rule(rules: &[TrustRule]) {
+        assert_eq!(rules.len(), 1);
+        assert!(rules[0].agent_approval_sufficient);
+    }
+
+    /// The reject/defer dominance labels over one approved record.
+    fn assert_reject_and_defer_labels(
+        approve: &StoredItemDecision,
+        reject: &StoredItemDecision,
+        defer: &StoredItemDecision,
+    ) {
+        assert_eq!(
+            effective_decision(&[approve.clone(), reject.clone()]).label(),
+            "reject"
+        );
+        assert_eq!(
+            effective_decision(&[approve.clone(), defer.clone()]).label(),
+            "defer"
+        );
+    }
+
+    /// The completed job every trust-matching test evaluates against.
+    fn trust_test_job() -> crate::jobs::StoredJob {
+        crate::jobs::StoredJob {
+            job_id: "job".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            principal_name: "Host".to_string(),
+            profile: "full".to_string(),
+            status: crate::jobs::JobStatus::Completed,
+            created_at_unix_secs: 1,
+            updated_at_unix_secs: 1,
+            progress: Default::default(),
+            cancel_requested: false,
+            includes_c_scan: true,
+            scope_labels: vec!["configured-locations".to_string()],
+            config_fingerprint: "fp".to_string(),
+            failure_reason: None,
+            categories: Vec::new(),
+            total_item_count: 1,
+            total_skipped_count: 0,
+            total_size_bytes: 0,
+        }
+    }
+
+    /// The wildcard allow rule for pairing-1 used across trust tests.
+    fn wildcard_allow_rule() -> TrustRule {
+        TrustRule {
+            pairing_id: "pairing-1".to_string(),
+            category: "*".to_string(),
+            risk: "*".to_string(),
+            scope: "*".to_string(),
+            agent_approval_sufficient: true,
+        }
+    }
+
     #[test]
     fn decision_replay_returns_recorded_version_not_current() {
         let store = JobStore::new_in_memory();
@@ -1738,8 +1818,16 @@ mod tests {
         assert_eq!(listed[0].status.label(), "approved_locally");
     }
 
-    #[test]
-    fn mutations_blocked_while_execution_in_progress() {
+    /// A completed job with an approved item and a claimed (in-progress)
+    /// execution: the arrange phase for the mutation-blocking test.
+    struct ExecutionInProgressFixture {
+        store: JobStore,
+        job_id: String,
+        notification_id: String,
+        version: u64,
+    }
+
+    fn execution_in_progress_fixture() -> ExecutionInProgressFixture {
         let store = JobStore::new_in_memory();
         let job_id = completed_job(
             &store,
@@ -1762,7 +1850,7 @@ mod tests {
         })
         .expect("submit");
         let pending = store.list_pending_notifications().expect("pending");
-        let nid = pending[0].notification_id.clone();
+        let notification_id = pending[0].notification_id.clone();
         let version = store.plan_version(&job_id).expect("version");
         store
             .claim_execution(super::ClaimExecutionParams {
@@ -1774,6 +1862,22 @@ mod tests {
                 lock_deadline: None,
             })
             .expect("claim");
+        ExecutionInProgressFixture {
+            store,
+            job_id,
+            notification_id,
+            version,
+        }
+    }
+
+    #[test]
+    fn mutations_blocked_while_execution_in_progress() {
+        let ExecutionInProgressFixture {
+            store,
+            job_id,
+            notification_id: nid,
+            version,
+        } = execution_in_progress_fixture();
 
         let submit_err = submit(SubmitSpec {
             store: &store,
@@ -1888,8 +1992,7 @@ mod tests {
         let first = send(1, "key-1", vec![approve("item-1")]).expect("first submit");
         assert!(!first.replayed);
         assert_eq!(first.plan_version, 2);
-        assert_eq!(first.outcomes.len(), 1);
-        assert_eq!(first.outcomes[0].effective, "approve");
+        assert_single_approve_outcome(&first);
 
         // Replay with the same key returns the recorded result even though
         // the plan version has since moved on, and duplicates no effects.
@@ -2061,8 +2164,7 @@ mod tests {
         };
         let reopened = JobStore::with_path(path);
         let rules = reopened.trust_rules().expect("rules after reopen");
-        assert_eq!(rules.len(), 1);
-        assert!(rules[0].agent_approval_sufficient);
+        assert_reopened_trust_rule(&rules);
         assert_eq!(reopened.plan_version(&job_id).expect("version"), 2);
         assert_eq!(
             reopened
@@ -2095,14 +2197,7 @@ mod tests {
             DecisionKind::Approve,
             DecisionSource::LocalUser,
         );
-        assert_eq!(
-            effective_decision(&[approve.clone(), reject]).label(),
-            "reject"
-        );
-        assert_eq!(
-            effective_decision(&[approve.clone(), defer.clone()]).label(),
-            "defer"
-        );
+        assert_reject_and_defer_labels(&approve, &reject, &defer);
         assert_eq!(effective_decision(&[approve]).label(), "approve");
         assert_eq!(effective_decision(&[defer, local]).label(), "approve_local");
         assert_eq!(effective_decision(&[]).label(), "none");
@@ -2110,25 +2205,7 @@ mod tests {
 
     #[test]
     fn trust_matching_specific_deny_beats_wildcard_allow() {
-        let job = crate::jobs::StoredJob {
-            job_id: "job".to_string(),
-            pairing_id: "pairing-1".to_string(),
-            principal_name: "Host".to_string(),
-            profile: "full".to_string(),
-            status: crate::jobs::JobStatus::Completed,
-            created_at_unix_secs: 1,
-            updated_at_unix_secs: 1,
-            progress: Default::default(),
-            cancel_requested: false,
-            includes_c_scan: true,
-            scope_labels: vec!["configured-locations".to_string()],
-            config_fingerprint: "fp".to_string(),
-            failure_reason: None,
-            categories: Vec::new(),
-            total_item_count: 1,
-            total_skipped_count: 0,
-            total_size_bytes: 0,
-        };
+        let job = trust_test_job();
         let caution = item(ItemSpec {
             id: "i",
             category: "gradle-cache",
@@ -2136,13 +2213,7 @@ mod tests {
             path: "a",
             root: "root",
         });
-        let wildcard_allow = TrustRule {
-            pairing_id: "pairing-1".to_string(),
-            category: "*".to_string(),
-            risk: "*".to_string(),
-            scope: "*".to_string(),
-            agent_approval_sufficient: true,
-        };
+        let wildcard_allow = wildcard_allow_rule();
         let sufficient = |rules: &[TrustRule]| {
             agent_approval_sufficient(TrustApprovalQuery {
                 rules,
@@ -2189,32 +2260,8 @@ mod tests {
 
     #[test]
     fn unknown_requires_allow_setting_protected_never_sufficient() {
-        let job = crate::jobs::StoredJob {
-            job_id: "job".to_string(),
-            pairing_id: "pairing-1".to_string(),
-            principal_name: "Host".to_string(),
-            profile: "full".to_string(),
-            status: crate::jobs::JobStatus::Completed,
-            created_at_unix_secs: 1,
-            updated_at_unix_secs: 1,
-            progress: Default::default(),
-            cancel_requested: false,
-            includes_c_scan: true,
-            scope_labels: vec!["configured-locations".to_string()],
-            config_fingerprint: "fp".to_string(),
-            failure_reason: None,
-            categories: Vec::new(),
-            total_item_count: 1,
-            total_skipped_count: 0,
-            total_size_bytes: 0,
-        };
-        let allow_all = [TrustRule {
-            pairing_id: "pairing-1".to_string(),
-            category: "*".to_string(),
-            risk: "*".to_string(),
-            scope: "*".to_string(),
-            agent_approval_sufficient: true,
-        }];
+        let job = trust_test_job();
+        let allow_all = [wildcard_allow_rule()];
         let query = |risk: Risk, allow_delete_unknown: bool| {
             let item = item(ItemSpec {
                 id: "i",
@@ -2231,11 +2278,7 @@ mod tests {
                 allow_delete_unknown,
             })
         };
-        assert!(
-            !query(Risk::Unknown, false),
-            "Unknown gated without setting"
-        );
-        assert!(query(Risk::Unknown, true), "Unknown allowed with setting");
+        assert_unknown_gated_by_setting(&query);
         assert!(!query(Risk::Protected, false), "Protected never sufficient");
         assert!(!query(Risk::Protected, true), "Protected never sufficient");
         assert!(query(Risk::Safe, false), "Safe unaffected");

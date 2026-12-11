@@ -133,14 +133,15 @@ impl JobStore {
             .store(count, Ordering::SeqCst);
     }
 
-    pub(crate) fn consume_injected_complete_failure(&self) -> bool {
+    /// Decrement one injected-failure counter when it is positive,
+    /// retrying under contention; `true` says this attempt must fail.
+    fn consume_injected_failure(counter: &AtomicU32) -> bool {
         loop {
-            let remaining = self.injected_complete_failures.load(Ordering::SeqCst);
+            let remaining = counter.load(Ordering::SeqCst);
             if remaining == 0 {
                 return false;
             }
-            if self
-                .injected_complete_failures
+            if counter
                 .compare_exchange(remaining, remaining - 1, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
@@ -149,20 +150,12 @@ impl JobStore {
         }
     }
 
+    pub(crate) fn consume_injected_complete_failure(&self) -> bool {
+        Self::consume_injected_failure(&self.injected_complete_failures)
+    }
+
     pub(crate) fn consume_injected_finish_failure(&self) -> bool {
-        loop {
-            let remaining = self.injected_finish_failures.load(Ordering::SeqCst);
-            if remaining == 0 {
-                return false;
-            }
-            if self
-                .injected_finish_failures
-                .compare_exchange(remaining, remaining - 1, Ordering::SeqCst, Ordering::SeqCst)
-                .is_ok()
-            {
-                return true;
-            }
-        }
+        Self::consume_injected_failure(&self.injected_finish_failures)
     }
 
     /// The jobs file belonging to a daemon state file: a sibling named

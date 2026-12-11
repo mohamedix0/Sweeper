@@ -286,7 +286,26 @@ struct ItemEvaluation<'a> {
 
 /// Evaluate one item into a preliminary outcome, a pending marker, or a
 /// removal candidate.
-fn evaluate_item(evaluation: ItemEvaluation<'_>, item: &StoredReportItem) {
+/// Record one preliminary `skipped` outcome for an item.
+fn insert_skipped(evaluation: &mut ItemEvaluation<'_>, item: &StoredReportItem, reason: &str) {
+    evaluation
+        .preliminary
+        .insert(item.item_id.clone(), skipped(&item.item_id, reason));
+}
+
+/// Whether the local user has an approving decision recorded for an item.
+fn has_local_approval(context: &DecisionContext, item_id: &str) -> bool {
+    context.decisions.iter().any(|record| {
+        (record.item_id.as_str(), &record.source, &record.decision)
+            == (
+                item_id,
+                &super::decisions::DecisionSource::LocalUser,
+                &super::decisions::DecisionKind::Approve,
+            )
+    })
+}
+
+fn evaluate_item(mut evaluation: ItemEvaluation<'_>, item: &StoredReportItem) {
     let records: Vec<_> = evaluation
         .context
         .decisions
@@ -295,51 +314,28 @@ fn evaluate_item(evaluation: ItemEvaluation<'_>, item: &StoredReportItem) {
         .cloned()
         .collect();
     match effective_decision(&records) {
-        EffectiveDecision::None => {
-            evaluation
-                .preliminary
-                .insert(item.item_id.clone(), skipped(&item.item_id, "no_approval"));
-        }
-        EffectiveDecision::Reject => {
-            evaluation
-                .preliminary
-                .insert(item.item_id.clone(), skipped(&item.item_id, "rejected"));
-        }
-        EffectiveDecision::Defer => {
-            evaluation
-                .preliminary
-                .insert(item.item_id.clone(), skipped(&item.item_id, "deferred"));
-        }
+        EffectiveDecision::None => insert_skipped(&mut evaluation, item, "no_approval"),
+        EffectiveDecision::Reject => insert_skipped(&mut evaluation, item, "rejected"),
+        EffectiveDecision::Defer => insert_skipped(&mut evaluation, item, "deferred"),
         EffectiveDecision::Approve | EffectiveDecision::ApproveLocal => {
             evaluate_approval(evaluation, item);
         }
     }
 }
 
-fn evaluate_approval(evaluation: ItemEvaluation<'_>, item: &StoredReportItem) {
+fn evaluate_approval(mut evaluation: ItemEvaluation<'_>, item: &StoredReportItem) {
     if item.risk == Risk::Protected {
-        evaluation.preliminary.insert(
-            item.item_id.clone(),
-            skipped(&item.item_id, "protected_path"),
-        );
+        insert_skipped(&mut evaluation, item, "protected_path");
         return;
     }
     // `Unknown` is hard-skipped unless the CURRENT settings allow deleting
     // unknown items — for agent and local approval alike (the GUI preview
     // gate). `Protected` above is never allowed through.
     if item.risk == Risk::Unknown && !evaluation.settings.allow_delete_unknown {
-        evaluation.preliminary.insert(
-            item.item_id.clone(),
-            skipped(&item.item_id, "unknown_not_allowed"),
-        );
+        insert_skipped(&mut evaluation, item, "unknown_not_allowed");
         return;
     }
-    let local = evaluation.context.decisions.iter().any(|record| {
-        record.item_id == item.item_id
-            && record.source == super::decisions::DecisionSource::LocalUser
-            && record.decision == super::decisions::DecisionKind::Approve
-    });
-    let sufficient = local
+    let sufficient = has_local_approval(evaluation.context, &item.item_id)
         || agent_approval_sufficient(TrustApprovalQuery {
             rules: &evaluation.context.trust_rules,
             pairing_id: &evaluation.context.job.pairing_id,
@@ -349,19 +345,12 @@ fn evaluate_approval(evaluation: ItemEvaluation<'_>, item: &StoredReportItem) {
         });
     if !sufficient {
         evaluation.pending_ids.push(item.item_id.clone());
-        evaluation.preliminary.insert(
-            item.item_id.clone(),
-            skipped(&item.item_id, "pending_local_confirmation"),
-        );
+        insert_skipped(&mut evaluation, item, "pending_local_confirmation");
         return;
     }
     match build_validated_item(item, evaluation.settings, evaluation.targets) {
         Ok(validated) => evaluation.candidates.push(validated),
-        Err(reason) => {
-            evaluation
-                .preliminary
-                .insert(item.item_id.clone(), skipped(&item.item_id, reason));
-        }
+        Err(reason) => insert_skipped(&mut evaluation, item, reason),
     }
 }
 
@@ -750,26 +739,41 @@ mod tests {
             .expect("submit decisions");
     }
 
+    /// The all-deleted report every fake runner returns for its items.
+    fn deleted_report(items: Vec<ValidatedItem>) -> CleanReport {
+        CleanReport {
+            items: items
+                .into_iter()
+                .map(|item| sweeper_core::remover::ItemCleanResult {
+                    id: item.id().to_string(),
+                    path: item.path().to_string(),
+                    status: "deleted".to_string(),
+                    reason: String::new(),
+                    bytes_deleted: item.size_bytes(),
+                })
+                .collect(),
+            bytes_freed: 0,
+            skipped_count: 0,
+            aborted: false,
+            abort_reason: None,
+            journal_errors: Vec::new(),
+        }
+    }
+
     fn fake_runner(calls: Arc<AtomicUsize>) -> CleanRunner {
         Arc::new(move |items: Vec<ValidatedItem>, _opts| {
             calls.fetch_add(items.len(), Ordering::SeqCst);
-            Ok(CleanReport {
-                items: items
-                    .into_iter()
-                    .map(|item| sweeper_core::remover::ItemCleanResult {
-                        id: item.id().to_string(),
-                        path: item.path().to_string(),
-                        status: "deleted".to_string(),
-                        reason: String::new(),
-                        bytes_deleted: item.size_bytes(),
-                    })
-                    .collect(),
-                bytes_freed: 0,
-                skipped_count: 0,
-                aborted: false,
-                abort_reason: None,
-                journal_errors: Vec::new(),
-            })
+            Ok(deleted_report(items))
+        })
+    }
+
+    /// A fake runner that pauses first, so a duplicate execution launched
+    /// concurrently observes the first claim still in progress.
+    fn slow_runner(calls: Arc<AtomicUsize>) -> CleanRunner {
+        Arc::new(move |items: Vec<ValidatedItem>, _opts| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            calls.fetch_add(items.len(), Ordering::SeqCst);
+            Ok(deleted_report(items))
         })
     }
 
@@ -806,8 +810,11 @@ mod tests {
         })
     }
 
-    fn execute_at(
-        spec: ExecuteAtSpec<'_>,
+    /// The single `execute_plan` call every test execute helper funnels
+    /// through (pairing-1, no journal dir, no lock deadline).
+    fn run_execute(
+        spec: ExecuteFullSpec<'_>,
+        now_unix_secs: u64,
     ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
         super::execute_plan(
             spec.store,
@@ -816,16 +823,34 @@ mod tests {
                 pairing_id: Some("pairing-1"),
                 expected_plan_version: spec.version,
                 idempotency_key: spec.key,
-                now_unix_secs: spec.now_unix_secs,
+                now_unix_secs,
                 lock_deadline: None,
+                settings: spec.settings,
+                runner: spec.runner,
+                journal_base_dir: None,
+                before_run_hook: spec.before_run_hook,
+            },
+        )
+    }
+
+    fn execute_at(
+        spec: ExecuteAtSpec<'_>,
+    ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
+        let now_unix_secs = spec.now_unix_secs;
+        run_execute(
+            ExecuteFullSpec {
+                store: spec.store,
+                job_id: spec.job_id,
+                version: spec.version,
+                key: spec.key,
+                runner: spec.runner,
                 settings: SweeperSettings {
                     min_age_hours: spec.min_age_hours,
                     ..Default::default()
                 },
-                runner: spec.runner,
-                journal_base_dir: None,
                 before_run_hook: None,
             },
+            now_unix_secs,
         )
     }
 
@@ -842,40 +867,7 @@ mod tests {
     fn execute_full(
         spec: ExecuteFullSpec<'_>,
     ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
-        super::execute_plan(
-            spec.store,
-            ExecutePlanParams {
-                job_id: spec.job_id,
-                pairing_id: Some("pairing-1"),
-                expected_plan_version: spec.version,
-                idempotency_key: spec.key,
-                now_unix_secs: 1_800_000_000,
-                lock_deadline: None,
-                settings: spec.settings,
-                runner: spec.runner,
-                journal_base_dir: None,
-                before_run_hook: spec.before_run_hook,
-            },
-        )
-    }
-
-    fn execute_with_settings(
-        store: &JobStore,
-        job_id: &str,
-        version: u64,
-        key: &str,
-        runner: &CleanRunner,
-        settings: SweeperSettings,
-    ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
-        execute_full(ExecuteFullSpec {
-            store,
-            job_id,
-            version,
-            key,
-            runner,
-            settings,
-            before_run_hook: None,
-        })
+        run_execute(spec, 1_800_000_000)
     }
 
     fn outcome<'a>(
@@ -911,6 +903,49 @@ mod tests {
             root,
             file,
             canary,
+        }
+    }
+
+    struct ApprovedDiskJob {
+        job_id: String,
+        calls: Arc<AtomicUsize>,
+        version: u64,
+    }
+
+    struct ApprovedDiskJobSpec<'a> {
+        store: &'a JobStore,
+        file: &'a std::path::Path,
+        root: &'a std::path::Path,
+        category: &'a str,
+        risk: Risk,
+        rule_risk: &'a str,
+    }
+
+    /// One on-disk item with a trust rule for its category/risk and an
+    /// agent approval: the shared arrange phase of the single-item
+    /// execution tests. The caller picks the runner (fake or slow) over
+    /// the returned call counter and executes at the returned version.
+    fn approved_disk_job(spec: ApprovedDiskJobSpec<'_>) -> ApprovedDiskJob {
+        let job_id = completed_job(
+            spec.store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: spec.category,
+                risk: spec.risk,
+                path: spec.file,
+                root: spec.root,
+            })],
+        );
+        let _ = spec
+            .store
+            .replace_trust_rules(vec![rule(spec.category, spec.rule_risk)], 1500);
+        decide(spec.store, &job_id, vec![("item-1", DecisionKind::Approve)]);
+        let version = spec.store.plan_version(&job_id).expect("version");
+        ApprovedDiskJob {
+            job_id,
+            calls: Arc::new(AtomicUsize::new(0)),
+            version,
         }
     }
 
@@ -1225,37 +1260,38 @@ mod tests {
         assert!(fixture.file.exists(), "too-recent file must survive");
     }
 
-    fn tier3_job(store: &JobStore, fixture: &SandboxFixture) -> String {
-        completed_job(
-            store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "windows-temp",
-                risk: Risk::Caution,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        )
-    }
-
     #[test]
     fn tier_disabled_at_execution_skips_target_disabled_tier_on_proceeds() {
         let fixture = sandbox_fixture();
         let store = JobStore::new_in_memory();
-        let job_id = tier3_job(&store, &fixture);
-        let _ = store.replace_trust_rules(vec![rule("windows-temp", "Caution")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let ApprovedDiskJob {
+            job_id,
+            calls,
+            version,
+        } = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.file,
+            root: &fixture.root,
+            category: "windows-temp",
+            risk: Risk::Caution,
+            rule_risk: "Caution",
+        });
         let runner = fake_runner(Arc::clone(&calls));
-        let version = store.plan_version(&job_id).expect("version");
 
         let off = SweeperSettings {
             enable_tier3: false,
             ..Default::default()
         };
-        let result = execute_with_settings(&store, &job_id, version, "exec-1", &runner, off)
-            .expect("execute tier off");
+        let result = execute_full(ExecuteFullSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            settings: off,
+            before_run_hook: None,
+        })
+        .expect("execute tier off");
         assert_eq!(
             outcome(&result, "item-1").reason.as_deref(),
             Some("target_disabled")
@@ -1270,8 +1306,16 @@ mod tests {
             enable_tier3: true,
             ..Default::default()
         };
-        let result = execute_with_settings(&store, &job_id, version, "exec-2", &runner, on)
-            .expect("execute tier on");
+        let result = execute_full(ExecuteFullSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-2",
+            runner: &runner,
+            settings: on,
+            before_run_hook: None,
+        })
+        .expect("execute tier on");
         assert_eq!(outcome(&result, "item-1").status.label(), "deleted");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
@@ -1281,22 +1325,19 @@ mod tests {
         let fixture = sandbox_fixture();
         let store = JobStore::new_in_memory();
         // Embedded user-temp is Safe; the stored item claims Caution.
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Caution,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Caution")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let ApprovedDiskJob {
+            job_id,
+            calls,
+            version,
+        } = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.file,
+            root: &fixture.root,
+            category: "user-temp",
+            risk: Risk::Caution,
+            rule_risk: "Caution",
+        });
         let runner = fake_runner(Arc::clone(&calls));
-        let version = store.plan_version(&job_id).expect("version");
         let result = execute(ExecuteSpec {
             store: &store,
             job_id: &job_id,
@@ -1348,22 +1389,19 @@ mod tests {
     fn custom_path_removed_from_settings_skips_present_proceeds() {
         let fixture = custom_fixture();
         let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "custom-path-1",
-                risk: Risk::Caution,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("custom-path-1", "Caution")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let ApprovedDiskJob {
+            job_id,
+            calls,
+            version,
+        } = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.file,
+            root: &fixture.root,
+            category: "custom-path-1",
+            risk: Risk::Caution,
+            rule_risk: "Caution",
+        });
         let runner = fake_runner(Arc::clone(&calls));
-        let version = store.plan_version(&job_id).expect("version");
         let root = fixture.root.to_string_lossy().into_owned();
 
         // Removed from current settings.custom_paths: skip, no runner.
@@ -1371,8 +1409,16 @@ mod tests {
             custom_paths: Vec::new(),
             ..Default::default()
         };
-        let result = execute_with_settings(&store, &job_id, version, "exec-1", &runner, removed)
-            .expect("execute removed");
+        let result = execute_full(ExecuteFullSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            settings: removed,
+            before_run_hook: None,
+        })
+        .expect("execute removed");
         assert_eq!(
             outcome(&result, "item-1").reason.as_deref(),
             Some("custom_path_invalid")
@@ -1389,8 +1435,16 @@ mod tests {
             custom_paths: vec![root],
             ..Default::default()
         };
-        let result = execute_with_settings(&store, &job_id, version, "exec-2", &runner, present)
-            .expect("execute present");
+        let result = execute_full(ExecuteFullSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-2",
+            runner: &runner,
+            settings: present,
+            before_run_hook: None,
+        })
+        .expect("execute present");
         assert_eq!(
             outcome(&result, "item-1").status.label(),
             "deleted",
@@ -1404,22 +1458,19 @@ mod tests {
     fn execution_replay_returns_recorded_completed_regardless_of_presented_version() {
         let fixture = sandbox_fixture();
         let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let ApprovedDiskJob {
+            job_id,
+            calls,
+            version,
+        } = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.file,
+            root: &fixture.root,
+            category: "user-temp",
+            risk: Risk::Safe,
+            rule_risk: "Safe",
+        });
         let runner = fake_runner(Arc::clone(&calls));
-        let version = store.plan_version(&job_id).expect("version");
         let first = execute(ExecuteSpec {
             store: &store,
             job_id: &job_id,
@@ -1481,8 +1532,16 @@ mod tests {
             allow_delete_unknown: false,
             ..Default::default()
         };
-        let result = execute_with_settings(&store, &job_id, version, "exec-1", &runner, denied)
-            .expect("execute unknown denied");
+        let result = execute_full(ExecuteFullSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            settings: denied,
+            before_run_hook: None,
+        })
+        .expect("execute unknown denied");
         assert_eq!(outcome(&result, "item-1").status.label(), "skipped");
         assert_eq!(calls.load(Ordering::SeqCst), 0, "Unknown gated: no runner");
 
@@ -1491,8 +1550,16 @@ mod tests {
             allow_delete_unknown: true,
             ..Default::default()
         };
-        let result = execute_with_settings(&store, &job_id, version, "exec-2", &runner, allowed)
-            .expect("execute unknown allowed");
+        let result = execute_full(ExecuteFullSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-2",
+            runner: &runner,
+            settings: allowed,
+            before_run_hook: None,
+        })
+        .expect("execute unknown allowed");
         // With the setting on, local approval proceeds to classification;
         // the stored Unknown risk disagrees with embedded Safe, so the
         // honest outcome is classification_changed, still no runner call
@@ -1722,43 +1789,19 @@ mod tests {
     fn concurrent_duplicate_execute_runs_removal_once() {
         let fixture = sandbox_fixture();
         let store = std::sync::Arc::new(JobStore::new_in_memory());
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let version = store.plan_version(&job_id).expect("version");
-        let calls = Arc::new(AtomicUsize::new(0));
-        let slow_calls = Arc::clone(&calls);
-        let runner: CleanRunner = Arc::new(move |items: Vec<ValidatedItem>, _opts| {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            slow_calls.fetch_add(items.len(), Ordering::SeqCst);
-            Ok(CleanReport {
-                items: items
-                    .into_iter()
-                    .map(|item| sweeper_core::remover::ItemCleanResult {
-                        id: item.id().to_string(),
-                        path: item.path().to_string(),
-                        status: "deleted".to_string(),
-                        reason: String::new(),
-                        bytes_deleted: item.size_bytes(),
-                    })
-                    .collect(),
-                bytes_freed: 0,
-                skipped_count: 0,
-                aborted: false,
-                abort_reason: None,
-                journal_errors: Vec::new(),
-            })
+        let ApprovedDiskJob {
+            job_id,
+            calls,
+            version,
+        } = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.file,
+            root: &fixture.root,
+            category: "user-temp",
+            risk: Risk::Safe,
+            rule_risk: "Safe",
         });
+        let runner: CleanRunner = slow_runner(Arc::clone(&calls));
         let barrier = Arc::new(std::sync::Barrier::new(2));
         let mut handles = Vec::new();
         for _ in 0..2 {
@@ -1797,15 +1840,14 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
     }
 
-    #[test]
-    fn clean_reason_mapping_covers_every_remover_reason_string() {
-        // Every distinct reason template emitted by sweeper-core's remover
-        // (revalidation / prechecks / traversal / case_variant /
-        // whole-cache / remover.rs), at its honest fixed code. The
-        // reparse "(cloud/unknown)" string maps to generic link_point:
-        // the same string covers non-cloud reparse tags, and true cloud
-        // placeholders are assigned before the runner ever sees them.
-        let cases: &[(&str, &str)] = &[
+    /// Every distinct reason template emitted by sweeper-core's remover
+    /// (revalidation / prechecks / traversal / case_variant /
+    /// whole-cache / remover.rs), at its honest fixed code. The
+    /// reparse "(cloud/unknown)" string maps to generic link_point:
+    /// the same string covers non-cloud reparse tags, and true cloud
+    /// placeholders are assigned before the runner ever sees them.
+    fn clean_reason_cases() -> &'static [(&'static str, &'static str)] {
+        &[
             ("Skipped: protected path", "protected_path"),
             ("Skipped: protected container root", "protected_path"),
             ("Skipped: file changed since preview", "identity_changed"),
@@ -1887,8 +1929,12 @@ mod tests {
                 "skipped",
             ),
             ("", "skipped"),
-        ];
-        for (reason, expected) in cases {
+        ]
+    }
+
+    #[test]
+    fn clean_reason_mapping_covers_every_remover_reason_string() {
+        for (reason, expected) in clean_reason_cases() {
             let mapped = super::map_clean_reason(reason);
             assert_eq!(mapped, *expected, "reason: {reason}");
             assert!(

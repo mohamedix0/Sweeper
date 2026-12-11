@@ -59,6 +59,81 @@ function JobReport(props: {
   );
 }
 
+function canExecuteJob(job: ScanJob, canExecute: boolean): boolean {
+  return (
+    canExecute &&
+    job.status === 'Completed' &&
+    job.planVersion !== undefined &&
+    job.planVersion !== ''
+  );
+}
+
+function JobCancelControl(props: {
+  job: ScanJob;
+  busy: boolean;
+  onCancel: (jobId: string) => void;
+}) {
+  const { job, busy, onCancel } = props;
+  return (
+    <>
+      {' '}
+      <span role="status">{job.cancelRequested ? 'Cancellation requested' : ''}</span>
+      <button
+        type="button"
+        disabled={busy || job.cancelRequested}
+        onClick={() => onCancel(job.jobId)}
+        aria-label={`Cancel scan job (${job.principalName})`}
+      >
+        Cancel
+      </button>
+    </>
+  );
+}
+
+function ExecutePlanButton(props: {
+  job: ScanJob;
+  busy: boolean;
+  onExecute: (jobId: string, planVersion: string) => void;
+}) {
+  const { job, busy, onExecute } = props;
+  return (
+    <button
+      type="button"
+      disabled={busy}
+      onClick={() => onExecute(job.jobId, job.planVersion as string)}
+      aria-label={`Execute plan (${job.principalName})`}
+    >
+      Execute plan
+    </button>
+  );
+}
+
+function JobCategorySummaries(props: { job: ScanJob }) {
+  const { job } = props;
+  if (job.categories.length === 0) return null;
+  return (
+    <ul aria-label="Scan job category summaries">
+      {job.categories.map((category) => (
+        <li key={category.category}>
+          <span>{category.label}</span>{' '}
+          <span>{category.risk}</span>{' '}
+          <span>{formatBytes({ bytes: category.sizeBytes })}</span>{' '}
+          <span>{category.itemCount} items</span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+// A cached page still reporting an active status for a job that has since
+// reached a terminal state predates the completion (stale).
+function isStaleSnapshot(
+  jobStatus: ScanJob['status'],
+  pageStatus: ScanReportPage['status'],
+): boolean {
+  return !isActiveStatus(jobStatus) && isActiveStatus(pageStatus);
+}
+
 function JobEntry(props: {
   job: ScanJob;
   busy: boolean;
@@ -70,8 +145,6 @@ function JobEntry(props: {
   onExecute: (jobId: string, planVersion: string) => void;
 }) {
   const { job, busy, canExecute, report, onCancel, onViewReport, onLoadMore, onExecute } = props;
-  const showExecute =
-    canExecute && job.status === 'Completed' && job.planVersion !== undefined && job.planVersion !== '';
   return (
     <li>
       <span>{job.principalName}</span>{' '}
@@ -83,20 +156,7 @@ function JobEntry(props: {
       <span>{job.scannedItems} items scanned</span>{' '}
       <span>plan v{job.planVersion}</span>
       {job.failureReason ? <span> ({job.failureReason})</span> : null}
-      {isActive(job) ? (
-        <>
-          {' '}
-          <span role="status">{job.cancelRequested ? 'Cancellation requested' : ''}</span>
-          <button
-            type="button"
-            disabled={busy || job.cancelRequested}
-            onClick={() => onCancel(job.jobId)}
-            aria-label={`Cancel scan job (${job.principalName})`}
-          >
-            Cancel
-          </button>
-        </>
-      ) : null}{' '}
+      {isActive(job) ? <JobCancelControl job={job} busy={busy} onCancel={onCancel} /> : null}{' '}
       <button
         type="button"
         disabled={busy}
@@ -105,28 +165,10 @@ function JobEntry(props: {
       >
         View report
       </button>{' '}
-      {showExecute ? (
-        <button
-          type="button"
-          disabled={busy}
-          onClick={() => onExecute(job.jobId, job.planVersion as string)}
-          aria-label={`Execute plan (${job.principalName})`}
-        >
-          Execute plan
-        </button>
+      {canExecuteJob(job, canExecute) ? (
+        <ExecutePlanButton job={job} busy={busy} onExecute={onExecute} />
       ) : null}
-      {job.categories.length > 0 ? (
-        <ul aria-label="Scan job category summaries">
-          {job.categories.map((category) => (
-            <li key={category.category}>
-              <span>{category.label}</span>{' '}
-              <span>{category.risk}</span>{' '}
-              <span>{formatBytes({ bytes: category.sizeBytes })}</span>{' '}
-              <span>{category.itemCount} items</span>
-            </li>
-          ))}
-        </ul>
-      ) : null}
+      <JobCategorySummaries job={job} />
       {report ? (
         <JobReport page={report} jobStatus={job.status} busy={busy} onLoadMore={onLoadMore} />
       ) : null}
@@ -236,9 +278,7 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
         if (reportRequestSeqRef.current.get(jobId) !== seq) return 'superseded';
         const currentJob = jobsRef.current.find((job) => job.jobId === jobId);
         const stale =
-          currentJob !== undefined &&
-          !isActiveStatus(currentJob.status) &&
-          isActiveStatus(page.status);
+          currentJob !== undefined && isStaleSnapshot(currentJob.status, page.status);
         if (!stale) {
           setReport(jobId, page);
           return 'applied';
@@ -267,11 +307,7 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
       // already matches a terminal job are preserved untouched.
       const staleReports = result.filter((job) => {
         const cached = reportsRef.current[job.jobId];
-        return (
-          cached !== undefined &&
-          !isActiveStatus(job.status) &&
-          isActiveStatus(cached.status)
-        );
+        return cached !== undefined && isStaleSnapshot(job.status, cached.status);
       });
       setJobs(result);
       setListError(null);
@@ -311,9 +347,7 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
   const hasActive = jobs.some(isActive);
   const hasStaleReport = jobs.some((job) => {
     const cached = reports[job.jobId];
-    return (
-      cached !== undefined && !isActiveStatus(job.status) && isActiveStatus(cached.status)
-    );
+    return cached !== undefined && isStaleSnapshot(job.status, cached.status);
   });
   const shouldPoll = hasActive || hasStaleReport;
   useEffect(() => {

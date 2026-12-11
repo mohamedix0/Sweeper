@@ -15,7 +15,7 @@ use crate::pairing::random_hex;
 use super::audit::record;
 use super::model::{CreateJobParams, JobError, JobProgress, JobStatus, StoredJob};
 use super::pending::{apply_pending_overlay, PendingTerminal};
-use super::store::{find_owned, JobStore, LockedStateContext};
+use super::store::{find_owned, JobStore, JobsState, LockedStateContext};
 
 /// Parameters for one job-metadata read (the non-`self` arguments of
 /// `get_inner`): the handle and owning pairing, the caller's lock
@@ -36,6 +36,33 @@ struct GetJobQuery<'a> {
 pub(crate) fn bounded_lock_deadline(lock_deadline: Option<Instant>) -> Instant {
     let own_deadline = Instant::now() + Duration::from_millis(250);
     lock_deadline.map_or(own_deadline, |deadline| deadline.min(own_deadline))
+}
+
+/// Move every still-active job to `Interrupted`; `true` when any changed.
+fn interrupt_active_jobs(state: &mut JobsState, now: u64) -> bool {
+    let mut dirty = false;
+    for job in &mut state.jobs {
+        if job.status.is_active() {
+            job.status = JobStatus::Interrupted;
+            job.updated_at_unix_secs = now;
+            dirty = true;
+        }
+    }
+    dirty
+}
+
+/// Move every still-claimed execution to `Abandoned` (results cleared);
+/// `true` when any changed.
+fn abandon_in_progress_executions(state: &mut JobsState) -> bool {
+    let mut dirty = false;
+    for record in &mut state.executions {
+        if record.state == super::decisions::ExecutionState::InProgress {
+            record.state = super::decisions::ExecutionState::Abandoned;
+            record.results.clear();
+            dirty = true;
+        }
+    }
+    dirty
 }
 
 impl JobStore {
@@ -261,22 +288,9 @@ impl JobStore {
                 lock_deadline: None,
             },
             |state| {
-                let mut dirty = false;
-                for job in &mut state.jobs {
-                    if job.status.is_active() {
-                        job.status = JobStatus::Interrupted;
-                        job.updated_at_unix_secs = now;
-                        dirty = true;
-                    }
-                }
-                for record in &mut state.executions {
-                    if record.state == super::decisions::ExecutionState::InProgress {
-                        record.state = super::decisions::ExecutionState::Abandoned;
-                        record.results.clear();
-                        dirty = true;
-                    }
-                }
-                (Ok(()), dirty)
+                let interrupted = interrupt_active_jobs(state, now);
+                let abandoned = abandon_in_progress_executions(state);
+                (Ok(()), interrupted || abandoned)
             },
         )
     }
