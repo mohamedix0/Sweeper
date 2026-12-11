@@ -227,9 +227,11 @@ fn execute_claimed(
     complete_execution_bounded(
         store,
         params,
-        owner_pairing,
-        results.clone(),
-        removal_started,
+        CompleteExecutionBoundedRequest {
+            owner_pairing,
+            results: results.clone(),
+            removal_started,
+        },
     )?;
     Ok(PlanExecution {
         job_id: params.job_id.to_string(),
@@ -290,6 +292,17 @@ fn abandon_claimed(
     Err(last_error)
 }
 
+/// Settlement inputs for [`complete_execution_bounded`] (everything it
+/// needs besides the store and the caller's execution params).
+struct CompleteExecutionBoundedRequest<'a> {
+    /// Owner pairing recorded on the claim.
+    owner_pairing: &'a str,
+    /// Per-item outcomes to record durably.
+    results: Vec<ItemExecutionResult>,
+    /// Whether removal actually started (durable marker set).
+    removal_started: bool,
+}
+
 /// Record a claimed execution's results with bounded retry; on exhaustion
 /// abandon the claim to its terminal state (so a fresh-key execution can
 /// proceed) and return the fixed recovery error. Outcomes are first
@@ -300,10 +313,13 @@ fn abandon_claimed(
 fn complete_execution_bounded(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
-    owner_pairing: &str,
-    results: Vec<ItemExecutionResult>,
-    removal_started: bool,
+    request: CompleteExecutionBoundedRequest<'_>,
 ) -> Result<(), JobError> {
+    let CompleteExecutionBoundedRequest {
+        owner_pairing,
+        results,
+        removal_started,
+    } = request;
     // Round-13 (#5) + round-15 (#3/#4): removal has ALREADY RUN, so
     // settlement never reuses the caller's (possibly expired) request
     // deadline — and no single step's lock wait may exhaust the budget
