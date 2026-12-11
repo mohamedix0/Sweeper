@@ -498,13 +498,23 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
           request.planVersion,
           request.idempotencyKey,
         );
-        clearPendingExecution({ jobId });
+        clearPendingExecution({
+          jobId,
+          planVersion: request.planVersion,
+          idempotencyKey: request.idempotencyKey,
+        });
         // A successful response can still carry per-item failures: show the
         // outcome summary instead of discarding the results.
         setExecutionNotice(summarizeExecution(result.results));
         await reload();
       } catch (e) {
-        if (isStalePlanError({ error: e })) clearPendingExecution({ jobId });
+        if (isStalePlanError({ error: e })) {
+          clearPendingExecution({
+            jobId,
+            planVersion: request.planVersion,
+            idempotencyKey: request.idempotencyKey,
+          });
+        }
         throw e;
       }
     });

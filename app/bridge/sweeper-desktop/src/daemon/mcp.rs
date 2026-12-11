@@ -293,7 +293,7 @@ impl<C: Clock> DaemonService<C> {
             },
         ) {
             Ok(payload) => jsonrpc_ok(call.id, tool_result(payload)),
-            Err(error) => decision_error_response(call.id, error),
+            Err(error) => execute_error_response(call.id, error),
         }
     }
 
@@ -568,6 +568,24 @@ fn job_error_response(id: &Value, error: JobError) -> (u16, Value) {
     }
 }
 
+/// Execute-tool error mapping (round-15 #6): an in-progress claim on an
+/// EXECUTION retry carries the original-idempotency-key instruction on
+/// top of wait-first + stuck-restart fallback. Every other error keeps
+/// the generic decision mapping.
+fn execute_error_response(id: &Value, error: DecisionServiceError) -> (u16, Value) {
+    if let DecisionServiceError::Job(JobError::ExecutionInProgress { owner_kind }) = &error {
+        return jsonrpc_error(
+            id,
+            -32012,
+            &format!(
+                "execution already in progress for this plan; {}",
+                owner_kind.execution_wait_hint()
+            ),
+        );
+    }
+    decision_error_response(id, error)
+}
+
 /// Map a decision/execution service failure to its JSON-RPC shape. The
 /// stale-plan message is actionable: it names the current version.
 fn decision_error_response(id: &Value, error: DecisionServiceError) -> (u16, Value) {
@@ -715,12 +733,15 @@ mod tests {
         }
     }
 
-    /// Round-13 (#8): `ExecutionInProgress` may be a HEALTHY LIVE
-    /// execution, so guidance says WAIT and retry — for either owner
-    /// kind. Restart + original-key guidance belongs to
-    /// `AbandonFailed` only (covered separately below).
+    /// Round-13 (#8) + round-15 (#6): `ExecutionInProgress` may be a
+    /// HEALTHY LIVE execution, so guidance says WAIT first — then, for a
+    /// claim that remains stuck (e.g. its GUI died mid-execution and no
+    /// sweep has run), an owner-specific restart fallback. The generic
+    /// mapping carries NO idempotency-key demand (keyless operations
+    /// share it); the execute-tool mapping adds the original-key
+    /// instruction (tested below).
     #[test]
-    fn execution_in_progress_guidance_says_wait_not_restart() {
+    fn execution_in_progress_guidance_says_wait_first_then_restart_fallback() {
         for owner_kind in [
             crate::jobs::ClaimOwnerKind::Gui,
             crate::jobs::ClaimOwnerKind::Daemon,
@@ -730,17 +751,48 @@ mod tests {
                 JobError::ExecutionInProgress { owner_kind },
             );
             let text = body.to_string();
+            let wait_at = text
+                .find("wait for the running execution to finish")
+                .expect("live-claim guidance must say wait first");
+            let restart_at = text
+                .find("remains stuck")
+                .expect("stuck-claim fallback must be named");
+            assert!(wait_at < restart_at, "wait must come first: {text}");
             assert!(
-                text.contains("wait for the running execution to finish"),
-                "live-claim guidance must say wait: {text}"
-            );
-            assert!(
-                !text.contains("restart"),
-                "live-claim guidance must not prescribe a restart: {text}"
+                text.contains("restart the daemon") || text.contains("close and reopen the GUI"),
+                "fallback must name the owning application: {text}"
             );
             assert!(
                 !text.contains("original idempotency key"),
-                "live-claim guidance must not demand an idempotency key: {text}"
+                "generic guidance must not demand an idempotency key: {text}"
+            );
+        }
+    }
+
+    /// Round-15 (#6): the EXECUTE tool mapping adds the original-key
+    /// instruction on top of wait-first + stuck-restart fallback.
+    #[test]
+    fn execute_tool_in_progress_guidance_names_original_key() {
+        for owner_kind in [
+            crate::jobs::ClaimOwnerKind::Gui,
+            crate::jobs::ClaimOwnerKind::Daemon,
+        ] {
+            let (_, body) = execute_error_response(
+                &json!("req-1"),
+                DecisionServiceError::Job(JobError::ExecutionInProgress { owner_kind }),
+            );
+            let text = body.to_string();
+            assert!(
+                text.contains("wait for the running execution to finish"),
+                "execute guidance must say wait first: {text}"
+            );
+            assert!(
+                text.contains("original idempotency key"),
+                "execute guidance must name the original key: {text}"
+            );
+            assert!(
+                text.contains("remains stuck"),
+                "execute guidance must carry the stuck fallback: {text}"
             );
         }
     }

@@ -95,6 +95,10 @@ pub struct JobStore {
     /// (`PersistFailed`) before the real write is attempted. Always zero in
     /// production wiring.
     pub(crate) injected_abandon_failures: AtomicU32,
+    /// Test seam: the next N `record_execution_outcomes` attempts fail
+    /// transiently (`PersistFailed`) before the real write. Always zero
+    /// in production wiring.
+    pub(crate) injected_outcome_failures: AtomicU32,
 }
 
 impl JobStore {
@@ -105,6 +109,7 @@ impl JobStore {
             injected_finish_failures: AtomicU32::new(0),
             injected_complete_failures: AtomicU32::new(0),
             injected_abandon_failures: AtomicU32::new(0),
+            injected_outcome_failures: AtomicU32::new(0),
         }
     }
 
@@ -193,6 +198,17 @@ impl JobStore {
 
     pub(crate) fn consume_injected_finish_failure(&self) -> bool {
         Self::consume_injected_failure(&self.injected_finish_failures)
+    }
+
+    /// Test seam: make the next `count` outcome-checkpoint attempts fail
+    /// transiently so post-removal settlement recovery can be exercised.
+    pub fn inject_outcome_failures(&self, count: u32) {
+        self.injected_outcome_failures
+            .store(count, Ordering::SeqCst);
+    }
+
+    pub(crate) fn consume_injected_outcome_failure(&self) -> bool {
+        Self::consume_injected_failure(&self.injected_outcome_failures)
     }
 
     /// The jobs file belonging to a daemon state file: a sibling named

@@ -275,15 +275,43 @@ impl ClaimOwnerKind {
         }
     }
 
-    /// Guidance for a LIVE in-progress claim (round-13 #8): the claim
-    /// may be a healthy running execution, so callers WAIT and retry —
-    /// no restart, and no idempotency-key demand (several guarded
-    /// operations, e.g. pending resolution, carry no key at all). The
-    /// owner-specific restart + original-key recovery above is
-    /// reserved for `AbandonFailed`, where stranding is known.
+    /// Guidance for a LIVE in-progress claim (round-13 #8 + round-15
+    /// #6): the claim may be a healthy running execution, so callers
+    /// WAIT and retry FIRST. If the claim remains stuck — e.g. the
+    /// owning GUI died mid-execution and no sweep has run — the
+    /// fallback names the owning application to restart (its startup
+    /// sweep reclaims the dead owner). No idempotency-key demand here:
+    /// several guarded operations (e.g. pending resolution) carry no
+    /// key at all. Execution retries use [`Self::execution_wait_hint`].
     pub fn wait_hint(self) -> &'static str {
-        let _ = self;
-        "wait for the running execution to finish, then retry"
+        match self {
+            Self::Gui => {
+                "wait for the running execution to finish, then retry; \
+                 if the claim remains stuck, close and reopen the GUI"
+            }
+            Self::Daemon => {
+                "wait for the running execution to finish, then retry; \
+                 if the claim remains stuck, restart the daemon"
+            }
+        }
+    }
+
+    /// [`Self::wait_hint`] for an EXECUTION retry (round-15 #6): the
+    /// retry must reuse the ORIGINAL idempotency key so preserved
+    /// outcomes replay instead of removal re-running.
+    pub fn execution_wait_hint(self) -> &'static str {
+        match self {
+            Self::Gui => {
+                "wait for the running execution to finish, then retry with the original \
+                 idempotency key; if the claim remains stuck, close and reopen the GUI \
+                 and retry with the original idempotency key"
+            }
+            Self::Daemon => {
+                "wait for the running execution to finish, then retry with the original \
+                 idempotency key; if the claim remains stuck, restart the daemon \
+                 and retry with the original idempotency key"
+            }
+        }
     }
 }
 

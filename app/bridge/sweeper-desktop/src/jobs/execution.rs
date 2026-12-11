@@ -28,7 +28,7 @@ use super::decisions::{
     agent_approval_sufficient, effective_decision, AbandonExecutionParams, ClaimExecutionParams,
     CompleteExecutionParams, DecisionContext, DecisionContextQuery, EffectiveDecision,
     EnsurePendingParams, ExecutionClaim, ItemExecutionResult, ItemOutcomeStatus,
-    RecordExecutionOutcomesParams, TrustApprovalQuery,
+    MarkRemovalStartedParams, RecordExecutionOutcomesParams, TrustApprovalQuery,
 };
 use super::model::{ClaimOwnerKind, JobError, StoredReportItem};
 use super::store::JobStore;
@@ -297,44 +297,59 @@ fn complete_execution_bounded(
     owner_pairing: &str,
     results: Vec<ItemExecutionResult>,
 ) -> Result<(), JobError> {
-    // Round-13 (#5): removal has ALREADY RUN by the time settlement
-    // starts, so settlement gets its OWN bounded budget measured from
-    // NOW — the store's bounded-lock window — shared by every
-    // settlement step (outcome checkpoint, completion attempts, and
-    // the abandon fallback). The caller's request deadline may have
-    // expired during removal; reusing it stranded the claim after
-    // deletions. It is neither unbounded nor a fresh window per step:
-    // one absolute settlement deadline bounds the whole settle. The
-    // caller deadline still governs claims and preserved-replay
-    // finalization (round-10 #11), untouched here.
-    let settlement_deadline = super::lifecycle::bounded_lock_deadline(None);
-    let _ = store.record_execution_outcomes(RecordExecutionOutcomesParams {
-        job_id: params.job_id.to_string(),
-        pairing_id: owner_pairing.to_string(),
-        idempotency_key: params.idempotency_key.trim().to_string(),
-        results: results.clone(),
-        lock_deadline: Some(settlement_deadline),
-    });
+    // Round-13 (#5) + round-15 (#3/#4): removal has ALREADY RUN, so
+    // settlement never reuses the caller's (possibly expired) request
+    // deadline — and no single step's lock wait may exhaust the budget
+    // for later steps. EACH settlement step (outcome checkpoint,
+    // completion attempts, abandon fallback) gets its OWN bounded
+    // lock window starting at that step: bounded, never unbounded.
+    checkpoint_outcomes_bounded(store, params, owner_pairing, &results);
+    let completion_deadline = super::lifecycle::bounded_lock_deadline(None);
     let attempt = CompleteExecutionParams {
         job_id: params.job_id.to_string(),
         pairing_id: owner_pairing.to_string(),
         idempotency_key: params.idempotency_key.trim().to_string(),
         results,
         now_unix_secs: params.now_unix_secs,
-        lock_deadline: Some(settlement_deadline),
+        lock_deadline: Some(completion_deadline),
     };
-    let mut last_error = JobError::PersistFailed;
     for _ in 0..3 {
-        match store.complete_execution(attempt.clone()) {
-            Ok(()) => return Ok(()),
-            Err(error) => last_error = error,
+        if store.complete_execution(attempt.clone()).is_ok() {
+            return Ok(());
         }
     }
-    let _ = last_error;
-    if abandon_claimed(store, params, owner_pairing, Some(settlement_deadline)).is_err() {
+    // Completion failed too. The claim carries the durable
+    // removal-started marker (round-15 #4), so abandoning it can never
+    // make it safely re-runnable into a second removal.
+    let abandon_deadline = super::lifecycle::bounded_lock_deadline(None);
+    if abandon_claimed(store, params, owner_pairing, Some(abandon_deadline)).is_err() {
         return Err(abandon_failed_error(params));
     }
     Err(JobError::ExecutionFailed)
+}
+
+/// Outcome-checkpoint step of settlement: each attempt gets its own
+/// bounded lock window. Failure is not fatal here — completion records
+/// the same results durably — but success preserves them across every
+/// later failure.
+fn checkpoint_outcomes_bounded(
+    store: &JobStore,
+    params: &ExecutePlanParams<'_>,
+    owner_pairing: &str,
+    results: &[ItemExecutionResult],
+) {
+    for _ in 0..3 {
+        let checkpoint = RecordExecutionOutcomesParams {
+            job_id: params.job_id.to_string(),
+            pairing_id: owner_pairing.to_string(),
+            idempotency_key: params.idempotency_key.trim().to_string(),
+            results: results.to_vec(),
+            lock_deadline: Some(super::lifecycle::bounded_lock_deadline(None)),
+        };
+        if store.record_execution_outcomes(checkpoint).is_ok() {
+            return;
+        }
+    }
 }
 
 /// Finalize a preserved-outcomes replay with bounded retry (3 attempts).
@@ -430,6 +445,19 @@ fn run_claimed_execution(
         hook();
     }
     verify_context_unchanged(store, params, &context)?;
+    // Round-15 (#4): durably mark removal-started BEFORE the remover
+    // runs. If the marker write fails, execution refuses here and the
+    // claim releases safely re-runnable (removal never ran). Once
+    // durable, no later settlement failure can lose the outcomes into
+    // a re-runnable Abandoned claim.
+    if !candidates.is_empty() {
+        store.mark_execution_removal_started(MarkRemovalStartedParams {
+            job_id: params.job_id,
+            pairing_id: &context.job.pairing_id,
+            idempotency_key: params.idempotency_key.trim(),
+            lock_deadline: None,
+        })?;
+    }
     let candidate_outcomes = run_candidates(candidates, params)?;
     for (item_id, outcome) in candidate_outcomes {
         preliminary.insert(item_id, outcome);
@@ -680,14 +708,14 @@ fn map_clean_outcome(result: &sweeper_core::remover::ItemCleanResult) -> ItemExe
             reason: None,
         };
     }
-    // Round-13 (#6): the remover OPENED the item and attempted the
-    // delete syscall, which failed (its generic branch:
-    // `Skipped: delete failed: ...`, e.g. ACCESS_DENIED). That is an
-    // attempted deletion that FAILED, not a deliberate non-deletion —
-    // map it to `Failed` with the fixed `delete_failed` code so the
-    // caller and audit trail can tell it from a policy skip. Locked /
-    // missing / pre-removal revalidation reasons keep `Skipped`.
-    if result.reason.to_ascii_lowercase().contains("delete failed") {
+    // Round-13 (#6) + round-15 (#5): the remover carries a STRUCTURED
+    // outcome kind. Only `AttemptedDeleteFailed` (delete syscall ran and
+    // failed, incl. ACCESS_DENIED at the attempt) maps to `Failed` with
+    // the fixed `delete_failed` code. Mapping is by KIND only — never by
+    // substring-matching free-text reasons, which may contain a skipped
+    // child's path (e.g. one named "delete failed cache"). Locked /
+    // missing / pre-removal revalidation kinds keep `Skipped`.
+    if result.outcome_kind == sweeper_core::remover::ItemOutcomeKind::AttemptedDeleteFailed {
         return ItemExecutionResult {
             item_id: result.id.clone(),
             status: ItemOutcomeStatus::Failed,
@@ -1051,6 +1079,7 @@ mod tests {
                     path: item.path().to_string(),
                     status: "deleted".to_string(),
                     reason: String::new(),
+                    outcome_kind: sweeper_core::remover::ItemOutcomeKind::Deleted,
                     bytes_deleted: item.size_bytes(),
                 })
                 .collect(),
@@ -1131,28 +1160,60 @@ mod tests {
         })
     }
 
-    /// The single `execute_plan` call every test execute helper funnels
-    /// through (pairing-1, no journal dir, no lock deadline).
-    fn run_execute(
-        spec: ExecuteFullSpec<'_>,
+    /// The ONE parameterized `execute_plan` call every test execute
+    /// helper funnels through (round-15 CS merge): pairing owner,
+    /// sampled settings + read-failed flag, key, and hook are all data.
+    struct ExecuteCallSpec<'a> {
+        store: &'a JobStore,
+        job_id: &'a str,
+        pairing_id: Option<&'a str>,
+        version: u64,
+        key: &'a str,
+        settings: SweeperSettings,
+        settings_read_failed: bool,
+        runner: &'a CleanRunner,
+        before_run_hook: Option<crate::jobs::BeforeRunHook>,
         now_unix_secs: u64,
+    }
+
+    fn execute_call(
+        spec: ExecuteCallSpec<'_>,
     ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
         super::execute_plan(
             spec.store,
             ExecutePlanParams {
                 job_id: spec.job_id,
-                pairing_id: Some("pairing-1"),
+                pairing_id: spec.pairing_id,
                 expected_plan_version: spec.version,
                 idempotency_key: spec.key,
-                now_unix_secs,
+                now_unix_secs: spec.now_unix_secs,
                 lock_deadline: None,
                 settings: spec.settings,
-                settings_read_failed: false,
+                settings_read_failed: spec.settings_read_failed,
                 runner: spec.runner,
                 journal_base_dir: None,
                 before_run_hook: spec.before_run_hook,
             },
         )
+    }
+
+    /// Pairing-1 funnel for the `ExecuteSpec`/`ExecuteFullSpec` family.
+    fn run_execute(
+        spec: ExecuteFullSpec<'_>,
+        now_unix_secs: u64,
+    ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
+        execute_call(ExecuteCallSpec {
+            store: spec.store,
+            job_id: spec.job_id,
+            pairing_id: Some("pairing-1"),
+            version: spec.version,
+            key: spec.key,
+            settings: spec.settings,
+            settings_read_failed: false,
+            runner: spec.runner,
+            before_run_hook: spec.before_run_hook,
+            now_unix_secs,
+        })
     }
 
     fn execute_at(
@@ -3249,12 +3310,15 @@ mod tests {
         let counting = Arc::clone(&calls);
         Arc::new(move |items, _opts| {
             counting.fetch_add(items.len(), Ordering::SeqCst);
-            let result = |item: &ValidatedItem, status: &str, reason: &str| {
+            let result = |item: &ValidatedItem,
+                          reason: &str,
+                          kind: sweeper_core::remover::ItemOutcomeKind| {
                 sweeper_core::remover::ItemCleanResult {
                     id: item.id().to_string(),
                     path: item.path().to_string(),
-                    status: status.to_string(),
+                    status: "Skipped".to_string(),
                     reason: reason.to_string(),
+                    outcome_kind: kind,
                     bytes_deleted: 0,
                 }
             };
@@ -3263,9 +3327,17 @@ mod tests {
                     .iter()
                     .map(|item| {
                         if item.id() == "item-1" {
-                            result(item, "Skipped", "Skipped: delete failed: access denied")
+                            result(
+                                item,
+                                "Skipped: delete failed: access denied",
+                                sweeper_core::remover::ItemOutcomeKind::AttemptedDeleteFailed,
+                            )
                         } else {
-                            result(item, "Skipped", "Skipped: newer than minimum age")
+                            result(
+                                item,
+                                "Skipped: newer than minimum age",
+                                sweeper_core::remover::ItemOutcomeKind::SkippedOther,
+                            )
                         }
                     })
                     .collect(),
@@ -3370,6 +3442,69 @@ mod tests {
         assert_delete_syscall_failure_outcomes(&result, &setup.calls);
     }
 
+    /// Round-15 (#5): a Link Point skip whose PATH contains the words
+    /// "delete failed" (a child named `delete failed cache`) must stay
+    /// `Skipped` — the bridge maps by structured outcome kind, never by
+    /// substring-matching free-text reasons. The companion item carries
+    /// a genuine attempted-delete failure and must stay `Failed`.
+    #[test]
+    fn link_point_named_delete_failed_cache_maps_to_skipped() {
+        let setup = delete_syscall_failure_job();
+        let runner: CleanRunner = Arc::new(|items, _opts| {
+            let result = |item: &ValidatedItem,
+                          reason: &str,
+                          kind: sweeper_core::remover::ItemOutcomeKind| {
+                sweeper_core::remover::ItemCleanResult {
+                    id: item.id().to_string(),
+                    path: item.path().to_string(),
+                    status: "Skipped".to_string(),
+                    reason: reason.to_string(),
+                    outcome_kind: kind,
+                    bytes_deleted: 0,
+                }
+            };
+            Ok(CleanReport {
+                items: items
+                    .iter()
+                    .map(|item| {
+                        if item.id() == "item-1" {
+                            result(
+                                item,
+                                "Skipped: queued directory became a link point \
+                                 during contents clean: C:\\cache\\delete failed cache",
+                                sweeper_core::remover::ItemOutcomeKind::SkippedOther,
+                            )
+                        } else {
+                            result(
+                                item,
+                                "Skipped: delete failed: access denied",
+                                sweeper_core::remover::ItemOutcomeKind::AttemptedDeleteFailed,
+                            )
+                        }
+                    })
+                    .collect(),
+                bytes_freed: 0,
+                skipped_count: 2,
+                aborted: false,
+                abort_reason: None,
+                journal_errors: Vec::new(),
+            })
+        });
+        let result = execute(ExecuteSpec {
+            store: &setup.store,
+            job_id: &setup.job_id,
+            version: setup.version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("plan completes");
+        assert_item_status(&result, "item-1", "skipped");
+        assert_item_reason(&result, "item-1", "link_point");
+        assert_item_status(&result, "item-2", "failed");
+        assert_item_reason(&result, "item-2", "delete_failed");
+    }
+
     struct LostSavedSettings {
         _dir: tempfile::TempDir,
         settings_path: std::path::PathBuf,
@@ -3458,41 +3593,6 @@ mod tests {
         );
     }
 
-    /// Inputs of [`execute_sampled_settings`]: one `execute_plan` call
-    /// under a sampled settings pair (settings + read-failed flag).
-    struct SampledSettingsExecuteSpec<'a> {
-        store: &'a JobStore,
-        job_id: &'a str,
-        pairing_id: Option<&'a str>,
-        version: u64,
-        settings: &'a SweeperSettings,
-        settings_read_failed: bool,
-        runner: &'a CleanRunner,
-    }
-
-    /// Direct `execute_plan` under a sampled settings pair (same key
-    /// `exec-1` the lost-settings test has always used).
-    fn execute_sampled_settings(
-        spec: SampledSettingsExecuteSpec<'_>,
-    ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
-        super::execute_plan(
-            spec.store,
-            ExecutePlanParams {
-                job_id: spec.job_id,
-                pairing_id: spec.pairing_id,
-                expected_plan_version: spec.version,
-                idempotency_key: "exec-1",
-                now_unix_secs: derived_fixture_now_secs(),
-                lock_deadline: None,
-                settings: spec.settings.clone(),
-                settings_read_failed: spec.settings_read_failed,
-                runner: spec.runner,
-                journal_base_dir: None,
-                before_run_hook: None,
-            },
-        )
-    }
-
     /// Round-13 (#1): settings SAVED (168h Minimum Age) and then LOST
     /// (file removed, initialization marker remains) must refuse FRESH
     /// execution on BOTH entry paths — the daemon sample and the GUI
@@ -3513,14 +3613,17 @@ mod tests {
         let lost = arrange_lost_saved_settings();
         assert_lost_settings_warned(&lost.sampled);
         let execute_lost = |pairing_id: Option<&str>| {
-            execute_sampled_settings(SampledSettingsExecuteSpec {
+            execute_call(ExecuteCallSpec {
                 store: &store,
                 job_id: &job_id,
                 pairing_id,
                 version,
-                settings: &lost.sampled.settings,
+                key: "exec-1",
+                settings: lost.sampled.settings.clone(),
                 settings_read_failed: !lost.sampled.warnings.is_empty(),
                 runner: &runner,
+                before_run_hook: None,
+                now_unix_secs: derived_fixture_now_secs(),
             })
         };
         // Daemon path (paired principal) and GUI path (local user):
@@ -3534,17 +3637,17 @@ mod tests {
         // (same key, no claim was left behind by the refusals).
         let restored = restore_lost_saved_settings(&lost);
         assert_restored_settings_load_clean(&restored);
-        let done = execute_sampled_settings(SampledSettingsExecuteSpec {
+        let done = execute_call(ExecuteCallSpec {
             store: &store,
             job_id: &job_id,
             pairing_id: Some("pairing-1"),
             version,
-            settings: &SweeperSettings {
-                min_age_hours: 0,
-                ..Default::default()
-            },
-            settings_read_failed: false,
+            key: "exec-1",
+            settings: restored.settings.clone(),
+            settings_read_failed: !restored.warnings.is_empty(),
             runner: &runner,
+            before_run_hook: None,
+            now_unix_secs: derived_fixture_now_secs(),
         })
         .expect("restored settings execute fresh");
         assert_restored_execution(&done, &calls);
@@ -3720,38 +3823,96 @@ mod tests {
             .expect("read A record");
     }
 
-    /// Inputs of the direct GUI-surface `execute_plan` helper.
-    struct GuiExecuteSpec<'a> {
-        store: &'a JobStore,
-        job_id: &'a str,
-        version: u64,
-        key: &'a str,
-        runner: &'a CleanRunner,
+    /// Round-15 (#3): the jobs lock is held for 300ms starting just
+    /// before settlement (the runner installs the hold). The outcome
+    /// checkpoint's 250ms lock budget expires, but completion must still
+    /// get its OWN bounded window and record the result — one step's
+    /// lock wait must never exhaust every settlement step.
+    #[test]
+    fn settlement_lock_hold_spanning_checkpoint_does_not_exhaust_completion() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let fixture = sandbox_fixture();
+        let approved = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.file,
+            root: &fixture.root,
+            category: "user-temp",
+            risk: Risk::Safe,
+            rule_risk: "Safe",
+        });
+        let runner: CleanRunner = {
+            let calls = Arc::clone(&approved.calls);
+            let lock_path = path.clone();
+            Arc::new(move |items, _opts| {
+                calls.fetch_add(items.len(), Ordering::SeqCst);
+                let lock = crate::pairing::acquire_file_lock(&lock_path, true, None)
+                    .expect("runner holds jobs lock");
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                    drop(lock);
+                });
+                Ok(deleted_report(items))
+            })
+        };
+        let done = execute(ExecuteSpec {
+            store: &store,
+            job_id: &approved.job_id,
+            version: approved.version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("completion succeeds in its own settlement window");
+        assert_item_status(&done, "item-1", "deleted");
     }
 
-    /// Direct GUI-surface `execute_plan` (pairing `None` = local user).
-    fn gui_execute(
-        spec: GuiExecuteSpec<'_>,
-    ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
-        super::execute_plan(
-            spec.store,
-            ExecutePlanParams {
-                job_id: spec.job_id,
-                pairing_id: None,
-                expected_plan_version: spec.version,
-                idempotency_key: spec.key,
-                now_unix_secs: derived_fixture_now_secs(),
-                lock_deadline: None,
-                settings: SweeperSettings {
-                    min_age_hours: 0,
-                    ..Default::default()
-                },
-                settings_read_failed: false,
-                runner: spec.runner,
-                journal_base_dir: None,
-                before_run_hook: None,
-            },
-        )
+    /// Round-15 (#4): after removal ran, a failed outcome checkpoint
+    /// plus failed completion must never settle into a re-runnable
+    /// Abandoned claim. The same-key retry surfaces the fixed failure
+    /// and does NOT invoke the runner a second time.
+    #[test]
+    fn failed_checkpoint_after_removal_never_reruns_removal_on_retry() {
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
+        let runner = fake_runner(Arc::clone(&calls));
+        store.inject_outcome_failures(u32::MAX);
+        store.inject_complete_failures(u32::MAX);
+        let attempt = |runner: &CleanRunner| {
+            execute(ExecuteSpec {
+                store: &store,
+                job_id: &job_id,
+                version,
+                key: "exec-1",
+                runner,
+                min_age_hours: 0,
+            })
+        };
+        let first = attempt(&runner);
+        assert!(
+            first.is_err(),
+            "unrecordable outcomes must surface: {first:?}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
+        store.inject_outcome_failures(0);
+        store.inject_complete_failures(0);
+        let retry = attempt(&runner);
+        assert_eq!(
+            retry.err(),
+            Some(crate::jobs::DecisionError::ExecutionFailed),
+            "removal-ran claim without recorded outcomes must fail closed"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "same-key retry must never re-run removal"
+        );
     }
 
     /// Round-10 #12: reopening the GUI recovers a DEAD GUI-owned claim
@@ -3780,12 +3941,20 @@ mod tests {
             })
             .expect("GUI claim");
         mutate_owner_token(&store, Some(0), Some(0));
-        let result = gui_execute(GuiExecuteSpec {
+        let result = execute_call(ExecuteCallSpec {
             store: &store,
             job_id: &job_id,
+            pairing_id: None,
             version,
             key: "gui-fresh",
+            settings: SweeperSettings {
+                min_age_hours: 0,
+                ..Default::default()
+            },
+            settings_read_failed: false,
             runner: &runner,
+            before_run_hook: None,
+            now_unix_secs: derived_fixture_now_secs(),
         })
         .expect("dead GUI claim must be reclaimable via the GUI path");
         assert_item_status(&result, "item-1", "deleted");
@@ -3813,12 +3982,20 @@ mod tests {
                 settings_read_failed: false,
             })
             .expect("live GUI claim");
-        let err = gui_execute(GuiExecuteSpec {
+        let err = execute_call(ExecuteCallSpec {
             store: &store,
             job_id: &job_id,
+            pairing_id: None,
             version,
             key: "gui-fresh",
+            settings: SweeperSettings {
+                min_age_hours: 0,
+                ..Default::default()
+            },
+            settings_read_failed: false,
             runner: &runner,
+            before_run_hook: None,
+            now_unix_secs: derived_fixture_now_secs(),
         })
         .unwrap_err();
         assert_eq!(

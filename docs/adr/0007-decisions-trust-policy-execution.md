@@ -48,18 +48,24 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   warning, so fresh execution is not bricked before the first save;
   any other read or parse failure still refuses. "Never initialized"
   is proven by an initialization marker (`settings.initialized`)
-  stamped beside `settings.json` on every successful save (and
-  best-effort on the first load of a pre-marker file): if settings
-  were previously saved and the file is later LOST, the marker
-  survives, the load warns, and fresh execution refuses fail-closed
-  exactly like a corrupt file — fallback defaults must never silently
-  govern (a saved 168h Minimum Age falling back to 24h would delete
-  a 48h item). Saving settings again is the explicit reset that
-  restores execution; scans keep the loader's safe-defaults behavior.
-  The marker is justified over in-file state (a lost file carries
-  none) and over directory heuristics (fragile): it is content-free,
-  written only after a successful settings write, and its mere
-  existence distinguishes first run from loss. Both entry paths sample the loader
+  stamped beside `settings.json` on every save — established BEFORE
+  `settings.json` is written, so a marker failure aborts the save with
+  the old settings file (and the caller's in-memory settings) untouched
+  and never lets disk diverge from memory (and is best-effort created
+  on the first load of a pre-marker file, where a creation FAILURE —
+  e.g. the marker path is a directory — makes that load warn and thus
+  unfaithful, refusing fresh execution until a successful save
+  establishes the marker): if settings were previously saved and the
+  file is later LOST, the marker survives, the load warns, and fresh
+  execution refuses fail-closed exactly like a corrupt file — fallback
+  defaults must never silently govern (a saved 168h Minimum Age falling
+  back to 24h would delete a 48h item). Saving settings again is the
+  explicit reset that restores execution; scans keep the loader's
+  safe-defaults behavior. The marker is justified over in-file state (a
+  lost file carries none) and over directory heuristics (fragile): it
+  is content-free, its mere existence as a file distinguishes first run
+  from loss, and establishing it before the settings write means a
+  failed save preserves the old file. Both entry paths sample the loader
   fresh at execution time — the GUI does not judge faithfulness from
   its startup-cached snapshot, so a file corrupted after startup
   refuses on the GUI exactly as on the daemon (the cached snapshot
@@ -87,25 +93,40 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   finalization failed); a fresh key would miss that record and re-run
   removal instead of replaying the preserved result — the original
   key replays and finalizes it, and the same key also reactivates an
-  abandoned attempt that recorded no outcomes. Finalizing preserved
+  abandoned attempt that recorded no outcomes — except a
+  removal-started attempt with no recorded outcomes, which never
+  reactivates into a second removal (above). Finalizing preserved
   outcomes REFUSES while another key holds a live claim on the plan
   (no bookkeeping mutation; already-finalized replays stay read-only),
   and every finalization attempt waits on the caller's original lock
   deadline, never a fresh window — an expired deadline fails closed
   with the outcomes still preserved. SETTLEMENT after removal is the
   one exception: once the remover has run, recording outcomes,
-  completing, and the abandon fallback share ONE bounded settlement
-  budget measured from settlement start (the store's bounded-lock
+  completing, and the abandon fallback EACH get their own bounded
+  lock-wait window starting at that step (the store's bounded-lock
   window), never the caller's request deadline — which may have
   expired during removal and would otherwise strand the claim after
-  deletions — and never unbounded. The GUI derives its execution
-  key deterministically per (job, plan version) AND persists the
-  outstanding (version, key) pair in `localStorage` BEFORE dispatch,
-  reusing it on reopen until the result arrives (cleared on receipt
-  or on a definitive stale-plan answer; kept on other errors): a
-  completed execution that bumped the version before the GUI
-  received its result therefore still replays under the original
-  key instead of minting a fresh one. The
+  deletions — and never unbounded; one step's lock wait therefore
+  cannot exhaust the budget for later steps. The deadline bounds LOCK
+  ACQUISITION only; subsequent reads/writes inside the transaction
+  may exceed it. Before the remover runs, the claim is durably marked
+  removal-started: a failed marker write refuses execution before any
+  deletion (safely re-runnable), and once marked, a claim that settles
+  without recorded outcomes (checkpoint and completion both failed)
+  abandons into a NON-re-runnable state — a same-key retry fails
+  closed with the fixed error instead of re-running removal. The GUI
+  derives its execution key deterministically per (job, plan version)
+  AND persists the outstanding (version, key) pair in `localStorage`
+  BEFORE dispatch, reusing it on reopen until the result arrives
+  (cleared on receipt or on a definitive stale-plan answer — in both
+  cases ONLY when the stored identity exactly matches the completing
+  request, so a late older response never clears a newer identity;
+  kept on other errors): a completed execution that bumped the version
+  before the GUI received its result therefore still replays under the
+  original key instead of minting a fresh one. If persisting the
+  identity FAILS, dispatch does not happen (fail closed, error
+  surfaced): a lost response could otherwise never replay; the
+  deterministic key re-derives identically on retry. The
   abandon write
   itself is retried boundedly in-process (3 attempts) before the fixed
   `AbandonFailed` error, so a transient write failure recovers without a
@@ -125,22 +146,29 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   a live code and a possible terminated code). Legacy token-less claims
   keep the pre-instance crash-recovery semantics (dead pid reclaims,
   live pid is left). The GUI runs the claim-only dead-owner sweep
-  (never the scan-interruption sweep) at STARTUP, before claiming on
-  its execute path, and before its local mutations (trust-policy
-  saves, pending resolutions), so reopening the GUI recovers a dead
-  GUI-owned claim without restarting the daemon — including for a
-  later MCP retry with the original key; live and indeterminate
-  owners are still never reclaimed. If abandoning still fails,
+  (never the scan-interruption sweep) at STARTUP with a SHORT bounded
+  lock attempt (a daemon-held lock defers it to the execute/policy
+  paths, which sweep again, instead of stalling window creation),
+  before claiming on its execute path, and before its local mutations
+  (trust-policy saves, pending resolutions), so reopening the GUI
+  recovers a dead GUI-owned claim without restarting the daemon —
+  including for a later MCP retry with the original key; live and
+  indeterminate owners are still never reclaimed. If abandoning still
+  fails,
   recovery is owner-aware and ordered: restart the CLAIMING
   application (daemon restart does not release a GUI claim;
   close/reopen the GUI for a GUI claim), whose startup sweep reclaims
   the dead owner, THEN retry with the ORIGINAL idempotency key so
-  preserved outcomes replay. A LIVE held claim instead tells callers
-  to wait for the running execution to finish and retry — a healthy
-  execution needs no restart, and operations like pending resolution
-  carry no idempotency key at all; the owner-aware restart +
-  original-key guidance is reserved for `AbandonFailed`, where
-  stranding is known.
+  preserved outcomes replay. A LIVE held claim tells callers FIRST to
+  wait for the running execution to finish and retry, with a
+  stuck-claim fallback: if the claim remains stuck (its owning
+  application died and no sweep has run), restart the application
+  that owns it — GUI claims name the GUI, daemon claims the daemon —
+  whose sweep reclaims the dead owner. Execution retries additionally
+  reuse the ORIGINAL idempotency key; keyless operations (e.g. pending
+  resolution) get no key instruction. The unconditional owner-aware
+  restart + original-key recovery remains reserved for
+  `AbandonFailed`, where stranding is known.
 - **Trust policy is user-only.** The GUI trust-policy matrix is keyed by
   principal (pairing), category, risk, and scope (job profile or scope
   label). The matrix does not offer the bare `C:` scope label: in matching
@@ -182,11 +210,15 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   root skips the item fail-closed. Results are per item: `deleted`,
   `skipped` with a fixed reason code, or `failed` with a reason code;
   a remover result whose delete SYSCALL failed after the item was
-  opened (e.g. ACCESS_DENIED, the remover's `delete failed` branch)
-  maps to `failed` with the fixed code `delete_failed` at the plan
-  bridge — an attempted deletion that failed is never reported as a
-  deliberate skip, while pre-removal policy revalidation stays
-  `skipped`. Notification-ID generation failures during execution
+  opened carries the structured kind `attempted_delete_failed`
+  (ACCESS_DENIED at the delete attempt included) and maps to `failed`
+  with the fixed code `delete_failed` at the plan bridge — an attempted
+  deletion that failed is never reported as a deliberate skip, while
+  pre-removal policy revalidation and lock conflicts that prevented
+  any attempt (`locked`, kind `locked`) stay `skipped`. The bridge
+  maps by structured kind ONLY, never by substring-matching free-text
+  reasons (a skipped child's path may literally contain the words
+  "delete failed"). Notification-ID generation failures during execution
   propagate as the distinct `RandomUnavailable` error end-to-end
   (never collapsed to invalid-input); every
   outcome is audit-logged in the job store's audit trail (and the remover's

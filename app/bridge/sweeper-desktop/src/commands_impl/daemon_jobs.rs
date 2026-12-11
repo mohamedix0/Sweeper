@@ -263,22 +263,31 @@ mod tests {
         );
     }
 
-    /// Round-13 (#8): a live (possibly healthy) claim tells callers to
-    /// WAIT and retry on the GUI surface too — restart guidance is
-    /// reserved for `AbandonFailed` (see the test above).
+    /// Round-13 (#8) + round-15 (#6): a live (possibly healthy) claim
+    /// tells callers to WAIT first on the GUI surface too; a stuck-claim
+    /// restart fallback follows, still with no key demand (keyless
+    /// operations share this generic mapping).
     #[test]
     fn execution_in_progress_gui_text_says_retry_after_finish() {
         use crate::jobs::ClaimOwnerKind;
-        for owner_kind in [ClaimOwnerKind::Gui, ClaimOwnerKind::Daemon] {
+        let expected = [
+            (
+                ClaimOwnerKind::Gui,
+                "execution already in progress for this plan; wait for the running execution \
+                 to finish, then retry; if the claim remains stuck, close and reopen the GUI",
+            ),
+            (
+                ClaimOwnerKind::Daemon,
+                "execution already in progress for this plan; wait for the running execution \
+                 to finish, then retry; if the claim remains stuck, restart the daemon",
+            ),
+        ];
+        for (owner_kind, want) in expected {
             let mapped = map_error(JobError::ExecutionInProgress { owner_kind });
             let ContractError::InvalidInput { reason } = mapped else {
                 panic!("expected InvalidInput, got {mapped:?}");
             };
-            assert_eq!(
-                reason,
-                "execution already in progress for this plan; wait for the running execution to finish, then retry",
-                "live-claim text must say wait, for either owner: {reason}"
-            );
+            assert_eq!(reason, want, "live-claim text for either owner: {reason}");
         }
     }
 

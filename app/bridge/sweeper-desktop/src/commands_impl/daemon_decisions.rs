@@ -21,6 +21,22 @@ use crate::AppState;
 use super::daemon_jobs::map_error;
 use super::shared::lock_state_error;
 
+/// Execute-surface error mapping (round-15 #6): an in-progress claim on
+/// an EXECUTION retry names the original idempotency key (wait first,
+/// then the stuck-restart fallback). All other errors keep the generic
+/// mapping shared with keyless operations.
+fn map_execute_error(err: crate::jobs::JobError) -> ContractError {
+    if let crate::jobs::JobError::ExecutionInProgress { owner_kind } = &err {
+        return ContractError::InvalidInput {
+            reason: format!(
+                "execution already in progress for this plan; {}",
+                owner_kind.execution_wait_hint()
+            ),
+        };
+    }
+    map_error(err)
+}
+
 fn pairing_names<C: Clock>(state: &AppState<C>) -> HashMap<String, String> {
     match state.pairings.list(state.clock.now_unix_secs()) {
         Ok(pairings) => pairings
@@ -207,7 +223,7 @@ pub fn execute_scan_job_plan<C: Clock>(
             before_run_hook: None,
         },
     )
-    .map_err(map_error)?;
+    .map_err(map_execute_error)?;
     Ok(PlanExecutionDto {
         job_id: execution.job_id.clone(),
         plan_version: U64String(execution.plan_version),
@@ -238,6 +254,28 @@ mod tests {
             risk: "Safe".to_string(),
             scope: "*".to_string(),
             agent_approval_sufficient: sufficient,
+        }
+    }
+
+    /// Round-15 (#6): the GUI EXECUTE mapping adds the original-key
+    /// instruction (wait first, stuck-restart fallback second).
+    #[test]
+    fn execute_error_in_progress_names_original_key_after_wait() {
+        use crate::jobs::ClaimOwnerKind;
+        for owner_kind in [ClaimOwnerKind::Gui, ClaimOwnerKind::Daemon] {
+            let mapped = map_execute_error(JobError::ExecutionInProgress { owner_kind });
+            let ContractError::InvalidInput { reason } = mapped else {
+                panic!("expected InvalidInput, got {mapped:?}");
+            };
+            let wait_at = reason
+                .find("wait for the running execution")
+                .expect("wait first");
+            let key_at = reason.find("original idempotency key").expect("key named");
+            assert!(
+                wait_at < key_at,
+                "wait must precede key instruction: {reason}"
+            );
+            assert!(reason.contains("remains stuck"), "fallback: {reason}");
         }
     }
 

@@ -56,8 +56,8 @@ pub use decisions::{
     CompleteExecutionParams, DecisionContext, DecisionContextQuery, DecisionError, DecisionKind,
     DecisionSource, DecisionSubmissionResult, EffectiveDecision, EnsurePendingParams,
     ExecutionClaim, ExecutionRecord, ExecutionState, ItemDecisionInput, ItemDecisionOutcome,
-    ItemExecutionResult, ItemOutcomeStatus, PendingStatus, PlanVersionRecord,
-    RecordExecutionOutcomesParams, ResolvePendingParams, StoredItemDecision,
+    ItemExecutionResult, ItemOutcomeStatus, MarkRemovalStartedParams, PendingStatus,
+    PlanVersionRecord, RecordExecutionOutcomesParams, ResolvePendingParams, StoredItemDecision,
     StoredPendingNotification, SubmitDecisionsParams, TrustApprovalQuery, TrustRule,
     LOCAL_USER_PAIRING_ID,
 };

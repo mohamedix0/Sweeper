@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import {
   AgentScanJobs,
+  clearPendingExecution,
   loadPendingExecution,
   resolvePendingExecution,
   stableExecutionKey,
@@ -917,6 +918,62 @@ describe('AgentScanJobs', () => {
     expect(stableExecutionKey({ jobId: 'job-other', planVersion: '7' })).not.toBe(key);
     expect(key.length).toBeGreaterThan(0);
     expect(key.length).toBeLessThanOrEqual(128);
+  });
+
+  // Round-15 (#8): a late v7 response must NOT clear the newer v8/key8
+  // outstanding identity; only the completing request's own identity clears.
+  it('stale completion does not clear a newer pending identity', () => {
+    window.localStorage.clear();
+    const newer = resolvePendingExecution({ jobId: JOB_ID, planVersion: '8' });
+    clearPendingExecution({
+      jobId: JOB_ID,
+      planVersion: '7',
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+    });
+    expect(loadPendingExecution({ jobId: JOB_ID })).toEqual(newer);
+    clearPendingExecution({
+      jobId: JOB_ID,
+      planVersion: newer.planVersion,
+      idempotencyKey: newer.idempotencyKey,
+    });
+    expect(loadPendingExecution({ jobId: JOB_ID })).toBeNull();
+  });
+
+  // Round-15 (#9): when the outstanding identity cannot be persisted,
+  // execution must NOT dispatch (fail closed) — a lost response could
+  // otherwise never replay under the original key. The deterministic
+  // key is re-derived identically on retry.
+  it('does not dispatch when the pending identity cannot be persisted', async () => {
+    window.localStorage.clear();
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('storage unavailable');
+    });
+    try {
+      const user = userEvent.setup();
+      const completed = makeJob({ status: 'Completed', planVersion: '7' });
+      const executeScanJobPlan = vi.fn<SweeperClient['executeScanJobPlan']>(async () => ({
+        jobId: JOB_ID,
+        planVersion: '8',
+        idempotencyKey: 'exec-key',
+        replayed: false,
+        results: [],
+      }));
+      render(
+        <AgentScanJobs
+          client={clientWith({
+            listScanJobs: vi.fn(async () => [completed]),
+            executeScanJobPlan,
+          })}
+        />,
+      );
+      expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+      await user.click(screen.getByRole('button', { name: /execute plan/i }));
+      expect(await screen.findByText(/could not be persisted/i)).toBeTruthy();
+      expect(executeScanJobPlan).not.toHaveBeenCalled();
+    } finally {
+      setItem.mockRestore();
+      window.localStorage.clear();
+    }
   });
 
   // Round-13 (#9): an execution dispatched at v7 that COMPLETES

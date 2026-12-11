@@ -113,10 +113,21 @@ impl SweeperSettings {
             Ok(s) => {
                 // Upgrade path: a settings file that predates the
                 // initialization marker gains one on first load, so a
-                // LATER loss of the file is detected too. Best-effort:
-                // a read-only location must never break loading.
-                ensure_initialization_marker(path);
-                Self::parse_untrusted_json(&s)
+                // LATER loss of the file is detected too. A marker that
+                // cannot be established is NOT silent (round-15 #2): the
+                // load warns, so fresh execution refuses fail-closed
+                // until a successful save establishes the marker,
+                // instead of trusting settings whose later loss would
+                // silently fall back to defaults.
+                let mut loaded = Self::parse_untrusted_json(&s);
+                if ensure_initialization_marker(path).is_err() {
+                    loaded.warnings.push(
+                        "settings initialization marker could not be created; \
+                         settings loss may not be detected"
+                            .to_string(),
+                    );
+                }
+                loaded
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if settings_were_initialized(path) {
@@ -453,28 +464,30 @@ fn settings_were_initialized(path: &Path) -> bool {
     }
 }
 
-/// Best-effort creation of the initialization marker when a settings
-/// file loads successfully but no marker exists yet (the upgrade path
-/// for files saved before markers existed). Write failures are
-/// ignored: a read-only settings location still loads, it merely
-/// keeps the pre-marker loss semantics until the next successful save.
-fn ensure_initialization_marker(path: &Path) {
-    if !settings_were_initialized(path) {
-        let _ = fs::write(
-            initialization_marker_path(path),
-            SETTINGS_INITIALIZED_MARKER_CONTENT,
-        );
+/// Establishment of the initialization marker when a settings file
+/// loads successfully but no marker FILE exists yet (the upgrade path
+/// for files saved before markers existed). Returns the write error so
+/// the caller can warn (round-15 #2): a marker path that is a directory
+/// counts as not-established — `settings_were_initialized` read-probes
+/// it as initialized, but no marker file exists to survive a later loss.
+fn ensure_initialization_marker(path: &Path) -> Result<(), std::io::Error> {
+    let marker = initialization_marker_path(path);
+    if fs::metadata(&marker).map(|m| m.is_file()).unwrap_or(false) {
+        return Ok(());
     }
+    fs::write(&marker, SETTINGS_INITIALIZED_MARKER_CONTENT)
 }
 
 /// Persist settings JSON to disk safely (creates parent directories).
 ///
 /// Writes directly to the target path to avoid orphaned temp files and to remain
 /// compatible with gate-a rules (no remove/unlink in production backend code).
-/// A successful write also stamps the initialization marker beside the
-/// settings file (round-13 #1) so a LATER loss of the settings file is
-/// distinguishable from a genuine first run; a marker write failure
-/// fails the save closed rather than leaving loss undetectable.
+/// The initialization marker beside the settings file is established
+/// BEFORE `settings.json` is written (round-15 #1): a marker failure
+/// (e.g. the marker path is a directory) fails the save with the OLD
+/// settings file untouched, so disk and the caller's in-memory settings
+/// can never diverge. If the settings write then fails, the marker
+/// survives beside a missing/old file and the loader fails closed.
 pub fn persist_settings_json<T>(path: &Path, settings: &T) -> Result<(), String>
 where
     T: Serialize,
@@ -484,12 +497,12 @@ where
     }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("failed to serialize settings: {e}"))?;
-    fs::write(path, json.as_bytes()).map_err(|e| format!("failed to write settings: {e}"))?;
     fs::write(
         initialization_marker_path(path),
         SETTINGS_INITIALIZED_MARKER_CONTENT,
     )
-    .map_err(|e| format!("failed to write settings initialization marker: {e}"))
+    .map_err(|e| format!("failed to write settings initialization marker: {e}"))?;
+    fs::write(path, json.as_bytes()).map_err(|e| format!("failed to write settings: {e}"))
 }
 
 /// Load settings JSON from disk.
@@ -594,6 +607,63 @@ mod tests {
             !loaded.warnings.is_empty(),
             "loss of previously saved settings must warn (fail-closed)"
         );
+    }
+
+    /// Round-15 (#1): the initialization marker is established BEFORE
+    /// `settings.json` is written. When the marker path is a directory,
+    /// the save must fail with the OLD settings file untouched — never
+    /// new settings on disk while the caller keeps the old in-memory
+    /// values (disk/memory divergence could silently lower Minimum Age).
+    #[test]
+    fn marker_directory_save_failure_leaves_old_settings_untouched() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let old = SweeperSettings {
+            min_age_hours: 168,
+            ..SweeperSettings::default()
+        };
+        persist_settings_json(&path, &old).expect("persist old settings");
+        let marker = path.with_extension("initialized");
+        std::fs::rename(&marker, dir.path().join("marker.bak")).expect("move marker aside");
+        std::fs::create_dir(&marker).expect("marker path as directory");
+        let new = SweeperSettings {
+            min_age_hours: 24,
+            ..SweeperSettings::default()
+        };
+        let err = persist_settings_json(&path, &new).expect_err("marker failure must fail save");
+        assert!(err.contains("marker"), "error names marker: {err}");
+        let loaded = SweeperSettings::load_untrusted(&path);
+        assert_eq!(
+            loaded.settings.min_age_hours, 168,
+            "failed save must leave old settings on disk"
+        );
+    }
+
+    /// Round-15 (#2): a pre-marker settings file whose marker cannot be
+    /// created (marker path is a directory) must load WITH a warning —
+    /// fresh execution refuses fail-closed instead of silently trusting
+    /// settings whose later loss would be undetectable. A later
+    /// successful save (marker establishable again) recovers clean loads.
+    #[test]
+    fn legacy_file_with_uncreatable_marker_warns_then_save_recovers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{\"min_age_hours\":168}").expect("legacy settings file");
+        let marker = path.with_extension("initialized");
+        std::fs::create_dir(&marker).expect("marker path as directory");
+        let loaded = SweeperSettings::load_untrusted(&path);
+        assert_eq!(loaded.settings.min_age_hours, 168);
+        assert!(
+            loaded.warnings.iter().any(|w| w.contains("marker")),
+            "uncreatable marker must warn: {:?}",
+            loaded.warnings
+        );
+        std::fs::rename(&marker, dir.path().join("marker.gone")).expect("clear marker dir");
+        persist_settings_json(&path, &loaded.settings).expect("save recovers");
+        assert!(marker.is_file(), "save establishes marker file");
+        let reloaded = SweeperSettings::load_untrusted(&path);
+        assert_eq!(reloaded.settings.min_age_hours, 168);
+        assert!(reloaded.warnings.is_empty(), "recovered load is clean");
     }
 
     /// A present-but-corrupt settings file keeps its warning, so fresh

@@ -11,14 +11,16 @@ use crate::journal::{self, JournalWriter};
 
 use super::clean_progress::{emit_item_progress, CleanProgressThrottle, ItemProgress};
 use super::{
-    CleanError, CleanProgress, CleanReport, ItemCleanResult, ValidatedItem, ValidatedSource,
+    CleanError, CleanProgress, CleanReport, ItemCleanResult, ItemOutcomeKind, ValidatedItem,
+    ValidatedSource,
 };
 
 /// Per-item processing outcome produced by the deletion chain.
 pub(super) enum ProcessOutcome {
     Deleted(u64),
-    /// Skipped with a reason and the bytes already deleted by a partial traversal.
-    Skipped(String, u64),
+    /// Skipped with a reason, structured kind, and the bytes already
+    /// deleted by a partial traversal.
+    Skipped(String, u64, ItemOutcomeKind),
     /// Aborted with a reason and the bytes already deleted by a partial traversal.
     Aborted(String, u64),
 }
@@ -26,7 +28,12 @@ pub(super) enum ProcessOutcome {
 impl ProcessOutcome {
     /// A skip outcome with no completed deletions.
     pub(super) fn skipped(reason: impl Into<String>) -> Self {
-        Self::Skipped(reason.into(), 0)
+        Self::Skipped(reason.into(), 0, ItemOutcomeKind::SkippedOther)
+    }
+
+    /// A skip outcome carrying its structured kind (round-15 #5).
+    pub(super) fn skipped_with_kind(reason: impl Into<String>, kind: ItemOutcomeKind) -> Self {
+        Self::Skipped(reason.into(), 0, kind)
     }
 
     /// An abort outcome with no completed deletions.
@@ -104,6 +111,7 @@ pub(super) fn record_missing_statuses(
             path: item.path.clone(),
             status: "Skipped".to_string(),
             reason: reason.to_string(),
+            outcome_kind: ItemOutcomeKind::SkippedOther,
             bytes_deleted: 0,
         });
         report.skipped_count += 1;
@@ -173,17 +181,19 @@ pub(super) fn apply_process_outcome(
                 path: item.path.clone(),
                 status: "deleted".to_string(),
                 reason: String::new(),
+                outcome_kind: ItemOutcomeKind::Deleted,
                 bytes_deleted: bytes,
             });
             report.bytes_freed = report.bytes_freed.saturating_add(bytes);
             "deleted".to_string()
         }
-        ProcessOutcome::Skipped(reason, bytes) => {
+        ProcessOutcome::Skipped(reason, bytes, kind) => {
             report.items.push(ItemCleanResult {
                 id: item.id.clone(),
                 path: item.path.clone(),
                 status: "Skipped".to_string(),
                 reason: reason.clone(),
+                outcome_kind: kind,
                 bytes_deleted: bytes,
             });
             report.bytes_freed = report.bytes_freed.saturating_add(bytes);
@@ -198,6 +208,7 @@ pub(super) fn apply_process_outcome(
                 path: item.path.clone(),
                 status: "Skipped".to_string(),
                 reason: reason.clone(),
+                outcome_kind: ItemOutcomeKind::SkippedOther,
                 bytes_deleted: bytes,
             });
             report.bytes_freed = report.bytes_freed.saturating_add(bytes);
@@ -225,8 +236,8 @@ pub(super) fn root_outcome_with_child_bytes(
 ) -> ProcessOutcome {
     match outcome {
         ProcessOutcome::Deleted(deleted) => ProcessOutcome::Deleted(deleted),
-        ProcessOutcome::Skipped(reason, carried) => {
-            ProcessOutcome::Skipped(reason, carried.saturating_add(child_bytes))
+        ProcessOutcome::Skipped(reason, carried, kind) => {
+            ProcessOutcome::Skipped(reason, carried.saturating_add(child_bytes), kind)
         }
         ProcessOutcome::Aborted(reason, carried) => {
             ProcessOutcome::Aborted(reason, carried.saturating_add(child_bytes))
@@ -273,6 +284,7 @@ pub(super) fn record_skip(
         path: item.path.clone(),
         status: "Skipped".to_string(),
         reason: reason.to_string(),
+        outcome_kind: ItemOutcomeKind::SkippedOther,
         bytes_deleted: 0,
     });
     report.skipped_count += 1;
@@ -287,7 +299,7 @@ mod tests {
     fn root_outcome_carries_child_bytes_for_skipped_and_aborted() {
         let skipped = root_outcome_with_child_bytes(ProcessOutcome::skipped("skip"), 9);
         assert!(
-            matches!(skipped, ProcessOutcome::Skipped(reason, 9) if reason == "skip"),
+            matches!(skipped, ProcessOutcome::Skipped(reason, 9, _) if reason == "skip"),
             "a skipped root must carry the completed child bytes"
         );
         let aborted = root_outcome_with_child_bytes(ProcessOutcome::aborted("stop"), 9);

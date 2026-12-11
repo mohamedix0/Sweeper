@@ -1887,6 +1887,7 @@ mod tests {
                         path: item.path().to_string(),
                         status: "deleted".to_string(),
                         reason: String::new(),
+                        outcome_kind: sweeper_core::remover::ItemOutcomeKind::Deleted,
                         bytes_deleted: item.size_bytes(),
                     })
                     .collect(),

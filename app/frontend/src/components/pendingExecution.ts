@@ -26,9 +26,17 @@ export interface PendingExecutionRequest {
   idempotencyKey: string;
 }
 
-/** Reference to one job's persisted outstanding execution. */
+/**
+ * Reference to one job's persisted outstanding execution. When
+ * `planVersion`/`idempotencyKey` are present they name the EXPECTED
+ * identity: clearing removes the stored entry only on an exact match,
+ * so a late response for an older request can never clear a newer
+ * outstanding identity (round-15 #8).
+ */
 export interface PendingExecutionRef {
   jobId: string;
+  planVersion?: string;
+  idempotencyKey?: string;
 }
 
 /** A full outstanding-execution record to persist for one job. */
@@ -72,8 +80,14 @@ export function loadPendingExecution(
   }
 }
 
-/** Persist the outstanding execution BEFORE dispatch (best effort). */
-export function savePendingExecution(record: PendingExecutionRecord): void {
+/**
+ * Persist the outstanding execution BEFORE dispatch. Returns false when
+ * storage is unavailable (private mode/quota): the caller must then NOT
+ * dispatch (round-15 #9) — a completed execution whose response is lost
+ * could never replay under the original key, and reopening would derive
+ * a fresh key from the bumped plan version and re-run removal.
+ */
+export function savePendingExecution(record: PendingExecutionRecord): boolean {
   try {
     const request: PendingExecutionRequest = {
       planVersion: record.planVersion,
@@ -83,18 +97,34 @@ export function savePendingExecution(record: PendingExecutionRecord): void {
       pendingExecutionStorageKey({ jobId: record.jobId }),
       JSON.stringify(request),
     );
+    return true;
   } catch {
-    // Storage unavailable (private mode/quota): the deterministic key
-    // still covers a same-version retry; nothing else to do.
+    return false;
   }
 }
 
-/** Drop the outstanding execution for `ref.jobId` (its result arrived). */
+/**
+ * Drop the outstanding execution for `ref.jobId` (its result arrived).
+ * With an expected identity, removes ONLY on an exact (planVersion,
+ * idempotencyKey) match — a stale completion landing after a newer
+ * dispatch leaves the newer identity intact (round-15 #8).
+ */
 export function clearPendingExecution(ref: PendingExecutionRef): void {
   try {
+    if (ref.planVersion !== undefined || ref.idempotencyKey !== undefined) {
+      const stored = loadPendingExecution({ jobId: ref.jobId });
+      if (
+        stored === null ||
+        stored.planVersion !== ref.planVersion ||
+        stored.idempotencyKey !== ref.idempotencyKey
+      ) {
+        return;
+      }
+    }
     window.localStorage.removeItem(pendingExecutionStorageKey(ref));
   } catch {
-    // See savePendingExecution: best-effort only.
+    // Removal failure only leaves a stale entry that resolve reuses
+    // deterministically; never fabricate a clear that did not happen.
   }
 }
 
@@ -113,10 +143,17 @@ export function resolvePendingExecution(
     planVersion: identity.planVersion,
     idempotencyKey: stableExecutionKey(identity),
   };
-  savePendingExecution({
+  const persisted = savePendingExecution({
     jobId: identity.jobId,
     planVersion: request.planVersion,
     idempotencyKey: request.idempotencyKey,
   });
+  if (!persisted) {
+    // Fail closed (round-15 #9): do not dispatch without a persisted
+    // identity. The deterministic key re-derives identically on retry.
+    throw new Error(
+      'execution identity could not be persisted; execution was not started',
+    );
+  }
   return request;
 }

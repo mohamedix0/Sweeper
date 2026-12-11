@@ -1176,6 +1176,11 @@ pub fn is_lock_like_error(code: u32) -> bool {
     is_sharing_violation(code)
 }
 
+/// Return `true` if the Win32 error is ERROR_ACCESS_DENIED (5).
+pub fn is_access_denied(code: u32) -> bool {
+    code == ERROR_ACCESS_DENIED
+}
+
 /// Retire (delete) a single Sweeper journal/log file within `logs_dir`.
 ///
 /// Strictly scoped maintenance helper for log rotation (not a `Clean` target deletion primitive).

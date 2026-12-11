@@ -5,7 +5,9 @@
 
 use sweeper_winfs::{HandleInspection, ReparseTagClass};
 
-use super::{inspection_is_directory, ProcessOutcome, ValidatedItem, ValidatedSource};
+use super::{
+    inspection_is_directory, ItemOutcomeKind, ProcessOutcome, ValidatedItem, ValidatedSource,
+};
 
 /// Outcome for a whole-cache clean whose root still holds entries after the
 /// content sweep. The cache was not fully removed, so it is reported Skipped,
@@ -14,6 +16,7 @@ pub(super) fn whole_cache_partial_outcome(bytes: u64) -> ProcessOutcome {
     ProcessOutcome::Skipped(
         "Skipped: whole-cache not fully cleaned (entries remain in cache root)".to_string(),
         bytes,
+        ItemOutcomeKind::SkippedOther,
     )
 }
 

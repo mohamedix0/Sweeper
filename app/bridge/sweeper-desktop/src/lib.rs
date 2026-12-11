@@ -52,6 +52,15 @@ pub struct AppState<C: Clock = SystemClock> {
     pub close_gate: CloseGate,
 }
 
+/// GUI startup claim sweep with a short bounded lock attempt
+/// (round-15 #7): contention defers the sweep to the execute/policy
+/// paths (which sweep again) instead of blocking startup.
+fn startup_claim_sweep(jobs: &jobs::JobStore) -> Result<(), jobs::JobError> {
+    jobs.reclaim_dead_owner_claims_with_deadline(Some(
+        std::time::Instant::now() + std::time::Duration::from_millis(250),
+    ))
+}
+
 fn default_settings_path() -> Option<PathBuf> {
     // Shared with the daemon binary: one APPDATA resolver for both, so a
     // daemon-state override can never make the two processes read different
@@ -81,13 +90,17 @@ impl AppState<SystemClock> {
             )),
             None => Arc::new(jobs::JobStore::unconfigured()),
         };
-        // Round-13 (#2): GUI STARTUP runs the claim-only dead-owner
-        // sweep (never the scan-interruption sweep), so reopening the
-        // GUI after a crash actually releases a dead GUI-owned claim —
-        // including for a later MCP retry with the original key. A
-        // failed sweep never fabricates recovery: claims below still
-        // fail closed on a live/indeterminate owner.
-        let _ = jobs.reclaim_dead_owner_claims();
+        // Round-13 (#2) + round-15 (#7): GUI STARTUP runs the
+        // claim-only dead-owner sweep (never the scan-interruption
+        // sweep), so reopening the GUI after a crash actually releases
+        // a dead GUI-owned claim — including for a later MCP retry with
+        // the original key. The startup sweep uses a SHORT lock budget:
+        // a daemon-held lock defers it (the sweep also runs on execute
+        // and local-mutation paths) instead of stalling window creation
+        // for up to the store's full lock timeout. A failed sweep never
+        // fabricates recovery: claims still fail closed on a
+        // live/indeterminate owner.
+        let _ = startup_claim_sweep(&jobs);
         let clean_gate = CleanGate::default();
         Self {
             sessions: Arc::new(Mutex::new(SessionStore::new())),

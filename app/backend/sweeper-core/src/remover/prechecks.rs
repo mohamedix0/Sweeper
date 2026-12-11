@@ -21,7 +21,7 @@ use super::{
     delete_file_handle, delete_path_entry_allowing_root, inspection_is_directory,
     journal_deleted_outcome, open_for_delete, root_outcome_with_child_bytes,
     source_removes_root_after_contents, would_exceed_circuit_breaker, CleanContentsResult,
-    CleanError, CleanTraversalCtx, ProcessOutcome, ValidatedItem, ValidatedSource,
+    CleanError, CleanTraversalCtx, ItemOutcomeKind, ProcessOutcome, ValidatedItem, ValidatedSource,
 };
 
 /// Shared protected-path predicate for the allowlisted-root construction paths.
@@ -276,17 +276,26 @@ pub(super) enum OpenResult {
     Done(ProcessOutcome),
 }
 
-fn classify_open_error(e: WinfsError) -> String {
+fn classify_open_error(e: WinfsError) -> (String, ItemOutcomeKind) {
     if let WinfsError::Win32 { code, .. } = e {
         if sweeper_winfs::is_not_found(code) {
-            "Skipped: missing path".to_string()
+            (
+                "Skipped: missing path".to_string(),
+                ItemOutcomeKind::Missing,
+            )
         } else if sweeper_winfs::is_lock_like_error(code) {
-            "Skipped: locked".to_string()
+            ("Skipped: locked".to_string(), ItemOutcomeKind::Locked)
         } else {
-            format!("Skipped: cannot open for delete (os error {code})")
+            (
+                format!("Skipped: cannot open for delete (os error {code})"),
+                ItemOutcomeKind::SkippedOther,
+            )
         }
     } else {
-        format!("Skipped: cannot open for delete: {e}")
+        (
+            format!("Skipped: cannot open for delete: {e}"),
+            ItemOutcomeKind::SkippedOther,
+        )
     }
 }
 
@@ -300,11 +309,13 @@ pub(super) fn open_delete_handle(
     let handle = match open_for_delete(Path::new(path_str)) {
         Ok(h) => h,
         Err(e) => {
-            let reason = classify_open_error(e);
+            let (reason, kind) = classify_open_error(e);
             ctx.journal.write_outcome(&journal::outcome_record(
                 &item.id, path_str, 0, "Skipped", &reason, None,
             ))?;
-            return Ok(OpenResult::Done(ProcessOutcome::skipped(reason)));
+            return Ok(OpenResult::Done(ProcessOutcome::skipped_with_kind(
+                reason, kind,
+            )));
         }
     };
 
@@ -388,15 +399,27 @@ pub(super) fn perform_delete(
     }
 }
 
-fn classify_delete_error(e: WinfsError) -> String {
+/// Classify a failed DELETE syscall (round-15 #5): ACCESS_DENIED and
+/// every other non-lock failure are attempted deletions that FAILED;
+/// a sharing violation is a lock conflict (not attempted-clean); a
+/// missing path was never there to attempt.
+fn classify_delete_error(e: WinfsError) -> (String, ItemOutcomeKind) {
     match e {
-        WinfsError::Win32 { code, .. } if sweeper_winfs::is_not_found(code) => {
-            "Skipped: missing path".to_string()
+        WinfsError::Win32 { code, .. } if sweeper_winfs::is_access_denied(code) => (
+            format!("Skipped: delete failed: access denied (os error {code})"),
+            ItemOutcomeKind::AttemptedDeleteFailed,
+        ),
+        WinfsError::Win32 { code, .. } if sweeper_winfs::is_not_found(code) => (
+            "Skipped: missing path".to_string(),
+            ItemOutcomeKind::Missing,
+        ),
+        WinfsError::Win32 { code, .. } if sweeper_winfs::is_sharing_violation(code) => {
+            ("Skipped: locked".to_string(), ItemOutcomeKind::Locked)
         }
-        WinfsError::Win32 { code, .. } if sweeper_winfs::is_lock_like_error(code) => {
-            "Skipped: locked".to_string()
-        }
-        other => format!("Skipped: delete failed: {other}"),
+        other => (
+            format!("Skipped: delete failed: {other}"),
+            ItemOutcomeKind::AttemptedDeleteFailed,
+        ),
     }
 }
 
@@ -407,12 +430,12 @@ pub(super) fn finish_delete_failure(
     e: WinfsError,
     ctx: &mut CleanTraversalCtx<'_>,
 ) -> ProcessOutcome {
-    let reason = classify_delete_error(e);
+    let (reason, kind) = classify_delete_error(e);
     ctx.journal
         .write_outcome_best_effort(&journal::outcome_record(
             &item.id, path_str, 0, "Skipped", &reason, None,
         ));
-    ProcessOutcome::skipped(reason)
+    ProcessOutcome::skipped_with_kind(reason, kind)
 }
 
 /// Journal a successful deletion and fold its bytes into the report result.
@@ -431,4 +454,37 @@ pub(super) fn finish_delete_success(
     // #135: journal own bytes only; `reported` keeps the full CleanReport total.
     journal_deleted_outcome(ctx.journal, &item.id, path_str, bytes_accounted);
     ProcessOutcome::Deleted(reported)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn win32(code: u32) -> WinfsError {
+        WinfsError::Win32 {
+            context: "test",
+            code,
+        }
+    }
+
+    /// Round-15 (#5): ACCESS_DENIED (5) at the delete attempt is an
+    /// attempted deletion that FAILED; a sharing violation (32) is a
+    /// lock conflict; not-found was never attempted.
+    #[test]
+    fn delete_error_kinds_distinguish_access_denied_locked_and_missing() {
+        assert_eq!(
+            classify_delete_error(win32(5)).1,
+            ItemOutcomeKind::AttemptedDeleteFailed
+        );
+        assert_eq!(classify_delete_error(win32(32)).1, ItemOutcomeKind::Locked);
+        assert_eq!(classify_delete_error(win32(2)).1, ItemOutcomeKind::Missing);
+        assert_eq!(
+            classify_delete_error(win32(13)).1,
+            ItemOutcomeKind::AttemptedDeleteFailed
+        );
+        // Open-phase lock-like errors (incl. ACCESS_DENIED before any
+        // delete attempt) stay Locked — not attempted.
+        assert_eq!(classify_open_error(win32(5)).1, ItemOutcomeKind::Locked);
+        assert_eq!(classify_open_error(win32(32)).1, ItemOutcomeKind::Locked);
+    }
 }

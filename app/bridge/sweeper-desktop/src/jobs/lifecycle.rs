@@ -369,10 +369,22 @@ impl JobStore {
     /// stays up; a live or indeterminate owner is never reclaimed, and
     /// recorded outcomes stay preserved on the abandoned record.
     pub fn reclaim_dead_owner_claims(&self) -> Result<(), JobError> {
+        self.reclaim_dead_owner_claims_with_deadline(None)
+    }
+
+    /// [`Self::reclaim_dead_owner_claims`] with the caller's lock
+    /// deadline carried into the store lock wait (round-15 #7): the GUI
+    /// startup sweep passes a SHORT budget so a daemon-held lock can
+    /// defer (never stall) startup; expiry fails closed with
+    /// `PersistFailed` and the sweep simply retries on later paths.
+    pub fn reclaim_dead_owner_claims_with_deadline(
+        &self,
+        lock_deadline: Option<Instant>,
+    ) -> Result<(), JobError> {
         self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
-                lock_deadline: None,
+                lock_deadline,
             },
             |state| (Ok(()), abandon_in_progress_executions(state)),
         )
@@ -396,6 +408,7 @@ mod tests {
             owner_pid,
             owner_creation_token: 42,
             owner_kind: "daemon".to_string(),
+            removal_ran: false,
         }
     }
 
@@ -407,6 +420,34 @@ mod tests {
         assert!(claim_abandonable(&live, OwnerCheck::Dead));
         // Indeterminate liveness must NEVER abandon a live-pid claim.
         assert!(!claim_abandonable(&live, OwnerCheck::Indeterminate));
+    }
+
+    /// Round-15 (#7): a deadline-carrying sweep against a held lock
+    /// fails promptly at its short budget (startup deferral), and an
+    /// uncontended sweep still succeeds.
+    #[test]
+    fn bounded_deadline_sweep_defers_promptly_under_lock_contention() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = super::super::JobStore::with_path(path.clone());
+        let _held = crate::pairing::acquire_file_lock(&path, true, None).expect("hold store lock");
+        let started = std::time::Instant::now();
+        let result = store.reclaim_dead_owner_claims_with_deadline(Some(
+            std::time::Instant::now() + std::time::Duration::from_millis(200),
+        ));
+        assert_eq!(result, Err(super::super::JobError::PersistFailed));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "startup sweep must not block on a long lock wait: {:?}",
+            started.elapsed()
+        );
+        drop(_held);
+        assert_eq!(
+            store.reclaim_dead_owner_claims_with_deadline(Some(
+                std::time::Instant::now() + std::time::Duration::from_millis(200)
+            )),
+            Ok(())
+        );
     }
 
     #[test]

@@ -184,6 +184,29 @@ impl Default for CleanOptions {
     }
 }
 
+/// Structured kind of a per-item clean outcome (round-15 #5): carried
+/// from the exact producer site so callers map by KIND, never by
+/// substring-matching free-text reasons (a Link Point path may literally
+/// contain the words "delete failed").
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemOutcomeKind {
+    /// The entry was deleted.
+    Deleted,
+    /// The delete syscall ran and failed (incl. ACCESS_DENIED at the
+    /// delete attempt): an attempted deletion that FAILED.
+    AttemptedDeleteFailed,
+    /// A lock/sharing conflict prevented the attempt (open-phase
+    /// lock-like errors, sharing violations): not attempted.
+    Locked,
+    /// The path was missing before any delete attempt.
+    Missing,
+    /// Any other deliberate skip (policy revalidation, link point,
+    /// minimum age, circuit breaker, ...): not attempted.
+    #[default]
+    SkippedOther,
+}
+
 /// Per-item clean outcome.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ItemCleanResult {
@@ -195,6 +218,9 @@ pub struct ItemCleanResult {
     pub status: String,
     /// Reason (empty when deleted).
     pub reason: String,
+    /// Structured outcome kind (additive; defaults on legacy records).
+    #[serde(default)]
+    pub outcome_kind: ItemOutcomeKind,
     /// Bytes accounted as deleted.
     pub bytes_deleted: u64,
 }

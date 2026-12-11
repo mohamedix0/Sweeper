@@ -57,6 +57,10 @@ pub(super) struct ContentsState {
     /// entirely skipped reports Skipped instead of a fabricated `Deleted(0)`.
     /// A genuinely empty root records nothing here.
     skipped_reason: Option<String>,
+    /// Structured kind of the first skip (round-15 #5), carried to the
+    /// root result so an attempted-delete failure in a child is never
+    /// flattened into a generic skip (and vice versa).
+    skipped_kind: super::ItemOutcomeKind,
 }
 
 impl ContentsState {
@@ -68,13 +72,24 @@ impl ContentsState {
             postorder: Vec::new(),
             root_key: norm_path_key(Path::new(root)),
             skipped_reason: None,
+            skipped_kind: super::ItemOutcomeKind::SkippedOther,
         }
     }
 
     /// Record the first skip reason. Later skips never overwrite it.
     pub(super) fn record_skipped(&mut self, reason: String) {
+        self.record_skipped_with_kind(reason, super::ItemOutcomeKind::SkippedOther);
+    }
+
+    /// Record the first skip with its structured kind.
+    pub(super) fn record_skipped_with_kind(
+        &mut self,
+        reason: String,
+        kind: super::ItemOutcomeKind,
+    ) {
         if self.skipped_reason.is_none() {
             self.skipped_reason = Some(reason);
+            self.skipped_kind = kind;
         }
     }
 
@@ -108,7 +123,7 @@ impl ContentsState {
 
     pub(super) fn skipped(&self, reason: String) -> CleanContentsResult {
         CleanContentsResult {
-            outcome: ProcessOutcome::Skipped(reason, self.deleted_bytes),
+            outcome: ProcessOutcome::Skipped(reason, self.deleted_bytes, self.skipped_kind),
             root_mutated: self.root_mutated(),
             deleted_any: self.deleted_any,
         }
@@ -307,7 +322,9 @@ fn delete_and_apply(
             }
         }
         ProcessOutcome::Aborted(reason, _) => return Ok(Some(req.state.aborted(reason))),
-        ProcessOutcome::Skipped(reason, _) => req.state.record_skipped(reason),
+        ProcessOutcome::Skipped(reason, _, kind) => {
+            req.state.record_skipped_with_kind(reason, kind)
+        }
     }
     Ok(None)
 }

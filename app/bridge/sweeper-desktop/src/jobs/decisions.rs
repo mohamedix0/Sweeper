@@ -242,6 +242,12 @@ pub struct ExecutionRecord {
     /// (paired-host execution); empty on legacy records.
     #[serde(default)]
     pub owner_kind: String,
+    /// Durably marked BEFORE the remover runs (round-15 #4): once true,
+    /// this claim must never settle into a re-runnable state. An
+    /// abandoned record with `removal_ran` and no recorded results fails
+    /// closed on same-key retry instead of re-running removal.
+    #[serde(default)]
+    pub removal_ran: bool,
 }
 
 /// One recorded decision submission (idempotency record + result).
@@ -411,6 +417,20 @@ pub struct RecordExecutionOutcomesParams {
     /// removal has run this is the SETTLEMENT budget deadline
     /// (round-13 #5), never the (possibly expired) request deadline
     /// and never unbounded.
+    pub lock_deadline: Option<Instant>,
+}
+
+/// Parameters for durably marking a claim as removal-started BEFORE
+/// the remover runs (round-15 #4).
+#[derive(Debug, Clone, Copy)]
+pub struct MarkRemovalStartedParams<'a> {
+    /// Job (plan) handle.
+    pub job_id: &'a str,
+    /// Owning pairing (the plan's principal).
+    pub pairing_id: &'a str,
+    /// Idempotency key of the claim.
+    pub idempotency_key: &'a str,
+    /// Absolute lock-wait deadline for the marker write.
     pub lock_deadline: Option<Instant>,
 }
 
@@ -905,6 +925,12 @@ fn prior_execution_claim(
             pairing_id: owner.to_string(),
             finalized: false,
         }),
+        // Round-15 (#4): removal ran but no outcomes were ever recorded
+        // (checkpoint and completion both failed before abandonment).
+        // This record must never reactivate into a fresh removal: fail
+        // closed with the fixed error; outcomes are surfaced as lost,
+        // never silently re-executed against already-removed files.
+        ExecutionState::Abandoned if existing.removal_ran => Err(JobError::ExecutionFailed),
         ExecutionState::Abandoned => return None,
     })
 }
@@ -1104,6 +1130,7 @@ impl JobStore {
             record.owner_pid = std::process::id();
             record.owner_creation_token = current_owner_creation_token();
             record.owner_kind = owner_kind;
+            record.removal_ran = false;
             return Ok(ExecutionClaim::Claimed {
                 plan_version: params.expected_plan_version,
                 pairing_id: owner,
@@ -1120,11 +1147,42 @@ impl JobStore {
             owner_pid: std::process::id(),
             owner_creation_token: current_owner_creation_token(),
             owner_kind,
+            removal_ran: false,
         });
         Ok(ExecutionClaim::Claimed {
             plan_version: params.expected_plan_version,
             pairing_id: owner,
         })
+    }
+
+    /// Durably mark a claim as removal-started, BEFORE the remover runs
+    /// (round-15 #4). If this write fails the caller must not run removal
+    /// at all — the claim stays safely re-runnable. Once durable, later
+    /// settlement failures can never settle into a re-runnable state.
+    pub fn mark_execution_removal_started(
+        &self,
+        params: MarkRemovalStartedParams<'_>,
+    ) -> Result<(), JobError> {
+        self.with_locked_state(
+            LockedStateContext {
+                exclusive: true,
+                lock_deadline: params.lock_deadline,
+            },
+            |state| {
+                let Some(record) = state.executions.iter_mut().find(|record| {
+                    execution_record_matches_claim(
+                        record,
+                        params.job_id,
+                        params.pairing_id,
+                        params.idempotency_key,
+                    ) && record.state == ExecutionState::InProgress
+                }) else {
+                    return (Err(JobError::NotFound), false);
+                };
+                record.removal_ran = true;
+                (Ok(()), true)
+            },
+        )
     }
 
     /// Durably record a claimed execution's outcomes on its (still
@@ -1135,6 +1193,9 @@ impl JobStore {
         &self,
         params: RecordExecutionOutcomesParams,
     ) -> Result<(), JobError> {
+        if self.consume_injected_outcome_failure() {
+            return Err(JobError::PersistFailed);
+        }
         let RecordExecutionOutcomesParams {
             job_id,
             pairing_id,
@@ -1155,6 +1216,7 @@ impl JobStore {
                     return (Err(JobError::NotFound), false);
                 };
                 record.results = results;
+                record.removal_ran = true;
                 (Ok(()), true)
             },
         )?;
@@ -1187,6 +1249,7 @@ impl JobStore {
                     return (Err(JobError::NotFound), false);
                 };
                 record.results = results.clone();
+                record.removal_ran = true;
                 record.state = ExecutionState::Completed;
                 let Some(job) = find_owned(state, &job_id, None).cloned() else {
                     return (Err(JobError::NotFound), false);
