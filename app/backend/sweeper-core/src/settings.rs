@@ -48,6 +48,14 @@ pub struct SweeperSettings {
     /// Bounded to `1..=3650`; untrusted out-of-bounds values are reset to 30.
     #[serde(default = "default_stale_project_days")]
     pub stale_project_days: u32,
+    /// In-memory-only system-drive anchor root for the guaranteed
+    /// Full-profile scan target (#193): the bridge sets it per job from its
+    /// system-drive resolver seam; it is never persisted to or read from
+    /// `settings.json` (skipped in both directions), and the untrusted
+    /// loader always leaves it `None`. The scanner validates it like any
+    /// other target root before scanning.
+    #[serde(default, skip)]
+    pub system_drive_anchor_path: Option<String>,
 }
 
 fn default_stale_project_days() -> u32 {
@@ -65,6 +73,7 @@ impl Default for SweeperSettings {
             allow_delete_unknown: false,
             custom_paths: Vec::new(),
             stale_project_days: DEFAULT_STALE_PROJECT_DAYS,
+            system_drive_anchor_path: None,
         }
     }
 }

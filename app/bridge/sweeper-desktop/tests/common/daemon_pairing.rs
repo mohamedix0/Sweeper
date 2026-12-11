@@ -11,7 +11,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use sweeper_desktop::clock::FixedClock;
-use sweeper_desktop::daemon::{spawn_loopback, DaemonService};
+use sweeper_desktop::daemon::{spawn_loopback, DaemonService, ScanRunner, SettingsProvider};
+use sweeper_desktop::jobs::JobStore;
 use sweeper_desktop::pairing::PairingStore;
 use sweeper_desktop::AppState;
 
@@ -215,6 +216,57 @@ pub fn call_tool(
     extra_headers: &[(&str, &str)],
     tool: &str,
 ) -> (u16, serde_json::Value) {
+    post_tool_call(ToolCallRequest::new(addr, credential, tool).with_extra_headers(extra_headers))
+}
+
+/// Parameters for [`post_tool_call`], built through [`ToolCallRequest::new`]
+/// plus the consuming `with_*` builders so no helper needs more than four
+/// arguments.
+pub struct ToolCallRequest<'a> {
+    pub addr: SocketAddr,
+    pub credential: Option<&'a str>,
+    pub extra_headers: &'a [(&'a str, &'a str)],
+    pub tool: &'a str,
+    pub arguments: serde_json::Value,
+}
+
+impl<'a> ToolCallRequest<'a> {
+    /// A tool call with the defaults: no extra headers, empty arguments.
+    pub fn new(addr: SocketAddr, credential: Option<&'a str>, tool: &'a str) -> Self {
+        Self {
+            addr,
+            credential,
+            extra_headers: &[],
+            tool,
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    /// Attach extra headers to send with the call.
+    pub fn with_extra_headers(self, extra_headers: &'a [(&'a str, &'a str)]) -> Self {
+        Self {
+            extra_headers,
+            ..self
+        }
+    }
+
+    /// Attach explicit tool arguments to the call.
+    pub fn with_arguments(self, arguments: serde_json::Value) -> Self {
+        Self { arguments, ..self }
+    }
+}
+
+/// The single `tools/call` entry point behind [`call_tool`] and
+/// [`call_tool_args`]: one envelope construction (test-internal id 7) for
+/// both the empty-arguments and explicit-arguments shapes.
+fn post_tool_call(request: ToolCallRequest<'_>) -> (u16, serde_json::Value) {
+    let ToolCallRequest {
+        addr,
+        credential,
+        extra_headers,
+        tool,
+        arguments,
+    } = request;
     call_mcp_method(
         addr,
         McpRequestParams {
@@ -222,9 +274,74 @@ pub fn call_tool(
             extra_headers,
             id: 7,
             method: "tools/call",
-            params: serde_json::json!({ "name": tool, "arguments": {} }),
+            params: serde_json::json!({ "name": tool, "arguments": arguments }),
         },
     )
+}
+
+/// Fixture for profile-scan job tests (#193): the pairing fixture plus a
+/// file-backed job store in the same temp directory and an injected scan
+/// runner (tests never scan real paths).
+pub struct JobFixture {
+    pub _dir: tempfile::TempDir,
+    pub state: AppState<FixedClock>,
+    pub clock: FixedClock,
+    pub addr: SocketAddr,
+    pub state_path: PathBuf,
+    pub job_path: PathBuf,
+    pub jobs: Arc<JobStore>,
+}
+
+pub fn make_job_fixture(runner: ScanRunner) -> JobFixture {
+    make_job_fixture_with_provider(
+        runner,
+        Arc::new(sweeper_core::settings::SweeperSettings::default),
+    )
+}
+
+pub fn make_job_fixture_with_provider(
+    runner: ScanRunner,
+    settings_provider: SettingsProvider,
+) -> JobFixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("daemon-state.json");
+    let job_path = JobStore::path_for_state_path(&state_path);
+    let clock = FixedClock::new(T0);
+    let mut state = AppState::with_clock(clock.clone());
+    state.pairings = Arc::new(PairingStore::with_path(state_path.clone()));
+    let daemon_store = Arc::new(PairingStore::with_path(state_path.clone()));
+    let jobs = Arc::new(JobStore::with_path(job_path.clone()));
+    let service = DaemonService::with_job_components(
+        daemon_store,
+        clock.clone(),
+        sweeper_desktop::daemon::JobComponents {
+            jobs: Arc::clone(&jobs),
+            runner,
+            settings_provider,
+            spawner: sweeper_desktop::daemon::production_thread_spawner(),
+            system_anchor_provider: Arc::new(|| None),
+        },
+    );
+    let (addr, _join) = spawn_loopback(service).expect("daemon binds loopback");
+    JobFixture {
+        _dir: dir,
+        state,
+        clock,
+        addr,
+        state_path,
+        job_path,
+        jobs,
+    }
+}
+
+/// POST one JSON-RPC `tools/call` for `tool` with explicit `arguments`.
+pub fn call_tool_args(
+    addr: SocketAddr,
+    credential: Option<&str>,
+    tool: &str,
+    arguments: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    post_tool_call(ToolCallRequest::new(addr, credential, tool).with_arguments(arguments))
 }
 
 pub fn call_initialize(addr: SocketAddr, requested_version: &str) -> (u16, serde_json::Value) {

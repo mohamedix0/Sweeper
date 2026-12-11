@@ -54,6 +54,9 @@ const VALID_ARGUMENTS: Record<string, unknown> = {
   create_pairing: { name: 'Test Host' },
   list_pairings: {},
   revoke_pairing: { pairingId: 'pairing-1' },
+  list_scan_jobs: {},
+  get_scan_job_report: { jobId: 'job-1', limit: 50, cursor: null },
+  cancel_scan_job: { jobId: 'job-1' },
 };
 
 /** Command names generated into bindings.ts (the contract's IPC surface). */

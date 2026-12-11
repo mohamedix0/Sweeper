@@ -21,8 +21,12 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 disallowed_methods = "deny"
 
+# unwind (not abort): the daemon scan worker contains runner panics via
+# catch_unwind and converts them into the terminal Failed path instead of
+# dying mid-scan. Safety is preserved: a panic inside `remover` still
+# aborts the process via its explicit AbortOnPanicGuard.
 [profile.release]
-panic = "abort"
+panic = "unwind"
 
 [workspace.dependencies]
 sweeper-testkit = { path = "backend/sweeper-testkit" }

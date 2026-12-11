@@ -1,0 +1,402 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { formatContractError, type ScanJob, type ScanReportPage, type SweeperClient } from '../api/client';
+import { formatBytes } from '../utils/format';
+
+function isActiveStatus(status: ScanJob['status']): boolean {
+  return status === 'Queued' || status === 'Running';
+}
+
+function isActive(job: ScanJob): boolean {
+  return isActiveStatus(job.status);
+}
+
+function emptyReportCopy(page: ScanReportPage, jobStatus: ScanJob['status']): string {
+  if (isActiveStatus(page.status)) {
+    // A still-active cached snapshot for a job that has since reached a
+    // terminal state is stale: surface the refresh instead of implying
+    // the finished job produced no items.
+    return isActiveStatus(jobStatus) ? 'No report items yet.' : 'Report is refreshing…';
+  }
+  return 'No report items.';
+}
+
+function JobReport(props: {
+  page: ScanReportPage;
+  jobStatus: ScanJob['status'];
+  busy: boolean;
+  onLoadMore: (jobId: string) => void;
+}) {
+  const { page, jobStatus, busy, onLoadMore } = props;
+  return (
+    <>
+      {page.items.length === 0 ? (
+        <p>{emptyReportCopy(page, jobStatus)}</p>
+      ) : (
+        <ul aria-label="Scan job report items">
+          {page.items.map((item) => (
+            <li key={item.itemId}>
+              <span>{item.itemId}</span>{' '}
+              <span>{item.label}</span>{' '}
+              <span>{item.category}</span>{' '}
+              <span>{item.risk}</span>{' '}
+              <span>{formatBytes({ bytes: item.sizeBytes })}</span>{' '}
+              <span>{item.reasonCodes.join(', ')}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+      {page.nextCursor ? (
+        <button
+          type="button"
+          disabled={busy}
+          aria-label="Load more report items"
+          onClick={() => onLoadMore(page.jobId)}
+        >
+          Load more
+        </button>
+      ) : null}
+    </>
+  );
+}
+
+function JobEntry(props: {
+  job: ScanJob;
+  busy: boolean;
+  report: ScanReportPage | undefined;
+  onCancel: (jobId: string) => void;
+  onViewReport: (jobId: string) => void;
+  onLoadMore: (jobId: string) => void;
+}) {
+  const { job, busy, report, onCancel, onViewReport, onLoadMore } = props;
+  return (
+    <li>
+      <span>{job.principalName}</span>{' '}
+      <span>{job.profile}</span>{' '}
+      <span data-status={job.status}>{job.status}</span>{' '}
+      <span>
+        {job.completedTargets}/{job.totalTargets} targets
+      </span>{' '}
+      <span>{job.scannedItems} items scanned</span>
+      {job.failureReason ? <span> ({job.failureReason})</span> : null}
+      {isActive(job) ? (
+        <>
+          {' '}
+          <span role="status">{job.cancelRequested ? 'Cancellation requested' : ''}</span>
+          <button
+            type="button"
+            disabled={busy || job.cancelRequested}
+            onClick={() => onCancel(job.jobId)}
+            aria-label={`Cancel scan job (${job.principalName})`}
+          >
+            Cancel
+          </button>
+        </>
+      ) : null}{' '}
+      <button
+        type="button"
+        disabled={busy}
+        onClick={() => onViewReport(job.jobId)}
+        aria-label={`View report (${job.principalName})`}
+      >
+        View report
+      </button>
+      {job.categories.length > 0 ? (
+        <ul aria-label="Scan job category summaries">
+          {job.categories.map((category) => (
+            <li key={category.category}>
+              <span>{category.label}</span>{' '}
+              <span>{category.risk}</span>{' '}
+              <span>{formatBytes({ bytes: category.sizeBytes })}</span>{' '}
+              <span>{category.itemCount} items</span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {report ? (
+        <JobReport page={report} jobStatus={job.status} busy={busy} onLoadMore={onLoadMore} />
+      ) : null}
+    </li>
+  );
+}
+
+function JobsErrorNotice(props: { error: string | null; onDismiss?: () => void }) {
+  const { error, onDismiss } = props;
+  if (!error) return null;
+  return (
+    <div role="alert" className="notice error">
+      {error}{' '}
+      {onDismiss ? (
+        <button type="button" aria-label="Dismiss error" onClick={onDismiss}>
+          Dismiss
+        </button>
+      ) : null}
+    </div>
+  );
+}
+
+function JobList(props: {
+  jobs: ScanJob[];
+  busy: boolean;
+  reports: Record<string, ScanReportPage>;
+  onCancel: (jobId: string) => void;
+  onViewReport: (jobId: string) => void;
+  onLoadMore: (jobId: string) => void;
+}) {
+  const { jobs, busy, reports, onCancel, onViewReport, onLoadMore } = props;
+  if (jobs.length === 0) {
+    return <p>No scan jobs yet.</p>;
+  }
+  return (
+    <ul aria-label="Scan job list">
+      {jobs.map((job) => (
+        <JobEntry
+          key={job.jobId}
+          job={job}
+          busy={busy}
+          report={reports[job.jobId]}
+          onCancel={onCancel}
+          onViewReport={onViewReport}
+          onLoadMore={onLoadMore}
+        />
+      ))}
+    </ul>
+  );
+}
+
+// Durable profile-scan jobs started by paired agent hosts (#193): the GUI
+// shows job state + report summaries and can cancel a running job. Older
+// client stubs without the job methods render the empty state instead of
+// failing the whole pairings surface.
+export function AgentScanJobs(props: { client: SweeperClient }) {
+  const { client } = props;
+  const [jobs, setJobs] = useState<ScanJob[]>([]);
+  // List-poll and user-action failures are separate: a successful poll
+  // clears only the list error, while an action error survives polls and
+  // clears on retry (see runAction) or explicit dismissal.
+  const [listError, setListError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [reports, setReports] = useState<Record<string, ScanReportPage>>({});
+  const reloadGeneration = useRef(0);
+  const reloadInFlight = useRef(false);
+  // Mirror of `reports` for use inside async reloads (stale-report
+  // refresh), plus a mirror of the latest polled jobs so async report
+  // responses can be checked against the current job status before they
+  // are applied. `reportRequestSeqRef` holds a per-job request sequence:
+  // every report fetch (view / refresh / load-more) increments it, and a
+  // response is applied only while its sequence is still current.
+  const reportsRef = useRef<Record<string, ScanReportPage>>({});
+  const jobsRef = useRef<ScanJob[]>([]);
+  const reportRequestSeqRef = useRef<Map<string, number>>(new Map());
+
+  const setReport = useCallback((jobId: string, page: ScanReportPage) => {
+    reportsRef.current = { ...reportsRef.current, [jobId]: page };
+    setReports(reportsRef.current);
+  }, []);
+
+  const beginReportRequest = useCallback((jobId: string): number => {
+    const seq = (reportRequestSeqRef.current.get(jobId) ?? 0) + 1;
+    reportRequestSeqRef.current.set(jobId, seq);
+    return seq;
+  }, []);
+
+  // Fetch the first report page and apply it unless it lost the race: a
+  // superseded sequence means a newer fetch owns the cache, and a page
+  // still reporting an active status for a job that has since reached a
+  // terminal state predates the completion — discard it and refetch once
+  // (a second stale page is dropped; the cached-status-vs-job-status
+  // check on the next poll keeps it retryable). The discriminated result
+  // keeps supersession (a newer fetch — usually a poll refresh — owns the
+  // cache and will land the fresh page) distinct from stale exhaustion,
+  // so only the latter is surfaced to the user as an action error.
+  const fetchFreshReport = useCallback(
+    async (jobId: string): Promise<'applied' | 'superseded' | 'stale'> => {
+      let seq = beginReportRequest(jobId);
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const page = await client.getScanJobReport(jobId, 50, null);
+        if (reportRequestSeqRef.current.get(jobId) !== seq) return 'superseded';
+        const currentJob = jobsRef.current.find((job) => job.jobId === jobId);
+        const stale =
+          currentJob !== undefined &&
+          !isActiveStatus(currentJob.status) &&
+          isActiveStatus(page.status);
+        if (!stale) {
+          setReport(jobId, page);
+          return 'applied';
+        }
+        seq = beginReportRequest(jobId);
+      }
+      return 'stale';
+    },
+    [beginReportRequest, client, setReport],
+  );
+
+  const reload = useCallback(async () => {
+    if (typeof client.listScanJobs !== 'function') return;
+    reloadGeneration.current += 1;
+    const generation = reloadGeneration.current;
+    reloadInFlight.current = true;
+    try {
+      const result = await client.listScanJobs();
+      if (generation !== reloadGeneration.current) return;
+      jobsRef.current = result;
+      // A report opened while its job was unfinished cached an empty/stale
+      // page. Derive staleness on EVERY poll from the cached page status
+      // versus the current job status: while they differ (cached active,
+      // job terminal) the page is refreshed, so a failed refresh stays
+      // retryable on the next poll until it succeeds. Pages whose status
+      // already matches a terminal job are preserved untouched.
+      const staleReports = result.filter((job) => {
+        const cached = reportsRef.current[job.jobId];
+        return (
+          cached !== undefined &&
+          !isActiveStatus(job.status) &&
+          isActiveStatus(cached.status)
+        );
+      });
+      setJobs(result);
+      setListError(null);
+      for (const job of staleReports) {
+        try {
+          await fetchFreshReport(job.jobId);
+          if (generation !== reloadGeneration.current) return;
+        } catch (e) {
+          if (generation !== reloadGeneration.current) return;
+          setListError(formatContractError(e));
+        }
+      }
+    } catch (e) {
+      if (generation !== reloadGeneration.current) return;
+      setListError(formatContractError(e));
+    } finally {
+      if (generation === reloadGeneration.current) {
+        reloadInFlight.current = false;
+      }
+    }
+  }, [client, fetchFreshReport]);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  // While any job is active, poll so progress/status stay current without
+  // the user reopening the view. Polling also continues while an opened
+  // report snapshot mismatches its job's terminal status (ui1): the
+  // completion poll's refetches may all see pre-completion snapshots and
+  // be discarded as stale, and without the continued poll the mismatched
+  // empty page would stick forever with no retry. The next poll is
+  // scheduled only after the current one settles (timeout-after-settle,
+  // single-flight): a slow list request can never overlap a newer poll
+  // that would supersede and discard every response. The generation
+  // check in `reload` still discards genuinely superseded requests.
+  const hasActive = jobs.some(isActive);
+  const hasStaleReport = jobs.some((job) => {
+    const cached = reports[job.jobId];
+    return (
+      cached !== undefined && !isActiveStatus(job.status) && isActiveStatus(cached.status)
+    );
+  });
+  const shouldPoll = hasActive || hasStaleReport;
+  useEffect(() => {
+    if (!shouldPoll) return undefined;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const scheduleNext = () => {
+      timer = setTimeout(() => {
+        if (cancelled) return;
+        if (reloadInFlight.current) {
+          scheduleNext();
+          return;
+        }
+        void reload().then(() => {
+          if (!cancelled) scheduleNext();
+        });
+      }, 1000);
+    };
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, [shouldPoll, reload]);
+
+  // Shared runner for the per-job actions: clears any previous action error
+  // on retry, records failures as action errors (never list errors), and
+  // owns the busy flag for exactly the action's duration.
+  const runAction = async (action: () => Promise<void>) => {
+    setBusy(true);
+    setActionError(null);
+    try {
+      await action();
+    } catch (e) {
+      setActionError(formatContractError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const onCancel = async (jobId: string) =>
+    runAction(async () => {
+      await client.cancelScanJob(jobId);
+      await reload();
+    });
+
+  const onViewReport = async (jobId: string) =>
+    runAction(async () => {
+      // Sequenced + status-guarded inside fetchFreshReport: a response
+      // that resolves after the job completed (stale Running page) is
+      // discarded and refetched instead of sticking as the report.
+      // Stale exhaustion surfaces as a retryable action error instead of
+      // an apparent no-op; supersession does not — the newer fetch that
+      // superseded this one (e.g. a poll refresh) owns the cache and
+      // lands the fresh page, so an error banner would be stale too.
+      const result = await fetchFreshReport(jobId);
+      if (result === 'stale') {
+        setActionError('Report changed — try View report again');
+      }
+    });
+
+  // Continuation: fetch the page after the cached page's nextCursor and
+  // append its items (deduplicated by opaque id) to the cached report.
+  const onLoadMore = async (jobId: string) => {
+    const current = reportsRef.current[jobId];
+    if (!current?.nextCursor) return;
+    await runAction(async () => {
+      const seq = beginReportRequest(jobId);
+      const page = await client.getScanJobReport(jobId, 50, current.nextCursor);
+      if (reportRequestSeqRef.current.get(jobId) !== seq) return;
+      const existing = reportsRef.current[jobId];
+      const known = new Set((existing?.items ?? []).map((item) => item.itemId));
+      setReport(jobId, {
+        ...page,
+        items: [
+          ...(existing?.items ?? []),
+          ...page.items.filter((item) => !known.has(item.itemId)),
+        ],
+      });
+    });
+  };
+
+  return (
+    <section aria-label="Agent scan jobs" className="agent-scan-jobs">
+      <h3>Agent scan jobs</h3>
+      <p>
+        Profile scans started by paired hosts run as durable background jobs. You can watch their
+        progress, read their report summaries, and cancel a running job.
+      </p>
+      <JobsErrorNotice error={listError} />
+      <JobsErrorNotice error={actionError} onDismiss={() => setActionError(null)} />
+      <button type="button" disabled={busy} onClick={() => void reload()}>
+        Reload jobs
+      </button>
+      <JobList
+        jobs={jobs}
+        busy={busy}
+        reports={reports}
+        onCancel={(jobId) => void onCancel(jobId)}
+        onViewReport={(jobId) => void onViewReport(jobId)}
+        onLoadMore={(jobId) => void onLoadMore(jobId)}
+      />
+    </section>
+  );
+}

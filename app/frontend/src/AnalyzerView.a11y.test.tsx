@@ -25,6 +25,9 @@ function clientFor(result: StartAnalyzerResult): SweeperClient {
     createPairing: async (name) => ({ pairingId: 'p', name, code: 'c', expiresAtUnixSecs: '0' }),
     listPairings: async () => [],
     revokePairing: async () => undefined,
+    listScanJobs: async () => [],
+    getScanJobReport: async (jobId) => ({ jobId, status: 'Queued', items: [], nextCursor: null, totalItemCount: '0' }),
+    cancelScanJob: async () => { throw new Error('no scan jobs in this fixture'); },
   };
 }
 

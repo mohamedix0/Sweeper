@@ -49,6 +49,18 @@ export type CreatePairingResult = Extract<
   { status: 'ok' }
 >['data'];
 
+// Durable profile-scan job DTOs (#193) come from the generated bindings:
+// the GUI lists jobs, pages minimized reports, and cancels by handle only.
+export type ScanJob = Extract<
+  Awaited<ReturnType<typeof commands.listScanJobs>>,
+  { status: 'ok' }
+>['data'][number];
+
+export type ScanReportPage = Extract<
+  Awaited<ReturnType<typeof commands.getScanJobReport>>,
+  { status: 'ok' }
+>['data'];
+
 export type ElevationStatus = { isElevated: boolean };
 export type RelaunchResult = { launched: boolean };
 
@@ -145,6 +157,9 @@ export interface SweeperClient {
   createPairing(name: string): Promise<CreatePairingResult>;
   listPairings(): Promise<Pairing[]>;
   revokePairing(pairingId: string): Promise<void>;
+  listScanJobs(): Promise<ScanJob[]>;
+  getScanJobReport(jobId: string, limit: number, cursor: string | null): Promise<ScanReportPage>;
+  cancelScanJob(jobId: string): Promise<ScanJob>;
 }
 
 function isTauriRuntime(): boolean {
@@ -234,6 +249,9 @@ export function createTauriClient(): SweeperClient {
     createPairing: async (name) => unwrap(await commands.createPairing({ name })),
     listPairings: async () => unwrap(await commands.listPairings()),
     revokePairing: async (pairingId) => { unwrap(await commands.revokePairing({ pairingId })); },
+    listScanJobs: async () => unwrap(await commands.listScanJobs()),
+    getScanJobReport: async (jobId, limit, cursor) => unwrap(await commands.getScanJobReport({ jobId, limit, cursor })),
+    cancelScanJob: async (jobId) => unwrap(await commands.cancelScanJob({ jobId })),
   };
 }
 

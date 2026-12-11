@@ -9,53 +9,130 @@ mod common;
 use common::*;
 use sweeper_desktop::commands_impl;
 
-#[test]
-fn tools_list_returns_only_sweeper_status_tool() {
-    let fx = make_fixture();
+/// Whether `needle` occurs in `text` without an immediately preceding
+/// negation word, so a description that says a tool "never deletes"
+/// does not trip the dangerous-capability scan.
+fn contains_unnegated(text: &str, needle: &str) -> bool {
+    let hay = text.to_lowercase();
+    let mut start = 0;
+    while let Some(relative) = hay[start..].find(needle) {
+        let index = start + relative;
+        let prefix = hay[..index].trim_end();
+        let previous_word = prefix
+            .rsplit(|c: char| !c.is_ascii_alphabetic())
+            .next()
+            .unwrap_or("");
+        if !matches!(previous_word, "no" | "never" | "not" | "cannot") {
+            return true;
+        }
+        start = index + needle.len();
+    }
+    false
+}
 
-    // Unauthenticated discovery exposes exactly the one tracer tool.
+/// One `tools/list` call (status asserted under `label`); returns the body.
+fn fetch_tools_list(
+    addr: std::net::SocketAddr,
+    credential: Option<&str>,
+    label: &str,
+) -> serde_json::Value {
     let (status, body) = call_mcp_method(
-        fx.addr,
+        addr,
         McpRequestParams {
-            credential: None,
+            credential,
             extra_headers: &[],
             id: 12,
             method: "tools/list",
             params: serde_json::json!({}),
         },
     );
-    assert_eq!(status, 200, "tools/list body: {body}");
-    let tools = body["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 1, "exactly one tool may be listed: {body}");
-    assert_eq!(tools[0]["name"], "sweeper_status");
-    let listed = body["result"]["tools"].to_string();
-    for dangerous in ["clean", "delete", "execute"] {
-        assert!(
-            !listed.to_lowercase().contains(dangerous),
-            "tools/list must not advertise a {dangerous} capability: {listed}"
-        );
-    }
+    assert_eq!(status, 200, "{label} body: {body}");
+    body
+}
 
-    // Authenticated discovery exposes the same single-tool surface.
+/// Assert the exact advertised tool names; returns them for the scan below.
+fn assert_listed_tool_names<'a>(
+    tools: &'a [serde_json::Value],
+    body: &serde_json::Value,
+) -> Vec<&'a str> {
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().expect("tool name"))
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "sweeper_status",
+            "sweeper_start_profile_scan",
+            "sweeper_get_scan_job",
+            "sweeper_get_scan_report",
+            "sweeper_cancel_scan_job",
+        ],
+        "exactly the status and scan-job tools may be listed: {body}"
+    );
+    names
+}
+
+/// No decision-execution or deletion capability is advertised (#194 owns
+/// decisions/execution; #193 is read-only scan + report + cancel). The
+/// scan covers DESCRIPTIONS as well as names, with negation-aware
+/// matching so honest "never deletes"-style wording cannot false-trip.
+fn assert_no_dangerous_capability_advertised(tools: &[serde_json::Value], names: &[&str]) {
+    let descriptions: Vec<&str> = tools
+        .iter()
+        .map(|tool| {
+            let description = tool["description"]
+                .as_str()
+                .expect("tool description present for the scan");
+            assert!(
+                !description.trim().is_empty(),
+                "description must be scannable: {tool}"
+            );
+            description
+        })
+        .collect();
+    for dangerous in ["clean", "delete", "execute", "approve", "decision"] {
+        assert!(
+            !names.iter().any(|name| name.contains(dangerous)),
+            "tools/list must not advertise a {dangerous} capability: {names:?}"
+        );
+        for (name, description) in names.iter().zip(&descriptions) {
+            let advertised = format!("{name} {description}");
+            assert!(
+                !contains_unnegated(&advertised, dangerous),
+                "tools/list must not advertise a {dangerous} capability in {name}: {description}"
+            );
+        }
+    }
+}
+
+/// Redeem a fresh host credential for the authenticated listing check.
+fn redeem_list_host(fx: &Fixture) -> String {
     let created =
         commands_impl::create_pairing(&fx.state, "List Host".to_string()).expect("create");
     let (status, redeemed) = redeem_code(fx.addr, &created.code);
     assert_eq!(status, 200, "redeem body: {redeemed}");
-    let credential = redeemed["credential"].as_str().expect("credential");
-    let (status, body) = call_mcp_method(
-        fx.addr,
-        McpRequestParams {
-            credential: Some(credential),
-            extra_headers: &[],
-            id: 12,
-            method: "tools/list",
-            params: serde_json::json!({}),
-        },
-    );
-    assert_eq!(status, 200, "authenticated tools/list body: {body}");
+    redeemed["credential"]
+        .as_str()
+        .expect("credential")
+        .to_string()
+}
+
+#[test]
+fn tools_list_returns_status_and_scan_job_tools_only() {
+    let fx = make_fixture();
+
+    // Unauthenticated discovery exposes exactly the status + #193 job tools.
+    let body = fetch_tools_list(fx.addr, None, "tools/list");
     let tools = body["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 1, "exactly one tool may be listed: {body}");
-    assert_eq!(tools[0]["name"], "sweeper_status");
+    let names = assert_listed_tool_names(tools, &body);
+    assert_no_dangerous_capability_advertised(tools, &names);
+
+    // Authenticated discovery exposes the same tool surface.
+    let credential = redeem_list_host(&fx);
+    let body = fetch_tools_list(fx.addr, Some(&credential), "authenticated tools/list");
+    let tools = body["result"]["tools"].as_array().expect("tools array");
+    assert_eq!(tools.len(), 5, "exactly five tools may be listed: {body}");
 }
 
 #[test]

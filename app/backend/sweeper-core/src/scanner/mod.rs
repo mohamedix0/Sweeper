@@ -21,6 +21,14 @@ mod report;
 mod runtime;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_common;
+#[cfg(test)]
+mod tests_progress;
+#[cfg(test)]
+mod tests_system_anchor;
+#[cfg(test)]
+mod tests_temp_guard;
 mod walk;
 pub use walk::file_identity_for_path;
 
@@ -331,25 +339,22 @@ pub struct ScanRunControl {
     pub progress_cb: Option<ScanProgressCallback>,
 }
 
-/// Scan with explicit elevation context and cooperative cancellation/progress reporting.
-pub fn scan_with_settings_options_and_elevation_with_progress(
+/// Whether elevation-gated targets may run: the process must be
+/// elevated and both the Tier 3 tier and elevation targets enabled.
+fn elevation_targets_permitted(
     settings: &crate::settings::SweeperSettings,
-    opts: ScanSettingsOptions,
-    elevation: crate::ScanElevationContext,
-    control: ScanRunControl,
-) -> Result<ScanReport, ScanError> {
-    let now = opts.now.unwrap_or_else(SystemTime::now);
-    let started_unix_secs = allowlist::system_time_to_unix_secs(now);
-    let min_age = Duration::from_secs(u64::from(settings.min_age_hours) * 3600);
+    elevation: &crate::ScanElevationContext,
+) -> bool {
+    elevation.process_elevated && settings.enable_tier3 && settings.enable_elevation_targets
+}
 
-    let mut elev_ok = elevation.process_elevated;
-    if elev_ok {
-        elev_ok = settings.enable_tier3;
-    }
-    if elev_ok {
-        elev_ok = settings.enable_elevation_targets;
-    }
-    let allowlisted_targets: Vec<TargetDefinition> = sweeper_knowledge::embedded_targets()
+/// The embedded allowlisted targets enabled by the settings tiers (and,
+/// for elevation-gated targets, the elevation permission above).
+fn collect_allowlisted_targets(
+    settings: &crate::settings::SweeperSettings,
+    elev_ok: bool,
+) -> Vec<TargetDefinition> {
+    sweeper_knowledge::embedded_targets()
         .into_iter()
         .filter(|t| {
             if t.requires_elevation {
@@ -362,35 +367,104 @@ pub fn scan_with_settings_options_and_elevation_with_progress(
                 }
             }
         })
-        .collect();
+        .collect()
+}
 
-    let tier3_append_count = if settings.enable_tier3 {
+/// Count of appended (non-allowlisted) targets the progress total must
+/// reserve for: the Tier 3 conditional appends plus the guaranteed
+/// system-drive anchor when one is set.
+fn planned_appended_target_count(settings: &crate::settings::SweeperSettings) -> usize {
+    let tier3_count = if settings.enable_tier3 {
         1 /* recycle-bin */ + 2 /* stale rust target + stale node_modules */
     } else {
         0
     };
-    let total_targets =
-        (allowlisted_targets.len() + settings.custom_paths.len() + tier3_append_count) as u32;
-    let mut progress = ScanProgressRuntime::new(total_targets, control.cancel, control.progress_cb);
+    let anchor_count = if settings.system_drive_anchor_path.is_some() {
+        1 /* guaranteed system-drive anchor */
+    } else {
+        0
+    };
+    tier3_count + anchor_count
+}
 
-    let mut report = if allowlisted_targets.is_empty() {
-        ScanReport {
+/// Inputs for the allowlisted-targets stage of one scan.
+struct AllowlistedScanAssembly<'a> {
+    targets: Vec<TargetDefinition>,
+    settings: &'a crate::settings::SweeperSettings,
+    opts: &'a ScanSettingsOptions,
+    progress: &'a mut ScanProgressRuntime,
+    started_unix_secs: u64,
+}
+
+/// Run the allowlisted stage, or report an empty scan when no target is
+/// enabled (the appended stages still run afterwards).
+fn scan_allowlisted_targets_or_empty(
+    input: AllowlistedScanAssembly<'_>,
+) -> Result<ScanReport, ScanError> {
+    let AllowlistedScanAssembly {
+        targets,
+        settings,
+        opts,
+        progress,
+        started_unix_secs,
+    } = input;
+    if targets.is_empty() {
+        return Ok(ScanReport {
             started_unix_secs,
             min_age_hours: settings.min_age_hours,
             targets: Vec::new(),
-        }
-    } else {
-        allowlist::scan_allowlisted_targets_with_progress_runtime(
-            allowlist::AllowlistedScanRuntimeInput {
-                targets: allowlisted_targets,
-                min_age_hours: settings.min_age_hours,
-                redirected_temp_candidate: opts.redirected_temp_candidate.as_deref(),
-                elevation_target_root_overrides: &opts.elevation_target_root_overrides,
-                progress: &mut progress,
-                started_unix_secs,
-            },
-        )?
-    };
+        });
+    }
+    allowlist::scan_allowlisted_targets_with_progress_runtime(
+        allowlist::AllowlistedScanRuntimeInput {
+            targets,
+            min_age_hours: settings.min_age_hours,
+            redirected_temp_candidate: opts.redirected_temp_candidate.as_deref(),
+            elevation_target_root_overrides: &opts.elevation_target_root_overrides,
+            progress,
+            started_unix_secs,
+        },
+    )
+}
+
+/// Append the post-allowlisted stages in order: Custom Paths, Tier 3
+/// conditional targets, then the guaranteed system-drive anchor (#193
+/// Full profile) last so the bridge-set anchor is present whatever the
+/// tiers/configured locations resolved to (the anchor root still passes
+/// Tier 3 validation and link-point checks inside its appender).
+fn append_custom_tier3_and_anchor_targets(
+    report: &mut ScanReport,
+    ctx: &mut custom_tier3::Tier3RunCtx<'_, '_>,
+) -> Result<(), ScanError> {
+    custom_tier3::append_custom_path_targets(report, ctx)?;
+    custom_tier3::append_tier3_targets(report, ctx)?;
+    custom_tier3::append_system_drive_anchor_target(report, ctx)
+}
+
+/// Scan with explicit elevation context and cooperative cancellation/progress reporting.
+pub fn scan_with_settings_options_and_elevation_with_progress(
+    settings: &crate::settings::SweeperSettings,
+    opts: ScanSettingsOptions,
+    elevation: crate::ScanElevationContext,
+    control: ScanRunControl,
+) -> Result<ScanReport, ScanError> {
+    let now = opts.now.unwrap_or_else(SystemTime::now);
+    let started_unix_secs = allowlist::system_time_to_unix_secs(now);
+    let min_age = Duration::from_secs(u64::from(settings.min_age_hours) * 3600);
+    let elev_ok = elevation_targets_permitted(settings, &elevation);
+    let allowlisted_targets = collect_allowlisted_targets(settings, elev_ok);
+    let total_targets = (allowlisted_targets.len()
+        + settings.custom_paths.len()
+        + planned_appended_target_count(settings)) as u32;
+    let mut progress = ScanProgressRuntime::new(total_targets, control.cancel, control.progress_cb);
+
+    let mut report = scan_allowlisted_targets_or_empty(AllowlistedScanAssembly {
+        targets: allowlisted_targets,
+        settings,
+        opts: &opts,
+        progress: &mut progress,
+        started_unix_secs,
+    })?;
     report.started_unix_secs = started_unix_secs;
     report.min_age_hours = settings.min_age_hours;
 
@@ -401,8 +475,7 @@ pub fn scan_with_settings_options_and_elevation_with_progress(
         now,
         progress: &mut progress,
     };
-    custom_tier3::append_custom_path_targets(&mut report, &mut tier3_ctx)?;
-    custom_tier3::append_tier3_targets(&mut report, &mut tier3_ctx)?;
+    append_custom_tier3_and_anchor_targets(&mut report, &mut tier3_ctx)?;
 
     Ok(report)
 }

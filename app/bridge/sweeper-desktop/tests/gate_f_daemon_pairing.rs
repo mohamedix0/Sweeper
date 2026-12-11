@@ -151,15 +151,22 @@ fn happy_path_status_asserts_protocol_version_pairing_id_and_exact_scopes() {
         commands_impl::create_pairing(&fx.state, "Fields Host".to_string()).expect("create");
     let (status, redeemed) = redeem_code(fx.addr, &created.code);
     assert_eq!(status, 200, "redeem body: {redeemed}");
-    // Exact scope set (not merely "contains status") on both surfaces.
-    assert_eq!(redeemed["scopes"], serde_json::json!(["status"]));
+    // Exact scope set (not merely "contains status") on both surfaces:
+    // `status` (#192) plus the profile-scan scopes granted by default (#193).
+    assert_eq!(
+        redeemed["scopes"],
+        serde_json::json!(["status", "scan:full", "scan:developer-caches"])
+    );
     let credential = redeemed["credential"].as_str().expect("credential");
     let (status, result) = call_tool(fx.addr, Some(credential), &[], "sweeper_status");
     assert_eq!(status, 200, "status body: {result}");
     let structured = &result["result"]["structuredContent"];
     assert_eq!(structured["protocol_version"], "2025-11-25");
     assert_eq!(structured["pairing_id"], created.pairing_id);
-    assert_eq!(structured["scopes"], serde_json::json!(["status"]));
+    assert_eq!(
+        structured["scopes"],
+        serde_json::json!(["status", "scan:full", "scan:developer-caches"])
+    );
 }
 
 #[test]

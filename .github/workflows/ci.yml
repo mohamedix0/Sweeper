@@ -57,6 +57,69 @@ jobs:
       - name: cargo test (workspace, Gates B-F coverage)
         run: cargo test --manifest-path app/Cargo.toml --workspace --locked
 
+      # Gate A release panic-strategy assert: the --release tests
+      # below cannot detect a panic=abort regression, because the cargo
+      # test harness always unwinds and the profile panic setting is
+      # ignored for test builds. cargo metadata does not expose the
+      # panic strategy, so this lightweight source-config assert fails
+      # unless the effective non-test release strategy is unwind. It
+      # first strips TOML multiline strings (both triple-quote kinds)
+      # so a panic assignment quoted inside one cannot shadow the real
+      # setting, then requires exactly one panic assignment inside the
+      # [profile.release] section body and compares it case-sensitively.
+      - name: Gate A release panic strategy is unwind (source-config assert; cargo metadata does not expose panic strategy)
+        run: |
+          $cargoToml = Get-Content -LiteralPath "app/Cargo.toml" -Raw
+          $stripped = [regex]::Replace($cargoToml, '(?s)"""(?:\\.|[^\\])*?"""', '""')
+          $stripped = [regex]::Replace($stripped, "(?s)'''(.*?)'''", "''")
+          $section = [regex]::Match($stripped, '(?ms)^\[\s*profile\.release\s*\]\s*\r?\n(.*?)(?=^\[|\z)')
+          if (-not $section.Success) {
+            throw "Gate A: [profile.release] section missing from app/Cargo.toml; release panic strategy must be explicitly set to unwind"
+          }
+          $panicMatches = [regex]::Matches($section.Groups[1].Value, '(?m)^\s*panic\s*=\s*["'']([^"'']+)["'']')
+          if ($panicMatches.Count -ne 1) {
+            throw "Gate A: expected exactly one panic assignment in [profile.release] in app/Cargo.toml but found $($panicMatches.Count); release panic strategy must be explicitly set to unwind"
+          }
+          if ($panicMatches[0].Groups[1].Value -cne "unwind") {
+            throw "Gate A: effective release panic strategy is '$($panicMatches[0].Groups[1].Value)' in app/Cargo.toml [profile.release]; expected 'unwind' so catch_unwind containment reaches the terminal Failed path"
+          }
+          Write-Host "Gate A: release panic strategy (source-config assert) is unwind"
+
+      # Release-profile worker-behavior checks: the panic=unwind
+      # source-config assert above is the strategy guard (the test
+      # harness always unwinds, so --release tests cannot detect a
+      # panic=abort regression). These steps guard the worker
+      # behavior itself under the release profile: the shipped daemon
+      # must reach the terminal Failed path when a scan runner panics,
+      # and a failed worker spawn must record the retained terminal
+      # Failed outcome instead of stranding the job. Each step runs
+      # one exact test and asserts the captured output shows exactly
+      # 1 passed / 0 failed, so a rename matching zero tests fails
+      # instead of passing green.
+      - name: cargo test --release (panicking-runner containment)
+        run: |
+          $output = & cargo test --release --manifest-path app/Cargo.toml -p sweeper-desktop --lib -- --exact daemon::service::tests::panicking_runner_reaches_failed_terminal_and_cleans_up 2>&1
+          $output | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release panicking-runner test failed (exit $LASTEXITCODE)"
+          }
+          if (($output -join "`n") -notmatch 'test result: ok\. 1 passed; 0 failed;') {
+            throw "Expected exactly 1 passed / 0 failed for daemon::service::tests::panicking_runner_reaches_failed_terminal_and_cleans_up; a renamed or filtered-out test must not pass green"
+          }
+
+      # Same release binary, sibling arm: a failed worker spawn records
+      # the retained terminal Failed outcome instead of stranding the job.
+      - name: cargo test --release (spawn-failure arm)
+        run: |
+          $output = & cargo test --release --manifest-path app/Cargo.toml -p sweeper-desktop --lib -- --exact daemon::service::tests::spawn_failure_arm_records_terminal_and_cleans_cancel_registry 2>&1
+          $output | ForEach-Object { Write-Host $_ }
+          if ($LASTEXITCODE -ne 0) {
+            throw "Release spawn-failure test failed (exit $LASTEXITCODE)"
+          }
+          if (($output -join "`n") -notmatch 'test result: ok\. 1 passed; 0 failed;') {
+            throw "Expected exactly 1 passed / 0 failed for daemon::service::tests::spawn_failure_arm_records_terminal_and_cleans_cancel_registry; a renamed or filtered-out test must not pass green"
+          }
+
       - name: cargo check (locked fuzz targets)
         run: cargo check --manifest-path app/fuzz/Cargo.toml --locked
 

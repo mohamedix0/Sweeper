@@ -1,0 +1,284 @@
+//! Durable scan-job data model: status, stored records, outcomes, and the
+//! parameter/result shapes crossing the store boundary. No logic beyond
+//! the status predicates/labels lives here.
+
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
+use sweeper_core::Risk;
+
+use super::profile::ScanProfile;
+
+/// Lifecycle state of a durable scan job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JobStatus {
+    /// Created; the worker thread has not started yet.
+    Queued,
+    /// The background scan is running.
+    Running,
+    /// Scan finished; the minimized report is available.
+    Completed,
+    /// Cancellation was honored at a safe boundary.
+    Cancelled,
+    /// The scan failed (sanitized reason only, never local detail).
+    Failed,
+    /// The daemon stopped while the job was active; never blindly resumed.
+    Interrupted,
+}
+
+impl JobStatus {
+    /// Whether the job is in a non-terminal state.
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running)
+    }
+
+    /// Stable wire label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// One progress snapshot persisted with the job.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobProgress {
+    /// Targets completed so far.
+    pub completed_targets: u32,
+    /// Total targets in this scan.
+    pub total_targets: u32,
+    /// Items observed so far.
+    pub scanned_items: u64,
+    /// Bytes observed so far.
+    pub scanned_bytes: u64,
+    /// Current target label (a Target name, never a path).
+    pub current_target_name: Option<String>,
+}
+
+/// Per-category totals shown in job/report summaries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CategorySummary {
+    /// Category identifier (the Target id).
+    pub category: String,
+    /// Non-sensitive label (the Target name).
+    pub label: String,
+    /// Typed risk classification (serde wire form is the variant name,
+    /// e.g. `Safe` — unchanged from the former string label).
+    pub risk: Risk,
+    /// Eligible bytes in this category.
+    pub size_bytes: u64,
+    /// Item count in this category.
+    pub item_count: u64,
+    /// Skipped entry count in this category.
+    pub skipped_count: u64,
+    /// Skip reason codes observed in this category.
+    pub skip_reason_codes: Vec<String>,
+}
+
+/// One stored report item. `local_path` stays in the local store only; the
+/// minimized projection exposes `item_id`, `category`, `label`, `risk`,
+/// `size_bytes`, and `reason_codes` and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredReportItem {
+    /// Stable opaque item identifier (unique within the job).
+    pub item_id: String,
+    /// Category identifier (the Target id).
+    pub category: String,
+    /// Non-sensitive label (the Target name).
+    pub label: String,
+    /// Typed risk classification (serde wire form is the variant name).
+    pub risk: Risk,
+    /// Item size in bytes.
+    pub size_bytes: u64,
+    /// Machine-readable reason codes (e.g. `eligible`, `minimum_age`).
+    pub reason_codes: Vec<String>,
+    /// Whether the item satisfies Minimum Age eligibility.
+    pub eligible: bool,
+    /// Local path — local store only, never sent to an agent host.
+    pub local_path: String,
+}
+
+/// One durable profile-scan job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredJob {
+    /// High-entropy durable handle (principal-bound).
+    pub job_id: String,
+    /// Owning pairing id (the authenticated principal).
+    pub pairing_id: String,
+    /// Owning principal name at start time.
+    pub principal_name: String,
+    /// Profile name (`full` / `developer-caches`).
+    pub profile: String,
+    /// Current lifecycle status.
+    pub status: JobStatus,
+    /// Creation time (unix seconds).
+    pub created_at_unix_secs: u64,
+    /// Last update time (unix seconds).
+    pub updated_at_unix_secs: u64,
+    /// Latest persisted progress.
+    pub progress: JobProgress,
+    /// A cancellation was requested (by the owning host or the GUI user).
+    pub cancel_requested: bool,
+    /// Whether the profile includes the system-drive anchor in its scan
+    /// plan (not a guarantee the anchor ends up scanned).
+    pub includes_c_scan: bool,
+    /// Non-sensitive scope labels for the profile.
+    pub scope_labels: Vec<String>,
+    /// Configuration fingerprint used for dedupe.
+    pub config_fingerprint: String,
+    /// Sanitized failure reason code when `status == Failed`.
+    pub failure_reason: Option<String>,
+    /// Per-category summaries.
+    pub categories: Vec<CategorySummary>,
+    /// Total report items. The items themselves are NOT here: they live in
+    /// the per-job items file and are read through
+    /// [`JobStore::report_page_query`], so metadata clones never carry them.
+    pub total_item_count: u64,
+    /// Total skipped entries across categories.
+    pub total_skipped_count: u64,
+    /// Total eligible bytes across categories.
+    pub total_size_bytes: u64,
+}
+
+/// Terminal outcome recorded by the worker thread.
+#[derive(Debug, Clone)]
+pub enum JobOutcome {
+    /// Scan completed with its minimized report content.
+    Completed {
+        /// Per-category summaries.
+        categories: Vec<CategorySummary>,
+        /// Report items (local store only).
+        items: Vec<StoredReportItem>,
+    },
+    /// The scan was cancelled cooperatively.
+    Cancelled,
+    /// The scan failed; carries a fixed sanitized reason code.
+    Failed(&'static str),
+}
+
+/// Parameters for creating (or coalescing onto) a scan job.
+#[derive(Debug, Clone)]
+pub struct CreateJobParams {
+    /// Owning pairing id.
+    pub pairing_id: String,
+    /// Owning principal name.
+    pub principal_name: String,
+    /// Profile definition.
+    pub profile: ScanProfile,
+    /// Configuration fingerprint of the effective settings.
+    pub fingerprint: String,
+    /// Creation time (unix seconds).
+    pub now_unix_secs: u64,
+}
+
+/// Parameters for recording a worker's terminal outcome.
+#[derive(Debug)]
+pub struct FinishJobParams<'a> {
+    /// Durable handle of the job to finish.
+    pub job_id: &'a str,
+    /// Terminal outcome recorded by the worker.
+    pub outcome: JobOutcome,
+    /// Latest persisted progress at completion.
+    pub progress: JobProgress,
+    /// Completion time (unix seconds).
+    pub now_unix_secs: u64,
+}
+
+/// Default report page size when a caller does not name one (single
+/// source for the MCP and GUI pagination parsers).
+pub const DEFAULT_REPORT_LIMIT: usize = 50;
+
+/// Maximum report page size accepted by the store, MCP, and GUI parsers
+/// (single source; enforced in the store layer regardless of caller).
+pub const MAX_REPORT_LIMIT: usize = 200;
+
+/// The `next_cursor` for a report page, fail-closed: a cursor is emitted
+/// only when a FULL page (`returned == limit`, hence non-empty for any
+/// valid limit) was returned AND more items remain (`offset + returned <
+/// total`). A short or empty page against a metadata total claiming more
+/// items (truncated/corrupt items store) yields `None` instead of
+/// re-emitting the same offset forever. Single source for the GUI and
+/// MCP derivations.
+pub fn next_report_cursor(
+    offset: usize,
+    returned: usize,
+    limit: usize,
+    total: usize,
+) -> Option<String> {
+    if returned == 0 || returned < limit {
+        return None;
+    }
+    let next_offset = offset.saturating_add(returned);
+    (next_offset < total).then(|| next_offset.to_string())
+}
+
+/// Job-store errors. Messages are fixed categories only: no paths, secrets,
+/// or OS detail ever cross this boundary.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum JobError {
+    /// No job with that id exists for the requesting principal.
+    #[error("scan job not found")]
+    NotFound,
+    /// Caller-supplied input failed validation (fixed category only).
+    #[error("invalid limit")]
+    InvalidInput,
+    /// Persistence failed (sanitized).
+    #[error("failed to persist scan job state")]
+    PersistFailed,
+    /// Secure randomness unavailable.
+    #[error("secure randomness unavailable")]
+    RandomUnavailable,
+}
+
+/// Query parameters for one bounded report page. `lock_deadline` carries
+/// the caller's original absolute deadline (the MCP connection deadline
+/// when the page is read over MCP) so the store lock wait is bounded by
+/// it instead of a fresh window; `None` keeps the store's own budget.
+#[derive(Debug, Clone, Copy)]
+pub struct ReportPageQuery<'a> {
+    /// Durable job handle to read.
+    pub job_id: &'a str,
+    /// Owning-principal restriction (`None` is the local GUI user).
+    pub pairing_id: Option<&'a str>,
+    /// Zero-based item offset.
+    pub offset: usize,
+    /// Maximum items on the page (validated by the store: `1..=200`).
+    pub limit: usize,
+    /// Absolute lock-wait deadline, when the caller carries one.
+    pub lock_deadline: Option<Instant>,
+}
+
+/// Parameters for requesting cancellation of one job. `lock_deadline`
+/// carries the caller's original absolute deadline (the MCP connection
+/// deadline when the cancel arrives over MCP) so the store lock wait is
+/// bounded by it instead of a fresh window; `None` keeps the store's own
+/// budget.
+#[derive(Debug, Clone, Copy)]
+pub struct CancelJobRequest<'a> {
+    /// Durable job handle to cancel.
+    pub job_id: &'a str,
+    /// Owning-principal restriction (`None` is the local GUI user).
+    pub pairing_id: Option<&'a str>,
+    /// Request time (unix seconds).
+    pub now_unix_secs: u64,
+    /// Absolute lock-wait deadline, when the caller carries one.
+    pub lock_deadline: Option<Instant>,
+}
+
+/// One bounded report page: the job metadata plus only the requested slice
+/// of its items and the job's total item count.
+#[derive(Debug, Clone)]
+pub struct ReportPage {
+    /// The (possibly pending-overlayed) job metadata.
+    pub job: StoredJob,
+    /// The bounded page slice (at most the requested limit).
+    pub items: Vec<StoredReportItem>,
+    /// Total items in the job's report.
+    pub total_item_count: u64,
+}

@@ -171,6 +171,30 @@ async revokePairing(args: { pairingId: string }) : Promise<Result<null, Contract
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
 }
+},
+async listScanJobs() : Promise<Result<({ jobId: string; principalName: string; profile: string; status: ScanJobStatusDto; includesCScan: boolean; scopeLabels: string[]; createdAtUnixSecs: string; updatedAtUnixSecs: string; completedTargets: number; totalTargets: number; scannedItems: string; scannedBytes: string; cancelRequested: boolean; failureReason: string | null; totalItemCount: string; totalSkippedCount: string; totalSizeBytes: string; categories: ScanJobCategoryDto[] })[], ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_scan_jobs") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getScanJobReport(args: { jobId: string; limit: number; cursor: string | null }) : Promise<Result<{ jobId: string; status: ScanJobStatusDto; items: ScanReportItemDto[]; nextCursor: string | null; totalItemCount: string }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_scan_job_report", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async cancelScanJob(args: { jobId: string }) : Promise<Result<{ jobId: string; principalName: string; profile: string; status: ScanJobStatusDto; includesCScan: boolean; scopeLabels: string[]; createdAtUnixSecs: string; updatedAtUnixSecs: string; completedTargets: number; totalTargets: number; scannedItems: string; scannedBytes: string; cancelRequested: boolean; failureReason: string | null; totalItemCount: string; totalSkippedCount: string; totalSizeBytes: string; categories: ScanJobCategoryDto[] }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("cancel_scan_job", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
 }
 }
 
@@ -426,6 +450,98 @@ mtimeUnixSecs: string;
  * Whether eligible by minimum age.
  */
 ageEligible: boolean }
+
+/**
+ * Per-category summary of a scan job's report (#193). Carries no paths.
+ */
+export type ScanJobCategoryDto = { 
+/**
+ * Category identifier (the Target id).
+ */
+category: string; 
+/**
+ * Non-sensitive label (the Target name).
+ */
+label: string; 
+/**
+ * Risk classification.
+ */
+risk: RiskDto; 
+/**
+ * Eligible bytes in this category (decimal string).
+ */
+sizeBytes: string; 
+/**
+ * Item count in this category (decimal string).
+ */
+itemCount: string; 
+/**
+ * Skipped entry count in this category (decimal string).
+ */
+skippedCount: string; 
+/**
+ * Skip reason codes observed in this category.
+ */
+skipReasonCodes: string[] }
+
+/**
+ * Lifecycle state of a durable profile-scan job (#193).
+ */
+export type ScanJobStatusDto = 
+/**
+ * Created; the worker has not started yet.
+ */
+"Queued" | 
+/**
+ * The background scan is running.
+ */
+"Running" | 
+/**
+ * Scan finished; the minimized report is available.
+ */
+"Completed" | 
+/**
+ * Cancellation was honored at a safe boundary.
+ */
+"Cancelled" | 
+/**
+ * The scan failed (sanitized reason only).
+ */
+"Failed" | 
+/**
+ * The daemon stopped mid-job; never blindly resumed.
+ */
+"Interrupted"
+
+/**
+ * One minimized report item (#193): stable opaque id, category, Risk,
+ * size, and reason codes — never a full local path.
+ */
+export type ScanReportItemDto = { 
+/**
+ * Stable opaque item identifier (unique within the job).
+ */
+itemId: string; 
+/**
+ * Category identifier (the Target id).
+ */
+category: string; 
+/**
+ * Non-sensitive label (the Target name).
+ */
+label: string; 
+/**
+ * Risk classification.
+ */
+risk: RiskDto; 
+/**
+ * Item size in bytes (decimal string).
+ */
+sizeBytes: string; 
+/**
+ * Machine-readable reason codes.
+ */
+reasonCodes: string[] }
 
 /**
  * Aggregated skipped-reason entry for clean summaries.

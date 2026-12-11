@@ -1,4 +1,4 @@
-﻿//! Settings store with safe defaults fallback and untrusted-input sanitization.
+//! Settings store with safe defaults fallback and untrusted-input sanitization.
 
 use std::path::{Path, PathBuf};
 
@@ -186,9 +186,43 @@ fn analyzer_affecting_changed(old: &SweeperSettings, new: &SweeperSettings) -> b
     old.allow_delete_unknown != new.allow_delete_unknown
 }
 
+/// Resolve the GUI settings path from an already-read `APPDATA` value:
+/// `%APPDATA%\Sweeper\settings.json`, only when `APPDATA` is non-empty and
+/// absolute. This is the ONE resolver shared by the GUI and the daemon
+/// binary: the daemon-state override (`SWEEPER_DAEMON_STATE`) is not an
+/// input here, so relocating daemon state can never relocate settings and
+/// silently drop the GUI-configured Custom Paths.
+pub fn resolve_settings_path(appdata: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    appdata
+        .filter(|value| !value.is_empty())
+        .map(|value| PathBuf::from(value).join("Sweeper").join("settings.json"))
+        .filter(|path| path.is_absolute())
+}
+
+/// The settings path shared by the GUI and the daemon binary, resolved from
+/// the current process environment through [`resolve_settings_path`].
+pub fn configured_settings_path() -> Option<PathBuf> {
+    resolve_settings_path(std::env::var_os("APPDATA"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_path_resolves_from_appdata_sweeper_dir_only() {
+        let appdata = std::env::temp_dir().join("appdata-fixture");
+        assert_eq!(
+            resolve_settings_path(Some(appdata.as_os_str().to_os_string())),
+            Some(appdata.join("Sweeper").join("settings.json"))
+        );
+        assert_eq!(resolve_settings_path(None), None);
+        assert_eq!(resolve_settings_path(Some(std::ffi::OsString::new())), None);
+        assert_eq!(
+            resolve_settings_path(Some(std::ffi::OsString::from("relative-appdata"))),
+            None
+        );
+    }
 
     fn changed_request(from: &SettingsDto) -> SettingsDto {
         let mut requested = from.clone();

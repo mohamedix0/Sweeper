@@ -1,0 +1,363 @@
+//! GUI profile-scan job commands (#193): list durable jobs started by
+//! paired hosts, read minimized report pages, and cancel running jobs.
+//! All state goes through the shared [`crate::jobs::JobStore`] the daemon
+//! writes, so a GUI cancel is persisted immediately and honored by the
+//! daemon worker at its next safe boundary. No command accepts a path.
+
+use sweeper_contract::{
+    ContractError, ScanJobCategoryDto, ScanJobDto, ScanJobStatusDto, ScanReportItemDto,
+    ScanReportPageDto, U64String,
+};
+
+use crate::clock::Clock;
+use crate::jobs::{JobError, JobStatus, ReportPageQuery, StoredJob};
+use crate::AppState;
+
+/// Maximum report page size accepted by the GUI command. Single source
+/// lives in the jobs model (`crate::jobs::MAX_REPORT_LIMIT`); this `u32`
+/// alias keeps the command-layer shape.
+pub const MAX_REPORT_LIMIT: u32 = crate::jobs::MAX_REPORT_LIMIT as u32;
+
+/// Default report page size when the caller passes `0` (single source in
+/// the jobs model).
+pub const DEFAULT_REPORT_LIMIT: u32 = crate::jobs::DEFAULT_REPORT_LIMIT as u32;
+
+fn map_error(err: JobError) -> ContractError {
+    match err {
+        JobError::NotFound => ContractError::NotFound {
+            reason: "scan job not found".into(),
+        },
+        JobError::InvalidInput => ContractError::InvalidInput {
+            reason: "invalid limit".into(),
+        },
+        JobError::PersistFailed => ContractError::Internal {
+            reason: "failed to persist scan jobs".into(),
+        },
+        JobError::RandomUnavailable => ContractError::Internal {
+            reason: "secure randomness unavailable".into(),
+        },
+    }
+}
+
+fn status_dto(status: JobStatus) -> ScanJobStatusDto {
+    match status {
+        JobStatus::Queued => ScanJobStatusDto::Queued,
+        JobStatus::Running => ScanJobStatusDto::Running,
+        JobStatus::Completed => ScanJobStatusDto::Completed,
+        JobStatus::Cancelled => ScanJobStatusDto::Cancelled,
+        JobStatus::Failed => ScanJobStatusDto::Failed,
+        JobStatus::Interrupted => ScanJobStatusDto::Interrupted,
+    }
+}
+
+fn job_dto(job: &StoredJob) -> ScanJobDto {
+    ScanJobDto {
+        job_id: job.job_id.clone(),
+        principal_name: job.principal_name.clone(),
+        profile: job.profile.clone(),
+        status: status_dto(job.status),
+        includes_c_scan: job.includes_c_scan,
+        scope_labels: job.scope_labels.clone(),
+        created_at_unix_secs: U64String(job.created_at_unix_secs),
+        updated_at_unix_secs: U64String(job.updated_at_unix_secs),
+        completed_targets: job.progress.completed_targets,
+        total_targets: job.progress.total_targets,
+        scanned_items: U64String(job.progress.scanned_items),
+        scanned_bytes: U64String(job.progress.scanned_bytes),
+        cancel_requested: job.cancel_requested,
+        failure_reason: job.failure_reason.clone(),
+        total_item_count: U64String(job.total_item_count),
+        total_skipped_count: U64String(job.total_skipped_count),
+        total_size_bytes: U64String(job.total_size_bytes),
+        categories: job
+            .categories
+            .iter()
+            .map(|category| ScanJobCategoryDto {
+                category: category.category.clone(),
+                label: category.label.clone(),
+                risk: crate::session::risk_to_dto(category.risk),
+                size_bytes: U64String(category.size_bytes),
+                item_count: U64String(category.item_count),
+                skipped_count: U64String(category.skipped_count),
+                skip_reason_codes: category.skip_reason_codes.clone(),
+            })
+            .collect(),
+    }
+}
+
+/// `list_scan_jobs` implementation. Newest first; never includes paths.
+pub fn list_scan_jobs<C: Clock>(state: &AppState<C>) -> Result<Vec<ScanJobDto>, ContractError> {
+    state
+        .jobs
+        .list()
+        .map(|jobs| jobs.iter().map(job_dto).collect())
+        .map_err(map_error)
+}
+
+/// Parse and validate report pagination: `limit` 0 selects the default,
+/// 1..=200 is explicit, anything else is invalid input; `cursor` is the
+/// opaque decimal offset from a prior page's `next_cursor`.
+fn parse_pagination(limit: u32, cursor: Option<String>) -> Result<(usize, usize), ContractError> {
+    let limit = match limit {
+        0 => DEFAULT_REPORT_LIMIT as usize,
+        1..=MAX_REPORT_LIMIT => limit as usize,
+        _ => {
+            return Err(ContractError::InvalidInput {
+                reason: "invalid limit".into(),
+            })
+        }
+    };
+    let offset = match cursor {
+        None => 0,
+        Some(cursor) => cursor
+            .parse::<usize>()
+            .map_err(|_| ContractError::InvalidInput {
+                reason: "invalid cursor".into(),
+            })?,
+    };
+    Ok((limit, offset))
+}
+
+/// `get_scan_job_report` implementation: one minimized page. Unfinished
+/// jobs report an empty page with the live total (zero).
+pub fn get_scan_job_report<C: Clock>(
+    state: &AppState<C>,
+    job_id: String,
+    limit: u32,
+    cursor: Option<String>,
+) -> Result<ScanReportPageDto, ContractError> {
+    let (limit, offset) = parse_pagination(limit, cursor)?;
+    // Bounded read: only this job's page slice is loaded and DTO-cloned.
+    let page = state
+        .jobs
+        .report_page_query(ReportPageQuery {
+            job_id: &job_id,
+            pairing_id: None,
+            offset,
+            limit,
+            lock_deadline: None,
+        })
+        .map_err(map_error)?;
+    let total = page.total_item_count as usize;
+    let items: Vec<ScanReportItemDto> = page
+        .items
+        .iter()
+        .map(|item| ScanReportItemDto {
+            item_id: item.item_id.clone(),
+            category: item.category.clone(),
+            label: item.label.clone(),
+            risk: crate::session::risk_to_dto(item.risk),
+            size_bytes: U64String(item.size_bytes),
+            reason_codes: item.reason_codes.clone(),
+        })
+        .collect();
+    let next_cursor = crate::jobs::next_report_cursor(offset, items.len(), limit, total);
+    Ok(ScanReportPageDto {
+        job_id: page.job.job_id.clone(),
+        status: status_dto(page.job.status),
+        items,
+        next_cursor,
+        total_item_count: U64String(page.total_item_count),
+    })
+}
+
+/// `cancel_scan_job` implementation. Persists the cancel request (the
+/// daemon worker polls it); cancelling a terminal job is idempotent and
+/// returns the job unchanged.
+pub fn cancel_scan_job<C: Clock>(
+    state: &AppState<C>,
+    job_id: String,
+) -> Result<ScanJobDto, ContractError> {
+    let now = state.clock.now_unix_secs();
+    let job = state
+        .jobs
+        .request_cancel(&job_id, None, now)
+        .map_err(map_error)?;
+    Ok(job_dto(&job))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pagination_zero_limit_selects_default_and_bounds_are_inclusive() {
+        assert_eq!(parse_pagination(0, None), Ok((50, 0)));
+        assert_eq!(parse_pagination(1, Some("0".to_string())), Ok((1, 0)));
+        assert_eq!(
+            parse_pagination(MAX_REPORT_LIMIT, Some("199".to_string())),
+            Ok((200, 199))
+        );
+    }
+
+    #[test]
+    fn pagination_rejects_oversized_limit_with_invalid_input() {
+        assert_eq!(
+            parse_pagination(MAX_REPORT_LIMIT + 1, None),
+            Err(ContractError::InvalidInput {
+                reason: "invalid limit".into()
+            })
+        );
+    }
+
+    /// Every `Risk` variant must map identically on the GUI DTO path
+    /// (exhaustive `risk_to_dto`) and the MCP JSON projection, for both
+    /// category summaries and report items. A future variant cannot be
+    /// added without breaking this table (and the exhaustive match).
+    struct RiskCase {
+        risk: sweeper_core::Risk,
+        dto: sweeper_contract::RiskDto,
+        label: &'static str,
+    }
+
+    fn risk_cases() -> [RiskCase; 4] {
+        use sweeper_contract::RiskDto;
+        use sweeper_core::Risk;
+        [
+            RiskCase {
+                risk: Risk::Safe,
+                dto: RiskDto::Safe,
+                label: "Safe",
+            },
+            RiskCase {
+                risk: Risk::Caution,
+                dto: RiskDto::Caution,
+                label: "Caution",
+            },
+            RiskCase {
+                risk: Risk::Unknown,
+                dto: RiskDto::Unknown,
+                label: "Unknown",
+            },
+            RiskCase {
+                risk: Risk::Protected,
+                dto: RiskDto::Protected,
+                label: "Protected",
+            },
+        ]
+    }
+
+    /// Arrange: a completed job whose categories carry every `Risk` case.
+    fn job_with_all_risk_categories(cases: &[RiskCase]) -> StoredJob {
+        StoredJob {
+            job_id: "job-1".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            principal_name: "Host".to_string(),
+            profile: "full".to_string(),
+            status: JobStatus::Completed,
+            created_at_unix_secs: 1000,
+            updated_at_unix_secs: 1000,
+            progress: Default::default(),
+            cancel_requested: false,
+            includes_c_scan: true,
+            scope_labels: Vec::new(),
+            config_fingerprint: "fp".to_string(),
+            failure_reason: None,
+            categories: cases
+                .iter()
+                .map(|case| crate::jobs::CategorySummary {
+                    category: format!("cat-{:?}", case.risk),
+                    label: "Label".to_string(),
+                    risk: case.risk,
+                    size_bytes: 10,
+                    item_count: 1,
+                    skipped_count: 0,
+                    skip_reason_codes: Vec::new(),
+                })
+                .collect(),
+            total_item_count: 4,
+            total_skipped_count: 0,
+            total_size_bytes: 0,
+        }
+    }
+
+    /// GUI DTO and MCP category JSON inputs for one `Risk` case, bundled
+    /// so the per-variant assertion helper takes one typed context.
+    struct RiskAssertions<'a> {
+        case: &'a RiskCase,
+        index: usize,
+        gui: &'a ScanJobDto,
+        mcp: &'a serde_json::Value,
+    }
+
+    fn assert_gui_and_mcp_category_risk(ctx: &RiskAssertions<'_>) {
+        let case = ctx.case;
+        assert_eq!(
+            ctx.gui.categories[ctx.index].risk, case.dto,
+            "GUI category risk for {:?}",
+            case.risk
+        );
+        assert_eq!(
+            ctx.mcp["categories"][ctx.index]["risk"],
+            serde_json::json!(case.label),
+            "MCP category risk for {:?}",
+            case.risk
+        );
+    }
+
+    fn assert_mcp_item_risk(case: &RiskCase, index: usize) {
+        let item = crate::jobs::StoredReportItem {
+            item_id: format!("item-{index}"),
+            category: "cat".to_string(),
+            label: "Label".to_string(),
+            risk: case.risk,
+            size_bytes: 10,
+            reason_codes: Vec::new(),
+            eligible: true,
+            local_path: "fixture.tmp".to_string(),
+        };
+        assert_eq!(
+            crate::jobs::minimized_item_json(&item)["risk"],
+            serde_json::json!(case.label),
+            "MCP item risk for {:?}",
+            case.risk
+        );
+    }
+
+    #[test]
+    fn every_risk_variant_maps_identically_on_gui_and_mcp_paths() {
+        let cases = risk_cases();
+        let job = job_with_all_risk_categories(&cases);
+        let gui = job_dto(&job);
+        let mcp = crate::jobs::job_json(&job, false);
+        for (index, case) in cases.iter().enumerate() {
+            let ctx = RiskAssertions {
+                case,
+                index,
+                gui: &gui,
+                mcp: &mcp,
+            };
+            assert_gui_and_mcp_category_risk(&ctx);
+            assert_mcp_item_risk(case, index);
+        }
+    }
+
+    #[test]
+    fn next_report_cursor_is_null_for_short_or_empty_pages() {
+        // Short page against an inflated total: no cursor (no loop).
+        assert_eq!(crate::jobs::next_report_cursor(0, 3, 50, 10), None);
+        // Empty page: no cursor, even with items supposedly remaining.
+        assert_eq!(crate::jobs::next_report_cursor(3, 0, 50, 10), None);
+        assert_eq!(crate::jobs::next_report_cursor(0, 0, 50, 0), None);
+        // Full page with more remaining advances; full final page ends.
+        assert_eq!(
+            crate::jobs::next_report_cursor(0, 50, 50, 51).as_deref(),
+            Some("50")
+        );
+        assert_eq!(crate::jobs::next_report_cursor(50, 1, 50, 51), None);
+        assert_eq!(crate::jobs::next_report_cursor(0, 50, 50, 50), None);
+    }
+
+    #[test]
+    fn pagination_rejects_invalid_cursor_with_invalid_input() {
+        for cursor in ["abc", "1.5", "-1", "", " 1"] {
+            assert_eq!(
+                parse_pagination(50, Some(cursor.to_string())),
+                Err(ContractError::InvalidInput {
+                    reason: "invalid cursor".into()
+                }),
+                "cursor {cursor:?} must be rejected"
+            );
+        }
+    }
+}

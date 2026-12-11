@@ -7,8 +7,8 @@ use sweeper_contract::{
     AnalyzerProgressEvent, CleanProgressEvent, CloseReadyResultDto, CloseRequestDto, ContractError,
     CreatePairingResponse, ElevationStatusDto, ExecuteCleanResponse, ExplainItemResponse,
     LogMetadataDto, LogReadResponse, PairingDto, PreviewCleanResponse, PreviewConfirmationsDto,
-    RelaunchResultDto, ScanProgressEvent, ScanResultsDto, SettingsDto, StartAnalyzerResponse,
-    StartScanResponse, TierDto, ValidateCustomPathResponse,
+    RelaunchResultDto, ScanJobDto, ScanProgressEvent, ScanReportPageDto, ScanResultsDto,
+    SettingsDto, StartAnalyzerResponse, StartScanResponse, TierDto, ValidateCustomPathResponse,
 };
 use sweeper_desktop::close_gate::{CloseApproval, CloseDecision, CloseRequest};
 use sweeper_desktop::{commands_impl, AppState, SystemClock};
@@ -208,6 +208,39 @@ async fn revoke_pairing(
     run_blocking(state, move |s| commands_impl::revoke_pairing(s, pairing_id)).await
 }
 
+/// List durable profile-scan jobs started by paired hosts (#193).
+#[tauri::command]
+async fn list_scan_jobs(
+    state: tauri::State<'_, AppState<SystemClock>>,
+) -> Result<Vec<ScanJobDto>, ContractError> {
+    run_blocking(state, commands_impl::list_scan_jobs).await
+}
+
+/// Read one minimized, paginated report page for a scan job (#193). Handles
+/// and pagination only; never a path.
+#[tauri::command]
+async fn get_scan_job_report(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    job_id: String,
+    limit: u32,
+    cursor: Option<String>,
+) -> Result<ScanReportPageDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::get_scan_job_report(s, job_id, limit, cursor)
+    })
+    .await
+}
+
+/// Cancel a running scan job (#193); the request is persisted for the
+/// daemon worker and terminal jobs are returned unchanged.
+#[tauri::command]
+async fn cancel_scan_job(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    job_id: String,
+) -> Result<ScanJobDto, ContractError> {
+    run_blocking(state, move |s| commands_impl::cancel_scan_job(s, job_id)).await
+}
+
 /// Webview's answer to a deferred close request. The request id is echoed back
 /// so a late decision for an older request cannot answer a newer one, and a
 /// retried decision is idempotent (#93). Sealing the Clean gate and waiting for
@@ -303,6 +336,9 @@ fn main() {
             create_pairing,
             list_pairings,
             revoke_pairing,
+            list_scan_jobs,
+            get_scan_job_report,
+            cancel_scan_job,
             list_logs,
             read_log,
             get_elevation_status,

@@ -85,6 +85,11 @@ fn register_types(type_map: &mut TypeCollection) {
     let _ = <PairingDto as NamedType>::definition_named_data_type(type_map);
     let _ = <CreatePairingResponse as NamedType>::definition_named_data_type(type_map);
     let _ = <PairingStatusDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ScanJobStatusDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ScanJobCategoryDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ScanJobDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ScanReportItemDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ScanReportPageDto as NamedType>::definition_named_data_type(type_map);
 }
 
 fn strip_specta_typescript_headers(s: &str) -> String {
@@ -118,6 +123,7 @@ fn render_commands(
     commands.extend(logs_and_elevation_commands(cfg, type_map)?);
     commands.extend(host_lifecycle_commands(cfg, type_map)?);
     commands.extend(daemon_pairing_commands(cfg, type_map)?);
+    commands.extend(daemon_job_commands(cfg, type_map)?);
     Ok(format!(
         "export const commands = {{\n{}\n}}",
         commands.join(",\n")
@@ -304,6 +310,49 @@ fn daemon_pairing_commands(
             &[("pairing_id", "string".to_string())],
         )?,
     ])
+}
+
+// Durable profile-scan job management (#193): the GUI lists jobs started by
+// paired hosts, reads minimized report pages, and cancels running jobs.
+// No command accepts a path; handles and pagination only.
+fn daemon_job_commands(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(vec![
+        cmd_noarg::<Vec<ScanJobDto>>(cfg, type_map, "listScanJobs", "list_scan_jobs")?,
+        cmd_get_scan_job_report(cfg, type_map)?,
+        cmd_one::<ScanJobDto, String>(
+            cfg,
+            type_map,
+            CmdOneSpec::new(
+                "cancelScanJob",
+                "cancel_scan_job",
+                ("job_id", Some(ArgTy::Str)),
+            ),
+        )?,
+    ])
+}
+
+fn cmd_get_scan_job_report(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<String, Box<dyn Error>> {
+    let cursor = ty::<Option<String>>(cfg, type_map)?;
+    let ok = ty::<ScanReportPageDto>(cfg, type_map)?;
+    let err = contract_error_ty(cfg, type_map)?;
+    Ok(cmd_fn(
+        CmdSpec {
+            name: "getScanJobReport",
+            invoke: "get_scan_job_report",
+        },
+        &[
+            ("job_id", "string".to_string()),
+            ("limit", "number".to_string()),
+            ("cursor", cursor),
+        ],
+        &format!("Result<{ok}, {err}>"),
+    ))
 }
 
 #[derive(Clone, Copy)]

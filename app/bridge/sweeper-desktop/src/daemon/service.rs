@@ -1,17 +1,151 @@
 //! Application service over the shared [`PairingStore`]: pairing-code
-//! redemption, bearer authentication, and the status payload. Transport
+//! redemption, bearer authentication, the status payload, and the
+//! durable profile-scan job operations (`sweeper_start_profile_scan`,
+//! `sweeper_get_scan_job`, `sweeper_get_scan_report`,
+//! `sweeper_cancel_scan_job`) over the shared [`JobStore`]. Transport
 //! independent; the HTTP layer in [`super::http`] is a thin loopback
 //! front end over this seam.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{json, Value};
+use sweeper_core::scanner::{ScanError, ScanProgressCallback, ScanReport, ScanRunControl};
+use sweeper_core::settings::SweeperSettings;
 
 use crate::clock::Clock;
+use crate::jobs::{
+    config_fingerprint, effective_settings_with_system_anchor, job_json, minimized_item_json,
+    profile_by_name, CancelJobRequest, CategorySummary, CreateJobParams, FinishJobParams, JobError,
+    JobOutcome, JobProgress, JobStore, ReportPageQuery, StoredReportItem,
+};
 use crate::pairing::{AuthenticatedPrincipal, PairingError, PairingStore};
 
 use super::SUPPORTED_PROTOCOL_VERSION;
+
+/// Injected scan execution seam (production runner in the daemon binary,
+/// canned/blocking runners in tests). Arguments are the profile-effective
+/// settings, the cooperative cancellation flag, and an optional progress
+/// callback — exactly what the existing scanner consumes.
+pub type ScanRunner = Arc<
+    dyn Fn(
+            &SweeperSettings,
+            Arc<AtomicBool>,
+            Option<ScanProgressCallback>,
+        ) -> Result<ScanReport, ScanError>
+        + Send
+        + Sync,
+>;
+
+/// Injected settings source: each job start samples the user's current
+/// settings (the daemon reloads the GUI `settings.json` on every start).
+pub type SettingsProvider = Arc<dyn Fn() -> SweeperSettings + Send + Sync>;
+
+/// Injected system-drive anchor source (#193): each job start samples the
+/// guaranteed Full-profile anchor path from the bridge's system-drive
+/// resolver seam (production reads `SystemDrive` via
+/// `crate::jobs::resolve_system_drive_anchor_path`; tests fake it).
+pub type SystemAnchorProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// The production anchor provider: resolves the anchor from the current
+/// process `SystemDrive` environment value.
+pub fn production_system_anchor_provider() -> SystemAnchorProvider {
+    Arc::new(crate::jobs::configured_system_drive_anchor_path)
+}
+
+/// Injected worker-thread spawner seam: production uses the real
+/// `std::thread::Builder`; tests inject a failing spawner to drive the
+/// genuine `spawned.is_err()` arm of `spawn_worker`. The job body arrives
+/// boxed so a failing spawner can drop it without running it.
+pub type ThreadSpawner = Arc<
+    dyn Fn(Box<dyn FnOnce() + Send>) -> std::io::Result<std::thread::JoinHandle<()>> + Send + Sync,
+>;
+
+/// The production spawner: a real named worker thread per scan job.
+pub fn production_thread_spawner() -> ThreadSpawner {
+    Arc::new(|job| {
+        std::thread::Builder::new()
+            .name("sweeper-scan-job".to_string())
+            .spawn(job)
+    })
+}
+
+/// Settings provider reading one explicit settings file through the existing
+/// validated loader (missing/invalid file yields safe defaults).
+pub fn settings_provider_for_path(path: std::path::PathBuf) -> SettingsProvider {
+    Arc::new(move || SweeperSettings::load_untrusted(&path).settings)
+}
+
+/// The daemon binary's settings provider: resolves `settings.json` through
+/// the same shared APPDATA resolver the GUI uses
+/// ([`crate::settings_store::configured_settings_path`]), never beside the
+/// daemon state file — a `SWEEPER_DAEMON_STATE` override relocates state,
+/// not settings, so GUI Custom Paths always reach profile scans. When no
+/// settings path can be derived the provider yields safe defaults.
+pub fn configured_settings_provider() -> SettingsProvider {
+    match crate::settings_store::configured_settings_path() {
+        Some(path) => settings_provider_for_path(path),
+        None => Arc::new(SweeperSettings::default),
+    }
+}
+
+/// The production scan runner: the existing settings-driven scanner with
+/// progress/cancellation, unchanged.
+pub fn production_scan_runner() -> ScanRunner {
+    Arc::new(|settings, cancel, progress_cb| {
+        sweeper_core::scanner::scan_with_settings_options_current_elevation_with_progress(
+            settings,
+            sweeper_core::scanner::ScanSettingsOptions::default(),
+            ScanRunControl {
+                cancel,
+                progress_cb,
+            },
+        )
+    })
+}
+
+/// Outcome of starting a profile scan (job projection + dedupe flag).
+pub struct StartedScan {
+    /// The (possibly pre-existing) job to report.
+    pub job: crate::jobs::StoredJob,
+    /// Whether an equivalent active job was returned instead of a new one.
+    pub deduped: bool,
+}
+
+/// Injected job-execution components for [`DaemonService::with_job_components`]:
+/// the durable job store, the scan runner, and the settings provider sampled
+/// at each job start.
+pub struct JobComponents {
+    /// Durable (or test in-memory) scan-job store.
+    pub jobs: Arc<JobStore>,
+    /// Scan execution seam (production runner in the daemon binary).
+    pub runner: ScanRunner,
+    /// Settings source sampled when a job starts.
+    pub settings_provider: SettingsProvider,
+    /// Worker-thread spawner seam (real threads in production; a failing
+    /// spawner in the spawn-failure test).
+    pub spawner: ThreadSpawner,
+    /// System-drive anchor source for the guaranteed Full-profile target
+    /// (production resolver in the daemon binary; faked in tests).
+    pub system_anchor_provider: SystemAnchorProvider,
+}
+
+/// Request for one minimized, paginated report page of an owned job.
+pub struct ScanReportPageRequest<'a> {
+    /// Authenticated principal owning the job.
+    pub principal: &'a AuthenticatedPrincipal,
+    /// Durable job handle.
+    pub job_id: &'a str,
+    /// Maximum items on the page (already range-checked by the caller).
+    pub limit: usize,
+    /// Zero-based item offset (cursor already decoded by the caller).
+    pub offset: usize,
+    /// Original MCP connection deadline: bounds every job-store lock wait
+    /// for this request instead of granting a fresh window per operation.
+    pub lock_deadline: Instant,
+}
 
 /// Daemon application service: pairing redemption + MCP tool calls over the
 /// shared [`PairingStore`]. Transport-independent at this seam; the HTTP
@@ -19,12 +153,62 @@ use super::SUPPORTED_PROTOCOL_VERSION;
 pub struct DaemonService<C: Clock> {
     store: Arc<PairingStore>,
     clock: C,
+    jobs: Arc<JobStore>,
+    runner: ScanRunner,
+    settings_provider: SettingsProvider,
+    spawner: ThreadSpawner,
+    system_anchor_provider: SystemAnchorProvider,
+    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
 impl<C: Clock> DaemonService<C> {
     /// Create the service over the shared store with an injectable clock.
+    /// Job operations use an in-memory job store and the production scan
+    /// runner; the daemon binary and job tests use
+    /// [`DaemonService::with_job_components`] instead.
     pub fn new(store: Arc<PairingStore>, clock: C) -> Self {
-        Self { store, clock }
+        Self::with_job_components(
+            store,
+            clock,
+            JobComponents {
+                jobs: Arc::new(JobStore::new_in_memory()),
+                runner: production_scan_runner(),
+                settings_provider: Arc::new(SweeperSettings::default),
+                spawner: production_thread_spawner(),
+                system_anchor_provider: production_system_anchor_provider(),
+            },
+        )
+    }
+
+    /// Create the service with injected job components (daemon binary
+    /// wiring and tests).
+    pub fn with_job_components(
+        store: Arc<PairingStore>,
+        clock: C,
+        components: JobComponents,
+    ) -> Self {
+        let JobComponents {
+            jobs,
+            runner,
+            settings_provider,
+            spawner,
+            system_anchor_provider,
+        } = components;
+        Self {
+            store,
+            clock,
+            jobs,
+            runner,
+            settings_provider,
+            spawner,
+            system_anchor_provider,
+            cancels: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// The durable job store behind this service.
+    pub fn job_store(&self) -> &Arc<JobStore> {
+        &self.jobs
     }
 
     pub(crate) fn redeem(&self, body: &Value, lock_deadline: Instant) -> (u16, Value) {
@@ -79,6 +263,450 @@ impl<C: Clock> DaemonService<C> {
             "protocol_version": SUPPORTED_PROTOCOL_VERSION,
         })
     }
+
+    /// Start an authorized profile scan as a durable background job and
+    /// return its handle immediately. Equivalent concurrent requests
+    /// (same principal, profile, configuration fingerprint) coalesce onto
+    /// the active job. The worker thread runs independently of any client
+    /// connection, so status stays queryable after a disconnect.
+    pub fn start_profile_scan(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        profile_name: &str,
+        lock_deadline: Instant,
+    ) -> Result<StartedScan, JobStartError> {
+        let profile = profile_by_name(profile_name).ok_or(JobStartError::InvalidProfile)?;
+        if !principal
+            .scopes
+            .iter()
+            .any(|scope| scope == profile.required_scope)
+        {
+            return Err(JobStartError::InsufficientScope);
+        }
+        let settings = effective_settings_with_system_anchor(
+            profile,
+            &(self.settings_provider)(),
+            (self.system_anchor_provider)(),
+        );
+        let fingerprint = config_fingerprint(profile.name, &settings);
+        let now = self.clock.now_unix_secs();
+        let (job, deduped) = self
+            .jobs
+            .create_or_existing_with_deadline(
+                CreateJobParams {
+                    pairing_id: principal.pairing_id.clone(),
+                    principal_name: principal.principal_name.clone(),
+                    profile,
+                    fingerprint,
+                    now_unix_secs: now,
+                },
+                Some(lock_deadline),
+            )
+            .map_err(|_| JobStartError::Internal)?;
+        if !deduped {
+            self.spawn_worker(job.job_id.clone(), settings);
+        }
+        Ok(StartedScan { job, deduped })
+    }
+
+    /// Fetch one owned job for status/progress polling.
+    pub fn get_scan_job(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        job_id: &str,
+        lock_deadline: Instant,
+    ) -> Result<Value, JobError> {
+        let job = self.jobs.get_with_deadline(
+            job_id,
+            Some(&principal.pairing_id),
+            Some(lock_deadline),
+        )?;
+        Ok(job_json(&job, false))
+    }
+
+    /// One minimized, paginated report page for an owned job.
+    pub fn scan_report_page(&self, request: ScanReportPageRequest<'_>) -> Result<Value, JobError> {
+        let ScanReportPageRequest {
+            principal,
+            job_id,
+            limit,
+            offset,
+            lock_deadline,
+        } = request;
+        // Bounded read: the store loads only this job's items and slices
+        // the requested page; ownership is enforced inside the store.
+        let page = self.jobs.report_page_query(ReportPageQuery {
+            job_id,
+            pairing_id: Some(&principal.pairing_id),
+            offset,
+            limit,
+            lock_deadline: Some(lock_deadline),
+        })?;
+        let total = page.total_item_count as usize;
+        let items: Vec<Value> = page.items.iter().map(minimized_item_json).collect();
+        let next_cursor = crate::jobs::next_report_cursor(offset, items.len(), limit, total);
+        Ok(json!({
+            "job_id": page.job.job_id,
+            "status": page.job.status.label(),
+            "items": items,
+            "next_cursor": next_cursor,
+            "total_item_count": page.total_item_count.to_string(),
+        }))
+    }
+
+    /// Cancel an owned job: persisted immediately (so the GUI and daemon
+    /// agree) and signalled to a same-process worker at once.
+    pub fn cancel_scan_job(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        job_id: &str,
+        lock_deadline: Instant,
+    ) -> Result<Value, JobError> {
+        let now = self.clock.now_unix_secs();
+        let job = self.jobs.request_cancel_with_deadline(CancelJobRequest {
+            job_id,
+            pairing_id: Some(&principal.pairing_id),
+            now_unix_secs: now,
+            lock_deadline: Some(lock_deadline),
+        })?;
+        self.signal_cancel(job_id);
+        Ok(job_json(&job, false))
+    }
+
+    fn signal_cancel(&self, job_id: &str) {
+        let cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(flag) = cancels.get(job_id) {
+            flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn spawn_worker(&self, job_id: String, settings: SweeperSettings) {
+        let jobs = Arc::clone(&self.jobs);
+        let runner = Arc::clone(&self.runner);
+        let clock_now = self.clock.clone();
+        let tick: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(move || clock_now.now_unix_secs());
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut cancels = self.cancels.lock().unwrap_or_else(|e| e.into_inner());
+            cancels.insert(job_id.clone(), Arc::clone(&cancel));
+        }
+        let cancels = Arc::clone(&self.cancels);
+        let worker_job_id = job_id.clone();
+        let spawned = (self.spawner)(Box::new(move || {
+            // Drop-guard: the cancel-registry entry is released on EVERY
+            // exit path — success, error, or a panic unwinding the worker
+            // — never leaked with its dead handle.
+            let _registry_guard = CancelRegistryGuard {
+                cancels: Arc::clone(&cancels),
+                job_id: worker_job_id.clone(),
+            };
+            run_scan_worker(ScanWorker {
+                job_id: &worker_job_id,
+                jobs: Arc::clone(&jobs),
+                runner: &runner,
+                settings: &settings,
+                cancel,
+                now: Arc::clone(&tick),
+            });
+        }));
+        if spawned.is_err() {
+            record_spawn_failure(&self.jobs, &job_id, self.clock.now_unix_secs());
+            self.cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&job_id);
+        }
+    }
+}
+
+/// Why a profile scan could not be started (fixed categories only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobStartError {
+    /// The named profile does not exist in this build.
+    InvalidProfile,
+    /// The principal lacks the profile's required scope.
+    InsufficientScope,
+    /// The job store could not persist the new job.
+    Internal,
+}
+
+/// Record the terminal outcome for a job whose worker thread could not be
+/// spawned by retaining it in memory ONLY: this runs on the start-request
+/// thread, which must return the persisted job handle within the caller's
+/// deadline even when the store is failing — a durable retry here could
+/// stall the request for seconds. Polling reaches the terminal `Failed`
+/// state through the retained overlay, dedupe never resurrects the dead
+/// handle, and the existing flush-on-next-operation / recovery flush
+/// reconciles it durably once the store recovers.
+fn record_spawn_failure(jobs: &JobStore, job_id: &str, now_unix_secs: u64) {
+    jobs.retain_spawn_failure(job_id, now_unix_secs);
+}
+
+/// Releases one cancel-registry entry on drop, including panic unwinds,
+/// so a dead worker can never leave its handle registered.
+struct CancelRegistryGuard {
+    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    job_id: String,
+}
+
+impl Drop for CancelRegistryGuard {
+    fn drop(&mut self) {
+        self.cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.job_id);
+    }
+}
+
+/// Raises the watcher stop flag and joins the watcher on drop, including
+/// panic unwinds, so the watcher can never outlive its worker polling
+/// the store forever.
+struct WatcherGuard {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WatcherGuard {
+    fn stop_and_join(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WatcherGuard {
+    fn drop(&mut self) {
+        self.stop_and_join();
+    }
+}
+
+struct ScanWorker<'a> {
+    job_id: &'a str,
+    jobs: Arc<JobStore>,
+    runner: &'a ScanRunner,
+    settings: &'a SweeperSettings,
+    cancel: Arc<AtomicBool>,
+    now: Arc<dyn Fn() -> u64 + Send + Sync>,
+}
+
+/// How often the cancellation watcher re-reads the persisted cancel flag
+/// while a worker runs. Short enough that a GUI cancel lands promptly even
+/// during progress-silent scanner stretches; long enough that the shared
+/// (file-locked) reload stays cheap.
+const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Spawn the independent cancellation watcher for one worker: it polls the
+/// persisted `cancelRequested` flag on its own cadence and sets the
+/// scanner's cancellation flag, so a GUI-side cancel in another process is
+/// honored even while the scanner emits no progress callbacks (e.g. during
+/// stale-project discovery). The watcher stops when `stop` is raised after
+/// the runner returns; spawn failure simply leaves the progress-callback
+/// poll (below) as the fallback path.
+fn spawn_cancellation_watcher(
+    jobs: Arc<JobStore>,
+    job_id: String,
+    cancel_flag: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+) -> Option<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("sweeper-cancel-watch".to_string())
+        .spawn(move || {
+            while !stop.load(Ordering::Relaxed) {
+                if jobs.is_cancel_requested(&job_id) {
+                    cancel_flag.store(true, Ordering::Relaxed);
+                    break;
+                }
+                std::thread::sleep(CANCEL_POLL_INTERVAL);
+            }
+        })
+        .ok()
+}
+
+/// Worker body: mark running, scan with progress persisted per callback,
+/// then record the terminal outcome. The persisted cancel flag is polled
+/// on every (already throttled) progress callback as a fast path, and
+/// independently by a watcher thread at [`CANCEL_POLL_INTERVAL`] so a
+/// GUI-side cancel in another process is honored at the next safe boundary
+/// even during progress-silent stretches.
+fn run_scan_worker(worker: ScanWorker<'_>) {
+    let now_fn = Arc::clone(&worker.now);
+    // Best-effort Queued -> Running: if this write is dropped transiently
+    // progress callbacks still land (`update_progress` accepts any active
+    // state, Queued included, and its first landed snapshot promotes the
+    // job to Running) and the terminal finish records the outcome — a
+    // dropped mark_running must never abort the scan, so the discard is
+    // deliberate here.
+    let _ = worker.jobs.mark_running(worker.job_id, now_fn());
+    let jobs = Arc::clone(&worker.jobs);
+    let job_id = worker.job_id.to_string();
+    let cancel_flag = Arc::clone(&worker.cancel);
+    let cb_now = Arc::clone(&now_fn);
+    // In-hand copy of the latest progress (`None` until a progress
+    // callback fires): the terminal snapshot `summarize_outcome`
+    // prefers, because the final callback's persist write may have
+    // been dropped transiently while this copy still advanced.
+    let last_progress: Arc<Mutex<Option<JobProgress>>> = Arc::new(Mutex::new(None));
+    let cb_last_progress = Arc::clone(&last_progress);
+    let progress_cb: ScanProgressCallback = Arc::new(move |progress| {
+        if jobs.is_cancel_requested(&job_id) {
+            cancel_flag.store(true, Ordering::Relaxed);
+        }
+        let mapped = JobProgress {
+            completed_targets: progress.completed_targets,
+            total_targets: progress.total_targets,
+            scanned_items: progress.scanned_items,
+            scanned_bytes: progress.scanned_bytes,
+            current_target_name: progress.current_target_name.clone(),
+        };
+        *cb_last_progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(mapped.clone());
+        let _ = jobs.update_progress(&job_id, mapped, cb_now());
+    });
+    let watcher_stop = Arc::new(AtomicBool::new(false));
+    // Drop-guard owns the watcher: its stop flag is raised and the thread
+    // joined on every path out of this function (panic included), not
+    // only on the happy path below.
+    let mut watcher = WatcherGuard {
+        stop: Arc::clone(&watcher_stop),
+        handle: spawn_cancellation_watcher(
+            Arc::clone(&worker.jobs),
+            worker.job_id.to_string(),
+            Arc::clone(&worker.cancel),
+            Arc::clone(&watcher_stop),
+        ),
+    };
+    // A panicking runner must be converted into the ordinary terminal
+    // failure path below (watcher stop, bounded finish, registry release
+    // by the spawner's guard) instead of unwinding past all of it and
+    // stranding the job active. The panic payload is deliberately NOT
+    // read: it can carry local detail that must never be persisted or
+    // surfaced, and `summarize_outcome` maps every `Targets` error to
+    // the fixed `scan_failed` reason.
+    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        (worker.runner)(
+            worker.settings,
+            Arc::clone(&worker.cancel),
+            Some(progress_cb),
+        )
+    })) {
+        Ok(result) => result,
+        Err(_) => Err(ScanError::Targets("scan runner panicked".to_string())),
+    };
+    watcher.stop_and_join();
+    let in_hand_progress = last_progress
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let (outcome, final_progress) =
+        summarize_outcome(&worker.jobs, worker.job_id, result, in_hand_progress);
+    // Bounded retry/backoff on the terminal write happens HERE, inside the
+    // worker, before ownership (the cancel registry entry) is released by
+    // the spawner. If every attempt still fails transiently, the store
+    // retains the outcome in memory — polling reaches the terminal state
+    // and dedupe will not resurrect this handle.
+    let _ = worker.jobs.finish_with_retry(FinishJobParams {
+        job_id: worker.job_id,
+        outcome,
+        progress: final_progress,
+        now_unix_secs: now_fn(),
+    });
+}
+
+fn summarize_outcome(
+    jobs: &JobStore,
+    job_id: &str,
+    result: Result<ScanReport, ScanError>,
+    in_hand_progress: Option<JobProgress>,
+) -> (JobOutcome, JobProgress) {
+    // Prefer the worker's in-hand latest progress whenever a callback
+    // supplied one: the final callback's persist write may have failed
+    // transiently, and a recovered reread would then return the older
+    // persisted snapshot and strand the newer progress. Only scans
+    // that emitted no progress fall back to the persisted record
+    // (internal worker read: no flush-at-start, see
+    // `get_without_flush`); if that reread also fails, default.
+    let progress = match in_hand_progress {
+        Some(progress) => progress,
+        None => match jobs.get_without_flush(job_id, None) {
+            Ok(job) => job.progress,
+            Err(_) => JobProgress::default(),
+        },
+    };
+    match result {
+        Ok(report) => {
+            let completed = completed_report(&report);
+            (
+                JobOutcome::Completed {
+                    categories: completed.categories,
+                    items: completed.items,
+                },
+                progress,
+            )
+        }
+        Err(ScanError::Cancelled) => (JobOutcome::Cancelled, progress),
+        Err(ScanError::Targets(_)) => (JobOutcome::Failed("scan_failed"), progress),
+    }
+}
+
+struct CompletedReport {
+    categories: Vec<CategorySummary>,
+    items: Vec<StoredReportItem>,
+}
+
+fn completed_report(report: &ScanReport) -> CompletedReport {
+    let mut categories = Vec::new();
+    let mut items = Vec::new();
+    for target in &report.targets {
+        let mut skip_codes: Vec<String> = target.skipped_reasons.keys().cloned().collect();
+        // An unscanned target (e.g. a Custom Path that vanished after
+        // settings loaded) carries a diagnostic but no skip code; project
+        // the fixed `target_not_scanned` reason so report consumers can
+        // distinguish it from a successful empty scan. The scanner
+        // diagnostic itself is never propagated — it can contain the path.
+        if !target.scanned && skip_codes.is_empty() {
+            skip_codes.push("target_not_scanned".to_string());
+        }
+        skip_codes.sort();
+        categories.push(CategorySummary {
+            category: target.target_id.clone(),
+            label: target.target_name.clone(),
+            risk: target.risk,
+            size_bytes: target.eligible_bytes,
+            item_count: target.items.len() as u64,
+            skipped_count: target.skipped_count,
+            skip_reason_codes: skip_codes,
+        });
+        for item in &target.items {
+            items.push(StoredReportItem {
+                item_id: opaque_item_id(target, item),
+                category: target.target_id.clone(),
+                label: target.target_name.clone(),
+                risk: target.risk,
+                size_bytes: item.size,
+                reason_codes: item_reason_codes(item.age_eligible),
+                eligible: item.age_eligible,
+                local_path: item.path.clone(),
+            });
+        }
+    }
+    CompletedReport { categories, items }
+}
+
+fn opaque_item_id(
+    target: &sweeper_core::scanner::TargetScanResult,
+    item: &sweeper_core::scanner::ScanItem,
+) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(format!("{}|{}", target.target_id, item.id).as_bytes());
+    format!("item-{}", &hex::encode(digest)[..32])
+}
+
+fn item_reason_codes(age_eligible: bool) -> Vec<String> {
+    if age_eligible {
+        vec!["eligible".to_string()]
+    } else {
+        vec!["minimum_age".to_string()]
+    }
 }
 
 /// Extract the credential from a `Bearer` authorization value: the scheme
@@ -99,4 +727,808 @@ fn bearer_credential(header: &str) -> Option<&str> {
 
 fn unauthorized() -> (u16, Value) {
     (401, json!({ "error": "authentication required" }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::effective_settings;
+    use crate::settings_store::resolve_settings_path;
+
+    /// The daemon samples settings through the same APPDATA resolver the GUI
+    /// uses: with the daemon-state override pointing at a different directory
+    /// (which holds no `settings.json`), the resolved GUI settings — Custom
+    /// Paths included — are still what a `full` job's effective settings see.
+    #[test]
+    fn daemon_settings_provider_reads_gui_settings_not_state_override_dir() {
+        let gui_dir = tempfile::tempdir().expect("gui tempdir");
+        let gui_appdata = gui_dir.path().join("AppData");
+        let sweeper_dir = gui_appdata.join("Sweeper");
+        std::fs::create_dir_all(&sweeper_dir).expect("gui sweeper dir");
+        // The validated loader keeps only existing, unprotected Custom
+        // Paths (a `%TEMP%`/AppData fixture would be dropped as protected),
+        // so the fixture lives under the package `target-fallback/` tree
+        // like the other sandbox fixtures, built dynamically — no drive
+        // literal in source.
+        let custom_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target-fallback")
+            .join(format!("daemon-settings-fixture-{}", std::process::id()));
+        let custom_dir = custom_root.join("CustomFixture");
+        std::fs::create_dir_all(&custom_dir).expect("custom fixture dir");
+        let custom_path = custom_dir.to_string_lossy().into_owned();
+        let gui_settings = SweeperSettings {
+            custom_paths: vec![custom_path.clone()],
+            ..Default::default()
+        };
+        std::fs::write(
+            sweeper_dir.join("settings.json"),
+            serde_json::to_string_pretty(&gui_settings).expect("serialize gui settings"),
+        )
+        .expect("write gui settings");
+
+        // A state-override directory with no settings file of its own: the
+        // old beside-state resolution would silently fall back to defaults.
+        let state_dir = tempfile::tempdir().expect("state tempdir");
+
+        let resolved = resolve_settings_path(Some(gui_appdata.as_os_str().to_os_string()))
+            .expect("appdata resolves a settings path");
+        assert!(
+            !resolved.starts_with(state_dir.path()),
+            "settings must not be resolved beside the state override"
+        );
+
+        let provider = settings_provider_for_path(resolved);
+        let sampled = provider();
+        assert_eq!(sampled.custom_paths.len(), 1, "sampled: {sampled:?}");
+        assert!(
+            sampled.custom_paths[0].ends_with("CustomFixture"),
+            "GUI Custom Path sampled: {:?}",
+            sampled.custom_paths
+        );
+
+        let profile = profile_by_name("full").expect("full profile");
+        let effective = effective_settings(profile, &sampled);
+        assert_eq!(
+            effective.custom_paths, sampled.custom_paths,
+            "full effective settings keep the GUI Custom Paths (fixture {custom_path})"
+        );
+        // No cleanup removal here: Gate A forbids fs removal outside the
+        // handle-based remover. The empty fixture dir stays under the
+        // gitignored target-fallback tree, like the sandbox fixtures.
+    }
+
+    /// The spawn-failure outcome is retained in memory on the request
+    /// path without any durable write attempt: polling shows the
+    /// terminal overlay, dedupe does not resurrect the dead handle, and
+    /// a later flush reconciles it once the store recovers.
+    #[test]
+    fn spawn_failure_terminal_write_is_retained_when_store_failing() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let make_params = || CreateJobParams {
+            pairing_id: "pairing-1".to_string(),
+            principal_name: "Host".to_string(),
+            profile: profile_by_name("full").expect("full profile"),
+            fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+            now_unix_secs: 1000,
+        };
+        let (job, _) = jobs.create_or_existing(make_params()).expect("create job");
+        jobs.inject_finish_failures(100);
+
+        record_spawn_failure(&jobs, &job.job_id, 1001);
+
+        assert_eq!(jobs.pending_terminal_count(), 1, "outcome retained");
+        let overlaid = jobs.get(&job.job_id, None).expect("overlaid job");
+        assert_eq!(overlaid.status, crate::jobs::JobStatus::Failed);
+        assert_eq!(
+            overlaid.failure_reason.as_deref(),
+            Some("worker_unavailable")
+        );
+
+        let (second, deduped) = jobs
+            .create_or_existing(make_params())
+            .expect("equivalent start");
+        assert!(!deduped, "dead handle must not be resurrected");
+        assert_ne!(second.job_id, job.job_id);
+
+        jobs.inject_finish_failures(0);
+        assert_eq!(jobs.flush_pending_terminals(), 1);
+        let persisted = jobs.get(&job.job_id, None).expect("persisted job");
+        assert_eq!(persisted.status, crate::jobs::JobStatus::Failed);
+    }
+
+    /// Arrange for the anchor-injection test: a capturing runner, the
+    /// fake anchor provider, and the marker settings provider.
+    fn anchor_service_with_captured_settings(
+        seen: Arc<Mutex<Vec<SweeperSettings>>>,
+        fake_anchor: String,
+    ) -> DaemonService<crate::clock::FixedClock> {
+        let runner_seen = Arc::clone(&seen);
+        let runner: ScanRunner = Arc::new(move |settings, _cancel, _progress| {
+            runner_seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(settings.clone());
+            Ok(ScanReport {
+                started_unix_secs: 1_800_000_000,
+                min_age_hours: 24,
+                targets: Vec::new(),
+            })
+        });
+        let anchor_provider: SystemAnchorProvider = Arc::new(move || Some(fake_anchor.clone()));
+        DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(1000),
+            JobComponents {
+                jobs: Arc::new(JobStore::new_in_memory()),
+                runner,
+                settings_provider: Arc::new(|| SweeperSettings {
+                    enable_tier1: false,
+                    enable_tier2: false,
+                    enable_tier3: false,
+                    custom_paths: vec!["configured-marker".to_string()],
+                    ..Default::default()
+                }),
+                spawner: production_thread_spawner(),
+                system_anchor_provider: anchor_provider,
+            },
+        )
+    }
+
+    /// Principal authorized for both profiles in the anchor test.
+    fn anchor_test_principal() -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            principal_name: "Host".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            scopes: vec!["scan:full".to_string(), "scan:developer-caches".to_string()],
+        }
+    }
+
+    /// Poll until the runner has captured `count` settings snapshots.
+    fn wait_for_captured_settings(seen: &Arc<Mutex<Vec<SweeperSettings>>>, count: usize) {
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if seen.lock().unwrap_or_else(|e| e.into_inner()).len() >= count {
+                break;
+            }
+            assert!(Instant::now() < until, "runner never captured settings");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Full jobs carry the resolver-provided system-drive anchor into the
+    /// settings the runner receives (configured Custom Paths kept);
+    /// developer-caches never does. The anchor provider is the injectable
+    /// seam — tests fake it with sandbox-shaped values.
+    #[test]
+    fn full_start_injects_system_anchor_developer_caches_does_not() {
+        let seen: Arc<Mutex<Vec<SweeperSettings>>> = Arc::new(Mutex::new(Vec::new()));
+        let service = anchor_service_with_captured_settings(
+            Arc::clone(&seen),
+            "anchor-from-resolver".to_string(),
+        );
+        let principal = anchor_test_principal();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+
+        service
+            .start_profile_scan(&principal, "full", deadline)
+            .expect("start full");
+        wait_for_captured_settings(&seen, 1);
+        let captured = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            captured[0].system_drive_anchor_path,
+            Some("anchor-from-resolver".to_string()),
+            "Full must inject the system-drive anchor"
+        );
+        assert_eq!(
+            captured[0].custom_paths,
+            vec!["configured-marker".to_string()],
+            "configured locations kept in the same run"
+        );
+        assert!(captured[0].enable_tier1 && captured[0].enable_tier3);
+
+        service
+            .start_profile_scan(&principal, "developer-caches", deadline)
+            .expect("start developer-caches");
+        wait_for_captured_settings(&seen, 2);
+        let captured = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            captured[1].system_drive_anchor_path, None,
+            "developer-caches unchanged: no anchor"
+        );
+        assert!(!captured[1].enable_tier1 && captured[1].enable_tier2);
+    }
+
+    fn spawn_failure_service(jobs: &Arc<JobStore>) -> DaemonService<crate::clock::FixedClock> {
+        let failing_spawner: ThreadSpawner =
+            Arc::new(|_job| Err(std::io::Error::other("test spawn failure")));
+        DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(1000),
+            JobComponents {
+                jobs: Arc::clone(jobs),
+                runner: production_scan_runner(),
+                settings_provider: Arc::new(SweeperSettings::default),
+                spawner: failing_spawner,
+                system_anchor_provider: Arc::new(|| None),
+            },
+        )
+    }
+
+    fn spawn_failure_principal() -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            principal_name: "Host".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            scopes: vec!["scan:full".to_string(), "status".to_string()],
+        }
+    }
+
+    fn assert_cancel_registry_has_no_entry(
+        service: &DaemonService<crate::clock::FixedClock>,
+        job_id: &str,
+    ) {
+        assert!(
+            !service
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(job_id),
+            "cancel registry entry must be cleaned on spawn failure"
+        );
+    }
+
+    /// Start against the failing spawner; returns the first job handle.
+    fn start_with_failing_spawner(
+        service: &DaemonService<crate::clock::FixedClock>,
+        principal: &AuthenticatedPrincipal,
+        deadline: Instant,
+    ) -> String {
+        let started = service
+            .start_profile_scan(principal, "full", deadline)
+            .expect("start returns a handle even when spawning fails");
+        assert!(!started.deduped);
+        let first_id = started.job.job_id.clone();
+        assert_cancel_registry_has_no_entry(service, &first_id);
+        first_id
+    }
+
+    /// Shared arrange context for the spawn-failure assertions below.
+    #[derive(Clone, Copy)]
+    struct SpawnFailureContext<'a> {
+        service: &'a DaemonService<crate::clock::FixedClock>,
+        principal: &'a AuthenticatedPrincipal,
+        first_id: &'a str,
+        deadline: Instant,
+        jobs: &'a JobStore,
+    }
+
+    /// Polling reaches the retained Failed terminal (never stuck Queued).
+    fn assert_spawn_failure_retained_failed(ctx: &SpawnFailureContext<'_>) {
+        let polled = ctx
+            .service
+            .get_scan_job(ctx.principal, ctx.first_id, ctx.deadline)
+            .expect("poll spawned-failed job");
+        assert_eq!(polled["status"], "failed", "job must not stick Queued");
+        assert_eq!(polled["failure_reason"], "worker_unavailable");
+        assert_eq!(ctx.jobs.pending_terminal_count(), 1, "outcome retained");
+    }
+
+    /// Equivalent start must not resurrect the dead handle.
+    fn assert_equivalent_start_does_not_resurrect(
+        service: &DaemonService<crate::clock::FixedClock>,
+        principal: &AuthenticatedPrincipal,
+        first_id: &str,
+        deadline: Instant,
+    ) {
+        let second = service
+            .start_profile_scan(principal, "full", deadline)
+            .expect("equivalent start");
+        assert!(!second.deduped, "dead handle must not be resurrected");
+        assert_ne!(second.job.job_id, first_id);
+    }
+
+    /// Store recovers: a NORMAL status op flushes (no manual flush) and
+    /// the persisted record + cancel registry are exactly as expected.
+    fn assert_recovery_flushes_failed_terminal(ctx: &SpawnFailureContext<'_>) {
+        let SpawnFailureContext {
+            service,
+            principal,
+            first_id,
+            deadline,
+            jobs,
+        } = *ctx;
+        jobs.inject_finish_failures(0);
+        let recovered = service
+            .get_scan_job(principal, first_id, deadline)
+            .expect("poll after recovery");
+        assert_eq!(recovered["status"], "failed");
+        assert_eq!(
+            jobs.pending_terminal_count(),
+            0,
+            "status op must have flushed retained terminals"
+        );
+        let persisted = jobs.get(first_id, None).expect("persisted job");
+        assert_eq!(persisted.status, crate::jobs::JobStatus::Failed);
+        assert_eq!(
+            persisted.failure_reason.as_deref(),
+            Some("worker_unavailable")
+        );
+        assert!(
+            service
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "no cancel registry entries may leak from failed spawns"
+        );
+    }
+
+    /// The REAL `spawned.is_err()` arm (not just the helper): with a
+    /// failing spawner seam and a failing store, `start_profile_scan`
+    /// records the terminal Failed outcome (retained, never stuck
+    /// Queued), cleans the cancel registry, and does not resurrect the
+    /// dead handle on an equivalent start; once the store recovers, the
+    /// next normal status op flushes the retained outcome to disk.
+    #[test]
+    fn spawn_failure_arm_records_terminal_and_cleans_cancel_registry() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let service = spawn_failure_service(&jobs);
+        let principal = spawn_failure_principal();
+        jobs.inject_finish_failures(100);
+        // The request thread must return the persisted handle within the
+        // caller deadline budget: with a failing store, durable terminal
+        // retry (backoff sleeps alone exceed this budget) stays off the
+        // request path and the Failed outcome is retained in memory.
+        let start_deadline = Instant::now() + std::time::Duration::from_millis(500);
+        let started_at = Instant::now();
+        let first_id = start_with_failing_spawner(&service, &principal, start_deadline);
+        let elapsed = started_at.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "spawn-failure start must return within the caller deadline budget, took {elapsed:?}"
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let ctx = SpawnFailureContext {
+            service: &service,
+            principal: &principal,
+            first_id: &first_id,
+            deadline,
+            jobs: &jobs,
+        };
+        assert_spawn_failure_retained_failed(&ctx);
+        assert_equivalent_start_does_not_resurrect(&service, &principal, &first_id, deadline);
+        assert_recovery_flushes_failed_terminal(&ctx);
+    }
+
+    /// Service whose runner panics on its first call and succeeds after.
+    fn panicking_runner_service() -> DaemonService<crate::clock::FixedClock> {
+        use std::sync::atomic::AtomicUsize;
+
+        let runner_calls = Arc::new(AtomicUsize::new(0));
+        let runner: ScanRunner = Arc::new({
+            let runner_calls = Arc::clone(&runner_calls);
+            move |_settings, _cancel, _progress| {
+                if runner_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    panic!("test runner panic");
+                }
+                Ok(ScanReport {
+                    started_unix_secs: 1_800_000_000,
+                    min_age_hours: 24,
+                    targets: Vec::new(),
+                })
+            }
+        });
+        DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(1000),
+            JobComponents {
+                jobs: Arc::new(JobStore::new_in_memory()),
+                runner,
+                settings_provider: Arc::new(SweeperSettings::default),
+                spawner: production_thread_spawner(),
+                system_anchor_provider: Arc::new(|| None),
+            },
+        )
+    }
+
+    /// Shared arrange context for the panicking-runner assertions below.
+    struct PanickingRunnerContext<'a> {
+        service: &'a DaemonService<crate::clock::FixedClock>,
+        principal: &'a AuthenticatedPrincipal,
+        first_id: &'a str,
+        deadline: Instant,
+    }
+
+    /// Poll one job until it reaches `expected` status (5 s budget; a
+    /// stranded job would time out).
+    fn poll_until_status(ctx: &PanickingRunnerContext<'_>, job_id: &str, expected: &str) -> Value {
+        let poll_deadline = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let polled = ctx
+                .service
+                .get_scan_job(ctx.principal, job_id, ctx.deadline)
+                .expect("poll job");
+            if polled["status"] == expected {
+                return polled;
+            }
+            assert!(
+                Instant::now() < poll_deadline,
+                "job never reached {expected}: {polled}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    /// Poll until the cancel registry releases `job_id` (2 s budget).
+    fn assert_cancel_registry_cleared_after_panic(
+        service: &DaemonService<crate::clock::FixedClock>,
+        job_id: &str,
+    ) {
+        let registry_deadline = Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let still_registered = service
+                .cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(job_id);
+            if !still_registered {
+                break;
+            }
+            assert!(
+                Instant::now() < registry_deadline,
+                "cancel registry entry leaked after runner panic"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// The panicked job reaches the terminal Failed state, a cancel
+    /// after the panic is a prompt idempotent no-op, and the cancel
+    /// registry entry is released (the watcher was joined on the same
+    /// path that persisted the terminal outcome).
+    fn assert_panicked_job_failed_terminal(ctx: &PanickingRunnerContext<'_>) {
+        let polled = poll_until_status(ctx, ctx.first_id, "failed");
+        assert_eq!(polled["failure_reason"], "scan_failed");
+        let cancel_started = Instant::now();
+        let cancelled = ctx
+            .service
+            .cancel_scan_job(ctx.principal, ctx.first_id, ctx.deadline)
+            .expect("cancel after panic");
+        assert!(
+            cancel_started.elapsed() < std::time::Duration::from_secs(2),
+            "cancel after panic must return promptly"
+        );
+        assert_eq!(cancelled["status"], "failed");
+        assert_cancel_registry_cleared_after_panic(ctx.service, ctx.first_id);
+    }
+
+    /// An equivalent start must not dedupe onto the dead handle; the
+    /// fresh worker (runner no longer panics) completes.
+    fn assert_fresh_start_completes(ctx: &PanickingRunnerContext<'_>) {
+        let second = ctx
+            .service
+            .start_profile_scan(ctx.principal, "full", ctx.deadline)
+            .expect("equivalent start after panic");
+        assert!(!second.deduped, "dead handle must not be resurrected");
+        assert_ne!(second.job.job_id, ctx.first_id);
+        let polled = poll_until_status(ctx, &second.job.job_id, "completed");
+        assert_eq!(polled["status"], "completed");
+    }
+
+    /// A panicking runner must not strand the job: the worker converts the
+    /// panic into the same terminal `Failed` path, releases the cancel
+    /// registry, stops the watcher, and an equivalent start is not deduped
+    /// onto the dead handle (it runs to `Completed`).
+    #[test]
+    fn panicking_runner_reaches_failed_terminal_and_cleans_up() {
+        let service = panicking_runner_service();
+        let principal = spawn_failure_principal();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let first = service
+            .start_profile_scan(&principal, "full", deadline)
+            .expect("start panicking scan");
+        assert!(!first.deduped);
+        let first_id = first.job.job_id.clone();
+        let ctx = PanickingRunnerContext {
+            service: &service,
+            principal: &principal,
+            first_id: &first_id,
+            deadline,
+        };
+        assert_panicked_job_failed_terminal(&ctx);
+        assert_fresh_start_completes(&ctx);
+    }
+
+    /// An unscanned target (e.g. a Custom Path that vanished after settings
+    /// loaded) must be distinguishable from a successfully scanned empty
+    /// target in the report projection: it carries the fixed
+    /// `target_not_scanned` reason code, and the scanner diagnostic (which
+    /// can contain the path) never crosses into the category codes.
+    #[test]
+    fn unscanned_target_projects_target_not_scanned_without_path_leak() {
+        let vanished = sandbox_vanished_custom_path();
+        let report = ScanReport {
+            started_unix_secs: 1_800_000_000,
+            min_age_hours: 24,
+            targets: vec![
+                sweeper_core::scanner::TargetScanResult {
+                    target_id: "custom-path-1".to_string(),
+                    target_name: "Custom Path".to_string(),
+                    tier: sweeper_core::Tier::Tier2,
+                    risk: sweeper_core::Risk::Caution,
+                    resolved_paths: Vec::new(),
+                    scanned: false,
+                    status_reason: Some(format!("custom path missing: {vanished}")),
+                    total_bytes: 0,
+                    eligible_bytes: 0,
+                    file_count: 0,
+                    eligible_count: 0,
+                    skipped_count: 0,
+                    skipped_reasons: std::collections::BTreeMap::new(),
+                    skipped_diagnostics: vec![format!("custom path unresolved: {vanished}")],
+                    items: Vec::new(),
+                },
+                sweeper_core::scanner::TargetScanResult {
+                    target_id: "user-temp".to_string(),
+                    target_name: "User Temp".to_string(),
+                    tier: sweeper_core::Tier::Tier1,
+                    risk: sweeper_core::Risk::Safe,
+                    resolved_paths: vec!["Temp".to_string()],
+                    scanned: true,
+                    status_reason: None,
+                    total_bytes: 0,
+                    eligible_bytes: 0,
+                    file_count: 0,
+                    eligible_count: 0,
+                    skipped_count: 0,
+                    skipped_reasons: std::collections::BTreeMap::new(),
+                    skipped_diagnostics: Vec::new(),
+                    items: Vec::new(),
+                },
+            ],
+        };
+        let completed = completed_report(&report);
+        assert_eq!(completed.categories.len(), 2);
+        let unscanned = &completed.categories[0];
+        assert_eq!(
+            unscanned.skip_reason_codes,
+            vec!["target_not_scanned".to_string()],
+            "unscanned target must carry the fixed reason: {unscanned:?}"
+        );
+        assert!(
+            !unscanned
+                .skip_reason_codes
+                .iter()
+                .any(|code| code.contains(&vanished)),
+            "scanner diagnostic path must never leak into report codes"
+        );
+        assert!(
+            completed.categories[1].skip_reason_codes.is_empty(),
+            "scanned-empty target stays distinguishable (no codes): {:?}",
+            completed.categories[1]
+        );
+        assert!(completed.items.is_empty());
+    }
+
+    /// A vanished Custom Path fixture string, built segment-by-segment so
+    /// tracked source carries no drive-letter path literal.
+    fn sandbox_vanished_custom_path() -> String {
+        std::path::PathBuf::from("C:")
+            .join("SandboxFixture")
+            .join("VanishedCustomPath")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    #[test]
+    fn summarize_outcome_falls_back_to_in_hand_progress_when_reread_fails() {
+        let fallback = JobProgress {
+            completed_targets: 2,
+            total_targets: 3,
+            scanned_items: 7,
+            scanned_bytes: 70,
+            current_target_name: Some("User Temp".to_string()),
+        };
+        let (outcome, progress) = summarize_outcome(
+            &JobStore::unconfigured(),
+            "missing-job",
+            Err(ScanError::Cancelled),
+            Some(fallback.clone()),
+        );
+        assert!(matches!(outcome, JobOutcome::Cancelled));
+        assert_eq!(progress, fallback);
+    }
+
+    /// Progress snapshots for the final-write-failure scenario: `v1` is
+    /// persisted, `v2` is the worker's latest in-hand snapshot.
+    fn latest_in_hand_progress_pair() -> (JobProgress, JobProgress) {
+        let v1 = JobProgress {
+            completed_targets: 1,
+            total_targets: 3,
+            scanned_items: 7,
+            scanned_bytes: 70,
+            current_target_name: Some("User Temp".to_string()),
+        };
+        let v2 = JobProgress {
+            completed_targets: 2,
+            total_targets: 3,
+            scanned_items: 9,
+            scanned_bytes: 90,
+            current_target_name: Some("Windows Temp".to_string()),
+        };
+        (v1, v2)
+    }
+
+    fn emit_progress_snapshot(callback: &ScanProgressCallback, progress: &JobProgress) {
+        callback(sweeper_core::scanner::ScanProgress {
+            completed_targets: progress.completed_targets,
+            total_targets: progress.total_targets,
+            current_target_id: None,
+            current_target_name: progress.current_target_name.clone(),
+            scanned_items: progress.scanned_items,
+            scanned_bytes: progress.scanned_bytes,
+        });
+    }
+
+    /// Runner emitting `v1`, then `v2` while the jobs file is corrupted
+    /// (so the v2 persist write is dropped), then restoring the file
+    /// before returning, so terminal summarization rereads only `v1`.
+    fn runner_with_final_write_failure(
+        path: std::path::PathBuf,
+        v1: JobProgress,
+        v2: JobProgress,
+    ) -> ScanRunner {
+        Arc::new(move |_settings, _cancel, progress_cb| {
+            let callback = progress_cb.expect("progress callback");
+            // v1 lands in the persisted record.
+            emit_progress_snapshot(&callback, &v1);
+            // Transient store failure: the backing file is unreadable, so
+            // the v2 callback's persist write is dropped while the in-hand
+            // copy advances to v2.
+            let recovered = std::fs::read(&path).expect("read jobs file");
+            std::fs::write(&path, "not json").expect("corrupt jobs file");
+            emit_progress_snapshot(&callback, &v2);
+            // Store recovers before the worker summarizes: the reread now
+            // succeeds but only sees the older persisted v1.
+            std::fs::write(&path, &recovered).expect("restore jobs file");
+            Ok(ScanReport {
+                started_unix_secs: 1_800_000_000,
+                min_age_hours: 24,
+                targets: Vec::new(),
+            })
+        })
+    }
+
+    /// Create the job in the file-backed store the runner corrupts, then
+    /// drive the worker synchronously; returns the job id and the latest
+    /// in-hand progress (`v2`).
+    fn drive_latest_in_hand_scenario(
+        jobs: &Arc<JobStore>,
+        path: &std::path::Path,
+    ) -> (String, JobProgress) {
+        let profile = profile_by_name("full").expect("full profile");
+        let (job, deduped) = jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile,
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        assert!(!deduped);
+        let (v1, v2) = latest_in_hand_progress_pair();
+        let runner = runner_with_final_write_failure(path.to_path_buf(), v1, v2.clone());
+        let settings = SweeperSettings::default();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let now_fn: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| 1000);
+        run_scan_worker(ScanWorker {
+            job_id: &job.job_id,
+            jobs: Arc::clone(jobs),
+            runner: &runner,
+            settings: &settings,
+            cancel: Arc::clone(&cancel_flag),
+            now: Arc::clone(&now_fn),
+        });
+        (job.job_id, v2)
+    }
+
+    fn assert_terminal_progress_is_latest(jobs: &JobStore, job_id: &str, latest: &JobProgress) {
+        let finished = jobs.get(job_id, None).expect("finished job");
+        assert_eq!(finished.status, crate::jobs::JobStatus::Completed);
+        assert_eq!(
+            &finished.progress, latest,
+            "terminal progress must be the latest in-hand snapshot, not persisted v1"
+        );
+    }
+
+    /// When the FINAL progress
+    /// callback's persist write fails transiently but the store has
+    /// recovered by terminal summarization, the terminal record must
+    /// carry the worker's latest in-hand progress (v2), not the older
+    /// persisted snapshot (v1) the successful reread returns.
+    #[test]
+    fn terminal_progress_prefers_latest_in_hand_when_final_write_failed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let jobs = Arc::new(JobStore::with_path(path.clone()));
+        let (job_id, latest) = drive_latest_in_hand_scenario(&jobs, &path);
+        assert_terminal_progress_is_latest(&jobs, &job_id, &latest);
+    }
+
+    /// Persisted (GUI) cancellation must reach a worker whose runner is
+    /// blocked in a long stretch that emits no progress callbacks (the
+    /// stale-project discovery shape) — promptly, without waiting for the
+    /// next progress event.
+    #[test]
+    fn persisted_cancel_reaches_worker_without_progress_events() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let profile = profile_by_name("full").expect("full profile");
+        let (job, deduped) = jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile,
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        assert!(!deduped);
+        jobs.mark_running(&job.job_id, 1000).expect("mark running");
+
+        let entered = Arc::new(AtomicBool::new(false));
+        let runner: ScanRunner = Arc::new({
+            let entered = Arc::clone(&entered);
+            move |_settings, cancel, _progress| {
+                entered.store(true, Ordering::Relaxed);
+                // Blocked discovery: never invoke the progress callback;
+                // only the scanner cancellation flag ends this loop.
+                let deadline = Instant::now() + std::time::Duration::from_secs(3);
+                while Instant::now() < deadline {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ScanError::Cancelled);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(ScanError::Targets("never saw cancellation".to_string()))
+            }
+        });
+        let settings = SweeperSettings::default();
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let now_fn: Arc<dyn Fn() -> u64 + Send + Sync> = Arc::new(|| 1000);
+
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                run_scan_worker(ScanWorker {
+                    job_id: &job.job_id,
+                    jobs: Arc::clone(&jobs),
+                    runner: &runner,
+                    settings: &settings,
+                    cancel: Arc::clone(&cancel_flag),
+                    now: Arc::clone(&now_fn),
+                });
+            });
+            // Wait until the runner is actually blocked, then persist a
+            // cancellation exactly like the GUI cancel path does.
+            let entered_deadline = Instant::now() + std::time::Duration::from_secs(2);
+            while !entered.load(Ordering::Relaxed) {
+                assert!(Instant::now() < entered_deadline, "runner never entered");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            jobs.request_cancel(&job.job_id, Some("pairing-1"), 1001)
+                .expect("persist cancel request");
+            worker.join().expect("worker thread");
+        });
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(2500),
+            "cancellation must stop the blocked worker promptly, took {elapsed:?}"
+        );
+        let finished = jobs.get(&job.job_id, None).expect("finished job");
+        assert_eq!(
+            finished.status,
+            crate::jobs::JobStatus::Cancelled,
+            "job must land Cancelled"
+        );
+    }
 }

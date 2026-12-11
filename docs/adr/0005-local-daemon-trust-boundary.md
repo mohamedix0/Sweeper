@@ -54,11 +54,14 @@ starts an agent session, and runs without administrator rights.
   or in-memory store. Plaintext codes and
   credentials are never written to disk or to the audit trail (audit records event, pairing id,
   and timestamp only).
-- **Tracer scope.** This ticket ships one MCP protocol revision (2025-11-25) and one tool
-  (`sweeper_status`) with scope `status`. It adds no deletion capability: the daemon cannot
-  scan, preview, or clean, and no path crosses the daemon boundary. Dependent tickets own scan
-  jobs (#193), decisions/trust execution (#194), and the stdio bridge plus dual-revision
-  hardening (#200).
+- **Tracer scope (as shipped in #192; superseded in part by the #193 Extension below).** This
+  ticket shipped one MCP protocol revision (2025-11-25) and one tool (`sweeper_status`) with
+  scope `status`, and added no deletion capability: at that time the daemon could not scan,
+  preview, or clean, and no path crossed the daemon boundary. The #193 Extension below later
+  added the four scan-job tools (`sweeper_start_profile_scan`, `sweeper_get_scan_job`,
+  `sweeper_get_scan_report`, `sweeper_cancel_scan_job`) — five known tools in total
+  (`KNOWN_TOOLS`) — still with no decision or deletion capability. Decisions/trust execution
+  (#194) and the stdio bridge plus dual-revision hardening (#200) remain dependent tickets.
 
 ## Consequences
 
@@ -75,3 +78,61 @@ starts an agent session, and runs without administrator rights.
   (persisted), is recorded in the shared audit trail, and re-revoking an already-revoked pairing
   is an idempotent success. An expired-code redemption attempt likewise clears the stored code
   hash and persists that transition.
+
+## Extension for profile scan jobs (#193)
+
+- **Profiles are server-side names, never paths.** `sweeper_start_profile_scan` accepts only a
+  profile name (`full`, `developer-caches`): the argument object may contain only the `profile`
+  key, and ANY extra key is rejected — not only path-shaped ones. Starting a
+  profile additionally requires the matching stored scope (`scan:full` /
+  `scan:developer-caches`), granted by default to pairings created since #193; older pairings
+  keep exactly their stored scopes. `full` includes a system-drive anchor target in its scan
+  plan plus the user's configured locations (the settings sampled at start time);
+  `developer-caches` scans Tier 2 targets only. Each `full` start injects a bridge-resolved
+  system-drive anchor target (from the `SystemDrive` resolver seam: the first letter of the
+  `SystemDrive` value, falling back to the C: letter, plus a fixed subpath) that the scanner
+  validates like any other target root (depth, Protected Path, link-point traversal) before
+  scanning — so a `full` run's plan always carries a system-drive target even when Windows,
+  the Known Folders, and every configured location sit on another drive. That is an
+  anchor-attempt, not a guarantee that the system drive's contents were scanned: the anchor
+  may end unscanned (root missing, protected, or validation-rejected) and is then present in
+  the report as an unscanned target with zero items. `includes_c_scan` on the job record means
+  only that the anchor was included in the scan plan — the letter need not even be C: — never
+  that system-drive contents were scanned. An unscanned target surfaces the fixed
+  `target_not_scanned` skip code only when it carries no other skip codes; the scanner's own
+  diagnostic for such a target (which can contain a path) is never propagated to report
+  consumers, so only fixed reason codes cross that boundary.
+- **Jobs are durable and principal-bound.** A job runs on a daemon worker thread independent of
+  any client connection, under a high-entropy handle bound to the owning pairing; another
+  principal cannot read, report, or cancel it (the handle is indistinguishable from unknown).
+  Job records, progress, and category summaries persist as metadata only in a sibling
+  `daemon-jobs.json` beside `daemon-state.json` under the same lock/atomic-save discipline;
+  report items persist separately in per-job NDJSON files
+  (`daemon-jobs-items/<job_id>.ndjson`, one JSON item per line, in the
+  same directory), so the GUI lists jobs and its persisted cancel flag is honored by the
+  worker. Equivalent concurrent starts (same principal, profile, and configuration
+  fingerprint — Custom Paths enter the fingerprint only as hashes) return the active job. One
+  exception: when a terminal durable write fails transiently, the daemon retains the outcome
+  in memory in that process — polling reaches the terminal state through the overlay, an
+  equivalent start does NOT dedupe onto the retained (dead) handle (it creates a fresh job
+  instead), and the next job operation in the same process
+  (create/get/list/report/cancel) attempts a flush first so a recovered store persists the
+  retained terminal with no manual flush. Retained outcomes are process-local: if the daemon
+  exits before a flush succeeds they are lost, and the startup sweep below then marks the
+  still-active persisted record interrupted. A worker that cannot even be spawned is retained
+  the same way with NO durable write attempt on the start-request thread — the persisted
+  handle still returns within the caller's deadline and reconciliation is deferred to the
+  flush-on-next-operation. A retained outcome beats a cancel flag persisted afterwards: once
+  a finish attempt has retained it, both the polling overlay and the eventual flush keep the
+  retained terminal state, while a cancel persisted before any finish attempt still converts
+  a completion to `Cancelled`. On daemon startup, jobs left active by a previous process are
+  marked interrupted, never blindly resumed.
+- **Reports are minimized.** Agent- and GUI-visible items carry only a stable opaque item id,
+  category, non-sensitive label, Risk, size, and reason codes, paginated by opaque cursor. Full
+  local paths remain only in the local job store (for the GUI/audit and later tickets) and never
+  cross the MCP boundary in this ticket. The daemon binary samples the same shared
+  `%APPDATA%\Sweeper\settings.json` the GUI writes, resolved through the one settings-path
+  resolver both processes use — a `SWEEPER_DAEMON_STATE` override relocates daemon state,
+  never settings — through the existing validated loader.
+- **Read-only.** #193 adds no decision or deletion capability: the job tools are start, status,
+  report page, and cancel. Decisions/execution remain #194, worktree profiles #196+.

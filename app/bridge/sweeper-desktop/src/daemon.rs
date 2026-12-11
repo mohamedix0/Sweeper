@@ -1,6 +1,7 @@
-//! Per-user loopback daemon application service (#192): a versioned MCP
-//! status operation over loopback HTTP, plus the one-time-code redemption
-//! endpoint a paired test host uses during setup.
+//! Per-user loopback daemon application service (#192, #193): a versioned
+//! MCP status operation over loopback HTTP, the one-time-code redemption
+//! endpoint a paired test host uses during setup, and durable profile-scan
+//! job tools (start/status/report/cancel) over the shared job store.
 //!
 //! Trust boundary (ADR 0005): the listener binds `127.0.0.1` only, a
 //! foreign `Origin` header is rejected (DNS-rebinding defence), and every
@@ -24,12 +25,34 @@ mod server;
 mod service;
 
 pub use server::{serve, spawn_loopback};
-pub use service::DaemonService;
+pub use service::{
+    configured_settings_provider, production_scan_runner, production_system_anchor_provider,
+    production_thread_spawner, settings_provider_for_path, DaemonService, JobComponents,
+    JobStartError, ScanReportPageRequest, ScanRunner, SettingsProvider, SystemAnchorProvider,
+    ThreadSpawner,
+};
 
 /// The single MCP protocol revision the tracer negotiates.
 pub const SUPPORTED_PROTOCOL_VERSION: &str = "2025-11-25";
 /// MCP tool name for the tracer status operation.
 pub const STATUS_TOOL: &str = "sweeper_status";
+/// MCP tool name to start an authorized cleanup profile scan (#193).
+pub const START_SCAN_TOOL: &str = "sweeper_start_profile_scan";
+/// MCP tool name to read a scan job's status/progress (#193).
+pub const GET_JOB_TOOL: &str = "sweeper_get_scan_job";
+/// MCP tool name to page a scan job's minimized report (#193).
+pub const GET_REPORT_TOOL: &str = "sweeper_get_scan_report";
+/// MCP tool name to cancel a running scan job (#193).
+pub const CANCEL_JOB_TOOL: &str = "sweeper_cancel_scan_job";
+
+/// Every MCP tool name the daemon dispatches (discovery + auth routing).
+pub const KNOWN_TOOLS: [&str; 5] = [
+    STATUS_TOOL,
+    START_SCAN_TOOL,
+    GET_JOB_TOOL,
+    GET_REPORT_TOOL,
+    CANCEL_JOB_TOOL,
+];
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;

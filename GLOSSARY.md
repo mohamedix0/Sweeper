@@ -100,6 +100,14 @@ _Avoid_: Client, user account
 A named permission granted to a pairing (for example `status`). Effective scopes are read from stored pairing state, never from client self-descriptions.
 _Avoid_: Role, capability token
 
+**Cleanup Profile**:
+A named, Sweeper-owned scan scope a paired host may start by name (for example `full` or `developer-caches`). The `full` profile includes a validated system-drive anchor target in its scan plan — on whatever drive `SystemDrive` denotes — plus the configured locations; the anchor can still end unscanned (root missing, protected, or validation-rejected), which surfaces per target as the fixed `target_not_scanned` reason when no other skip code applies (scanner path diagnostics never cross to report consumers). `includes_c_scan` records that the anchor was included in the plan, not that system-drive contents were scanned. A host can never name arbitrary paths; Sweeper owns discovery and classification for every profile.
+_Avoid_: Scan preset, path scope
+
+**Cleanup Job**:
+A durable background scan started from a Cleanup Profile, identified by a high-entropy principal-bound handle. Its status and progress stay queryable after the requesting client disconnects, equivalent concurrent scans coalesce onto the active job — except that an equivalent start never coalesces onto a job whose terminal outcome is retained in memory after a failed terminal write; that start creates a fresh job instead (see ADR 0005) — and cancellation is honored at safe boundaries.
+_Avoid_: Scan session (the GUI's in-memory Scan), task
+
 **Trust Policy** (planned — no trust-policy surface exists in the #192 daemon-pairing tracer):
 The user-only policy deciding whether an agent's approval is sufficient for a category of item. Agent principals may read their effective permissions but can never modify the Trust Policy.
 _Avoid_: Agent settings, permissions file

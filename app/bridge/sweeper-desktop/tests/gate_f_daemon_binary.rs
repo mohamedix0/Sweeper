@@ -12,6 +12,7 @@ use std::sync::{mpsc, Arc};
 use common::*;
 use sweeper_desktop::clock::SystemClock;
 use sweeper_desktop::commands_impl;
+use sweeper_desktop::jobs::{profile_by_name, CreateJobParams, JobStatus, JobStore};
 use sweeper_desktop::pairing::PairingStore;
 use sweeper_desktop::AppState;
 
@@ -229,4 +230,67 @@ fn real_daemon_binary_survives_restart_with_same_state_file() {
         result["result"]["structuredContent"]["principal_name"],
         "Binary Host"
     );
+}
+
+/// Singleton-before-recovery (#193 round 4): a second daemon over the same
+/// state (even on ephemeral port 0, where both binds succeed) must fail fast
+/// BEFORE the startup recovery sweep, leaving the first daemon's running
+/// job untouched.
+#[test]
+fn second_daemon_binary_fails_fast_without_interrupting_first_daemons_job() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state_path = dir.path().join("daemon-state.json");
+
+    let (_first, _addr) = spawn_daemon_binary(&state_path);
+
+    // A running job owned by the first daemon, created after its startup
+    // sweep (as its worker would): this is exactly what a second launch's
+    // sweep must never see.
+    let jobs = JobStore::with_path(JobStore::path_for_state_path(&state_path));
+    let profile = profile_by_name("full").expect("full profile");
+    let (job, deduped) = jobs
+        .create_or_existing(CreateJobParams {
+            pairing_id: "pairing-binary-host".to_string(),
+            principal_name: "Binary Host".to_string(),
+            profile,
+            fingerprint: "fingerprint-binary".to_string(),
+            now_unix_secs: 1_800_000_000,
+        })
+        .expect("create running job");
+    assert!(!deduped);
+    jobs.mark_running(&job.job_id, 1_800_000_001)
+        .expect("mark running");
+
+    let mut second = std::process::Command::new(env!("CARGO_BIN_EXE_sweeper-daemon"))
+        .env("SWEEPER_DAEMON_STATE", &state_path)
+        .env("SWEEPER_DAEMON_PORT", "0")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn second sweeper-daemon binary");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if second.try_wait().expect("poll second child").is_some() {
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = second.kill();
+            let _ = second.wait();
+            panic!("second daemon did not fail fast against the same state");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let output = second.wait_with_output().expect("collect second output");
+    // Nonzero exit + untouched first job below are the contract; no exact
+    // stderr substring is pinned (wording may evolve freely).
+    assert!(
+        !output.status.success(),
+        "second daemon must exit nonzero, got {output:?}"
+    );
+
+    // The first daemon's running job is still Running and still owned.
+    let after = jobs.get(&job.job_id, None).expect("job still stored");
+    assert_eq!(after.status, JobStatus::Running);
+    assert_eq!(after.pairing_id, "pairing-binary-host");
+    assert_eq!(after.principal_name, "Binary Host");
 }
