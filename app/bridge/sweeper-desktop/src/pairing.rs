@@ -959,7 +959,36 @@ fn rename_into_place(temp_path: &Path, path: &Path) -> Result<(), PairingError> 
     std::fs::rename(temp_path, path).map_err(|_| PairingError::PersistFailed)
 }
 
+// Test seam (round-13 #3): the next `random_hex` calls on THIS thread
+// fail with `RandomUnavailable` while the counter is armed, so error
+// propagation from ID generation can be exercised deterministically.
+// Thread-local so parallel tests never steal each other's injected
+// failures; always zero in production wiring.
+#[cfg(test)]
+thread_local! {
+    static INJECTED_RANDOM_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Arm the `random_hex` failure seam.
+#[cfg(test)]
+pub(crate) fn inject_random_hex_failures(count: u32) {
+    INJECTED_RANDOM_FAILURES.with(|failures| failures.set(count));
+}
+
 pub(crate) fn random_hex(bytes: usize) -> Result<String, PairingError> {
+    #[cfg(test)]
+    {
+        let injected = INJECTED_RANDOM_FAILURES.with(|failures| {
+            let remaining = failures.get();
+            if remaining > 0 {
+                failures.set(remaining - 1);
+            }
+            remaining
+        });
+        if injected > 0 {
+            return Err(PairingError::RandomUnavailable);
+        }
+    }
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).map_err(|_| PairingError::RandomUnavailable)?;
     Ok(hex::encode(buf))

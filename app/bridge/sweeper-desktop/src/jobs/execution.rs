@@ -241,7 +241,9 @@ fn release_claim(
     params: &ExecutePlanParams<'_>,
     owner_pairing: &str,
 ) -> Result<(), JobError> {
-    abandon_claimed(store, params, owner_pairing).map_err(|_| abandon_failed_error(params))
+    // Pre-settlement release: no removal has run, so the store's own
+    // lock budget governs (unchanged behavior).
+    abandon_claimed(store, params, owner_pairing, None).map_err(|_| abandon_failed_error(params))
 }
 
 /// The fixed `AbandonFailed` error for one execution: its owner kind is
@@ -264,11 +266,13 @@ fn abandon_claimed(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
     owner_pairing: &str,
+    lock_deadline: Option<std::time::Instant>,
 ) -> Result<(), JobError> {
     let attempt = AbandonExecutionParams {
         job_id: params.job_id,
         pairing_id: owner_pairing,
         idempotency_key: params.idempotency_key.trim(),
+        lock_deadline,
     };
     let mut last_error = JobError::PersistFailed;
     for _ in 0..3 {
@@ -293,11 +297,23 @@ fn complete_execution_bounded(
     owner_pairing: &str,
     results: Vec<ItemExecutionResult>,
 ) -> Result<(), JobError> {
+    // Round-13 (#5): removal has ALREADY RUN by the time settlement
+    // starts, so settlement gets its OWN bounded budget measured from
+    // NOW — the store's bounded-lock window — shared by every
+    // settlement step (outcome checkpoint, completion attempts, and
+    // the abandon fallback). The caller's request deadline may have
+    // expired during removal; reusing it stranded the claim after
+    // deletions. It is neither unbounded nor a fresh window per step:
+    // one absolute settlement deadline bounds the whole settle. The
+    // caller deadline still governs claims and preserved-replay
+    // finalization (round-10 #11), untouched here.
+    let settlement_deadline = super::lifecycle::bounded_lock_deadline(None);
     let _ = store.record_execution_outcomes(RecordExecutionOutcomesParams {
         job_id: params.job_id.to_string(),
         pairing_id: owner_pairing.to_string(),
         idempotency_key: params.idempotency_key.trim().to_string(),
         results: results.clone(),
+        lock_deadline: Some(settlement_deadline),
     });
     let attempt = CompleteExecutionParams {
         job_id: params.job_id.to_string(),
@@ -305,7 +321,7 @@ fn complete_execution_bounded(
         idempotency_key: params.idempotency_key.trim().to_string(),
         results,
         now_unix_secs: params.now_unix_secs,
-        lock_deadline: params.lock_deadline,
+        lock_deadline: Some(settlement_deadline),
     };
     let mut last_error = JobError::PersistFailed;
     for _ in 0..3 {
@@ -315,7 +331,7 @@ fn complete_execution_bounded(
         }
     }
     let _ = last_error;
-    if abandon_claimed(store, params, owner_pairing).is_err() {
+    if abandon_claimed(store, params, owner_pairing, Some(settlement_deadline)).is_err() {
         return Err(abandon_failed_error(params));
     }
     Err(JobError::ExecutionFailed)
@@ -662,6 +678,20 @@ fn map_clean_outcome(result: &sweeper_core::remover::ItemCleanResult) -> ItemExe
             item_id: result.id.clone(),
             status: ItemOutcomeStatus::Deleted,
             reason: None,
+        };
+    }
+    // Round-13 (#6): the remover OPENED the item and attempted the
+    // delete syscall, which failed (its generic branch:
+    // `Skipped: delete failed: ...`, e.g. ACCESS_DENIED). That is an
+    // attempted deletion that FAILED, not a deliberate non-deletion —
+    // map it to `Failed` with the fixed `delete_failed` code so the
+    // caller and audit trail can tell it from a policy skip. Locked /
+    // missing / pre-removal revalidation reasons keep `Skipped`.
+    if result.reason.to_ascii_lowercase().contains("delete failed") {
+        return ItemExecutionResult {
+            item_id: result.id.clone(),
+            status: ItemOutcomeStatus::Failed,
+            reason: Some("delete_failed".to_string()),
         };
     }
     if result.status == "Skipped" || result.status == "aborted" {
@@ -2531,6 +2561,70 @@ mod tests {
         assert_item_status(&result, "item-1", "deleted");
     }
 
+    /// Round-13 (#2): the claim-only sweep the GUI runs AT STARTUP
+    /// (`AppState::new_default`) reclaims a dead GUI-owned claim so a
+    /// reopened GUI — and an MCP retry with the original key — is no
+    /// longer blocked, while a LIVE claim stays untouched.
+    #[test]
+    fn startup_claim_sweep_reclaims_dead_gui_claim_and_spares_live() {
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            version,
+            ..
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
+        // GUI-owned claim (pairing None), then the GUI "crashes".
+        store
+            .claim_execution(crate::jobs::ClaimExecutionParams {
+                job_id: &job_id,
+                pairing_id: None,
+                expected_plan_version: version,
+                idempotency_key: "gui-exec-dead",
+                now_unix_secs: 2000,
+                lock_deadline: None,
+                settings_read_failed: false,
+            })
+            .expect("GUI claim");
+        mutate_owner_token(&store, Some(0), Some(0));
+        // Simulated GUI startup: the claim-only dead-owner sweep.
+        store.reclaim_dead_owner_claims().expect("startup sweep");
+        // The original key reactivates the reclaimed claim (an MCP or
+        // GUI retry after reopening is unblocked).
+        let reclaimed = store.claim_execution(crate::jobs::ClaimExecutionParams {
+            job_id: &job_id,
+            pairing_id: None,
+            expected_plan_version: version,
+            idempotency_key: "gui-exec-dead",
+            now_unix_secs: 3000,
+            lock_deadline: None,
+            settings_read_failed: false,
+        });
+        assert!(
+            matches!(reclaimed, Ok(crate::jobs::ExecutionClaim::Claimed { .. })),
+            "dead GUI claim must be reclaimed at GUI startup: {reclaimed:?}"
+        );
+        // That reactivated claim is owned by THIS live process: a
+        // further sweep must leave it running.
+        store.reclaim_dead_owner_claims().expect("second sweep");
+        let competing = store.claim_execution(crate::jobs::ClaimExecutionParams {
+            job_id: &job_id,
+            pairing_id: Some("pairing-1"),
+            expected_plan_version: version,
+            idempotency_key: "exec-other",
+            now_unix_secs: 3001,
+            lock_deadline: None,
+            settings_read_failed: false,
+        });
+        assert_eq!(
+            competing.err(),
+            Some(crate::jobs::DecisionError::ExecutionInProgress {
+                owner_kind: crate::jobs::ClaimOwnerKind::Gui,
+            }),
+            "live owner's claim survives the startup sweep"
+        );
+    }
+
     /// Mutate every execution record's owner pid/token inside the store
     /// (a stand-in for a crashed owner / a reused pid).
     fn mutate_owner_token(store: &JobStore, pid: Option<u32>, token: Option<u64>) {
@@ -3089,6 +3183,303 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
     }
 
+    /// Round-13 (#3): a `random_hex` failure while the execution-time
+    /// ensure creates a NEW pending notification must surface as
+    /// `RandomUnavailable` end-to-end — never collapsed to
+    /// `InvalidInput` (which MCP renders as a misleading bad limit).
+    /// The claim is abandoned exactly as before (a same-key retry
+    /// proceeds), and no removal runs.
+    #[test]
+    fn random_failure_during_execution_ensure_surfaces_random_unavailable() {
+        let SingleApprovedJob {
+            fixture,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
+        // Approval was sufficient at submission (no pending created);
+        // revoking the allow rule makes execution newly need one.
+        store
+            .replace_trust_rules(Vec::new(), 1600)
+            .expect("revoke allow rule");
+        let runner = fake_runner(Arc::clone(&calls));
+        crate::pairing::inject_random_hex_failures(1);
+        let err = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            crate::jobs::DecisionError::RandomUnavailable,
+            "the real cause must surface, not InvalidInput"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "no removal may run");
+        assert!(fixture.file.exists(), "item must survive");
+        // Abandon semantics unchanged: the same key retries cleanly and
+        // now creates the pending notification (item skipped pending).
+        let retry = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("same-key retry after abandon");
+        assert_item_reason(&retry, "item-1", "pending_local_confirmation");
+    }
+
+    /// Round-13 (#6): a remover result that OPENED the item but failed
+    /// the delete syscall (`Skipped: delete failed: ...`, e.g.
+    /// ACCESS_DENIED) is an attempted deletion that FAILED — it must
+    /// surface as `Failed` with the fixed `delete_failed` code, while
+    /// genuine pre-removal policy skips (minimum age) stay `Skipped`.
+    #[test]
+    fn delete_syscall_failure_maps_to_failed_not_skipped() {
+        let fixture = sandbox_fixture();
+        let second = fixture.root.join("junk-2.tmp");
+        std::fs::write(&second, b"junk-bytes-2").expect("write second junk");
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![
+                item_on_disk(ItemOnDiskSpec {
+                    id: "item-1",
+                    category: "user-temp",
+                    risk: Risk::Safe,
+                    path: &fixture.file,
+                    root: &fixture.root,
+                }),
+                item_on_disk(ItemOnDiskSpec {
+                    id: "item-2",
+                    category: "user-temp",
+                    risk: Risk::Safe,
+                    path: &second,
+                    root: &fixture.root,
+                }),
+            ],
+        );
+        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
+        decide(
+            &store,
+            &job_id,
+            vec![
+                ("item-1", DecisionKind::Approve),
+                ("item-2", DecisionKind::Approve),
+            ],
+        );
+        let version = store.plan_version(&job_id).expect("version");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counting = Arc::clone(&calls);
+        let runner: CleanRunner = Arc::new(move |items, _opts| {
+            counting.fetch_add(items.len(), Ordering::SeqCst);
+            let result = |item: &ValidatedItem, status: &str, reason: &str| {
+                sweeper_core::remover::ItemCleanResult {
+                    id: item.id().to_string(),
+                    path: item.path().to_string(),
+                    status: status.to_string(),
+                    reason: reason.to_string(),
+                    bytes_deleted: 0,
+                }
+            };
+            Ok(CleanReport {
+                items: items
+                    .iter()
+                    .map(|item| {
+                        if item.id() == "item-1" {
+                            result(item, "Skipped", "Skipped: delete failed: access denied")
+                        } else {
+                            result(item, "Skipped", "Skipped: newer than minimum age")
+                        }
+                    })
+                    .collect(),
+                bytes_freed: 0,
+                skipped_count: 2,
+                aborted: false,
+                abort_reason: None,
+                journal_errors: Vec::new(),
+            })
+        });
+        let result = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("plan completes");
+        assert_item_status(&result, "item-1", "failed");
+        assert_item_reason(&result, "item-1", "delete_failed");
+        assert_item_status(&result, "item-2", "skipped");
+        assert_item_reason(&result, "item-2", "minimum_age");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Round-13 (#1): settings SAVED (168h Minimum Age) and then LOST
+    /// (file removed, initialization marker remains) must refuse FRESH
+    /// execution on BOTH entry paths — the daemon sample and the GUI
+    /// fresh sample both derive `settings_read_failed` from the same
+    /// core loader — with ZERO remover calls, until settings are
+    /// restored (the explicit reset). A never-initialized missing file
+    /// still executes on defaults with no warning (round-10 #6).
+    #[test]
+    fn lost_saved_settings_refuse_fresh_execution_on_both_paths() {
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
+        let runner = fake_runner(Arc::clone(&calls));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let saved = SweeperSettings {
+            min_age_hours: 168,
+            ..SweeperSettings::default()
+        };
+        sweeper_core::settings::persist_settings_json(&settings_path, &saved)
+            .expect("save settings (writes the initialization marker)");
+        // "Lose" the settings file (rename: Gate A bans remove_file in
+        // these crates, tests included); the marker stays beside it.
+        std::fs::rename(&settings_path, dir.path().join("settings.json.lost"))
+            .expect("lose the settings file");
+        let sampled = SweeperSettings::load_untrusted(&settings_path);
+        assert!(
+            !sampled.warnings.is_empty(),
+            "loss of saved settings must warn: {:?}",
+            sampled.warnings
+        );
+        let attempt = |pairing_id: Option<&str>| {
+            super::execute_plan(
+                &store,
+                ExecutePlanParams {
+                    job_id: &job_id,
+                    pairing_id,
+                    expected_plan_version: version,
+                    idempotency_key: "exec-1",
+                    now_unix_secs: derived_fixture_now_secs(),
+                    lock_deadline: None,
+                    settings: sampled.settings.clone(),
+                    settings_read_failed: !sampled.warnings.is_empty(),
+                    runner: &runner,
+                    journal_base_dir: None,
+                    before_run_hook: None,
+                },
+            )
+        };
+        // Daemon path (paired principal) and GUI path (local user):
+        // both refuse, neither runs the remover.
+        assert_eq!(
+            attempt(Some("pairing-1")).err(),
+            Some(crate::jobs::DecisionError::SettingsUnavailable),
+            "daemon path must refuse on lost saved settings"
+        );
+        assert_eq!(
+            attempt(None).err(),
+            Some(crate::jobs::DecisionError::SettingsUnavailable),
+            "GUI path must refuse on lost saved settings"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
+        // Explicit reset: saving settings again restores execution
+        // (same key, no claim was left behind by the refusals).
+        sweeper_core::settings::persist_settings_json(&settings_path, &saved)
+            .expect("restore settings");
+        let restored = SweeperSettings::load_untrusted(&settings_path);
+        assert!(restored.warnings.is_empty(), "restored settings load clean");
+        let done = super::execute_plan(
+            &store,
+            ExecutePlanParams {
+                job_id: &job_id,
+                pairing_id: Some("pairing-1"),
+                expected_plan_version: version,
+                idempotency_key: "exec-1",
+                now_unix_secs: derived_fixture_now_secs(),
+                lock_deadline: None,
+                settings: SweeperSettings {
+                    min_age_hours: 0,
+                    ..Default::default()
+                },
+                settings_read_failed: false,
+                runner: &runner,
+                journal_base_dir: None,
+                before_run_hook: None,
+            },
+        )
+        .expect("restored settings execute fresh");
+        assert!(!done.replayed, "refusals must leave no claim behind");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "restored execution must run the remover once: {:?}",
+            done.results
+        );
+    }
+
+    /// Round-13 (#5): the request deadline expires DURING removal
+    /// (claim taken in time, remover slow). Settlement after removal
+    /// must NOT reuse that expired deadline — it runs under its own
+    /// bounded budget, so the recorded outcomes complete terminally
+    /// instead of stranding the claim `InProgress`/`Abandoned` after
+    /// files were already deleted. (The caller deadline still governs
+    /// claims and preserved-replay finalization — round-10 #11.)
+    #[test]
+    fn expired_request_deadline_does_not_block_settlement_after_removal() {
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
+        // Remover outlives the request deadline below.
+        let runner = counting_runner(Arc::clone(&calls), std::time::Duration::from_millis(300));
+        let execute = |deadline: Option<std::time::Instant>| {
+            super::execute_plan(
+                &store,
+                ExecutePlanParams {
+                    job_id: &job_id,
+                    pairing_id: Some("pairing-1"),
+                    expected_plan_version: version,
+                    idempotency_key: "exec-1",
+                    now_unix_secs: derived_fixture_now_secs(),
+                    lock_deadline: deadline,
+                    settings: SweeperSettings {
+                        min_age_hours: 0,
+                        ..Default::default()
+                    },
+                    settings_read_failed: false,
+                    runner: &runner,
+                    journal_base_dir: None,
+                    before_run_hook: None,
+                },
+            )
+        };
+        let started = std::time::Instant::now();
+        let done = execute(Some(started + std::time::Duration::from_millis(75)))
+            .expect("settlement completes under its own bounded budget");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(10),
+            "settlement stays bounded"
+        );
+        assert_item_status(&done, "item-1", "deleted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran exactly once");
+        // Terminal: the same key now replays the COMPLETED result
+        // without re-running removal.
+        let replay = execute(None).expect("completed replay");
+        assert!(replay.replayed);
+        assert_item_status(&replay, "item-1", "deleted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "replay re-runs no removal");
+    }
+
     /// Round-10 #10: preserved-replay finalization of A must REFUSE while
     /// a fresh key B holds a live claim at the same version (no
     /// bookkeeping mutation); once B is terminal, A finalizes normally.
@@ -3147,6 +3538,7 @@ mod tests {
                 job_id: &job_id,
                 pairing_id: "pairing-1",
                 idempotency_key: "exec-b",
+                lock_deadline: None,
             })
             .expect("abandon B");
         let replay = execute_key(&store, &job_id, "exec-1", &calls).expect("A finalize after B");

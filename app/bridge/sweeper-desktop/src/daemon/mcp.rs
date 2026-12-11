@@ -542,7 +542,7 @@ fn job_error_response(id: &Value, error: JobError) -> (u16, Value) {
             -32012,
             &format!(
                 "execution already in progress for this plan; {}",
-                owner_kind.recovery_hint()
+                owner_kind.wait_hint()
             ),
         ),
         JobError::JobNotCompleted => jsonrpc_error(id, -32013, "scan job is not completed"),
@@ -715,38 +715,34 @@ mod tests {
         }
     }
 
-    /// Round-10 #4: held-claim guidance must branch on the claiming
-    /// application — a GUI-owned claim is NOT released by restarting
-    /// the daemon; a daemon-owned claim is.
+    /// Round-13 (#8): `ExecutionInProgress` may be a HEALTHY LIVE
+    /// execution, so guidance says WAIT and retry — for either owner
+    /// kind. Restart + original-key guidance belongs to
+    /// `AbandonFailed` only (covered separately below).
     #[test]
-    fn execution_in_progress_guidance_is_owner_aware() {
-        let gui = job_error_response(
-            &json!("req-1"),
-            JobError::ExecutionInProgress {
-                owner_kind: crate::jobs::ClaimOwnerKind::Gui,
-            },
-        );
-        let gui_text = gui.1.to_string();
-        assert!(gui_text.contains("GUI"), "GUI guidance: {gui_text}");
-        assert!(
-            !gui_text.contains("restart the daemon"),
-            "GUI-owned claim must not prescribe a daemon restart: {gui_text}"
-        );
-        let daemon = job_error_response(
-            &json!("req-1"),
-            JobError::ExecutionInProgress {
-                owner_kind: crate::jobs::ClaimOwnerKind::Daemon,
-            },
-        );
-        let daemon_text = daemon.1.to_string();
-        assert!(
-            daemon_text.contains("restart the daemon"),
-            "daemon guidance: {daemon_text}"
-        );
-        assert!(
-            daemon_text.contains("original idempotency key"),
-            "daemon guidance keeps original-key retry: {daemon_text}"
-        );
+    fn execution_in_progress_guidance_says_wait_not_restart() {
+        for owner_kind in [
+            crate::jobs::ClaimOwnerKind::Gui,
+            crate::jobs::ClaimOwnerKind::Daemon,
+        ] {
+            let (_, body) = job_error_response(
+                &json!("req-1"),
+                JobError::ExecutionInProgress { owner_kind },
+            );
+            let text = body.to_string();
+            assert!(
+                text.contains("wait for the running execution to finish"),
+                "live-claim guidance must say wait: {text}"
+            );
+            assert!(
+                !text.contains("restart"),
+                "live-claim guidance must not prescribe a restart: {text}"
+            );
+            assert!(
+                !text.contains("original idempotency key"),
+                "live-claim guidance must not demand an idempotency key: {text}"
+            );
+        }
     }
 
     /// Round-10 #13: ExecutionFailed guidance must tell callers to retry

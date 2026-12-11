@@ -384,9 +384,12 @@ pub struct CompleteExecutionParams {
     pub results: Vec<ItemExecutionResult>,
     /// Completion time (unix seconds).
     pub now_unix_secs: u64,
-    /// Caller's absolute lock deadline, when carried: completion and
-    /// preserved-replay finalization must wait on the ORIGINAL request
-    /// deadline, never a fresh window (round-10 #11).
+    /// Absolute lock-wait deadline for the completion write. Two
+    /// callers, two budgets (round-13 #5): preserved-replay
+    /// finalization waits on the ORIGINAL request deadline, never a
+    /// fresh window (round-10 #11); fresh-execution settlement —
+    /// which runs only AFTER removal — carries its own bounded
+    /// settlement deadline measured at settlement start.
     pub lock_deadline: Option<Instant>,
 }
 
@@ -404,6 +407,11 @@ pub struct RecordExecutionOutcomesParams {
     pub idempotency_key: String,
     /// Per-item results to preserve on the claim record.
     pub results: Vec<ItemExecutionResult>,
+    /// Absolute lock-wait deadline for the checkpoint write. After
+    /// removal has run this is the SETTLEMENT budget deadline
+    /// (round-13 #5), never the (possibly expired) request deadline
+    /// and never unbounded.
+    pub lock_deadline: Option<Instant>,
 }
 
 /// Parameters for abandoning one in-progress execution claim.
@@ -415,6 +423,11 @@ pub struct AbandonExecutionParams<'a> {
     pub pairing_id: &'a str,
     /// Idempotency key of the claim.
     pub idempotency_key: &'a str,
+    /// Absolute lock-wait deadline for the abandon write; `None`
+    /// keeps the store's own budget (pre-settlement release paths).
+    /// Post-removal settlement passes its bounded settlement deadline
+    /// so every settlement step shares one budget (round-13 #5).
+    pub lock_deadline: Option<Instant>,
 }
 
 /// Which job a decision-context snapshot is taken for, and its owner.
@@ -1058,13 +1071,17 @@ impl JobStore {
         if let Some(prior) = prior_execution_claim(state, params, &owner) {
             return prior;
         }
+        // Round-13 (#4): the version check precedes the settings gate
+        // for a FRESH request, so a stale caller learns the current
+        // version (and can re-read/resubmit) even while settings are
+        // unfaithful. Both checks still precede any fresh claim write.
+        require_completed_current_version(state, &job, params.expected_plan_version)?;
         // Round-10 #5: refuse unfaithful settings BEFORE writing any
         // fresh claim record — a refusal must never leave a claim
         // behind for the caller to release.
         if params.settings_read_failed {
             return Err(JobError::SettingsUnavailable);
         }
-        require_completed_current_version(state, &job, params.expected_plan_version)?;
         if let Some(owner_kind) = live_claim_owner(state, params.job_id) {
             return Err(JobError::ExecutionInProgress { owner_kind });
         }
@@ -1123,11 +1140,12 @@ impl JobStore {
             pairing_id,
             idempotency_key,
             results,
+            lock_deadline,
         } = params;
         self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
-                lock_deadline: None,
+                lock_deadline,
             },
             |state| {
                 let Some(record) = state.executions.iter_mut().find(|record| {
@@ -1242,11 +1260,12 @@ impl JobStore {
             job_id,
             pairing_id,
             idempotency_key,
+            lock_deadline,
         } = params;
         self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
-                lock_deadline: None,
+                lock_deadline,
             },
             |state| {
                 let mut changed = false;
@@ -1713,6 +1732,60 @@ mod tests {
                 owner_kind: crate::jobs::ClaimOwnerKind::Daemon,
             }),
             "resolve during execution must be blocked"
+        );
+    }
+
+    /// Round-13 (#4): a FRESH unused-key request with a stale version
+    /// learns the current version BEFORE the settings gate refuses —
+    /// replay first, then version, then settings, all before any fresh
+    /// claim write. A current-version request under unfaithful settings
+    /// still refuses as `SettingsUnavailable` with no claim left behind.
+    #[test]
+    fn stale_version_precedes_settings_gate_for_fresh_claim() {
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item(ItemSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: "a.tmp",
+                root: "root",
+            })],
+        );
+        let current = store.plan_version(&job_id).expect("version");
+        let claim = |key: &str, version: u64, failed: bool| {
+            store.claim_execution(super::ClaimExecutionParams {
+                job_id: &job_id,
+                pairing_id: Some("pairing-1"),
+                expected_plan_version: version,
+                idempotency_key: key,
+                now_unix_secs: 2500,
+                lock_deadline: None,
+                settings_read_failed: failed,
+            })
+        };
+        // Stale + unfaithful settings: the stale error (with the current
+        // version) wins over the settings refusal.
+        assert_eq!(
+            claim("exec-stale", current + 5, true).err(),
+            Some(DecisionError::StalePlan {
+                current_version: current
+            }),
+            "stale fresh request must name the current version before settings refusal"
+        );
+        // Current version + unfaithful settings: settings refusal, and
+        // no claim record is left behind (round-10 #5 preserved).
+        assert_eq!(
+            claim("exec-current", current, true).err(),
+            Some(DecisionError::SettingsUnavailable),
+            "current-version request must refuse on unfaithful settings"
+        );
+        let fresh = claim("exec-current", current, false).expect("readable settings claim");
+        assert!(
+            matches!(fresh, super::ExecutionClaim::Claimed { .. }),
+            "refusals must leave no claim behind: {fresh:?}"
         );
     }
 

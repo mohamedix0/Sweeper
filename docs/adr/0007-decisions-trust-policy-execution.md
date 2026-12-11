@@ -43,16 +43,33 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   paths: fallback defaults must never silently govern tier, Minimum
   Age, or Custom Path membership. Scan starts keep the loader's
   safe-defaults behavior, and recorded-result replay is exempt (it
-  re-runs no removal). A CONFIRMED-ABSENT settings file (first run,
-  never saved) loads the same defaults WITHOUT a warning, so fresh
-  execution is not bricked before the first save; any other read or
-  parse failure still refuses. Both entry paths sample the loader
+  re-runs no removal). A CONFIRMED-ABSENT settings file on a GENUINE
+  first run (never initialized) loads the same defaults WITHOUT a
+  warning, so fresh execution is not bricked before the first save;
+  any other read or parse failure still refuses. "Never initialized"
+  is proven by an initialization marker (`settings.initialized`)
+  stamped beside `settings.json` on every successful save (and
+  best-effort on the first load of a pre-marker file): if settings
+  were previously saved and the file is later LOST, the marker
+  survives, the load warns, and fresh execution refuses fail-closed
+  exactly like a corrupt file — fallback defaults must never silently
+  govern (a saved 168h Minimum Age falling back to 24h would delete
+  a 48h item). Saving settings again is the explicit reset that
+  restores execution; scans keep the loader's safe-defaults behavior.
+  The marker is justified over in-file state (a lost file carries
+  none) and over directory heuristics (fragile): it is content-free,
+  written only after a successful settings write, and its mere
+  existence distinguishes first run from loss. Both entry paths sample the loader
   fresh at execution time — the GUI does not judge faithfulness from
   its startup-cached snapshot, so a file corrupted after startup
   refuses on the GUI exactly as on the daemon (the cached snapshot
   still governs scans started from it). The faithfulness refusal
   happens inside the claim transaction BEFORE any fresh claim record
-  is written; only recorded replays pass that gate.
+  is written; only recorded replays pass that gate. For a FRESH
+  (unused-key) claim the ORDER inside the transaction is replay,
+  then version, then settings: a stale caller learns the current
+  version (and can re-read/resubmit) even while settings are
+  unfaithful, and both refusals still precede any claim write.
 - **No mid-run mutation.** While any execution is in progress, fresh
   decision submissions, trust-policy replacement, and pending resolutions
   are blocked (replays and repeat resolutions mutate nothing and are not
@@ -75,10 +92,20 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   (no bookkeeping mutation; already-finalized replays stay read-only),
   and every finalization attempt waits on the caller's original lock
   deadline, never a fresh window — an expired deadline fails closed
-  with the outcomes still preserved. The GUI derives its execution
-  key deterministically per (job, plan version), so the original-key
-  retry survives a GUI restart; a completed execution bumps the
-  version and thereby derives a fresh key for the next execution. The
+  with the outcomes still preserved. SETTLEMENT after removal is the
+  one exception: once the remover has run, recording outcomes,
+  completing, and the abandon fallback share ONE bounded settlement
+  budget measured from settlement start (the store's bounded-lock
+  window), never the caller's request deadline — which may have
+  expired during removal and would otherwise strand the claim after
+  deletions — and never unbounded. The GUI derives its execution
+  key deterministically per (job, plan version) AND persists the
+  outstanding (version, key) pair in `localStorage` BEFORE dispatch,
+  reusing it on reopen until the result arrives (cleared on receipt
+  or on a definitive stale-plan answer; kept on other errors): a
+  completed execution that bumped the version before the GUI
+  received its result therefore still replays under the original
+  key instead of minting a fresh one. The
   abandon write
   itself is retried boundedly in-process (3 attempts) before the fixed
   `AbandonFailed` error, so a transient write failure recovers without a
@@ -97,17 +124,23 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   on a synchronized handle, independent of the exit code (`259` is both
   a live code and a possible terminated code). Legacy token-less claims
   keep the pre-instance crash-recovery semantics (dead pid reclaims,
-  live pid is left). The GUI execute path additionally runs the
-  claim-only dead-owner sweep (never the scan-interruption sweep)
-  before claiming, so reopening the GUI recovers a dead GUI-owned
-  claim without restarting the daemon; live and indeterminate owners
-  are still never reclaimed. If abandoning still fails, recovery is
-  owner-aware and ordered: restart the CLAIMING application (daemon
-  restart does not release a GUI claim; close/reopen the GUI for a
-  GUI claim), whose startup sweep reclaims the dead owner, THEN retry
-  with the ORIGINAL idempotency key so preserved outcomes replay.
-  Held-claim errors name the claiming application for the same
-  reason.
+  live pid is left). The GUI runs the claim-only dead-owner sweep
+  (never the scan-interruption sweep) at STARTUP, before claiming on
+  its execute path, and before its local mutations (trust-policy
+  saves, pending resolutions), so reopening the GUI recovers a dead
+  GUI-owned claim without restarting the daemon — including for a
+  later MCP retry with the original key; live and indeterminate
+  owners are still never reclaimed. If abandoning still fails,
+  recovery is owner-aware and ordered: restart the CLAIMING
+  application (daemon restart does not release a GUI claim;
+  close/reopen the GUI for a GUI claim), whose startup sweep reclaims
+  the dead owner, THEN retry with the ORIGINAL idempotency key so
+  preserved outcomes replay. A LIVE held claim instead tells callers
+  to wait for the running execution to finish and retry — a healthy
+  execution needs no restart, and operations like pending resolution
+  carry no idempotency key at all; the owner-aware restart +
+  original-key guidance is reserved for `AbandonFailed`, where
+  stranding is known.
 - **Trust policy is user-only.** The GUI trust-policy matrix is keyed by
   principal (pairing), category, risk, and scope (job profile or scope
   label). The matrix does not offer the bare `C:` scope label: in matching
@@ -147,7 +180,15 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   settings — the last five inside the existing remover's
   moment-of-deletion revalidation. A missing scan-time identity or target
   root skips the item fail-closed. Results are per item: `deleted`,
-  `skipped` with a fixed reason code, or `failed` with a reason code; every
+  `skipped` with a fixed reason code, or `failed` with a reason code;
+  a remover result whose delete SYSCALL failed after the item was
+  opened (e.g. ACCESS_DENIED, the remover's `delete failed` branch)
+  maps to `failed` with the fixed code `delete_failed` at the plan
+  bridge — an attempted deletion that failed is never reported as a
+  deliberate skip, while pre-removal policy revalidation stays
+  `skipped`. Notification-ID generation failures during execution
+  propagate as the distinct `RandomUnavailable` error end-to-end
+  (never collapsed to invalid-input); every
   outcome is audit-logged in the job store's audit trail (and the remover's
   journal). Pending items report as `skipped` with reason
   `pending_local_confirmation` in execution results while remaining pending
@@ -171,8 +212,9 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
 - A crashed in-progress execution claim blocks further executions of that
   plan (fail closed) only until its claiming process abandons it on a
   handled error path (including runner panics and exhausted completion
-  retries), it is reclaimed by the next startup sweep or by the GUI
-  execute path's claim-only dead-owner sweep, or the plan is
+  retries), it is reclaimed by the next startup sweep, by the GUI's
+  claim-only dead-owner sweep at startup / before execution / before
+  local mutations, or the plan is
   re-executed after abandonment; recorded results are never re-run. A
   repeated pending resolution with the opposite decision is an
   idempotency conflict (the first resolution stands); the same decision

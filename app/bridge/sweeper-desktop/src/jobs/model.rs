@@ -274,6 +274,17 @@ impl ClaimOwnerKind {
             Self::Daemon => "restart the daemon, then retry with the original idempotency key",
         }
     }
+
+    /// Guidance for a LIVE in-progress claim (round-13 #8): the claim
+    /// may be a healthy running execution, so callers WAIT and retry —
+    /// no restart, and no idempotency-key demand (several guarded
+    /// operations, e.g. pending resolution, carry no key at all). The
+    /// owner-specific restart + original-key recovery above is
+    /// reserved for `AbandonFailed`, where stranding is known.
+    pub fn wait_hint(self) -> &'static str {
+        let _ = self;
+        "wait for the running execution to finish, then retry"
+    }
 }
 
 impl fmt::Display for ClaimOwnerKind {
@@ -302,9 +313,10 @@ pub enum JobError {
     /// An idempotency key was reused with a different payload.
     #[error("idempotency conflict")]
     IdempotencyConflict,
-    /// An execution is already in progress for this plan. Carries the
-    /// claiming surface so recovery guidance can name the application
-    /// whose restart releases the claim (round-10 #4).
+    /// An execution is already in progress for this plan. The claim
+    /// may be LIVE and healthy, so guidance is wait-and-retry
+    /// (round-13 #8); the claiming surface rides along for callers
+    /// that need to distinguish surfaces.
     #[error("execution in progress")]
     ExecutionInProgress {
         /// Surface that holds the live claim.

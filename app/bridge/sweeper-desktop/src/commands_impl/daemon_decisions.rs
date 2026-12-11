@@ -62,6 +62,11 @@ pub fn update_trust_policy<C: Clock>(
     state: &AppState<C>,
     rules: Vec<TrustRuleDto>,
 ) -> Result<Vec<TrustRuleDto>, ContractError> {
+    // Round-13 (#7): recover dead-owner claims BEFORE the global
+    // in-progress guard judges this local mutation, so a crashed
+    // GUI's claim cannot block a trust save after reopening. Live
+    // and indeterminate owners are never reclaimed by the sweep.
+    let _ = state.jobs.reclaim_dead_owner_claims();
     let now = state.clock.now_unix_secs();
     let pairings = state
         .pairings
@@ -129,6 +134,11 @@ pub fn resolve_pending_notification<C: Clock>(
     notification_id: String,
     approve: bool,
 ) -> Result<PendingNotificationDto, ContractError> {
+    // Round-13 (#7): claim-only dead-owner sweep before the global
+    // in-progress guard, so a dead GUI claim does not block local
+    // resolution after a crash/reopen. Repeat resolutions stay
+    // read-only inside the store; live owners still block.
+    let _ = state.jobs.reclaim_dead_owner_claims();
     let resolved = state
         .jobs
         .resolve_pending_notification(ResolvePendingParams {
@@ -394,6 +404,145 @@ mod tests {
         let (_dir, settings_path, state, job_id) = corrupted_settings_state();
 
         assert_refusal_leaves_no_claim(&state, &job_id, &settings_path);
+    }
+
+    /// Round-13 (#1): settings that were saved and then LOST (file
+    /// removed, initialization marker remains) refuse fresh GUI
+    /// execution exactly like a corrupt file — the fallback defaults
+    /// must not silently govern — and saving again (the explicit
+    /// reset) restores fresh execution under the same key.
+    #[test]
+    fn gui_execute_refuses_when_saved_settings_file_is_removed() {
+        let (_dir, settings_path, state, job_id) = corrupted_settings_state();
+        // The store loaded a present settings file at startup, which
+        // stamps the initialization marker; removing the file now is
+        // the loss of previously saved settings, not a first run.
+        // Lose the settings file by rename (Gate A bans remove_file
+        // in these crates, tests included); the marker stays beside it.
+        std::fs::rename(&settings_path, settings_path.with_extension("lost"))
+            .expect("remove saved settings");
+        let err = execute_scan_job_plan(
+            &state,
+            job_id.clone(),
+            "1".to_string(),
+            "exec-1".to_string(),
+        )
+        .expect_err("lost saved settings must refuse GUI execution");
+        assert_eq!(
+            err,
+            ContractError::Internal {
+                reason: "settings could not be read; execution refused until settings can be read"
+                    .into()
+            }
+        );
+        std::fs::write(&settings_path, "{}").expect("restore settings (explicit reset)");
+        let retry = execute_scan_job_plan(&state, job_id, "1".to_string(), "exec-1".to_string())
+            .expect("retry with restored settings executes fresh");
+        assert!(!retry.replayed, "refusal must have created no claim");
+    }
+
+    /// Plant a GUI-owned in-progress execution claim on `state`'s
+    /// store; `dead` rewrites the owner to a crashed process (legacy
+    /// pid 0, the sweep's confirmed-dead stand-in).
+    fn plant_gui_claim(state: &AppState<crate::clock::FixedClock>, job_id: &str, dead: bool) {
+        let version = state.jobs.plan_version(job_id).expect("version");
+        state
+            .jobs
+            .claim_execution(crate::jobs::ClaimExecutionParams {
+                job_id,
+                pairing_id: None,
+                expected_plan_version: version,
+                idempotency_key: "gui-exec-planted",
+                now_unix_secs: 2100,
+                lock_deadline: None,
+                settings_read_failed: false,
+            })
+            .expect("plant GUI claim");
+        if dead {
+            state.jobs.tamper_claim_owner_for_test(0, 0);
+        }
+    }
+
+    /// Round-13 (#7): a DEAD GUI claim must not block local policy
+    /// mutations forever — the GUI command layer runs the claim-only
+    /// dead-owner sweep before the trust-policy save (and before
+    /// pending resolution), so reopening the GUI recovers. A LIVE
+    /// claim still blocks.
+    #[test]
+    fn trust_policy_save_recovers_dead_gui_claim_but_not_live() {
+        let state = AppState::with_clock(crate::clock::FixedClock::new(2000));
+        let (pairing, _code) = state
+            .pairings
+            .create("Host", || 2000)
+            .expect("create pairing");
+        let job_id = completed_plan_job_id(&state);
+        plant_gui_claim(&state, &job_id, true);
+        let saved = update_trust_policy(&state, vec![trust_rule_dto(&pairing.pairing_id, true)])
+            .expect("dead GUI claim must be swept before the trust save");
+        assert_eq!(saved.len(), 1);
+
+        let state2 = AppState::with_clock(crate::clock::FixedClock::new(2000));
+        let (pairing2, _code2) = state2
+            .pairings
+            .create("Host", || 2000)
+            .expect("create pairing");
+        let job_id2 = completed_plan_job_id(&state2);
+        plant_gui_claim(&state2, &job_id2, false);
+        let err = update_trust_policy(&state2, vec![trust_rule_dto(&pairing2.pairing_id, true)])
+            .expect_err("live GUI claim must still block the trust save");
+        assert!(
+            matches!(err, ContractError::InvalidInput { .. }),
+            "live claim blocks as InvalidInput (wait guidance): {err:?}"
+        );
+    }
+
+    /// Round-13 (#7): the same recovery applies before pending
+    /// resolution — a dead GUI claim is swept, a live one blocks.
+    #[test]
+    fn pending_resolution_recovers_dead_gui_claim_but_not_live() {
+        fn state_with_pending(dead: bool) -> (AppState<crate::clock::FixedClock>, String, String) {
+            let state = AppState::with_clock(crate::clock::FixedClock::new(2000));
+            let job_id = completed_plan_job_id(&state);
+            // Agent approval with no allow rule: sufficient=false, so
+            // submission creates the pending notification.
+            let version = state.jobs.plan_version(&job_id).expect("version");
+            state
+                .jobs
+                .submit_decisions(crate::jobs::SubmitDecisionsParams {
+                    job_id: &job_id,
+                    pairing_id: "pairing-1",
+                    principal_name: "Host",
+                    expected_plan_version: version,
+                    idempotency_key: "decide-1",
+                    decisions: vec![crate::jobs::ItemDecisionInput {
+                        item_id: "item-1".to_string(),
+                        decision: crate::jobs::DecisionKind::Approve,
+                    }],
+                    now_unix_secs: 1500,
+                    lock_deadline: None,
+                })
+                .expect("submit approval");
+            let pending = state
+                .jobs
+                .list_pending_notifications()
+                .expect("pending list");
+            let notification_id = pending[0].notification_id.clone();
+            plant_gui_claim(&state, &job_id, dead);
+            (state, job_id, notification_id)
+        }
+
+        let (state, _job, nid) = state_with_pending(true);
+        let resolved = resolve_pending_notification(&state, nid, true)
+            .expect("dead GUI claim must be swept before pending resolution");
+        assert_eq!(resolved.status, "approved_locally");
+
+        let (state, _job, nid) = state_with_pending(false);
+        let err = resolve_pending_notification(&state, nid, true)
+            .expect_err("live GUI claim must still block pending resolution");
+        assert!(
+            matches!(err, ContractError::InvalidInput { .. }),
+            "live claim blocks as InvalidInput (wait guidance): {err:?}"
+        );
     }
 
     #[test]

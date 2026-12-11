@@ -21,6 +21,98 @@ export function stableExecutionKey(jobId: string, planVersion: string): string {
   return `gui-exec-${jobId}-v${planVersion}`;
 }
 
+/**
+ * One OUTSTANDING GUI execution (round-13 #9): the plan version and
+ * idempotency key captured BEFORE dispatch. Persisted per job in
+ * `localStorage` so a close/reopen reuses the ORIGINAL identity —
+ * crucially when the execution completed (and bumped the plan
+ * version) before the GUI received its result: deriving from the
+ * reopened job's newer version would mint a fresh key and re-run
+ * removal instead of replaying the recorded outcomes.
+ */
+export interface PendingExecutionRequest {
+  planVersion: string;
+  idempotencyKey: string;
+}
+
+const pendingExecutionStorageKey = (jobId: string): string =>
+  `sweeper:pending-execution:${jobId}`;
+
+/** The stored outstanding execution for `jobId`, when valid. */
+export function loadPendingExecution(jobId: string): PendingExecutionRequest | null {
+  try {
+    const raw = window.localStorage.getItem(pendingExecutionStorageKey(jobId));
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PendingExecutionRequest>;
+    if (
+      typeof parsed.planVersion === 'string' &&
+      parsed.planVersion !== '' &&
+      typeof parsed.idempotencyKey === 'string' &&
+      parsed.idempotencyKey !== ''
+    ) {
+      return { planVersion: parsed.planVersion, idempotencyKey: parsed.idempotencyKey };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+/** Persist the outstanding execution BEFORE dispatch (best effort). */
+export function savePendingExecution(jobId: string, request: PendingExecutionRequest): void {
+  try {
+    window.localStorage.setItem(pendingExecutionStorageKey(jobId), JSON.stringify(request));
+  } catch {
+    // Storage unavailable (private mode/quota): the deterministic key
+    // still covers a same-version retry; nothing else to do.
+  }
+}
+
+/** Drop the outstanding execution for `jobId` (its result arrived). */
+export function clearPendingExecution(jobId: string): void {
+  try {
+    window.localStorage.removeItem(pendingExecutionStorageKey(jobId));
+  } catch {
+    // See savePendingExecution: best-effort only.
+  }
+}
+
+/**
+ * The request to dispatch for one execution click: the stored
+ * outstanding identity when one exists (per JOB — other jobs are
+ * unaffected), otherwise the deterministic key for the presented
+ * version, persisted before dispatch.
+ */
+export function resolvePendingExecution(
+  jobId: string,
+  planVersion: string,
+): PendingExecutionRequest {
+  const stored = loadPendingExecution(jobId);
+  if (stored) return stored;
+  const request: PendingExecutionRequest = {
+    planVersion,
+    idempotencyKey: stableExecutionKey(jobId, planVersion),
+  };
+  savePendingExecution(jobId, request);
+  return request;
+}
+
+/**
+ * Whether a thrown contract error definitively answers this execution
+ * with a stale plan (the version this identity targeted is gone, so
+ * retrying it can never succeed): the outstanding entry is cleared so
+ * the NEXT click derives the fresh identity for the current version.
+ * Any other error keeps the entry — the result may not have arrived.
+ */
+function isStalePlanError(e: unknown): boolean {
+  if (typeof e !== 'object' || e === null) return false;
+  const details = (e as { details?: { reason?: unknown } }).details;
+  if (typeof details?.reason === 'string') {
+    return details.reason.startsWith('stale plan');
+  }
+  return e instanceof Error && e.message.startsWith('stale plan');
+}
+
 function isActiveStatus(status: ScanJob['status']): boolean {
   return status === 'Queued' || status === 'Running';
 }
@@ -435,25 +527,36 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
 
   // Local plan execution (#194): the GUI user is the confirmation
   // authority. The idempotency key is STABLE per (job, plan version)
-  // (round-10 #3): a completed execution bumps the plan version, so a
-  // new version derives a new key and never replays the old result,
-  // while a retry of the SAME version — including after a GUI
-  // restart — resends the original key and replays preserved
-  // outcomes. A stale-plan error surfaces inline via runAction's
-  // action-error notice.
+  // (round-10 #3) AND persisted per job BEFORE dispatch (round-13
+  // #9): if the execution completes — bumping the plan version —
+  // before the GUI receives its result, a reopened GUI resends the
+  // ORIGINAL (version, key) pair and replays the recorded outcomes
+  // instead of minting a fresh key that re-runs removal. The stored
+  // entry clears when the result arrives (success, or a definitive
+  // stale-plan answer); other errors keep it for a same-identity
+  // retry. A legitimately new execution (entry cleared) derives the
+  // fresh key for the now-current version. A stale-plan error
+  // surfaces inline via runAction's action-error notice.
   const onExecute = async (jobId: string, planVersion: string) => {
     setExecutionNotice(null);
     await runAction(async () => {
       if (typeof client.executeScanJobPlan !== 'function') return;
-      const result = await client.executeScanJobPlan(
-        jobId,
-        planVersion,
-        stableExecutionKey(jobId, planVersion),
-      );
-      // A successful response can still carry per-item failures: show the
-      // outcome summary instead of discarding the results.
-      setExecutionNotice(summarizeExecution(result.results));
-      await reload();
+      const request = resolvePendingExecution(jobId, planVersion);
+      try {
+        const result = await client.executeScanJobPlan(
+          jobId,
+          request.planVersion,
+          request.idempotencyKey,
+        );
+        clearPendingExecution(jobId);
+        // A successful response can still carry per-item failures: show the
+        // outcome summary instead of discarding the results.
+        setExecutionNotice(summarizeExecution(result.results));
+        await reload();
+      } catch (e) {
+        if (isStalePlanError(e)) clearPendingExecution(jobId);
+        throw e;
+      }
     });
   };
 

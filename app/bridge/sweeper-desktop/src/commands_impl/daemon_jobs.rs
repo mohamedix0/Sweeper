@@ -41,7 +41,7 @@ pub(crate) fn map_error(err: JobError) -> ContractError {
         JobError::ExecutionInProgress { owner_kind } => ContractError::InvalidInput {
             reason: format!(
                 "execution already in progress for this plan; {}",
-                owner_kind.recovery_hint()
+                owner_kind.wait_hint()
             ),
         },
         JobError::ExecutionFailed => ContractError::Internal {
@@ -263,33 +263,23 @@ mod tests {
         );
     }
 
+    /// Round-13 (#8): a live (possibly healthy) claim tells callers to
+    /// WAIT and retry on the GUI surface too — restart guidance is
+    /// reserved for `AbandonFailed` (see the test above).
     #[test]
     fn execution_in_progress_gui_text_says_retry_after_finish() {
         use crate::jobs::ClaimOwnerKind;
-        let mapped = map_error(JobError::ExecutionInProgress {
-            owner_kind: ClaimOwnerKind::Gui,
-        });
-        let ContractError::InvalidInput { reason } = mapped else {
-            panic!("expected InvalidInput, got {mapped:?}");
-        };
-        assert!(
-            reason.contains("close and reopen the GUI"),
-            "GUI-owned text must name the GUI restart: {reason}"
-        );
-        assert!(
-            !reason.contains("restart the daemon"),
-            "GUI-owned text must not imply a daemon restart releases it: {reason}"
-        );
-        let daemon = map_error(JobError::ExecutionInProgress {
-            owner_kind: ClaimOwnerKind::Daemon,
-        });
-        let ContractError::InvalidInput { reason } = daemon else {
-            panic!("expected InvalidInput, got {daemon:?}");
-        };
-        assert!(
-            reason.contains("restart the daemon"),
-            "daemon-owned text must name the daemon restart: {reason}"
-        );
+        for owner_kind in [ClaimOwnerKind::Gui, ClaimOwnerKind::Daemon] {
+            let mapped = map_error(JobError::ExecutionInProgress { owner_kind });
+            let ContractError::InvalidInput { reason } = mapped else {
+                panic!("expected InvalidInput, got {mapped:?}");
+            };
+            assert_eq!(
+                reason,
+                "execution already in progress for this plan; wait for the running execution to finish, then retry",
+                "live-claim text must say wait, for either owner: {reason}"
+            );
+        }
     }
 
     #[test]

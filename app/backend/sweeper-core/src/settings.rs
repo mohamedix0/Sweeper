@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -90,21 +90,50 @@ pub struct SanitizedSettings {
 impl SweeperSettings {
     /// Load and sanitize untrusted settings JSON from disk.
     ///
-    /// - A CONFIRMED-ABSENT file (`NotFound`) => safe defaults WITHOUT a
-    ///   warning: first run has never saved settings, and execution must
-    ///   not be bricked by the absence (round-10 #6). Scan and execution
-    ///   sample this same loader, so both stay consistent.
+    /// - A CONFIRMED-ABSENT file (`NotFound`) on a GENUINE first run
+    ///   (never initialized: no settings file and no initialization
+    ///   marker beside it) => safe defaults WITHOUT a warning, so
+    ///   execution is not bricked before the first save (round-10 #6).
+    /// - `NotFound` AFTER settings were previously saved (the
+    ///   initialization marker survives beside the missing file) =>
+    ///   safe defaults WITH a warning (round-13 #1): defaults must
+    ///   never silently govern execution the user configured away
+    ///   (e.g. a saved 168h Minimum Age falling back to 24h would
+    ///   delete a 48h item the user expected to keep). Fresh execution
+    ///   then refuses fail-closed until settings are restored or
+    ///   saved again (the explicit reset); scans keep the loader's
+    ///   safe-defaults behavior. Scan and execution sample this same
+    ///   loader, so both stay consistent.
     /// - Any other read failure / malformed JSON => safe defaults with a
     ///   non-fatal warning (execution then refuses fail-closed).
     /// - Each field is sanitized independently.
     /// - Protected-path override fields (if injected) are ignored and never stored.
     pub fn load_untrusted(path: &Path) -> SanitizedSettings {
         match fs::read_to_string(path) {
-            Ok(s) => Self::parse_untrusted_json(&s),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => SanitizedSettings {
-                settings: Self::default(),
-                warnings: Vec::new(),
-            },
+            Ok(s) => {
+                // Upgrade path: a settings file that predates the
+                // initialization marker gains one on first load, so a
+                // LATER loss of the file is detected too. Best-effort:
+                // a read-only location must never break loading.
+                ensure_initialization_marker(path);
+                Self::parse_untrusted_json(&s)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if settings_were_initialized(path) {
+                    SanitizedSettings {
+                        settings: Self::default(),
+                        warnings: vec![
+                            "settings file missing after settings were previously saved; using safe defaults"
+                                .to_string(),
+                        ],
+                    }
+                } else {
+                    SanitizedSettings {
+                        settings: Self::default(),
+                        warnings: Vec::new(),
+                    }
+                }
+            }
             Err(_) => SanitizedSettings {
                 settings: Self::default(),
                 warnings: vec![
@@ -400,10 +429,52 @@ fn sanitize_custom_paths_value(
     out
 }
 
+/// Content of the settings initialization marker (round-13 #1): a
+/// fixed, content-free token — its EXISTENCE is the signal, never its
+/// bytes.
+const SETTINGS_INITIALIZED_MARKER_CONTENT: &[u8] = b"sweeper-settings-initialized\n";
+
+/// The initialization-marker path beside a settings file:
+/// `settings.json` -> `settings.initialized` (the extension is
+/// replaced, so any settings filename derives its own marker in the
+/// same directory).
+fn initialization_marker_path(path: &Path) -> PathBuf {
+    path.with_extension("initialized")
+}
+
+/// Whether settings at `path` were EVER initialized (saved): the
+/// marker beside the settings file exists. An unreadable marker fails
+/// closed as "initialized" — only a confirmed-absent marker counts as
+/// a genuine first run.
+fn settings_were_initialized(path: &Path) -> bool {
+    match fs::read(initialization_marker_path(path)) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// Best-effort creation of the initialization marker when a settings
+/// file loads successfully but no marker exists yet (the upgrade path
+/// for files saved before markers existed). Write failures are
+/// ignored: a read-only settings location still loads, it merely
+/// keeps the pre-marker loss semantics until the next successful save.
+fn ensure_initialization_marker(path: &Path) {
+    if !settings_were_initialized(path) {
+        let _ = fs::write(
+            initialization_marker_path(path),
+            SETTINGS_INITIALIZED_MARKER_CONTENT,
+        );
+    }
+}
+
 /// Persist settings JSON to disk safely (creates parent directories).
 ///
 /// Writes directly to the target path to avoid orphaned temp files and to remain
 /// compatible with gate-a rules (no remove/unlink in production backend code).
+/// A successful write also stamps the initialization marker beside the
+/// settings file (round-13 #1) so a LATER loss of the settings file is
+/// distinguishable from a genuine first run; a marker write failure
+/// fails the save closed rather than leaving loss undetectable.
 pub fn persist_settings_json<T>(path: &Path, settings: &T) -> Result<(), String>
 where
     T: Serialize,
@@ -413,7 +484,12 @@ where
     }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("failed to serialize settings: {e}"))?;
-    fs::write(path, json.as_bytes()).map_err(|e| format!("failed to write settings: {e}"))
+    fs::write(path, json.as_bytes()).map_err(|e| format!("failed to write settings: {e}"))?;
+    fs::write(
+        initialization_marker_path(path),
+        SETTINGS_INITIALIZED_MARKER_CONTENT,
+    )
+    .map_err(|e| format!("failed to write settings initialization marker: {e}"))
 }
 
 /// Load settings JSON from disk.
@@ -480,6 +556,43 @@ mod tests {
                 warnings: Vec::new(),
             },
             "confirmed-absent settings file must load clean defaults"
+        );
+    }
+
+    /// Round-13 (#1): settings that were SAVED and then lost must not
+    /// silently fall back to warning-free defaults — a 168h Minimum Age
+    /// disappearing must not let a 48h item execute under the 24h
+    /// default. Persisting stamps an initialization marker beside the
+    /// settings file; the loader state after a loss (marker present,
+    /// settings file absent — reproduced here without deleting files)
+    /// WARNS so fresh execution refuses fail-closed.
+    #[test]
+    fn saved_then_removed_settings_file_loads_with_warning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let saved = SweeperSettings {
+            min_age_hours: 168,
+            ..SweeperSettings::default()
+        };
+        persist_settings_json(&path, &saved).expect("persist settings");
+        // Round-trip while present: saved values, no warning, and the
+        // initialization marker was stamped beside the settings file.
+        let loaded = SweeperSettings::load_untrusted(&path);
+        assert_eq!(loaded.settings.min_age_hours, 168);
+        assert!(loaded.warnings.is_empty(), "clean load must not warn");
+        let marker = path.with_extension("initialized");
+        assert!(marker.exists(), "save must stamp the init marker");
+        // Post-loss loader state: a fresh directory holding ONLY the
+        // marker (the settings file was lost) still warns.
+        let lost_dir = tempfile::tempdir().expect("tempdir");
+        let lost_path = lost_dir.path().join("settings.json");
+        std::fs::write(lost_path.with_extension("initialized"), b"marker").expect("marker");
+        assert!(!lost_path.exists());
+        let loaded = SweeperSettings::load_untrusted(&lost_path);
+        assert_eq!(loaded.settings, SweeperSettings::default());
+        assert!(
+            !loaded.warnings.is_empty(),
+            "loss of previously saved settings must warn (fail-closed)"
         );
     }
 

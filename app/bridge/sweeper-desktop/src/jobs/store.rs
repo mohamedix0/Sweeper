@@ -162,6 +162,27 @@ impl JobStore {
             .store(count, Ordering::SeqCst);
     }
 
+    /// Test seam (round-13 #2/#7): rewrite every execution claim's
+    /// recorded owner identity inside the store, simulating a crashed
+    /// owner (`pid`/`token` 0) or a reused pid from a command-layer
+    /// test that cannot address store internals directly.
+    #[cfg(test)]
+    pub(crate) fn tamper_claim_owner_for_test(&self, pid: u32, token: u64) {
+        let _ = self.with_locked_state(
+            LockedStateContext {
+                exclusive: true,
+                lock_deadline: None,
+            },
+            |state| {
+                for record in &mut state.executions {
+                    record.owner_pid = pid;
+                    record.owner_creation_token = token;
+                }
+                (Ok(()), true)
+            },
+        );
+    }
+
     pub(crate) fn consume_injected_complete_failure(&self) -> bool {
         Self::consume_injected_failure(&self.injected_complete_failures)
     }

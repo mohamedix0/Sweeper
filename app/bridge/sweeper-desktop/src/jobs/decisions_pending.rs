@@ -376,8 +376,10 @@ struct EnsureOnePendingRequest<'a> {
 
 /// Create and store the pending notification for one unblocked item,
 /// recording its id as existing so a repeated id in the same request
-/// stays a no-op. Creation failure maps to `InvalidInput` exactly as
-/// the inline match arm did.
+/// stays a no-op. A notification-ID generation failure propagates as
+/// `RandomUnavailable` (round-13 #3), matching the submission path —
+/// never collapsed to `InvalidInput`, which callers render as their
+/// own bad input.
 fn ensure_one_pending(
     state: &mut JobsState,
     request: EnsureOnePendingRequest<'_>,
@@ -388,8 +390,7 @@ fn ensure_one_pending(
         now,
         existing,
     } = request;
-    let notification =
-        make_pending_notification(job, item, now).map_err(|_| JobError::InvalidInput)?;
+    let notification = make_pending_notification(job, item, now)?;
     existing.insert(item.item_id.clone());
     state.pending_notifications.push(notification);
     Ok(())

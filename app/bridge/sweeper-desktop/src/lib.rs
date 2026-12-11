@@ -81,6 +81,13 @@ impl AppState<SystemClock> {
             )),
             None => Arc::new(jobs::JobStore::unconfigured()),
         };
+        // Round-13 (#2): GUI STARTUP runs the claim-only dead-owner
+        // sweep (never the scan-interruption sweep), so reopening the
+        // GUI after a crash actually releases a dead GUI-owned claim —
+        // including for a later MCP retry with the original key. A
+        // failed sweep never fabricates recovery: claims below still
+        // fail closed on a live/indeterminate owner.
+        let _ = jobs.reclaim_dead_owner_claims();
         let clean_gate = CleanGate::default();
         Self {
             sessions: Arc::new(Mutex::new(SessionStore::new())),
