@@ -29,7 +29,8 @@ fn full_profile_scan_returns_durable_handle_and_minimized_paginated_report() {
     let fx = make_job_fixture(canned_runner());
     let credential = redeem_paired_host(&fx);
 
-    // Start returns a handle immediately; the Full profile always includes C:.
+    // Start returns a handle immediately; the Full profile includes the
+    // system-drive anchor in its plan (includes_c_scan).
     let started = start_profile_scan(&fx, &credential, "full");
     let job_id = assert_started_full_handle(&started);
     assert_started_full_profile(&started);

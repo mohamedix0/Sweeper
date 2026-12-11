@@ -101,7 +101,7 @@ A named permission granted to a pairing (for example `status`). Effective scopes
 _Avoid_: Role, capability token
 
 **Cleanup Profile**:
-A named, Sweeper-owned scan scope a paired host may start by name (for example `full` or `developer-caches`). The `full` profile always includes a C: scan plus the configured locations. A host can never name arbitrary paths; Sweeper owns discovery and classification for every profile.
+A named, Sweeper-owned scan scope a paired host may start by name (for example `full` or `developer-caches`). The `full` profile includes a validated system-drive anchor target in its scan plan — on whatever drive `SystemDrive` denotes — plus the configured locations; the anchor can still end unscanned (root missing, protected, or validation-rejected), which surfaces per target as the fixed `target_not_scanned` reason when no other skip code applies (scanner path diagnostics never cross to report consumers). `includes_c_scan` records that the anchor was included in the plan, not that system-drive contents were scanned. A host can never name arbitrary paths; Sweeper owns discovery and classification for every profile.
 _Avoid_: Scan preset, path scope
 
 **Cleanup Job**:

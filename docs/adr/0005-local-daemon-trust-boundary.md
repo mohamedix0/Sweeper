@@ -86,12 +86,22 @@ starts an agent session, and runs without administrator rights.
   key, and ANY extra key is rejected — not only path-shaped ones. Starting a
   profile additionally requires the matching stored scope (`scan:full` /
   `scan:developer-caches`), granted by default to pairings created since #193; older pairings
-  keep exactly their stored scopes. `full` always includes the C: scan plus the user's configured
-  locations (the settings sampled at start time); `developer-caches` scans Tier 2 targets only.
-  The C: guarantee is structural: each `full` start also injects a bridge-resolved system-drive
-  anchor target (from the `SystemDrive` resolver seam) that the scanner validates like any other
-  target root before scanning, so a `full` run includes a system-drive target even when Windows,
-  the Known Folders, and every configured location sit on another drive.
+  keep exactly their stored scopes. `full` includes a system-drive anchor target in its scan
+  plan plus the user's configured locations (the settings sampled at start time);
+  `developer-caches` scans Tier 2 targets only. Each `full` start injects a bridge-resolved
+  system-drive anchor target (from the `SystemDrive` resolver seam: the first letter of the
+  `SystemDrive` value, falling back to the C: letter, plus a fixed subpath) that the scanner
+  validates like any other target root (depth, Protected Path, link-point traversal) before
+  scanning — so a `full` run's plan always carries a system-drive target even when Windows,
+  the Known Folders, and every configured location sit on another drive. That is an
+  anchor-attempt, not a guarantee that the system drive's contents were scanned: the anchor
+  may end unscanned (root missing, protected, or validation-rejected) and is then present in
+  the report as an unscanned target with zero items. `includes_c_scan` on the job record means
+  only that the anchor was included in the scan plan — the letter need not even be C: — never
+  that system-drive contents were scanned. An unscanned target surfaces the fixed
+  `target_not_scanned` skip code only when it carries no other skip codes; the scanner's own
+  diagnostic for such a target (which can contain a path) is never propagated to report
+  consumers, so only fixed reason codes cross that boundary.
 - **Jobs are durable and principal-bound.** A job runs on a daemon worker thread independent of
   any client connection, under a high-entropy handle bound to the owning pairing; another
   principal cannot read, report, or cancel it (the handle is indistinguishable from unknown).
@@ -109,8 +119,14 @@ starts an agent session, and runs without administrator rights.
   (create/get/list/report/cancel) attempts a flush first so a recovered store persists the
   retained terminal with no manual flush. Retained outcomes are process-local: if the daemon
   exits before a flush succeeds they are lost, and the startup sweep below then marks the
-  still-active persisted record interrupted. On daemon startup, jobs left active by a
-  previous process are marked interrupted, never blindly resumed.
+  still-active persisted record interrupted. A worker that cannot even be spawned is retained
+  the same way with NO durable write attempt on the start-request thread — the persisted
+  handle still returns within the caller's deadline and reconciliation is deferred to the
+  flush-on-next-operation. A retained outcome beats a cancel flag persisted afterwards: once
+  a finish attempt has retained it, both the polling overlay and the eventual flush keep the
+  retained terminal state, while a cancel persisted before any finish attempt still converts
+  a completion to `Cancelled`. On daemon startup, jobs left active by a previous process are
+  marked interrupted, never blindly resumed.
 - **Reports are minimized.** Agent- and GUI-visible items carry only a stable opaque item id,
   category, non-sensitive label, Risk, size, and reason codes, paginated by opaque cursor. Full
   local paths remain only in the local job store (for the GUI/audit and later tickets) and never

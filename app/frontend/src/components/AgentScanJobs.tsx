@@ -10,16 +10,27 @@ function isActive(job: ScanJob): boolean {
   return isActiveStatus(job.status);
 }
 
+function emptyReportCopy(page: ScanReportPage, jobStatus: ScanJob['status']): string {
+  if (isActiveStatus(page.status)) {
+    // A still-active cached snapshot for a job that has since reached a
+    // terminal state is stale: surface the refresh instead of implying
+    // the finished job produced no items.
+    return isActiveStatus(jobStatus) ? 'No report items yet.' : 'Report is refreshing…';
+  }
+  return 'No report items.';
+}
+
 function JobReport(props: {
   page: ScanReportPage;
+  jobStatus: ScanJob['status'];
   busy: boolean;
   onLoadMore: (jobId: string) => void;
 }) {
-  const { page, busy, onLoadMore } = props;
+  const { page, jobStatus, busy, onLoadMore } = props;
   return (
     <>
       {page.items.length === 0 ? (
-        <p>No report items yet.</p>
+        <p>{emptyReportCopy(page, jobStatus)}</p>
       ) : (
         <ul aria-label="Scan job report items">
           {page.items.map((item) => (
@@ -100,7 +111,9 @@ function JobEntry(props: {
           ))}
         </ul>
       ) : null}
-      {report ? <JobReport page={report} busy={busy} onLoadMore={onLoadMore} /> : null}
+      {report ? (
+        <JobReport page={report} jobStatus={job.status} busy={busy} onLoadMore={onLoadMore} />
+      ) : null}
     </li>
   );
 }
@@ -266,14 +279,25 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
   }, [reload]);
 
   // While any job is active, poll so progress/status stay current without
-  // the user reopening the view. The next poll is scheduled only after the
-  // current one settles (timeout-after-settle, single-flight): a slow list
-  // request can never overlap a newer poll that would supersede and discard
-  // every response. The generation check in `reload` still discards
-  // genuinely superseded requests.
+  // the user reopening the view. Polling also continues while an opened
+  // report snapshot mismatches its job's terminal status (ui1): the
+  // completion poll's refetches may all see pre-completion snapshots and
+  // be discarded as stale, and without the continued poll the mismatched
+  // empty page would stick forever with no retry. The next poll is
+  // scheduled only after the current one settles (timeout-after-settle,
+  // single-flight): a slow list request can never overlap a newer poll
+  // that would supersede and discard every response. The generation
+  // check in `reload` still discards genuinely superseded requests.
   const hasActive = jobs.some(isActive);
+  const hasStaleReport = jobs.some((job) => {
+    const cached = reports[job.jobId];
+    return (
+      cached !== undefined && !isActiveStatus(job.status) && isActiveStatus(cached.status)
+    );
+  });
+  const shouldPoll = hasActive || hasStaleReport;
   useEffect(() => {
-    if (!hasActive) return undefined;
+    if (!shouldPoll) return undefined;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const scheduleNext = () => {
@@ -293,7 +317,7 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
       cancelled = true;
       if (timer !== undefined) clearTimeout(timer);
     };
-  }, [hasActive, reload]);
+  }, [shouldPoll, reload]);
 
   // Shared runner for the per-job actions: clears any previous action error
   // on retry, records failures as action errors (never list errors), and

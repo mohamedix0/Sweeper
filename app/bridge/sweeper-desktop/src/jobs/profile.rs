@@ -8,19 +8,23 @@ use sweeper_core::settings::SweeperSettings;
 use crate::pairing::hash_hex;
 
 /// A Sweeper-owned named cleanup profile (#193). Hosts name a profile; they
-/// can never name paths. `Full` always includes the C: scan plus the
-/// configured locations (the user's settings, including Custom Paths): the
-/// C: guarantee is the validated system-drive anchor target the bridge
-/// resolves per job ([`effective_settings_with_system_anchor`]), present
-/// even when Windows, the Known Folders, and every configured location sit
-/// on another drive.
+/// can never name paths. `Full` includes a system-drive anchor target in
+/// its scan plan plus the configured locations (the user's settings,
+/// including Custom Paths): the anchor is the validated system-drive
+/// target the bridge resolves per job
+/// ([`effective_settings_with_system_anchor`]) — whatever letter
+/// `SystemDrive` denotes — present in the plan even when Windows, the
+/// Known Folders, and every configured location sit on another drive.
+/// The anchor may still end unscanned; including it in the plan is not
+/// a guarantee that system-drive contents were scanned (see ADR 0005).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanProfile {
     /// Wire name a host passes (`full`, `developer-caches`).
     pub name: &'static str,
     /// Principal scope required to start this profile.
     pub required_scope: &'static str,
-    /// Whether the profile always includes a C: scan.
+    /// Whether the profile includes the system-drive anchor in its scan
+    /// plan (not a guarantee the anchor ends up scanned).
     pub includes_c_scan: bool,
     /// Non-sensitive scope labels reported for the profile.
     pub scope_labels: &'static [&'static str],
@@ -54,8 +58,9 @@ pub fn profile_by_name(name: &str) -> Option<ScanProfile> {
 /// Apply a profile to the user's settings, producing the effective scan
 /// settings. A profile is a contract: `developer-caches` scans Tier 2
 /// developer caches only (Tier 2 forced on regardless of the user's toggle,
-/// no configured Custom Paths); `full` always includes a C: scan, so every
-/// tier enable is forced on for this profile — optional GUI tier toggles
+/// no configured Custom Paths); `full` includes the system-drive anchor
+/// in its plan, so every tier enable is forced on for this profile —
+/// optional GUI tier toggles
 /// alone must never let `full` degrade to an empty scan while it advertises
 /// `includes_c_scan`. Configured Custom Paths and every other setting
 /// (minimum age, elevation targets) are preserved for `full`; downstream

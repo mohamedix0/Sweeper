@@ -622,7 +622,8 @@ pub struct ScanJobDto {
     pub profile: String,
     /// Current lifecycle status.
     pub status: ScanJobStatusDto,
-    /// Whether the profile always includes a C: scan.
+    /// Whether the profile includes the system-drive anchor in its scan
+    /// plan (not a guarantee the anchor ends up scanned).
     pub includes_c_scan: bool,
     /// Non-sensitive scope labels for the profile.
     pub scope_labels: Vec<String>,

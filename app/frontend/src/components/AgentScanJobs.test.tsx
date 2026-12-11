@@ -253,6 +253,72 @@ describe('AgentScanJobs', () => {
     expect(getScanJobReport).toHaveBeenCalledWith(JOB_ID, 50, null);
   });
 
+  it('keeps polling a stale opened report until the completed page lands', async () => {
+    const user = userEvent.setup();
+    let phase: 'running' | 'completed' = 'running';
+    let reportCalls = 0;
+    const listScanJobs = vi.fn<SweeperClient['listScanJobs']>(async () =>
+      phase === 'running'
+        ? [makeJob()]
+        : [makeJob({ status: 'Completed', totalItemCount: '1' })],
+    );
+    const getScanJobReport = vi.fn<SweeperClient['getScanJobReport']>(async () => {
+      reportCalls += 1;
+      // Call 1 opens the report while Running. Calls 2-3 are the first
+      // completion poll's refetches: both still see the pre-completion
+      // Running snapshot, so they are discarded as stale. Call 4 (a
+      // later poll) returns the completed page.
+      if (phase === 'running' || reportCalls <= 3) {
+        return {
+          jobId: JOB_ID,
+          status: 'Running' as const,
+          items: [],
+          nextCursor: null,
+          totalItemCount: '0',
+        };
+      }
+      return {
+        jobId: JOB_ID,
+        status: 'Completed' as const,
+        items: [
+          {
+            itemId: 'item-done',
+            category: 'user-temp',
+            label: 'User Temp',
+            risk: 'Safe',
+            sizeBytes: '100',
+            reasonCodes: ['eligible'],
+          } as ScanReportPage['items'][number],
+        ],
+        nextCursor: null,
+        totalItemCount: '1',
+      };
+    });
+    render(<AgentScanJobs client={clientWith({ listScanJobs, getScanJobReport })} />);
+
+    expect(await screen.findByText(/Running/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /view report/i }));
+    expect(await screen.findByText(/No report items yet/i)).toBeTruthy();
+    expect(reportCalls).toBe(1);
+
+    // The job completes, but the first completion poll's refetches only
+    // see stale Running snapshots. Polling must continue on the stale
+    // mismatch (no manual Reload) and the UI must surface the refreshing
+    // state instead of completed-empty copy.
+    phase = 'completed';
+    expect(
+      await screen.findByText(/refreshing/i, {}, { timeout: 5000 }),
+    ).toBeTruthy();
+    expect(screen.queryByText(/No report items yet/i)).toBeNull();
+    expect(screen.queryByText('No report items.')).toBeNull();
+
+    // A subsequent poll lands the completed page on its own.
+    expect(
+      await screen.findByText(/item-done/, {}, { timeout: 6000 }),
+    ).toBeTruthy();
+    expect(reportCalls).toBeGreaterThanOrEqual(4);
+  }, 15000);
+
   it('preserves an already-completed cached report page across reloads', async () => {
     const user = userEvent.setup();
     const completed = makeJob({ status: 'Completed', totalItemCount: '1' });

@@ -73,12 +73,12 @@ pub fn assert_started_full_handle(started: &serde_json::Value) -> String {
     job_id
 }
 
-/// Assert the started Full job names the C: scan in its scope labels.
+/// Assert the started Full job carries the anchor-in-plan flag and labels.
 pub fn assert_started_full_profile(started: &serde_json::Value) {
     assert_eq!(started["profile"], "full");
     assert_eq!(
         started["includes_c_scan"], true,
-        "Full always includes C: {started}"
+        "Full includes the system-drive anchor in its plan: {started}"
     );
     assert!(
         started["scope_labels"]

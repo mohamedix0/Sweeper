@@ -509,7 +509,13 @@ impl JobStore {
     /// Shared locked mutate-or-miss shape for worker-driven updates: the
     /// closure reports whether it changed the job; only then is the update
     /// timestamp stamped and the state persisted. A missing job is
-    /// `NotFound`; an inapplicable job is an unchanged success.
+    /// `NotFound`; an inapplicable job is an unchanged success. The lock
+    /// wait is capped at the bounded 250 ms budget (b3), mirroring the
+    /// internal reads: a scanner-thread progress emit must never sit on
+    /// the store's fresh 10 s window while a contended lock is held, or
+    /// the persisted cancel flag stays unobservable for the whole stall.
+    /// `mark_running` shares the bound (its write is best-effort with a
+    /// progress fallback, so a dropped transition is already tolerated).
     fn update_job(
         &self,
         job_id: &str,
@@ -519,7 +525,7 @@ impl JobStore {
         self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
-                lock_deadline: None,
+                lock_deadline: Some(bounded_lock_deadline(None)),
             },
             |state| match find_mut(state, job_id) {
                 Some(job) => {
@@ -1438,6 +1444,48 @@ mod tests {
         let stored = store.get(&job.job_id, None).expect("stored job");
         assert_eq!(stored.status, JobStatus::Queued);
         assert_eq!(stored.progress, progress);
+    }
+
+    /// Scanner-thread progress must fail bounded, not after a fresh 10 s
+    /// lock wait (b3): with the exclusive store lock held elsewhere,
+    /// `update_progress` caps its wait at the same bounded 250 ms budget
+    /// the internal reads use (`bounded_lock_deadline(None)`), so the
+    /// cancel flag stays observable instead of being masked behind a
+    /// stalled emit. After the holder releases, cancel is observable and
+    /// progress lands again.
+    #[test]
+    fn update_progress_fails_bounded_when_store_lock_held() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let job = create_running_job(&store);
+        let held_lock =
+            crate::pairing::acquire_file_lock(&path, true, None).expect("hold store lock");
+
+        let started = Instant::now();
+        let result = store.update_progress(&job.job_id, JobProgress::default(), 1001);
+        let elapsed = started.elapsed();
+        assert_eq!(
+            result.err(),
+            Some(JobError::PersistFailed),
+            "contended progress emit must fail closed"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "progress emit must fail bounded well under the fresh 10 s window, took {elapsed:?}"
+        );
+        drop(held_lock);
+
+        store
+            .request_cancel(&job.job_id, Some("pairing-1"), 1002)
+            .expect("persist cancel after release");
+        assert!(
+            store.is_cancel_requested(&job.job_id),
+            "cancel flag must be observable once the emitter is not stalled"
+        );
+        store
+            .update_progress(&job.job_id, JobProgress::default(), 1003)
+            .expect("progress lands after the lock releases");
     }
 
     /// Internal watcher/progress reads must NOT flush retained terminals:

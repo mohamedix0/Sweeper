@@ -243,7 +243,16 @@ impl JobStore {
             lock_deadline,
         } = query;
         let Some(items_path) = Self::items_path_for(metadata_path, job_id) else {
-            return Ok(Vec::new());
+            // A handcrafted/corrupt `Completed` record whose id cannot be
+            // a loadable handle (cg1): when the metadata total expects
+            // rows in this window, a missing items path must fail closed
+            // instead of masquerading as a successful empty page. A
+            // zero-row expectation stays a valid empty page.
+            return if expected_rows == 0 {
+                Ok(Vec::new())
+            } else {
+                Err(JobError::PersistFailed)
+            };
         };
         let file = std::fs::File::open(&items_path).map_err(|_| JobError::PersistFailed)?;
         let reader = std::io::BufReader::new(file);
@@ -522,7 +531,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        ItemsPageQuery, JobStore, LockedReportSnapshot, PageWindow, ReportPage, ReportPageSource,
+        check_items_stream_deadline, ItemsPageQuery, JobStore, LockedReportSnapshot, PageWindow,
+        ReportPage, ReportPageSource,
     };
     use crate::jobs::{
         config_fingerprint, profile_by_name, CreateJobParams, FinishJobParams, JobOutcome,
@@ -794,88 +804,68 @@ mod tests {
         assert_eq!(result.err(), Some(crate::jobs::JobError::PersistFailed));
     }
 
-    /// Threading pin through the PUBLIC report path: the query deadline
-    /// must reach the unlocked NDJSON stream, not just lock acquisition.
-    /// The metadata file is inflated with audit events so the locked
-    /// load (which runs after the lock-acquisition deadline check) takes
-    /// far longer than the 10 ms deadline below: expiry therefore lands
-    /// after the lock check but before the stream's first deadline
-    /// check. Dropping the deadline threading into `read_items_page`
-    /// would return a page here instead of `PersistFailed`. The
-    /// no-deadline control proves the same deep page serves normally.
+    /// Deterministic pin for the items STREAM gate itself (t1; replaces
+    /// the former 10 ms timing integration test, whose outcome raced the
+    /// return-boundary check in `resolve_report_snapshot` and so could
+    /// not fail when the stream check was dropped): the periodic gate
+    /// fails closed on an expired deadline at its 1024-line cadence and
+    /// passes a live/absent deadline, and a read through
+    /// `read_items_page` with an already-expired deadline fails closed
+    /// instead of returning the valid page. Dropping the stream-gate
+    /// call in the read loop reddens the read half; gutting the gate
+    /// reddens the direct half. The deadline-less control serves the
+    /// same window normally.
     #[test]
-    fn report_page_query_deadline_reaches_ndjson_stream() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("daemon-jobs.json");
-        let store = JobStore::with_path(path.clone());
-        let (job, deduped) = store
-            .create_or_existing(CreateJobParams {
-                pairing_id: "pairing-1".to_string(),
-                principal_name: "Host".to_string(),
-                profile: profile_by_name("full").expect("full profile"),
-                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
-                now_unix_secs: 1000,
-            })
-            .expect("create job");
-        assert!(!deduped);
-        store.mark_running(&job.job_id, 1000).expect("mark running");
-        store
-            .finish(FinishJobParams {
-                job_id: &job.job_id,
-                outcome: crate::jobs::JobOutcome::Completed {
-                    categories: Vec::new(),
-                    items: (0..3000).map(stored_item).collect(),
+    fn items_stream_deadline_gate_fails_closed_when_expired() {
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("expired deadline constructible");
+        let future = Instant::now() + Duration::from_secs(60);
+        assert_eq!(
+            check_items_stream_deadline(0, Some(expired)).err(),
+            Some(crate::jobs::JobError::PersistFailed),
+            "expired deadline at index 0 must fail closed"
+        );
+        assert_eq!(
+            check_items_stream_deadline(1024, Some(expired)).err(),
+            Some(crate::jobs::JobError::PersistFailed),
+            "expired deadline at the cadence must fail closed"
+        );
+        assert!(
+            check_items_stream_deadline(1023, Some(expired)).is_ok(),
+            "between cadence checks the gate does not fire"
+        );
+        assert!(check_items_stream_deadline(1024, Some(future)).is_ok());
+        assert!(check_items_stream_deadline(0, None).is_ok());
+
+        let (_dir, store, path, job_id) = completed_job_with_malformed_items_file();
+        let items_path = JobStore::items_path_for(&path, &job_id).expect("items path");
+        let valid: Vec<String> = (1..=3)
+            .map(|n| serde_json::to_string(&stored_item(n)).expect("serialize item"))
+            .collect();
+        std::fs::write(&items_path, valid.join("\n")).expect("write valid items file");
+        let read_page = |lock_deadline| {
+            store.read_items_page(ItemsPageQuery {
+                metadata_path: &path,
+                job_id: &job_id,
+                window: PageWindow {
+                    offset: 0,
+                    limit: 2,
                 },
-                progress: crate::jobs::JobProgress::default(),
-                now_unix_secs: 1001,
+                expected_rows: 2,
+                lock_deadline,
             })
-            .expect("finish job");
-
-        // Inflate the metadata audit log: parsing it inside the locked
-        // section outlasts the short deadline below, while the
-        // lock-acquisition check (the first deadline gate) still sees
-        // a live deadline.
-        let metadata = std::fs::read_to_string(&path).expect("read metadata");
-        let mut value: serde_json::Value = serde_json::from_str(&metadata).expect("parse metadata");
-        let fixture = serde_json::json!({
-            "ts_unix_secs": 1000,
-            "event": "fixture",
-            "job_id": "fixture",
-            "pairing_id": "fixture",
-        });
-        let audit = value
-            .get_mut("audit")
-            .and_then(serde_json::Value::as_array_mut)
-            .expect("audit array");
-        audit.extend((0..200_000).map(|_| fixture.clone()));
-        std::fs::write(
-            &path,
-            serde_json::to_string(&value).expect("serialize metadata"),
-        )
-        .expect("rewrite metadata");
-
-        // Control: with no deadline the same deep page serves normally.
-        let control = store
-            .report_page_query(ReportPageQuery {
-                job_id: &job.job_id,
-                pairing_id: None,
-                offset: 2500,
-                limit: 10,
-                lock_deadline: None,
-            })
-            .expect("control page");
-        assert_eq!(control.items.len(), 10);
-        assert_eq!(control.total_item_count, 3000);
-
-        let deadline = Instant::now() + Duration::from_millis(10);
-        let result = store.report_page_query(ReportPageQuery {
-            job_id: &job.job_id,
-            pairing_id: None,
-            offset: 2500,
-            limit: 10,
-            lock_deadline: Some(deadline),
-        });
-        assert_eq!(result.err(), Some(crate::jobs::JobError::PersistFailed));
+        };
+        assert_eq!(
+            read_page(Some(expired)).err(),
+            Some(crate::jobs::JobError::PersistFailed),
+            "expired deadline must abort the stream, not serve the page"
+        );
+        assert_eq!(
+            read_page(None).expect("deadline-less control page").len(),
+            2,
+            "deadline-less control serves the same window"
+        );
     }
 
     /// Deterministic pin for the stream-gate attribution above: a
@@ -977,6 +967,71 @@ mod tests {
         assert_eq!(final_page.total_item_count, 3);
         let first_page = report_page(&store, &job_id, 0, 2);
         assert_eq!(first_page.items, vec![stored_item(1), stored_item(2)]);
+    }
+
+    /// Arrange (cg1): a file-backed store whose committed `Completed`
+    /// record was handcrafted with a job id that `items_path_for` cannot
+    /// load (not the 32-lowercase-hex shape the create path mints) and
+    /// the given metadata item total. Returns the tempdir guard, the
+    /// store, and the handcrafted handle.
+    fn completed_job_with_handcrafted_bad_id(
+        total_item_count: u64,
+    ) -> (tempfile::TempDir, JobStore, String) {
+        let (dir, store, path, _job_id) = completed_job_with_malformed_items_file();
+        let bad_id = "handcrafted-bad-id".to_string();
+        let metadata = std::fs::read_to_string(&path).expect("read metadata");
+        let mut value: serde_json::Value = serde_json::from_str(&metadata).expect("parse metadata");
+        let record = value
+            .get_mut("jobs")
+            .and_then(serde_json::Value::as_array_mut)
+            .and_then(|jobs| jobs.first_mut())
+            .expect("one job record");
+        record["job_id"] = serde_json::Value::String(bad_id.clone());
+        record["total_item_count"] = serde_json::json!(total_item_count);
+        std::fs::write(
+            &path,
+            serde_json::to_string(&value).expect("serialize metadata"),
+        )
+        .expect("rewrite metadata with handcrafted record");
+        (dir, store, bad_id)
+    }
+
+    /// Corrupt-record mask (cg1): a `Completed` record with a
+    /// non-loadable job id but `total_item_count = 3` must fail closed
+    /// (`PersistFailed`) on BOTH deadline shapes — never a successful
+    /// empty page that masks the missing rows. The `total = 0` control
+    /// stays a valid empty page.
+    #[test]
+    fn completed_bad_id_record_with_rows_fails_closed_instead_of_empty_page() {
+        let (_dir, store, bad_id) = completed_job_with_handcrafted_bad_id(3);
+        let future = Instant::now() + Duration::from_secs(10);
+        for (pairing_id, lock_deadline) in [(None, None), (Some("pairing-1"), Some(future))] {
+            let result = store.report_page_query(ReportPageQuery {
+                job_id: &bad_id,
+                pairing_id,
+                offset: 0,
+                limit: 2,
+                lock_deadline,
+            });
+            assert_eq!(
+                result.err(),
+                Some(crate::jobs::JobError::PersistFailed),
+                "bad-id completed record with rows must fail closed (pairing={pairing_id:?})"
+            );
+        }
+
+        let (_control_dir, control_store, control_id) = completed_job_with_handcrafted_bad_id(0);
+        let page = control_store
+            .report_page_query(ReportPageQuery {
+                job_id: &control_id,
+                pairing_id: None,
+                offset: 0,
+                limit: 2,
+                lock_deadline: None,
+            })
+            .expect("total=0 completed record is a valid empty page");
+        assert!(page.items.is_empty());
+        assert_eq!(page.total_item_count, 0);
     }
 
     /// Deadline at the return boundary (#193 CR): a snapshot whose deadline

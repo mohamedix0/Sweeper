@@ -533,13 +533,24 @@ fn acquire_file_lock_until(
     exclusive: bool,
     deadline: Instant,
 ) -> Result<std::fs::File, PairingError> {
-    acquire_file_lock_until_with_seam(
+    acquire_file_lock_until_with_seam(LockAcquireSeam {
         path,
         exclusive,
         deadline,
-        &Instant::now,
-        &std::thread::sleep,
-    )
+        now: &Instant::now,
+        sleep: &std::thread::sleep,
+    })
+}
+
+/// Parameters for one lock-acquisition attempt (the non-`self` arguments
+/// of `acquire_file_lock_until_with_seam`): the lockfile path, lock mode,
+/// absolute deadline, and the injected clock/sleep seam.
+struct LockAcquireSeam<'a> {
+    path: &'a Path,
+    exclusive: bool,
+    deadline: Instant,
+    now: &'a (dyn Fn() -> Instant + 'a),
+    sleep: &'a (dyn Fn(Duration) + 'a),
 }
 
 /// [`acquire_file_lock_until`] with its clock and sleep injected: production
@@ -547,12 +558,15 @@ fn acquire_file_lock_until(
 /// callers pass a controlled fake clock/sleep so deadline placement is
 /// deterministic instead of depending on real thread scheduling.
 fn acquire_file_lock_until_with_seam(
-    path: &Path,
-    exclusive: bool,
-    deadline: Instant,
-    now: &dyn Fn() -> Instant,
-    sleep: &dyn Fn(Duration),
+    seam: LockAcquireSeam<'_>,
 ) -> Result<std::fs::File, PairingError> {
+    let LockAcquireSeam {
+        path,
+        exclusive,
+        deadline,
+        now,
+        sleep,
+    } = seam;
     ensure_parent_dir(path)?;
     let lock_path = suffixed_path(path, ".lock");
     let file = OpenOptions::new()
@@ -706,13 +720,20 @@ pub(crate) fn persist_text(path: &Path, text: &str) -> Result<(), PairingError> 
     if let Err(error) = write_and_sync_temp(&mut temp, text.as_bytes()) {
         // Truncate-on-failure: the deterministic temp stays behind marked
         // as truncated (see `TEMP_TRUNCATED_MARKER`) for the next attempt
-        // to verify and reuse — never a complete copy.
-        mark_temp_truncated(&mut temp);
+        // to verify and reuse — never a complete copy. The mark runs on
+        // the still-open handle (checked: a marker/sync failure fails
+        // closed here and leaves a non-marker temp the next save
+        // recovers via quarantine).
+        let _ = mark_temp_truncated(&mut temp);
         return Err(error);
     }
-    drop(temp);
+    // The handle stays open across the rename attempt (sec1): on rename
+    // failure the truncate-and-mark below runs on THIS handle — the file
+    // created exclusively or verified-reused above — never on a by-path
+    // reopen an attacker could have swapped for a symlink/hard link to
+    // a victim in the rename-failure window.
     if let Err(error) = rename_into_place(&temp_path, path) {
-        truncate_temp_at(&temp_path);
+        let _ = mark_temp_truncated(&mut temp);
         Err(error)
     } else {
         Ok(())
@@ -737,22 +758,64 @@ const TEMP_STALE_SUFFIX: &str = ".tmp-sweeper-stale";
 const TEMP_TRUNCATED_MARKER: &[u8] = b"SWPTRUNC1";
 
 /// Truncate `temp` to zero and leave [`TEMP_TRUNCATED_MARKER`] as its
-/// entire content (best-effort: the caller is already failing).
-fn mark_temp_truncated(temp: &mut std::fs::File) {
+/// entire content, verified and synced through the OPEN HANDLE (sec1):
+/// the handle must be a regular file (never a symlink/reparse point) —
+/// checked via handle metadata before anything is written — and every
+/// step (truncate, seek, marker write, flush, sync) is checked, so a
+/// marker-write failure fails closed instead of silently leaving an
+/// unmarked temp. Callers already returning an error keep that error;
+/// a non-marker temp left behind is recovered by quarantine on the
+/// next save. This never reopens by path.
+fn mark_temp_truncated(temp: &mut std::fs::File) -> Result<(), PairingError> {
     use std::io::{Seek, SeekFrom, Write};
-    if temp.set_len(0).is_ok() && temp.seek(SeekFrom::Start(0)).is_ok() {
-        let _ = temp.write_all(TEMP_TRUNCATED_MARKER);
-        let _ = temp.flush();
-    }
+    verify_temp_handle(temp)?;
+    temp.set_len(0).map_err(|_| PairingError::PersistFailed)?;
+    temp.seek(SeekFrom::Start(0))
+        .map_err(|_| PairingError::PersistFailed)?;
+    temp.write_all(TEMP_TRUNCATED_MARKER)
+        .map_err(|_| PairingError::PersistFailed)?;
+    temp.flush().map_err(|_| PairingError::PersistFailed)?;
+    temp.sync_all().map_err(|_| PairingError::PersistFailed)
 }
 
-/// Best-effort truncate-and-mark of the temp file we just failed to rename
-/// into place (reopened by its deterministic path), so no complete copy
-/// lingers and the next attempt can verify ownership before reuse.
-fn truncate_temp_at(temp_path: &Path) {
-    if let Ok(mut file) = OpenOptions::new().write(true).open(temp_path) {
-        mark_temp_truncated(&mut file);
+/// Verify an OPEN temp handle is a plain regular file — never a
+/// symlink or other reparse point — from handle metadata alone, so
+/// the check binds to the exact file object about to be truncated
+/// (no check-then-open window for a swapped-in link to exploit).
+fn verify_temp_handle(temp: &std::fs::File) -> Result<(), PairingError> {
+    let meta = temp.metadata().map_err(|_| PairingError::PersistFailed)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(PairingError::PersistFailed);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(PairingError::PersistFailed);
+        }
+    }
+    Ok(())
+}
+
+/// Open the deterministic temp WITHOUT following a swapped-in link
+/// (sec1): on Windows the open carries
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, so a symlink/junction at the path
+/// opens as the link itself and [`verify_temp_handle`] rejects it from
+/// the handle — the target is never followed or truncated through, and
+/// there is no check-then-open window.
+fn open_temp_no_follow(temp_path: &Path) -> Result<std::fs::File, PairingError> {
+    let mut options = OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    options
+        .open(temp_path)
+        .map_err(|_| PairingError::PersistFailed)
 }
 
 /// Create `path`'s parent directory when a non-empty parent is present.
@@ -848,16 +911,12 @@ fn quarantine_temp_aside(
 /// never truncated through.
 fn reuse_verified_temp(temp_path: &Path) -> Result<(PathBuf, std::fs::File), PairingError> {
     use std::io::{Read, Seek, SeekFrom};
-    let link_meta =
-        std::fs::symlink_metadata(temp_path).map_err(|_| PairingError::PersistFailed)?;
-    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
-        return Err(PairingError::PersistFailed);
-    }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(temp_path)
-        .map_err(|_| PairingError::PersistFailed)?;
+    // Single no-follow open (sec1): a symlink/junction swapped in at
+    // this path — before or during the attempt — opens as the link
+    // itself and is rejected from the handle metadata, never followed;
+    // there is no symlink_metadata-then-open window to race.
+    let mut file = open_temp_no_follow(temp_path)?;
+    verify_temp_handle(&file)?;
     let meta = file.metadata().map_err(|_| PairingError::PersistFailed)?;
     if !meta.file_type().is_file() || meta.len() != TEMP_TRUNCATED_MARKER.len() as u64 {
         return Err(PairingError::PersistFailed);
@@ -1239,6 +1298,128 @@ mod tests {
         );
     }
 
+    /// Checked marker (sec1): a marker write that cannot complete on
+    /// the OPEN handle (here a read-only handle: truncate refused)
+    /// must fail closed with `PersistFailed` instead of silently
+    /// leaving an unmarked temp — and must not have touched the file.
+    /// The next save recovers from such a non-marker temp via
+    /// quarantine (see `persist_recovers_from_empty_temp_...`).
+    #[test]
+    fn mark_temp_truncated_fails_closed_on_unwritable_handle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("temp.bin");
+        std::fs::write(&path, "stale-content").expect("write stale temp");
+        let mut read_only = OpenOptions::new()
+            .read(true)
+            .open(&path)
+            .expect("open read-only handle");
+
+        assert_eq!(
+            mark_temp_truncated(&mut read_only).err(),
+            Some(PairingError::PersistFailed),
+            "unwritable handle must fail the checked marker closed"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).expect("temp readable"),
+            "stale-content",
+            "failed marker must not have truncated the file"
+        );
+    }
+
+    /// Checked marker happy path (sec1): on a writable handle the
+    /// truncate-and-mark leaves exactly the ownership marker, synced
+    /// through the same handle the caller keeps for reuse.
+    #[test]
+    fn mark_temp_truncated_leaves_checked_marker_on_writable_handle() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("temp.bin");
+        std::fs::write(&path, "stale-content-longer-than-marker").expect("write stale temp");
+        let mut writable = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .expect("open writable handle");
+
+        mark_temp_truncated(&mut writable).expect("checked marker succeeds");
+
+        assert_eq!(
+            std::fs::read(&path).expect("temp readable").as_slice(),
+            TEMP_TRUNCATED_MARKER,
+            "only the ownership marker remains"
+        );
+    }
+
+    /// A symlink planted at the temp name whose victim content happens
+    /// to be exactly the ownership marker must still never be truncated
+    /// through on the reuse path: the save quarantines the link aside
+    /// and the victim (marker bytes and all) stays untouched.
+    #[test]
+    fn persist_does_not_truncate_through_marker_content_symlink_plant() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("state.json");
+        let victim_path = dir.path().join("victim.txt");
+        std::fs::write(&victim_path, TEMP_TRUNCATED_MARKER).expect("write marker victim");
+        let temp_path = suffixed_path(&state_path, TEMP_SUFFIX);
+        match sweeper_testkit::create_file_symlink(&temp_path, &victim_path) {
+            Ok(()) => {}
+            Err(e) => {
+                let msg = e.to_string().to_lowercase();
+                if msg.contains("privilege") || msg.contains("permission") {
+                    eprintln!("skipping symlink plant test (insufficient privilege): {e}");
+                    return;
+                }
+                panic!("create symlink plant failed: {e}");
+            }
+        }
+
+        persist_text(&state_path, "recovered state").expect("save succeeds past symlink plant");
+
+        assert_eq!(
+            std::fs::read(&victim_path)
+                .expect("victim readable")
+                .as_slice(),
+            TEMP_TRUNCATED_MARKER,
+            "marker-content victim must never be truncated through the planted link"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&state_path).expect("target readable"),
+            "recovered state"
+        );
+        let stale_path = suffixed_path(&state_path, TEMP_STALE_SUFFIX);
+        assert!(
+            std::fs::symlink_metadata(&stale_path)
+                .expect("quarantined link exists")
+                .file_type()
+                .is_symlink(),
+            "quarantine moves the symlink itself aside"
+        );
+    }
+
+    /// Marker-write failure state (sec1): a previous attempt truncated
+    /// its temp but the marker write itself failed, leaving an EMPTY
+    /// temp. That state must not brick later saves: reuse verification
+    /// rejects it and quarantine recovery writes fresh.
+    #[test]
+    fn persist_recovers_from_empty_temp_left_by_failed_marker_write() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("state.json");
+        let temp_path = suffixed_path(&state_path, TEMP_SUFFIX);
+        std::fs::write(&temp_path, b"").expect("plant empty marker-failed temp");
+
+        persist_text(&state_path, "recovered state")
+            .expect("save recovers from marker-failed empty temp");
+
+        assert_eq!(
+            std::fs::read_to_string(&state_path).expect("target readable"),
+            "recovered state"
+        );
+        let stale_path = suffixed_path(&state_path, TEMP_STALE_SUFFIX);
+        assert_eq!(
+            std::fs::read(&stale_path).expect("quarantined empty temp readable"),
+            b"",
+            "empty temp is quarantined aside intact"
+        );
+    }
+
     #[test]
     fn unconfigured_store_fails_closed_on_every_operation() {
         let store = PairingStore::unconfigured();
@@ -1448,13 +1629,15 @@ mod tests {
         let waiter_sleep_clock = std::sync::Arc::clone(&clock);
         let deadline = start + Duration::from_millis(200);
         let waiter = std::thread::spawn(move || {
-            acquire_file_lock_until_with_seam(
-                &waiter_path,
-                true,
+            let now_fn = move || waiter_clock.now();
+            let sleep_fn = move |duration| waiter_sleep_clock.sleep(duration);
+            acquire_file_lock_until_with_seam(LockAcquireSeam {
+                path: &waiter_path,
+                exclusive: true,
                 deadline,
-                &move || waiter_clock.now(),
-                &move |duration| waiter_sleep_clock.sleep(duration),
-            )
+                now: &now_fn,
+                sleep: &sleep_fn,
+            })
             .map(|_file| ())
         });
 
@@ -1496,13 +1679,15 @@ mod tests {
         let waiter_sleep_clock = std::sync::Arc::clone(&clock);
         let deadline = start + Duration::from_millis(200);
         let waiter = std::thread::spawn(move || {
-            acquire_file_lock_until_with_seam(
-                &waiter_path,
-                true,
+            let now_fn = move || waiter_clock.now();
+            let sleep_fn = move |duration| waiter_sleep_clock.sleep(duration);
+            acquire_file_lock_until_with_seam(LockAcquireSeam {
+                path: &waiter_path,
+                exclusive: true,
                 deadline,
-                &move || waiter_clock.now(),
-                &move |duration| waiter_sleep_clock.sleep(duration),
-            )
+                now: &now_fn,
+                sleep: &sleep_fn,
+            })
         });
 
         let acquired = waiter
