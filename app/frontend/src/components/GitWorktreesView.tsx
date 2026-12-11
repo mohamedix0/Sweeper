@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   formatContractError,
   type Settings,
@@ -13,29 +13,21 @@ import { formatBytes } from '../utils/format';
 // repository / worktree / branch / classification / reason codes / size.
 // Nothing in this view deletes anything.
 
+const CLASSIFICATION_LABELS: Record<WorktreeRecord['classification'], string> = {
+  main: 'Main',
+  safeMerged: 'Safe Merged',
+  likelyMerged: 'Likely Merged',
+  dirty: 'Dirty',
+  locked: 'Locked',
+  prunable: 'Prunable',
+  bare: 'Bare',
+  submoduleNested: 'Submodule Nested',
+  broken: 'Broken',
+  uncertain: 'Uncertain',
+};
+
 function classificationLabel(classification: WorktreeRecord['classification']): string {
-  switch (classification) {
-    case 'main':
-      return 'Main';
-    case 'safeMerged':
-      return 'Safe Merged';
-    case 'likelyMerged':
-      return 'Likely Merged';
-    case 'dirty':
-      return 'Dirty';
-    case 'locked':
-      return 'Locked';
-    case 'prunable':
-      return 'Prunable';
-    case 'bare':
-      return 'Bare';
-    case 'submoduleNested':
-      return 'Submodule Nested';
-    case 'broken':
-      return 'Broken';
-    case 'uncertain':
-      return 'Uncertain';
-  }
+  return CLASSIFICATION_LABELS[classification];
 }
 
 function WorktreeRow(props: { record: WorktreeRecord }) {
@@ -53,8 +45,40 @@ function WorktreeRow(props: { record: WorktreeRecord }) {
   );
 }
 
-export function GitWorktreesView(props: { client: SweeperClient }) {
-  const { client } = props;
+type AddRootOutcome = { ok: true; path: string } | { ok: false; error: string };
+
+async function resolveNewRoot(
+  client: SweeperClient,
+  candidate: string,
+  roots: string[],
+): Promise<AddRootOutcome> {
+  const verdict = await client.validateWorktreeRoot(candidate);
+  if (!verdict.allowed) return { ok: false, error: verdict.reason };
+  if (roots.some((r) => r.toLowerCase() === verdict.path.toLowerCase())) {
+    return { ok: false, error: 'Root already configured.' };
+  }
+  return { ok: true, path: verdict.path };
+}
+
+function useSettingsReload(
+  client: SweeperClient,
+  setSettings: (settings: Settings) => void,
+  setError: (message: string) => void,
+) {
+  const reloadSettings = useCallback(async () => {
+    try {
+      setSettings(await client.getSettings());
+    } catch (e) {
+      setError(formatContractError(e));
+    }
+  }, [client, setSettings, setError]);
+
+  useEffect(() => {
+    void reloadSettings();
+  }, [reloadSettings]);
+}
+
+function useGitWorktrees(client: SweeperClient) {
   const [settings, setSettings] = useState<Settings | null>(null);
   const [newRoot, setNewRoot] = useState('');
   const [rootError, setRootError] = useState<string | null>(null);
@@ -62,19 +86,9 @@ export function GitWorktreesView(props: { client: SweeperClient }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
-  const roots = settings?.gitWorktreeRoots ?? [];
+  const roots = useMemo(() => settings?.gitWorktreeRoots ?? [], [settings]);
 
-  const reloadSettings = useCallback(async () => {
-    try {
-      setSettings(await client.getSettings());
-    } catch (e) {
-      setError(formatContractError(e));
-    }
-  }, [client]);
-
-  useEffect(() => {
-    void reloadSettings();
-  }, [reloadSettings]);
+  useSettingsReload(client, setSettings, setError);
 
   const persistRoots = useCallback(
     async (nextRoots: string[]) => {
@@ -91,16 +105,12 @@ export function GitWorktreesView(props: { client: SweeperClient }) {
     setBusy(true);
     setRootError(null);
     try {
-      const verdict = await client.validateWorktreeRoot(candidate);
-      if (!verdict.allowed) {
-        setRootError(verdict.reason);
+      const outcome = await resolveNewRoot(client, candidate, roots);
+      if (!outcome.ok) {
+        setRootError(outcome.error);
         return;
       }
-      if (roots.some((r) => r.toLowerCase() === verdict.path.toLowerCase())) {
-        setRootError('Root already configured.');
-        return;
-      }
-      await persistRoots([...roots, verdict.path]);
+      await persistRoots([...roots, outcome.path]);
       setNewRoot('');
     } catch (e) {
       setRootError(formatContractError(e));
@@ -136,6 +146,110 @@ export function GitWorktreesView(props: { client: SweeperClient }) {
     }
   }, [client]);
 
+  return { roots, newRoot, setNewRoot, rootError, discovery, error, busy, addRoot, removeRoot, discover };
+}
+
+function RootsSection(props: { roots: string[]; busy: boolean; onRemove: (root: string) => void }) {
+  return (
+    <>
+      <h3>Worktree roots</h3>
+      {props.roots.length === 0 ? <p>No worktree roots configured.</p> : null}
+      <ul>
+        {props.roots.map((root) => (
+          <li key={root}>
+            <span>{root}</span>{' '}
+            <button
+              type="button"
+              aria-label={`Remove root ${root}`}
+              disabled={props.busy}
+              onClick={() => void props.onRemove(root)}
+            >
+              Remove
+            </button>
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+function RootForm(props: {
+  newRoot: string;
+  busy: boolean;
+  rootError: string | null;
+  onNewRootChange: (value: string) => void;
+  onAdd: () => void;
+}) {
+  return (
+    <>
+      <label htmlFor="git-worktree-root-input">New worktree root</label>{' '}
+      <input
+        id="git-worktree-root-input"
+        value={props.newRoot}
+        onChange={(e) => props.onNewRootChange(e.target.value)}
+        placeholder="D:\sandbox\example"
+      />{' '}
+      <button type="button" disabled={props.busy || !props.newRoot.trim()} onClick={() => void props.onAdd()}>
+        Add root
+      </button>
+      {props.rootError ? <p role="alert">{props.rootError}</p> : null}
+    </>
+  );
+}
+
+function WorktreesTable(props: { worktrees: WorktreeRecord[] }) {
+  return (
+    <table>
+      <thead>
+        <tr>
+          <th>Repository</th>
+          <th>Worktree</th>
+          <th>Branch</th>
+          <th>Classification</th>
+          <th>Reason codes</th>
+          <th>Size</th>
+          <th>Prunable residue</th>
+        </tr>
+      </thead>
+      <tbody>
+        {props.worktrees.map((record) => (
+          <WorktreeRow key={`${record.repositoryPath}|${record.worktreePath}`} record={record} />
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+function DiscoveryResults(props: { discovery: WorktreeDiscovery | null }) {
+  if (!props.discovery) return null;
+  if (props.discovery.worktrees.length === 0) {
+    return <p>No worktrees found under the configured roots.</p>;
+  }
+  return <WorktreesTable worktrees={props.discovery.worktrees} />;
+}
+
+function DiscoverySection(props: {
+  busy: boolean;
+  error: string | null;
+  discovery: WorktreeDiscovery | null;
+  onDiscover: () => void;
+}) {
+  const warnings = props.discovery?.warnings ?? [];
+  return (
+    <>
+      <h3>Discovered worktrees</h3>
+      <button type="button" disabled={props.busy} onClick={() => void props.onDiscover()}>
+        Discover worktrees
+      </button>
+      {props.error ? <p role="alert">{props.error}</p> : null}
+      {warnings.length > 0 ? <p>Warnings: {warnings.join(', ')}</p> : null}
+      <DiscoveryResults discovery={props.discovery} />
+    </>
+  );
+}
+
+export function GitWorktreesView(props: { client: SweeperClient }) {
+  const state = useGitWorktrees(props.client);
   return (
     <section aria-label="Git worktrees">
       <h2>Git Worktrees</h2>
@@ -143,69 +257,20 @@ export function GitWorktreesView(props: { client: SweeperClient }) {
         Read-only discovery of Git repositories and linked worktrees under the configured roots.
         Sizes exclude the shared Git object store; prunable residue is reported separately.
       </p>
-
-      <h3>Worktree roots</h3>
-      {roots.length === 0 ? <p>No worktree roots configured.</p> : null}
-      <ul>
-        {roots.map((root) => (
-          <li key={root}>
-            <span>{root}</span>{' '}
-            <button
-              type="button"
-              aria-label={`Remove root ${root}`}
-              disabled={busy}
-              onClick={() => void removeRoot(root)}
-            >
-              Remove
-            </button>
-          </li>
-        ))}
-      </ul>
-
-      <label htmlFor="git-worktree-root-input">New worktree root</label>{' '}
-      <input
-        id="git-worktree-root-input"
-        value={newRoot}
-        onChange={(e) => setNewRoot(e.target.value)}
-        placeholder="D:\dev\repos"
-      />{' '}
-      <button type="button" disabled={busy || !newRoot.trim()} onClick={() => void addRoot()}>
-        Add root
-      </button>
-      {rootError ? <p role="alert">{rootError}</p> : null}
-
-      <h3>Discovered worktrees</h3>
-      <button type="button" disabled={busy} onClick={() => void discover()}>
-        Discover worktrees
-      </button>
-      {error ? <p role="alert">{error}</p> : null}
-      {discovery && discovery.warnings.length > 0 ? (
-        <p>Warnings: {discovery.warnings.join(', ')}</p>
-      ) : null}
-      {discovery ? (
-        discovery.worktrees.length === 0 ? (
-          <p>No worktrees found under the configured roots.</p>
-        ) : (
-          <table>
-            <thead>
-              <tr>
-                <th>Repository</th>
-                <th>Worktree</th>
-                <th>Branch</th>
-                <th>Classification</th>
-                <th>Reason codes</th>
-                <th>Size</th>
-                <th>Prunable residue</th>
-              </tr>
-            </thead>
-            <tbody>
-              {discovery.worktrees.map((record) => (
-                <WorktreeRow key={`${record.repositoryPath}|${record.worktreePath}`} record={record} />
-              ))}
-            </tbody>
-          </table>
-        )
-      ) : null}
+      <RootsSection roots={state.roots} busy={state.busy} onRemove={(root) => void state.removeRoot(root)} />
+      <RootForm
+        newRoot={state.newRoot}
+        busy={state.busy}
+        rootError={state.rootError}
+        onNewRootChange={state.setNewRoot}
+        onAdd={() => void state.addRoot()}
+      />
+      <DiscoverySection
+        busy={state.busy}
+        error={state.error}
+        discovery={state.discovery}
+        onDiscover={() => void state.discover()}
+      />
     </section>
   );
 }

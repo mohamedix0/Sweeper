@@ -61,16 +61,40 @@ fn finish_record(current: &mut Option<PorcelainWorktree>, records: &mut Vec<Porc
 fn apply_porcelain_line(record: &mut PorcelainWorktree, line: &str) {
     if let Some(head) = line.strip_prefix("HEAD ") {
         record.head = valid_object_id(head.trim());
-    } else if let Some(branch) = line.strip_prefix("branch ") {
+        return;
+    }
+    if let Some(branch) = line.strip_prefix("branch ") {
         record.branch = short_branch(branch.trim());
-    } else if line == "bare" {
+        return;
+    }
+    apply_flag_line(record, line);
+}
+
+fn apply_flag_line(record: &mut PorcelainWorktree, line: &str) {
+    if line == "bare" {
         record.bare = true;
-    } else if line == "detached" {
+        return;
+    }
+    if line == "detached" {
         record.detached = true;
-    } else if line == "locked" || line.starts_with("locked ") {
-        record.locked = Some(line[6..].trim().to_string());
-    } else if line == "prunable" || line.starts_with("prunable ") {
-        record.prunable = Some(line[8..].trim().to_string());
+        return;
+    }
+    if let Some(reason) = flag_reason(line, "locked") {
+        record.locked = Some(reason.to_string());
+        return;
+    }
+    if let Some(reason) = flag_reason(line, "prunable") {
+        record.prunable = Some(reason.to_string());
+    }
+}
+
+/// Reason text of a `<name>` / `<name> <reason>` flag line, if present.
+fn flag_reason<'a>(line: &'a str, name: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(name)?;
+    if rest.is_empty() || rest.starts_with(' ') {
+        Some(rest.trim())
+    } else {
+        None
     }
 }
 

@@ -198,69 +198,11 @@ impl SweeperSettings {
             return SanitizedSettings { settings, warnings };
         };
 
-        extract_bool_field(
-            obj,
-            &["enable_tier1", "enableTier1"],
-            &mut settings.enable_tier1,
-            "enable_tier1",
-            &mut warnings,
-        );
-        extract_bool_field(
-            obj,
-            &["enable_tier2", "enableTier2"],
-            &mut settings.enable_tier2,
-            "enable_tier2",
-            &mut warnings,
-        );
-        extract_bool_field(
-            obj,
-            &["enable_tier3", "enableTier3"],
-            &mut settings.enable_tier3,
-            "enable_tier3",
-            &mut warnings,
-        );
-        extract_bool_field(
-            obj,
-            &["enable_elevation_targets", "enableElevationTargets"],
-            &mut settings.enable_elevation_targets,
-            "enable_elevation_targets",
-            &mut warnings,
-        );
-        extract_u32_field(
-            obj,
-            U32FieldSpec {
-                keys: &["min_age_hours", "minAgeHours"],
-                min: 0,
-                max: MAX_MIN_AGE_HOURS,
-                default: DEFAULT_MIN_AGE_HOURS,
-                invalid_name: "min_age_hours",
-                out_of_bounds_warning: "min_age_hours out of bounds; reset to default (24h)",
-            },
-            &mut settings.min_age_hours,
-            &mut warnings,
-        );
-        extract_bool_field(
-            obj,
-            &["allow_delete_unknown", "allowDeleteUnknown"],
-            &mut settings.allow_delete_unknown,
-            "allow_delete_unknown",
-            &mut warnings,
-        );
-        extract_u32_field(
-            obj,
-            U32FieldSpec {
-                keys: &["stale_project_days", "staleProjectDays"],
-                min: MIN_STALE_PROJECT_DAYS,
-                max: MAX_STALE_PROJECT_DAYS,
-                default: DEFAULT_STALE_PROJECT_DAYS,
-                invalid_name: "stale_project_days",
-                out_of_bounds_warning: "stale_project_days out of bounds; reset to default (30d)",
-            },
-            &mut settings.stale_project_days,
-            &mut warnings,
-        );
-        parse_custom_paths_field(obj, &mut settings, &mut warnings);
-        parse_git_worktree_roots_field(obj, &mut settings, &mut warnings);
+        apply_tier_flags(obj, &mut settings, &mut warnings);
+        apply_numeric_fields(obj, &mut settings, &mut warnings);
+        settings.custom_paths = parse_path_list_field(obj, CUSTOM_PATH_SPEC, &mut warnings);
+        settings.git_worktree_roots =
+            parse_path_list_field(obj, GIT_WORKTREE_ROOT_SPEC, &mut warnings);
         push_protected_override_warning(obj, &mut warnings);
 
         SanitizedSettings { settings, warnings }
@@ -292,67 +234,103 @@ fn validate_settings_value(value: &serde_json::Value) -> Result<(), String> {
     let Some(obj) = value.as_object() else {
         return Err("settings must be an object".to_string());
     };
-    if let Some(min_age) = obj.get("min_age_hours").or_else(|| obj.get("minAgeHours")) {
-        let Some(n) = min_age.as_u64() else {
-            return Err("minimum_age_hours must be a non-negative integer".to_string());
-        };
-        if n > u64::from(MAX_MIN_AGE_HOURS) {
-            return Err("minimum_age_hours is out of bounds".to_string());
-        }
+    validate_bounded_field(obj, &MIN_AGE_FIELD_SPEC)?;
+    validate_bounded_field(obj, &STALE_PROJECT_DAYS_FIELD_SPEC)?;
+    validate_path_list_field(obj, CUSTOM_PATH_SPEC)?;
+    validate_path_list_field(obj, GIT_WORKTREE_ROOT_SPEC)
+}
+
+/// Bounds/messages for one validated integer settings field.
+struct BoundedFieldSpec {
+    keys: &'static [&'static str],
+    range: std::ops::RangeInclusive<u64>,
+    invalid_message: &'static str,
+    out_of_bounds_message: &'static str,
+}
+
+const MIN_AGE_FIELD_SPEC: BoundedFieldSpec = BoundedFieldSpec {
+    keys: &["min_age_hours", "minAgeHours"],
+    range: 0..=MAX_MIN_AGE_HOURS as u64,
+    invalid_message: "minimum_age_hours must be a non-negative integer",
+    out_of_bounds_message: "minimum_age_hours is out of bounds",
+};
+
+const STALE_PROJECT_DAYS_FIELD_SPEC: BoundedFieldSpec = BoundedFieldSpec {
+    keys: &["stale_project_days", "staleProjectDays"],
+    range: MIN_STALE_PROJECT_DAYS as u64..=MAX_STALE_PROJECT_DAYS as u64,
+    invalid_message: "stale_project_days must be a positive integer",
+    out_of_bounds_message: "stale_project_days is out of bounds",
+};
+
+fn validate_bounded_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    spec: &BoundedFieldSpec,
+) -> Result<(), String> {
+    let Some(value) = get_field(obj, spec.keys) else {
+        return Ok(());
+    };
+    let Some(n) = value.as_u64() else {
+        return Err(spec.invalid_message.to_string());
+    };
+    if !spec.range.contains(&n) {
+        return Err(spec.out_of_bounds_message.to_string());
     }
-    if let Some(v) = obj
-        .get("stale_project_days")
-        .or_else(|| obj.get("staleProjectDays"))
-    {
-        let Some(n) = v.as_u64() else {
-            return Err("stale_project_days must be a positive integer".to_string());
-        };
-        if !(u64::from(MIN_STALE_PROJECT_DAYS)..=u64::from(MAX_STALE_PROJECT_DAYS)).contains(&n) {
-            return Err("stale_project_days is out of bounds".to_string());
-        }
-    }
-    for key in ["custom_paths", "customPaths"] {
-        if let Some(paths) = obj.get(key) {
-            validate_path_list_value(paths, CUSTOM_PATH_VALIDATE_SPEC)?;
-        }
-    }
-    for key in ["git_worktree_roots", "gitWorktreeRoots"] {
-        if let Some(paths) = obj.get(key) {
-            validate_path_list_value(paths, GIT_WORKTREE_ROOT_VALIDATE_SPEC)?;
+    Ok(())
+}
+
+fn validate_path_list_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    spec: PathListSpec,
+) -> Result<(), String> {
+    for key in spec.keys {
+        if let Some(paths) = obj.get(*key) {
+            validate_path_list_value(paths, spec)?;
         }
     }
     Ok(())
 }
 
-/// Message/validator bundle for one validated path-list field (#196).
-struct PathListValidateSpec {
+/// Single source for one validated path-list settings field (#196):
+/// Custom Paths and Git worktree roots share keys/validation/sanitize
+/// flow and differ only in these labels and their validator.
+#[derive(Clone, Copy)]
+struct PathListSpec {
+    keys: &'static [&'static str],
     array_message: &'static str,
     entry_message: &'static str,
     not_allowed_prefix: &'static str,
     duplicate_message: &'static str,
+    array_warning: &'static str,
+    entry_warning: &'static str,
+    dropped_prefix: &'static str,
     validate: fn(&str) -> crate::policy::ValidationVerdict,
 }
 
-const CUSTOM_PATH_VALIDATE_SPEC: PathListValidateSpec = PathListValidateSpec {
+const CUSTOM_PATH_SPEC: PathListSpec = PathListSpec {
+    keys: &["custom_paths", "customPaths"],
     array_message: "custom paths must be an array",
     entry_message: "custom path entries must be strings",
     not_allowed_prefix: "custom path not allowed",
     duplicate_message: "custom path entries must be unique",
+    array_warning: "custom_paths invalid; expected array (dropped)",
+    entry_warning: "custom path entry dropped: not a string",
+    dropped_prefix: "custom path dropped",
     validate: crate::policy::validate_custom_path,
 };
 
-const GIT_WORKTREE_ROOT_VALIDATE_SPEC: PathListValidateSpec = PathListValidateSpec {
+const GIT_WORKTREE_ROOT_SPEC: PathListSpec = PathListSpec {
+    keys: &["git_worktree_roots", "gitWorktreeRoots"],
     array_message: "git worktree roots must be an array",
     entry_message: "git worktree root entries must be strings",
     not_allowed_prefix: "git worktree root not allowed",
     duplicate_message: "git worktree root entries must be unique",
+    array_warning: "git_worktree_roots invalid; expected array (dropped)",
+    entry_warning: "git_worktree_roots entry dropped: not a string",
+    dropped_prefix: "git_worktree_roots dropped",
     validate: crate::git_worktrees::validate_worktree_root,
 };
 
-fn validate_path_list_value(
-    value: &serde_json::Value,
-    spec: PathListValidateSpec,
-) -> Result<(), String> {
+fn validate_path_list_value(value: &serde_json::Value, spec: PathListSpec) -> Result<(), String> {
     let Some(arr) = value.as_array() else {
         return Err(spec.array_message.to_string());
     };
@@ -383,19 +361,91 @@ fn get_field<'a>(
     keys.iter().find_map(|k| obj.get(*k))
 }
 
-fn extract_bool_field(
+/// Shared extraction context: the untrusted object plus the warning sink.
+struct FieldCtx<'a> {
+    obj: &'a serde_json::Map<String, serde_json::Value>,
+    warnings: &'a mut Vec<String>,
+}
+
+fn apply_tier_flags(
     obj: &serde_json::Map<String, serde_json::Value>,
-    keys: &[&str],
-    target: &mut bool,
-    field_name: &str,
+    settings: &mut SweeperSettings,
     warnings: &mut Vec<String>,
 ) {
-    let Some(v) = get_field(obj, keys) else {
+    let mut ctx = FieldCtx { obj, warnings };
+    extract_bool_field(
+        &mut ctx,
+        &["enable_tier1", "enableTier1"],
+        &mut settings.enable_tier1,
+        "enable_tier1",
+    );
+    extract_bool_field(
+        &mut ctx,
+        &["enable_tier2", "enableTier2"],
+        &mut settings.enable_tier2,
+        "enable_tier2",
+    );
+    extract_bool_field(
+        &mut ctx,
+        &["enable_tier3", "enableTier3"],
+        &mut settings.enable_tier3,
+        "enable_tier3",
+    );
+    extract_bool_field(
+        &mut ctx,
+        &["enable_elevation_targets", "enableElevationTargets"],
+        &mut settings.enable_elevation_targets,
+        "enable_elevation_targets",
+    );
+}
+
+fn apply_numeric_fields(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    settings: &mut SweeperSettings,
+    warnings: &mut Vec<String>,
+) {
+    let mut ctx = FieldCtx { obj, warnings };
+    extract_u32_field(
+        &mut ctx,
+        U32FieldSpec {
+            keys: &["min_age_hours", "minAgeHours"],
+            min: 0,
+            max: MAX_MIN_AGE_HOURS,
+            default: DEFAULT_MIN_AGE_HOURS,
+            invalid_name: "min_age_hours",
+            out_of_bounds_warning: "min_age_hours out of bounds; reset to default (24h)",
+        },
+        &mut settings.min_age_hours,
+    );
+    extract_bool_field(
+        &mut ctx,
+        &["allow_delete_unknown", "allowDeleteUnknown"],
+        &mut settings.allow_delete_unknown,
+        "allow_delete_unknown",
+    );
+    extract_u32_field(
+        &mut ctx,
+        U32FieldSpec {
+            keys: &["stale_project_days", "staleProjectDays"],
+            min: MIN_STALE_PROJECT_DAYS,
+            max: MAX_STALE_PROJECT_DAYS,
+            default: DEFAULT_STALE_PROJECT_DAYS,
+            invalid_name: "stale_project_days",
+            out_of_bounds_warning: "stale_project_days out of bounds; reset to default (30d)",
+        },
+        &mut settings.stale_project_days,
+    );
+}
+
+fn extract_bool_field(ctx: &mut FieldCtx<'_>, keys: &[&str], target: &mut bool, field_name: &str) {
+    let Some(v) = get_field(ctx.obj, keys) else {
         return;
     };
     match v.as_bool() {
         Some(b) => *target = b,
-        None => warnings.push(format!("{field_name} invalid; using default")),
+        None => ctx
+            .warnings
+            .push(format!("{field_name} invalid; using default")),
     }
 }
 
@@ -408,65 +458,41 @@ struct U32FieldSpec<'a> {
     out_of_bounds_warning: &'a str,
 }
 
-fn extract_u32_field(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    spec: U32FieldSpec<'_>,
-    target: &mut u32,
-    warnings: &mut Vec<String>,
-) {
-    let Some(v) = get_field(obj, spec.keys) else {
+fn extract_u32_field(ctx: &mut FieldCtx<'_>, spec: U32FieldSpec<'_>, target: &mut u32) {
+    let Some(v) = get_field(ctx.obj, spec.keys) else {
         return;
     };
     match v.as_u64() {
         Some(n) if (u64::from(spec.min)..=u64::from(spec.max)).contains(&n) => *target = n as u32,
         Some(_) => {
             *target = spec.default;
-            warnings.push(spec.out_of_bounds_warning.to_string());
+            ctx.warnings.push(spec.out_of_bounds_warning.to_string());
         }
-        None => warnings.push(format!("{} invalid; using default", spec.invalid_name)),
+        None => ctx
+            .warnings
+            .push(format!("{} invalid; using default", spec.invalid_name)),
     }
 }
 
-fn parse_custom_paths_field(
+fn parse_path_list_field(
     obj: &serde_json::Map<String, serde_json::Value>,
-    settings: &mut SweeperSettings,
+    spec: PathListSpec,
     warnings: &mut Vec<String>,
-) {
-    let Some(v) = get_field(obj, &["custom_paths", "customPaths"]) else {
-        return;
+) -> Vec<String> {
+    let Some(v) = get_field(obj, spec.keys) else {
+        return Vec::new();
     };
-    settings.custom_paths = sanitize_path_list_value(
-        v,
-        warnings,
-        CUSTOM_PATH_LIST_SPEC,
-        try_normalize_custom_path,
-    );
-}
-
-fn parse_git_worktree_roots_field(
-    obj: &serde_json::Map<String, serde_json::Value>,
-    settings: &mut SweeperSettings,
-    warnings: &mut Vec<String>,
-) {
-    let Some(v) = get_field(obj, &["git_worktree_roots", "gitWorktreeRoots"]) else {
-        return;
-    };
-    settings.git_worktree_roots = sanitize_path_list_value(
-        v,
-        warnings,
-        GIT_WORKTREE_ROOT_LIST_SPEC,
-        try_normalize_worktree_root,
-    );
+    sanitize_path_list_value(v, warnings, spec)
 }
 
 fn push_protected_override_warning(
     obj: &serde_json::Map<String, serde_json::Value>,
     warnings: &mut Vec<String>,
 ) {
-    if obj.contains_key("protected_paths")
-        || obj.contains_key("protectedPaths")
-        || obj.contains_key("exclusions")
-    {
+    let has_override = ["protected_paths", "protectedPaths", "exclusions"]
+        .iter()
+        .any(|key| obj.contains_key(*key));
+    if has_override {
         warnings.push(
             "protected path/exclusion overrides are ignored (not configurable via settings)"
                 .to_string(),
@@ -474,45 +500,10 @@ fn push_protected_override_warning(
     }
 }
 
-fn try_normalize_custom_path(s: &str, seen: &mut HashSet<String>) -> Result<String, String> {
-    let verdict = crate::policy::validate_custom_path(s);
-    if !verdict.allowed {
-        return Err(format!("custom path dropped: {}", verdict.reason));
-    }
-    let canon = CanonicalPath::parse_lexical(s)
-        .map_err(|_| "custom path dropped: invalid path".to_string())?
-        .as_str()
-        .to_string();
-    let key = canon.to_ascii_uppercase();
-    if !seen.insert(key) {
-        return Err("custom path dropped: duplicate".to_string());
-    }
-    Ok(canon)
-}
-
-/// Warning texts for one validated path-list settings field (#196):
-/// Custom Paths and Git worktree roots sanitize identically apart from
-/// their validator and labels.
-struct PathListSpec {
-    array_warning: &'static str,
-    entry_warning: &'static str,
-}
-
-const CUSTOM_PATH_LIST_SPEC: PathListSpec = PathListSpec {
-    array_warning: "custom_paths invalid; expected array (dropped)",
-    entry_warning: "custom path entry dropped: not a string",
-};
-
-const GIT_WORKTREE_ROOT_LIST_SPEC: PathListSpec = PathListSpec {
-    array_warning: "git_worktree_roots invalid; expected array (dropped)",
-    entry_warning: "git_worktree_roots entry dropped: not a string",
-};
-
 fn sanitize_path_list_value(
     value: &serde_json::Value,
     warnings: &mut Vec<String>,
     spec: PathListSpec,
-    normalize: fn(&str, &mut HashSet<String>) -> Result<String, String>,
 ) -> Vec<String> {
     let Some(arr) = value.as_array() else {
         warnings.push(spec.array_warning.to_string());
@@ -525,7 +516,7 @@ fn sanitize_path_list_value(
             warnings.push(spec.entry_warning.to_string());
             continue;
         };
-        match normalize(s, &mut seen) {
+        match try_normalize_path(s, &mut seen, spec) {
             Ok(canon) => out.push(canon),
             Err(msg) => warnings.push(msg),
         }
@@ -533,21 +524,25 @@ fn sanitize_path_list_value(
     out
 }
 
-/// Worktree-root counterpart of [`try_normalize_custom_path`]: roots
-/// validate with `validate_worktree_root` (search roots may contain
-/// `.git` descendants), then canonicalize + dedupe identically.
-fn try_normalize_worktree_root(s: &str, seen: &mut HashSet<String>) -> Result<String, String> {
-    let verdict = crate::git_worktrees::validate_worktree_root(s);
+/// Validate + lexically canonicalize + dedupe one path-list entry.
+/// The spec's validator/labels are the only difference between Custom
+/// Paths (must not contain protected descendants) and worktree roots
+/// (search roots may contain `.git` descendants).
+fn try_normalize_path(
+    s: &str,
+    seen: &mut HashSet<String>,
+    spec: PathListSpec,
+) -> Result<String, String> {
+    let verdict = (spec.validate)(s);
     if !verdict.allowed {
-        return Err(format!("git_worktree_roots dropped: {}", verdict.reason));
+        return Err(format!("{}: {}", spec.dropped_prefix, verdict.reason));
     }
     let canon = CanonicalPath::parse_lexical(s)
-        .map_err(|_| "git_worktree_roots dropped: invalid path".to_string())?
+        .map_err(|_| format!("{}: invalid path", spec.dropped_prefix))?
         .as_str()
         .to_string();
-    let key = canon.to_ascii_uppercase();
-    if !seen.insert(key) {
-        return Err("git_worktree_roots dropped: duplicate".to_string());
+    if !seen.insert(canon.to_ascii_uppercase()) {
+        return Err(format!("{}: duplicate", spec.dropped_prefix));
     }
     Ok(canon)
 }
@@ -923,10 +918,22 @@ mod tests {
     /// deduped, unsafe dropped with a warning) but roots CONTAINING
     /// repositories are allowed — the Custom Path descendant rule must
     /// not apply to read-only search roots.
+    /// Canonical (long-form, extended-prefix-stripped) spelling of an
+    /// existing fixture path: the form `validate_worktree_root`
+    /// accepts (raw `%TEMP%` may be an 8.3 short-name alias on CI).
+    fn canonical_stripped(path: &Path) -> PathBuf {
+        let canon = std::fs::canonicalize(path).expect("canonicalize fixture path");
+        let text = canon.to_string_lossy();
+        match text.strip_prefix(r"\\?\") {
+            Some(rest) => PathBuf::from(rest.to_string()),
+            None => canon,
+        }
+    }
+
     #[test]
     fn git_worktree_roots_sanitize_valid_and_drop_protected() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().join("scan-root");
+        let root = canonical_stripped(dir.path()).join("scan-root");
         std::fs::create_dir_all(&root).expect("root");
         let json = format!(
             "{{\"git_worktree_roots\":[{:?},\"C:\\\\\",\"C:\\\\Windows\"]}}",

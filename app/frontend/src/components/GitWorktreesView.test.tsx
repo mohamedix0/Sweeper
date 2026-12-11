@@ -4,9 +4,9 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Settings, SweeperClient, WorktreeDiscovery } from '../api/client';
 import { GitWorktreesView } from './GitWorktreesView';
 
-const ROOT_PATH = 'D:\\dev\\repos';
-const REPO_PATH = 'D:\\dev\\repos\\app';
-const LINKED_PATH = 'D:\\dev\\worktrees\\app-fix';
+const ROOT_PATH = 'D:\\sandbox\\roots';
+const REPO_PATH = 'D:\\sandbox\\roots\\sample';
+const LINKED_PATH = 'D:\\sandbox\\linked\\sample-fix';
 
 function baseSettings(overrides: Partial<Settings> = {}): Settings {
   return {
@@ -86,12 +86,12 @@ describe('GitWorktreesView', () => {
     render(<GitWorktreesView client={client} />);
     await screen.findByText(ROOT_PATH);
 
-    await user.type(screen.getByLabelText(/new worktree root/i), 'E:\\code');
+    await user.type(screen.getByLabelText(/new worktree root/i), 'D:\\sandbox\\code');
     await user.click(screen.getByRole('button', { name: /add root/i }));
 
     await waitFor(() => expect(updated.length).toBe(1));
-    expect(updated[0].gitWorktreeRoots).toContain('E:\\code');
-    expect(await screen.findByText('E:\\code')).toBeInTheDocument();
+    expect(updated[0].gitWorktreeRoots).toContain('D:\\sandbox\\code');
+    expect(await screen.findByText('D:\\sandbox\\code')).toBeInTheDocument();
   });
 
   it('does not add a rejected root and shows the reason', async () => {

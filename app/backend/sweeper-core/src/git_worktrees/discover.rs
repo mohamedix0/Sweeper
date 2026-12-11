@@ -8,7 +8,7 @@ use super::parse::{
     cherry_all_equivalent, output_lines, parse_worktree_porcelain, valid_object_id,
     PorcelainWorktree,
 };
-use super::runner::GitRunner;
+use super::runner::{GitOutput, GitRunner};
 use super::{validate_worktree_root, WorktreeClassification, WorktreeDiscovery, WorktreeRecord};
 
 /// Maximum directory depth below a configured root when searching for
@@ -78,46 +78,65 @@ fn collect_candidates(roots: &[String], warnings: &mut Vec<String>) -> Vec<PathB
     candidates
 }
 
+/// Mutable walk state shared by the root walker and entry handling.
+struct WalkState<'a> {
+    candidates: &'a mut Vec<PathBuf>,
+    seen: &'a mut HashSet<String>,
+    stack: Vec<(PathBuf, usize)>,
+}
+
 fn walk_root(root: &Path, candidates: &mut Vec<PathBuf>, seen: &mut HashSet<String>) {
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    let mut state = WalkState {
+        candidates,
+        seen,
+        stack: vec![(root.to_path_buf(), 0)],
+    };
     let mut visited = 0usize;
-    while let Some((dir, depth)) = stack.pop() {
+    while let Some((dir, depth)) = state.stack.pop() {
         visited += 1;
         if visited > MAX_DIRS_PER_ROOT {
             return;
         }
-        // A bare repository IS its own gitdir (no `.git` child marker):
-        // recognise the layout so bare candidates are not missed.
-        if looks_like_gitdir(&dir) {
-            push_candidate(Some(dir.clone()), candidates, seen);
-            continue;
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            consider_entry(&entry, depth, candidates, seen, &mut stack);
-            if candidates.len() >= MAX_CANDIDATES {
-                return;
-            }
+        if visit_dir(&dir, depth, &mut state) {
+            return;
         }
     }
 }
 
-fn consider_entry(
-    entry: &std::fs::DirEntry,
-    depth: usize,
-    candidates: &mut Vec<PathBuf>,
-    seen: &mut HashSet<String>,
-    stack: &mut Vec<(PathBuf, usize)>,
-) {
+/// Visit one directory: nominate bare gitdirs, else scan its entries.
+/// Returns true when the candidate cap was reached (walk must stop).
+fn visit_dir(dir: &Path, depth: usize, state: &mut WalkState<'_>) -> bool {
+    // A bare repository IS its own gitdir (no `.git` child marker):
+    // recognise the layout so bare candidates are not missed.
+    if looks_like_gitdir(dir) {
+        push_candidate(Some(dir.to_path_buf()), state.candidates, state.seen);
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    visit_entries(entries, depth, state)
+}
+
+/// Scan one directory's entries; returns true at the candidate cap.
+fn visit_entries(entries: std::fs::ReadDir, depth: usize, state: &mut WalkState<'_>) -> bool {
+    for entry in entries.flatten() {
+        consider_entry(&entry, depth, state);
+        if state.candidates.len() >= MAX_CANDIDATES {
+            return true;
+        }
+    }
+    false
+}
+
+fn consider_entry(entry: &std::fs::DirEntry, depth: usize, state: &mut WalkState<'_>) {
     let path = entry.path();
     let name = entry.file_name().to_string_lossy().to_string();
     if name.eq_ignore_ascii_case(".git") {
         push_candidate(
             entry.path().parent().map(Path::to_path_buf),
-            candidates,
-            seen,
+            state.candidates,
+            state.seen,
         );
         return;
     }
@@ -127,9 +146,16 @@ fn consider_entry(
     if file_type.is_symlink() || !file_type.is_dir() {
         return;
     }
-    if depth < MAX_SCAN_DEPTH && !SKIP_DESCEND.iter().any(|s| name.eq_ignore_ascii_case(s)) {
-        stack.push((path, depth + 1));
+    if should_descend(depth, &name) {
+        state.stack.push((path, depth + 1));
     }
+}
+
+fn should_descend(depth: usize, name: &str) -> bool {
+    if depth >= MAX_SCAN_DEPTH {
+        return false;
+    }
+    !SKIP_DESCEND.iter().any(|s| name.eq_ignore_ascii_case(s))
 }
 
 /// Layout test for a bare gitdir: `HEAD` file plus `objects/` and
@@ -349,6 +375,22 @@ fn rev_parse_info(runner: &GitRunner, candidate: &Path) -> Result<RepoInfo, Insp
     })
 }
 
+/// Fail-closed mapping for a Git run that did not succeed cleanly:
+/// spawn/timeout stay distinct, any other non-success is incomplete
+/// evidence. `None` means the run succeeded (status 0).
+fn output_failure(out: &GitOutput) -> Option<InspectFailure> {
+    if out.spawn_failed {
+        return Some(InspectFailure::GitUnavailable);
+    }
+    if out.timed_out {
+        return Some(InspectFailure::GitTimeout);
+    }
+    if out.status != Some(0) {
+        return Some(InspectFailure::Incomplete);
+    }
+    None
+}
+
 /// Enumerate one repository's worktrees and classify each entry.
 fn inspect_repository(
     runner: &GitRunner,
@@ -358,14 +400,7 @@ fn inspect_repository(
 ) {
     let safe: [&Path; 2] = [candidate, Path::new(&info.common_dir)];
     let out = runner.run(candidate, &safe, &["worktree", "list", "--porcelain", "-z"]);
-    if out.spawn_failed || out.timed_out || out.status != Some(0) {
-        let failure = if out.spawn_failed {
-            InspectFailure::GitUnavailable
-        } else if out.timed_out {
-            InspectFailure::GitTimeout
-        } else {
-            InspectFailure::Incomplete
-        };
+    if let Some(failure) = output_failure(&out) {
         records.push(failure_record(candidate, failure));
         return;
     }
@@ -447,7 +482,15 @@ fn classify_entry(
             ..base
         };
     }
-    classify_live_entry(runner, ctx, entry, is_main, base)
+    classify_live_entry(
+        runner,
+        ctx,
+        LiveEntry {
+            entry,
+            is_main,
+            base,
+        },
+    )
 }
 
 fn prunable_record(
@@ -467,16 +510,26 @@ fn prunable_record(
     base
 }
 
+/// One checked-out porcelain entry awaiting live classification.
+struct LiveEntry<'a> {
+    entry: &'a PorcelainWorktree,
+    is_main: bool,
+    base: WorktreeRecord,
+}
+
 /// Classify a checked-out (non-prunable, non-submodule) entry: Main and
 /// Locked outrank Dirty, which outranks merge evidence; any incomplete
 /// evidence falls through to Uncertain.
 fn classify_live_entry(
     runner: &GitRunner,
     ctx: &RepoCtx<'_>,
-    entry: &PorcelainWorktree,
-    is_main: bool,
-    mut base: WorktreeRecord,
+    live: LiveEntry<'_>,
 ) -> WorktreeRecord {
+    let LiveEntry {
+        entry,
+        is_main,
+        mut base,
+    } = live;
     base.size_bytes = checked_out_size(Path::new(&entry.path));
     let dirty = status_dirty(runner, Path::new(&entry.path), ctx.safe);
     if is_main {
@@ -529,7 +582,13 @@ fn apply_merge_evidence(
         base.reason_codes = vec!["merge_evidence_incomplete".to_string()];
         return;
     };
-    match merge_evidence(runner, Path::new(&entry.path), ctx.safe, head, default_head) {
+    let query = MergeQuery {
+        cwd: Path::new(&entry.path),
+        safe: ctx.safe,
+        head,
+        default_head,
+    };
+    match merge_evidence(runner, &query) {
         MergeEvidence::Ancestor => {
             base.classification = WorktreeClassification::SafeMerged;
             base.reason_codes = vec!["branch_merged_into_default".to_string()];
@@ -552,40 +611,48 @@ fn apply_merge_evidence(
     }
 }
 
+/// Bundled inputs for the merge-evidence Git queries.
+struct MergeQuery<'a> {
+    cwd: &'a Path,
+    safe: &'a [&'a Path],
+    head: &'a str,
+    default_head: &'a str,
+}
+
 /// `merge-base --is-ancestor` then, only on a definite "not ancestor",
 /// `cherry` patch-equivalence. Both object ids were validated as
 /// hex-only by the parser before reaching argv.
-fn merge_evidence(
-    runner: &GitRunner,
-    cwd: &Path,
-    safe: &[&Path],
-    head: &str,
-    default_head: &str,
-) -> MergeEvidence {
+fn merge_evidence(runner: &GitRunner, query: &MergeQuery<'_>) -> MergeEvidence {
     let ancestor = runner.run(
-        cwd,
-        safe,
-        &["merge-base", "--is-ancestor", head, default_head],
+        query.cwd,
+        query.safe,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            query.head,
+            query.default_head,
+        ],
     );
-    if ancestor.spawn_failed || ancestor.timed_out {
+    if ancestor.spawn_failed {
+        return MergeEvidence::Incomplete;
+    }
+    if ancestor.timed_out {
         return MergeEvidence::Incomplete;
     }
     match ancestor.status {
         Some(0) => MergeEvidence::Ancestor,
-        Some(1) => cherry_evidence(runner, cwd, safe, head, default_head),
+        Some(1) => cherry_evidence(runner, query),
         _ => MergeEvidence::Incomplete,
     }
 }
 
-fn cherry_evidence(
-    runner: &GitRunner,
-    cwd: &Path,
-    safe: &[&Path],
-    head: &str,
-    default_head: &str,
-) -> MergeEvidence {
-    let out = runner.run(cwd, safe, &["cherry", default_head, head]);
-    if out.spawn_failed || out.timed_out || out.status != Some(0) {
+fn cherry_evidence(runner: &GitRunner, query: &MergeQuery<'_>) -> MergeEvidence {
+    let out = runner.run(
+        query.cwd,
+        query.safe,
+        &["cherry", query.default_head, query.head],
+    );
+    if output_failure(&out).is_some() {
         return MergeEvidence::Incomplete;
     }
     if cherry_all_equivalent(&out.stdout) {
@@ -607,17 +674,27 @@ fn default_head(
         return valid_object_id(&head);
     }
     for reference in ["refs/heads/main", "refs/heads/master"] {
-        let out = runner.run(candidate, safe, &["rev-parse", "--verify", "-q", reference]);
-        if out.status == Some(0) {
-            if let Some(head) = output_lines(&out.stdout)
-                .first()
-                .and_then(|l| valid_object_id(l))
-            {
-                return Some(head);
-            }
+        if let Some(head) = verified_reference_head(runner, candidate, safe, reference) {
+            return Some(head);
         }
     }
     None
+}
+
+/// Verified HEAD object id for one ref, when Git resolves it cleanly.
+fn verified_reference_head(
+    runner: &GitRunner,
+    candidate: &Path,
+    safe: &[&Path],
+    reference: &str,
+) -> Option<String> {
+    let out = runner.run(candidate, safe, &["rev-parse", "--verify", "-q", reference]);
+    if out.status != Some(0) {
+        return None;
+    }
+    output_lines(&out.stdout)
+        .first()
+        .and_then(|l| valid_object_id(l))
 }
 
 /// `status --porcelain=v1 -z` dirtiness: `Some(true)` dirty,
@@ -628,7 +705,7 @@ fn status_dirty(runner: &GitRunner, cwd: &Path, safe: &[&Path]) -> Option<bool> 
         safe,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
     );
-    if out.spawn_failed || out.timed_out || out.status != Some(0) {
+    if output_failure(&out).is_some() {
         return None;
     }
     Some(!out.stdout.iter().all(|b| *b == 0))
@@ -745,15 +822,28 @@ fn checked_out_size(root: &Path) -> u64 {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        for entry in entries.flatten() {
-            visited += 1;
-            if visited > MAX_SIZE_ENTRIES {
-                return total;
-            }
-            total += entry_size(&entry, &mut stack);
+        if !add_entry_sizes(entries, &mut stack, &mut total, &mut visited) {
+            return total;
         }
     }
     total
+}
+
+/// Add one directory's entry sizes; false when the entry cap is hit.
+fn add_entry_sizes(
+    entries: std::fs::ReadDir,
+    stack: &mut Vec<PathBuf>,
+    total: &mut u64,
+    visited: &mut usize,
+) -> bool {
+    for entry in entries.flatten() {
+        *visited += 1;
+        if *visited > MAX_SIZE_ENTRIES {
+            return false;
+        }
+        *total += entry_size(&entry, stack);
+    }
+    true
 }
 
 fn entry_size(entry: &std::fs::DirEntry, stack: &mut Vec<PathBuf>) -> u64 {

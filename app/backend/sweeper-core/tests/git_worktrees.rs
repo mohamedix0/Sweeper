@@ -54,8 +54,27 @@ fn write_file(path: &Path, content: &str) {
     std::fs::write(path, content).expect("write file");
 }
 
-fn commit_file(dir: &Path, name: &str, content: &str, message: &str) {
-    write_file(&dir.join(name), content);
+/// Canonical (long-form, extended-prefix-stripped) spelling of an
+/// existing fixture path: `%TEMP%` may be an 8.3 short-name alias on
+/// CI, which `validate_worktree_root` rightly rejects.
+fn canonical_stripped(path: &Path) -> PathBuf {
+    let canon = std::fs::canonicalize(path).expect("canonicalize fixture path");
+    let text = canon.to_string_lossy();
+    match text.strip_prefix(r"\\?\") {
+        Some(rest) => PathBuf::from(rest.to_string()),
+        None => canon,
+    }
+}
+
+/// One file to write and commit in a fixture repository.
+struct CommitSpec<'a> {
+    name: &'a str,
+    content: &'a str,
+    message: &'a str,
+}
+
+fn commit_file(dir: &Path, spec: &CommitSpec<'_>) {
+    write_file(&dir.join(spec.name), spec.content);
     git(dir, &["add", "."]);
     git(
         dir,
@@ -67,9 +86,33 @@ fn commit_file(dir: &Path, name: &str, content: &str, message: &str) {
             "commit",
             "-q",
             "-m",
-            message,
+            spec.message,
         ],
     );
+}
+
+/// One linked worktree to add (branch + initial commit) in a fixture.
+struct LinkedSpec<'a> {
+    dir_name: &'a str,
+    branch: &'a str,
+    commit: CommitSpec<'a>,
+}
+
+fn add_linked_worktree(root: &Path, repo: &Path, spec: &LinkedSpec<'_>) -> PathBuf {
+    let linked = root.join(spec.dir_name);
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            spec.branch,
+            linked.to_str().unwrap(),
+        ],
+    );
+    commit_file(&linked, &spec.commit);
+    linked
 }
 
 /// Create a repo with one commit on `main` under `root/<name>`.
@@ -77,7 +120,14 @@ fn init_repo(root: &Path, name: &str) -> PathBuf {
     let repo = root.join(name);
     std::fs::create_dir_all(&repo).expect("mkdir repo");
     git(&repo, &["init", "-q", "-b", "main", "."]);
-    commit_file(&repo, "tracked.txt", "base\n", "base");
+    commit_file(
+        &repo,
+        &CommitSpec {
+            name: "tracked.txt",
+            content: "base\n",
+            message: "base",
+        },
+    );
     repo
 }
 
@@ -117,22 +167,22 @@ fn main_and_linked_worktrees_classify_safe_merged_when_branch_merged() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().join("roots");
+    let root = canonical_stripped(tmp.path()).join("roots");
     std::fs::create_dir_all(&root).expect("root");
     let repo = init_repo(&root, "repo");
-    let linked = root.join("linked-feat");
-    git(
+    let _linked = add_linked_worktree(
+        &root,
         &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat",
-            linked.to_str().unwrap(),
-        ],
+        &LinkedSpec {
+            dir_name: "linked-feat",
+            branch: "feat",
+            commit: CommitSpec {
+                name: "feat.txt",
+                content: "feat\n",
+                message: "feat work",
+            },
+        },
     );
-    commit_file(&linked, "feat.txt", "feat\n", "feat work");
     // Merge the feat branch into main from the main worktree: the linked
     // worktree's HEAD is now an ancestor of main and it is clean.
     git(
@@ -179,22 +229,22 @@ fn unmerged_linked_worktree_is_never_safe() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().join("roots");
+    let root = canonical_stripped(tmp.path()).join("roots");
     std::fs::create_dir_all(&root).expect("root");
     let repo = init_repo(&root, "repo");
-    let linked = root.join("linked-unmerged");
-    git(
+    let _linked = add_linked_worktree(
+        &root,
         &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feature-unmerged",
-            linked.to_str().unwrap(),
-        ],
+        &LinkedSpec {
+            dir_name: "linked-unmerged",
+            branch: "feature-unmerged",
+            commit: CommitSpec {
+                name: "uniq.txt",
+                content: "unique\n",
+                message: "unmerged work",
+            },
+        },
     );
-    commit_file(&linked, "uniq.txt", "unique\n", "unmerged work");
 
     let records = discover(&[&root]);
     let rec = find(&records, "linked-unmerged");
@@ -212,24 +262,27 @@ fn squash_equivalent_linked_worktree_is_likely_merged_not_safe() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().join("roots");
+    let root = canonical_stripped(tmp.path()).join("roots");
     std::fs::create_dir_all(&root).expect("root");
     let repo = init_repo(&root, "repo");
-    let linked = root.join("linked-squash");
-    git(
+    let _linked = add_linked_worktree(
+        &root,
         &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat-squash",
-            linked.to_str().unwrap(),
-        ],
+        &LinkedSpec {
+            dir_name: "linked-squash",
+            branch: "feat-squash",
+            commit: CommitSpec {
+                name: "sq.txt",
+                content: "squashed\n",
+                message: "squash me",
+            },
+        },
     );
-    commit_file(&linked, "sq.txt", "squashed\n", "squash me");
     // Cherry-pick the same change onto main: patch-equivalent but NOT an
     // ancestor, so it can only be Likely Merged (sensitive, never Safe).
+    // Amending the cherry-picked message keeps its SHA distinct from the
+    // branch commit even when both land in the same second (identical
+    // SHA would make the branch HEAD a genuine ancestor of main).
     git(
         &repo,
         &[
@@ -239,6 +292,20 @@ fn squash_equivalent_linked_worktree_is_likely_merged_not_safe() {
             "user.name=Sweeper Tests",
             "cherry-pick",
             "feat-squash",
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.email=tests@example.invalid",
+            "-c",
+            "user.name=Sweeper Tests",
+            "commit",
+            "--amend",
+            "-q",
+            "-m",
+            "squashed (cherry-picked)",
         ],
     );
 
@@ -257,16 +324,9 @@ fn squash_equivalent_linked_worktree_is_likely_merged_not_safe() {
         .any(|c| c == "patch_equivalent_commits"));
 }
 
-#[test]
-fn dirty_locked_and_prunable_classifications() {
-    if !allow_git() {
-        return;
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().join("roots");
-    std::fs::create_dir_all(&root).expect("root");
-    let repo = init_repo(&root, "repo");
-
+/// Arrange one dirty, one locked, and one prunable linked worktree.
+fn arrange_dirty_locked_prunable(root: &Path) {
+    let repo = init_repo(root, "repo");
     let dirty = root.join("linked-dirty");
     git(
         &repo,
@@ -281,37 +341,48 @@ fn dirty_locked_and_prunable_classifications() {
     );
     write_file(&dirty.join("tracked.txt"), "modified\n");
 
-    let locked = root.join("linked-locked");
-    git(
+    let locked = add_linked_worktree(
+        root,
         &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "f-locked",
-            locked.to_str().unwrap(),
-        ],
+        &LinkedSpec {
+            dir_name: "linked-locked",
+            branch: "f-locked",
+            commit: CommitSpec {
+                name: "x.txt",
+                content: "x\n",
+                message: "x",
+            },
+        },
     );
-    commit_file(&locked, "x.txt", "x\n", "x");
     git(&repo, &["worktree", "lock", locked.to_str().unwrap()]);
 
-    let prunable = root.join("linked-gone");
-    git(
+    let prunable = add_linked_worktree(
+        root,
         &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "f-gone",
-            prunable.to_str().unwrap(),
-        ],
+        &LinkedSpec {
+            dir_name: "linked-gone",
+            branch: "f-gone",
+            commit: CommitSpec {
+                name: "y.txt",
+                content: "y\n",
+                message: "y",
+            },
+        },
     );
-    commit_file(&prunable, "y.txt", "y\n", "y");
     // Remove only the checked-out directory (test setup): porcelain now
     // reports prunable and the admin residue remains under .git/worktrees.
     std::fs::remove_dir_all(&prunable).expect("remove worktree dir");
+}
+
+#[test]
+fn dirty_locked_and_prunable_classifications() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    arrange_dirty_locked_prunable(&root);
 
     let records = discover(&[&root]);
     assert_eq!(
@@ -338,7 +409,7 @@ fn bare_repository_and_broken_gitdir_classify() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().join("roots");
+    let root = canonical_stripped(tmp.path()).join("roots");
     std::fs::create_dir_all(&root).expect("root");
     git(&root, &["init", "-q", "--bare", "bare.git"]);
 
@@ -369,7 +440,7 @@ fn submodule_nested_worktree_classifies_separately() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().join("roots");
+    let root = canonical_stripped(tmp.path()).join("roots");
     std::fs::create_dir_all(&root).expect("root");
     let inner = init_repo(&root, "inner-src");
     let outer = init_repo(&root, "outer");
@@ -418,29 +489,32 @@ fn reported_size_excludes_shared_object_store() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().join("roots");
+    let root = canonical_stripped(tmp.path()).join("roots");
     std::fs::create_dir_all(&root).expect("root");
     let repo = init_repo(&root, "repo");
     // A large checked-out file plus committed history in the object store.
     let payload = "x".repeat(4096);
-    commit_file(&repo, "payload.txt", &payload, "payload");
-    let linked = root.join("linked-size");
-    git(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "f-size",
-            linked.to_str().unwrap(),
-        ],
-    );
     commit_file(
-        &linked,
-        "linked-only.txt",
-        &"y".repeat(1234),
-        "linked payload",
+        &repo,
+        &CommitSpec {
+            name: "payload.txt",
+            content: &payload,
+            message: "payload",
+        },
+    );
+    let linked_payload = "y".repeat(1234);
+    let _linked = add_linked_worktree(
+        &root,
+        &repo,
+        &LinkedSpec {
+            dir_name: "linked-size",
+            branch: "f-size",
+            commit: CommitSpec {
+                name: "linked-only.txt",
+                content: &linked_payload,
+                message: "linked payload",
+            },
+        },
     );
 
     let records = discover(&[&root]);
@@ -477,26 +551,26 @@ fn discovery_spans_multiple_roots_and_linked_worktrees_outside_roots() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root_a = tmp.path().join("root-a");
-    let root_b = tmp.path().join("root-b");
-    let outside = tmp.path().join("outside");
+    let root_a = canonical_stripped(tmp.path()).join("root-a");
+    let root_b = canonical_stripped(tmp.path()).join("root-b");
+    let outside = canonical_stripped(tmp.path()).join("outside");
     for d in [&root_a, &root_b, &outside] {
         std::fs::create_dir_all(d).expect("mkdir root");
     }
     let repo_a = init_repo(&root_a, "repo-a");
-    let linked_outside = outside.join("linked-outside");
-    git(
+    let _linked_outside = add_linked_worktree(
+        &outside,
         &repo_a,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "f-out",
-            linked_outside.to_str().unwrap(),
-        ],
+        &LinkedSpec {
+            dir_name: "linked-outside",
+            branch: "f-out",
+            commit: CommitSpec {
+                name: "o.txt",
+                content: "o\n",
+                message: "outside work",
+            },
+        },
     );
-    commit_file(&linked_outside, "o.txt", "o\n", "outside work");
     let _repo_b = init_repo(&root_b, "repo-b");
 
     let records = discover(&[&root_a, &root_b]);
@@ -519,12 +593,12 @@ fn hostile_repo_config_does_not_execute_fsmonitor_or_pager() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().join("roots");
+    let root = canonical_stripped(tmp.path()).join("roots");
     std::fs::create_dir_all(&root).expect("root");
     let repo = init_repo(&root, "repo");
-    let canary = tmp.path().join("canary.txt");
+    let canary = canonical_stripped(tmp.path()).join("canary.txt");
     // A hostile fsmonitor: if `git status` ever spawns it, the canary appears.
-    let fsmonitor = tmp.path().join("evil-fsmonitor.cmd");
+    let fsmonitor = canonical_stripped(tmp.path()).join("evil-fsmonitor.cmd");
     write_file(
         &fsmonitor,
         &format!("@echo ran > \"{}\"\n", canary.display()),
@@ -551,7 +625,7 @@ fn worktree_root_validation_rejects_protected_and_missing_roots() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = tmp.path().join("scan-root");
+    let root = canonical_stripped(tmp.path()).join("scan-root");
     std::fs::create_dir_all(&root).expect("root");
     assert!(validate_worktree_root(root.to_str().unwrap()).allowed);
     assert!(

@@ -93,6 +93,16 @@ mod tests {
     use crate::clock::FixedClock;
     use crate::AppState;
 
+    /// Canonical (long-form) fixture root: `%TEMP%` may be 8.3 on CI.
+    fn canonical_stripped(path: &Path) -> PathBuf {
+        let canon = std::fs::canonicalize(path).expect("canonicalize fixture path");
+        let text = canon.to_string_lossy();
+        match text.strip_prefix(r"\\?\") {
+            Some(rest) => PathBuf::from(rest.to_string()),
+            None => canon,
+        }
+    }
+
     fn test_git(dir: &Path, args: &[&str]) {
         let mut full: Vec<&str> = vec!["-c", "core.autocrlf=false"];
         full.extend_from_slice(args);
@@ -133,7 +143,7 @@ mod tests {
     #[test]
     fn discover_uses_configured_roots_from_settings() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        let root = tmp.path().join("roots");
+        let root = canonical_stripped(tmp.path()).join("roots");
         std::fs::create_dir_all(&root).expect("root");
         let _repo = init_repo(&root);
 

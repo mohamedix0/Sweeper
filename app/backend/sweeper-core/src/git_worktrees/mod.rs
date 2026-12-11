@@ -218,10 +218,16 @@ pub fn validate_worktree_root(input: &str) -> ValidationVerdict {
 /// locations are denied. Descendants of container roots are allowed —
 /// discovery is read-only and roots sit in ordinary user dev folders.
 fn root_is_protected(path: &crate::paths::CanonicalPath) -> bool {
-    path.is_drive_root()
-        || crate::policy::is_protected_container_root(path)
-        || crate::policy::is_subtree_protected(path)
-        || crate::policy::is_ancestor_of_subtree_protected(path)
+    if path.is_drive_root() {
+        return true;
+    }
+    if crate::policy::is_protected_container_root(path) {
+        return true;
+    }
+    if crate::policy::is_subtree_protected(path) {
+        return true;
+    }
+    crate::policy::is_ancestor_of_subtree_protected(path)
 }
 
 #[cfg(test)]

@@ -1,7 +1,102 @@
-﻿import sweeperIcon from '../assets/sweeper-icon.png';
+﻿import type { ReactNode } from 'react';
+import sweeperIcon from '../assets/sweeper-icon.png';
 import { AnalyzerIcon, GitBranchIcon, LogsIcon, ScanIcon, SettingsIcon, ShieldIcon } from './Icons';
 
 export type View = 'scan' | 'analyzer' | 'settings' | 'logs' | 'pairings' | 'worktrees';
+
+type SwitchView = (next: View) => void;
+
+function NavButton(props: { active: boolean; icon: ReactNode; label: string; onClick: () => void }) {
+  return (
+    <button aria-current={props.active ? 'page' : undefined} onClick={props.onClick}>
+      {props.icon}
+      <span>{props.label}</span>
+    </button>
+  );
+}
+
+function NavGroup(props: { label: string; children: ReactNode }) {
+  return (
+    <div className="nav-group">
+      <div className="nav-group-label">{props.label}</div>
+      {props.children}
+    </div>
+  );
+}
+
+function WorkspaceLinks(props: { view: View; onSwitchView: SwitchView }) {
+  return (
+    <NavGroup label="Workspace">
+      <NavButton
+        active={props.view === 'scan'}
+        icon={<ScanIcon className="nav-icon" />}
+        label="Scan & Clean"
+        onClick={() => props.onSwitchView('scan')}
+      />
+      <NavButton
+        active={props.view === 'analyzer'}
+        icon={<AnalyzerIcon className="nav-icon" />}
+        label="Analyzer"
+        onClick={() => props.onSwitchView('analyzer')}
+      />
+      <NavButton
+        active={props.view === 'worktrees'}
+        icon={<GitBranchIcon className="nav-icon" />}
+        label="Git Worktrees"
+        onClick={() => props.onSwitchView('worktrees')}
+      />
+    </NavGroup>
+  );
+}
+
+function SystemLinks(props: { view: View; onSwitchView: SwitchView }) {
+  return (
+    <NavGroup label="System">
+      <NavButton
+        active={props.view === 'settings'}
+        icon={<SettingsIcon className="nav-icon" />}
+        label="Settings"
+        onClick={() => props.onSwitchView('settings')}
+      />
+      <NavButton
+        active={props.view === 'logs'}
+        icon={<LogsIcon className="nav-icon" />}
+        label="Activity"
+        onClick={() => props.onSwitchView('logs')}
+      />
+      <NavButton
+        active={props.view === 'pairings'}
+        icon={<ShieldIcon className="nav-icon" />}
+        label="Agent Pairings"
+        onClick={() => props.onSwitchView('pairings')}
+      />
+    </NavGroup>
+  );
+}
+
+function PrivilegeControl(props: {
+  elevationAria: string;
+  isElevated: boolean;
+  relaunching: boolean;
+  onRunAsAdministrator: () => void;
+}) {
+  if (props.isElevated) {
+    return (
+      <div className="sidebar-privilege-control elevated" aria-label={props.elevationAria} title={`${props.elevationAria} · Running with administrator privileges`}>
+        <ShieldIcon className="privilege-icon" /><span>Administrator</span>
+      </div>
+    );
+  }
+  return (
+    <>
+      <span className="sr-only" aria-label={props.elevationAria}>{props.elevationAria}</span>
+      <button type="button" className="sidebar-privilege-control" onClick={props.onRunAsAdministrator} disabled={props.relaunching} aria-label={props.relaunching ? 'Standard Mode · Requesting elevation' : 'Standard Mode · Elevate'} title="Restarts Sweeper as Administrator (preserves settings)">
+        <ShieldIcon className="privilege-icon" />
+        <span>{props.relaunching ? 'Requesting…' : 'Standard Mode · Elevate'}</span>
+      </button>
+    </>
+  );
+}
 
 export function AppSidebar(props: {
   view: View;
@@ -19,48 +114,19 @@ export function AppSidebar(props: {
           <span className="brand-text">Sweeper</span>
         </div>
         <nav className="nav" aria-label="Primary">
-          <div className="nav-group">
-            <div className="nav-group-label">Workspace</div>
-            <button aria-current={props.view === 'scan' ? 'page' : undefined} onClick={() => props.onSwitchView('scan')}>
-              <ScanIcon className="nav-icon" /><span>Scan &amp; Clean</span>
-            </button>
-            <button aria-current={props.view === 'analyzer' ? 'page' : undefined} onClick={() => props.onSwitchView('analyzer')}>
-              <AnalyzerIcon className="nav-icon" /><span>Analyzer</span>
-            </button>
-            <button aria-current={props.view === 'worktrees' ? 'page' : undefined} onClick={() => props.onSwitchView('worktrees')}>
-              <GitBranchIcon className="nav-icon" /><span>Git Worktrees</span>
-            </button>
-          </div>
-          <div className="nav-group">
-            <div className="nav-group-label">System</div>
-            <button aria-current={props.view === 'settings' ? 'page' : undefined} onClick={() => props.onSwitchView('settings')}>
-              <SettingsIcon className="nav-icon" /><span>Settings</span>
-            </button>
-            <button aria-current={props.view === 'logs' ? 'page' : undefined} onClick={() => props.onSwitchView('logs')}>
-              <LogsIcon className="nav-icon" /><span>Activity</span>
-            </button>
-            <button aria-current={props.view === 'pairings' ? 'page' : undefined} onClick={() => props.onSwitchView('pairings')}>
-              <ShieldIcon className="nav-icon" /><span>Agent Pairings</span>
-            </button>
-          </div>
+          <WorkspaceLinks view={props.view} onSwitchView={props.onSwitchView} />
+          <SystemLinks view={props.view} onSwitchView={props.onSwitchView} />
         </nav>
       </div>
       <div className="sidebar-footer">
-        {!props.isElevated ? (
-          <div className="sidebar-priv-block sidebar-priv-compact">
-            <span className="sr-only" aria-label={props.elevationAria}>{props.elevationAria}</span>
-            <button type="button" className="sidebar-privilege-control" onClick={props.onRunAsAdministrator} disabled={props.relaunching} aria-label={props.relaunching ? 'Standard Mode · Requesting elevation' : 'Standard Mode · Elevate'} title="Restarts Sweeper as Administrator (preserves settings)">
-              <ShieldIcon className="privilege-icon" />
-              <span>{props.relaunching ? 'Requesting…' : 'Standard Mode · Elevate'}</span>
-            </button>
-          </div>
-        ) : (
-          <div className="sidebar-priv-block sidebar-priv-compact">
-            <div className="sidebar-privilege-control elevated" aria-label={props.elevationAria} title={`${props.elevationAria} · Running with administrator privileges`}>
-              <ShieldIcon className="privilege-icon" /><span>Administrator</span>
-            </div>
-          </div>
-        )}
+        <div className="sidebar-priv-block sidebar-priv-compact">
+          <PrivilegeControl
+            elevationAria={props.elevationAria}
+            isElevated={props.isElevated}
+            relaunching={props.relaunching}
+            onRunAsAdministrator={props.onRunAsAdministrator}
+          />
+        </div>
       </div>
     </aside>
   );

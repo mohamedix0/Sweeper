@@ -8,8 +8,8 @@ import type { MockCtx } from './types';
 const FIXTURE_DISCOVERY: WorktreeDiscovery = {
   worktrees: [
     {
-      repositoryPath: 'D:\\dev\\repos\\app',
-      worktreePath: 'D:\\dev\\repos\\app',
+      repositoryPath: 'D:\\sandbox\\roots\\sample',
+      worktreePath: 'D:\\sandbox\\roots\\sample',
       branch: 'main',
       classification: 'main',
       reasonCodes: ['main_worktree'],
@@ -17,8 +17,8 @@ const FIXTURE_DISCOVERY: WorktreeDiscovery = {
       prunableResidueBytes: '0',
     },
     {
-      repositoryPath: 'D:\\dev\\repos\\app',
-      worktreePath: 'D:\\dev\\worktrees\\app-fix',
+      repositoryPath: 'D:\\sandbox\\roots\\sample',
+      worktreePath: 'D:\\sandbox\\linked\\sample-fix',
       branch: 'fix-login',
       classification: 'safeMerged',
       reasonCodes: ['branch_merged_into_default'],
@@ -26,8 +26,8 @@ const FIXTURE_DISCOVERY: WorktreeDiscovery = {
       prunableResidueBytes: '0',
     },
     {
-      repositoryPath: 'D:\\dev\\repos\\app',
-      worktreePath: 'D:\\dev\\worktrees\\app-gone',
+      repositoryPath: 'D:\\sandbox\\roots\\sample',
+      worktreePath: 'D:\\sandbox\\linked\\sample-gone',
       branch: 'old-feature',
       classification: 'prunable',
       reasonCodes: ['worktree_missing'],
@@ -38,18 +38,18 @@ const FIXTURE_DISCOVERY: WorktreeDiscovery = {
   warnings: [],
 };
 
+function isProtectedMockRoot(normalized: string, lower: string): boolean {
+  if (/^[A-Za-z]:\\?$/.test(normalized)) return true;
+  if (lower === 'c:\\windows') return true;
+  if (lower.endsWith('\\windows')) return true;
+  return lower.includes('\\.git');
+}
+
 function validateMockWorktreeRoot(path: string) {
   const trimmed = path.trim();
   if (!trimmed) err({ code: 'invalidInput', reason: 'path is required' });
   const normalized = trimmed.replace(/\//g, '\\');
-  const driveRoot = /^[A-Za-z]:\\?$/.test(normalized);
-  const lower = normalized.toLowerCase();
-  const protectedPath =
-    driveRoot ||
-    lower === 'c:\\windows' ||
-    lower.endsWith('\\windows') ||
-    lower.includes('\\.git');
-  if (protectedPath) {
+  if (isProtectedMockRoot(normalized, normalized.toLowerCase())) {
     return {
       path: normalized,
       allowed: false,
