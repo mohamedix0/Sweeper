@@ -537,6 +537,64 @@ struct FinalizePreservedRequest<'a> {
     now: u64,
 }
 
+/// Whether a record is a live (in-progress) claim on one job.
+fn is_live_claim(record: &ExecutionRecord, job_id: &str) -> bool {
+    record.job_id == job_id && record.state == ExecutionState::InProgress
+}
+
+/// Whether a record is a live claim on one job under a DIFFERENT
+/// idempotency key than the caller's.
+fn is_live_other_claim(record: &ExecutionRecord, job_id: &str, idempotency_key: &str) -> bool {
+    is_live_claim(record, job_id) && record.idempotency_key != idempotency_key
+}
+
+/// The claiming surface holding a live claim on `job_id` under another
+/// key than `idempotency_key`, when one is (round-10 #10).
+fn live_other_claim_owner(
+    state: &JobsState,
+    job_id: &str,
+    idempotency_key: &str,
+) -> Option<ClaimOwnerKind> {
+    state
+        .executions
+        .iter()
+        .find(|record| is_live_other_claim(record, job_id, idempotency_key))
+        .map(owner_kind_of)
+}
+
+/// Gate one found execution record for finalization: `Ok(None)` when it
+/// is already `Completed` (a no-op success), `Ok(Some(_))` with its
+/// preserved outcomes when it is `Abandoned` with results, and
+/// `NotFound` for every other state.
+fn preserved_outcomes_gate(
+    existing: &ExecutionRecord,
+) -> Result<Option<Vec<ItemExecutionResult>>, JobError> {
+    if existing.state == ExecutionState::Completed {
+        return Ok(None);
+    }
+    if existing.state != ExecutionState::Abandoned || existing.results.is_empty() {
+        return Err(JobError::NotFound);
+    }
+    Ok(Some(existing.results.clone()))
+}
+
+/// Mark the stored record for one job/owner/key `Completed` (the record
+/// was found by the caller moments earlier under the same lock).
+fn mark_execution_completed(
+    state: &mut JobsState,
+    job_id: &str,
+    pairing_id: &str,
+    idempotency_key: &str,
+) {
+    if let Some(record) = state
+        .executions
+        .iter_mut()
+        .find(|record| execution_record_matches_claim(record, job_id, pairing_id, idempotency_key))
+    {
+        record.state = ExecutionState::Completed;
+    }
+}
+
 /// Locked body of [`JobStore::finalize_preserved_execution`]: an
 /// `Abandoned` record with preserved outcomes transitions to `Completed`
 /// with full bookkeeping; a `Completed` record is a no-op success.
@@ -557,39 +615,22 @@ fn finalize_preserved_locked(
     else {
         return (Err(JobError::NotFound), false);
     };
-    if existing.state == ExecutionState::Completed {
-        return (Ok(()), false);
-    }
-    if existing.state != ExecutionState::Abandoned || existing.results.is_empty() {
-        return (Err(JobError::NotFound), false);
-    }
+    let preserved = match preserved_outcomes_gate(existing) {
+        Ok(Some(preserved)) => preserved,
+        Ok(None) => return (Ok(()), false),
+        Err(error) => return (Err(error), false),
+    };
     // Round-10 #10: never finalize while ANOTHER key holds a live claim
     // on this plan — finalizing would bump the version underneath the
     // live execution. Leave the preserved outcomes for a later retry
     // (already-completed records returned above stay read-only).
-    let live_owner = state
-        .executions
-        .iter()
-        .find(|record| {
-            record.job_id == job_id
-                && record.state == ExecutionState::InProgress
-                && record.idempotency_key != idempotency_key
-        })
-        .map(owner_kind_of);
-    if let Some(owner_kind) = live_owner {
+    if let Some(owner_kind) = live_other_claim_owner(state, job_id, idempotency_key) {
         return (Err(JobError::ExecutionInProgress { owner_kind }), false);
     }
     let Some(job) = find_owned(state, job_id, None).cloned() else {
         return (Err(JobError::NotFound), false);
     };
-    let preserved = existing.results.clone();
-    if let Some(record) = state
-        .executions
-        .iter_mut()
-        .find(|record| execution_record_matches_claim(record, job_id, pairing_id, idempotency_key))
-    {
-        record.state = ExecutionState::Completed;
-    }
+    mark_execution_completed(state, job_id, pairing_id, idempotency_key);
     apply_completion_bookkeeping(
         state,
         &job,
@@ -870,7 +911,7 @@ fn live_claim_owner(state: &JobsState, job_id: &str) -> Option<ClaimOwnerKind> {
     state
         .executions
         .iter()
-        .find(|record| record.job_id == job_id && record.state == ExecutionState::InProgress)
+        .find(|record| is_live_claim(record, job_id))
         .map(owner_kind_of)
 }
 

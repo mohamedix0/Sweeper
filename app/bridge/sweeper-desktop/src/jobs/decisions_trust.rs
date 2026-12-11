@@ -175,11 +175,23 @@ impl<'a> BestTrustMatch<'a> {
         self.best_keys.push(key);
     }
 
+    /// Whether distinct rule keys tied at the best score (an ambiguity,
+    /// even allow-vs-allow, per round-10 #9).
+    fn has_distinct_best_tie(&self) -> bool {
+        self.best_keys.len() > 1
+    }
+
+    /// Whether an equally-best deny or a distinct-rule tie blocks
+    /// approval of the folded verdict.
+    fn has_blocking_tie(&self) -> bool {
+        self.denies || self.has_distinct_best_tie()
+    }
+
     /// Whether the folded verdict approves: some rule matched, no
     /// equally-best deny tied, no distinct-rule tie at the best
     /// score, and the best verdict allows.
     fn allows_approval(&self) -> bool {
-        if self.score.is_none() || self.denies || self.best_keys.len() > 1 {
+        if self.score.is_none() || self.has_blocking_tie() {
             return false;
         }
         self.allows

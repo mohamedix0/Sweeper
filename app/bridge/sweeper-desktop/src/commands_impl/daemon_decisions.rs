@@ -272,25 +272,30 @@ mod tests {
         assert!(allow_only[0].agent_approval_sufficient);
     }
 
-    /// Round-10 #2: settings.json corrupted AFTER GUI startup must refuse
-    /// fresh GUI execution (fresh sample at execute time), leaving no
-    /// claim record and running no removal.
-    #[test]
-    fn gui_execute_refuses_when_settings_corrupted_after_startup() {
+    /// The single (unapproved) stored item of the completed plan below.
+    fn unapproved_completed_item() -> crate::jobs::StoredReportItem {
+        crate::jobs::StoredReportItem {
+            item_id: "item-1".to_string(),
+            category: "user-temp".to_string(),
+            label: "Label".to_string(),
+            risk: sweeper_core::Risk::Safe,
+            size_bytes: 10,
+            reason_codes: vec!["eligible".to_string()],
+            eligible: true,
+            local_path: "item-1-path".to_string(),
+            target_root: "root".to_string(),
+            mtime_unix_secs: None,
+            file_identity: None,
+        }
+    }
+
+    /// Create, run, and finish one completed plan holding a single
+    /// unapproved item; returns its job id.
+    fn completed_plan_job_id(state: &AppState<crate::clock::FixedClock>) -> String {
         use crate::jobs::{
             config_fingerprint, CreateJobParams, FinishJobParams, JobOutcome, JobProgress,
-            StoredReportItem,
         };
-        use sweeper_core::Risk;
 
-        let dir = tempfile::tempdir().expect("tempdir");
-        let settings_path = dir.path().join("settings.json");
-        std::fs::write(&settings_path, "{}").expect("write valid settings");
-        let mut state = AppState::with_clock(crate::clock::FixedClock::new(2000));
-        state.settings = std::sync::Arc::new(std::sync::Mutex::new(
-            crate::settings_store::SettingsStore::with_path(settings_path.clone()),
-        ));
-        // One completed plan with a single (unapproved) item.
         let (job, _) = state
             .jobs
             .create_or_existing(CreateJobParams {
@@ -314,30 +319,48 @@ mod tests {
                 job_id: &job.job_id,
                 outcome: JobOutcome::Completed {
                     categories: Vec::new(),
-                    items: vec![StoredReportItem {
-                        item_id: "item-1".to_string(),
-                        category: "user-temp".to_string(),
-                        label: "Label".to_string(),
-                        risk: Risk::Safe,
-                        size_bytes: 10,
-                        reason_codes: vec!["eligible".to_string()],
-                        eligible: true,
-                        local_path: "item-1-path".to_string(),
-                        target_root: "root".to_string(),
-                        mtime_unix_secs: None,
-                        file_identity: None,
-                    }],
+                    items: vec![unapproved_completed_item()],
                 },
                 progress: JobProgress::default(),
                 now_unix_secs: 1001,
             })
             .expect("finish job");
+        job.job_id
+    }
 
+    /// GUI state over a temp settings file that starts valid, holding
+    /// one completed plan. The tempdir is returned so the settings file
+    /// outlives the assertions.
+    fn corrupted_settings_state() -> (
+        tempfile::TempDir,
+        std::path::PathBuf,
+        AppState<crate::clock::FixedClock>,
+        String,
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+        std::fs::write(&settings_path, "{}").expect("write valid settings");
+        let mut state = AppState::with_clock(crate::clock::FixedClock::new(2000));
+        state.settings = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::settings_store::SettingsStore::with_path(settings_path.clone()),
+        ));
+        let job_id = completed_plan_job_id(&state);
+        (dir, settings_path, state, job_id)
+    }
+
+    /// Corrupt the settings file, assert GUI execution refuses with the
+    /// exact internal error, then restore valid settings and assert the
+    /// same key executes FRESH (the refusal left no claim behind).
+    fn assert_refusal_leaves_no_claim(
+        state: &AppState<crate::clock::FixedClock>,
+        job_id: &str,
+        settings_path: &std::path::Path,
+    ) {
         // Corrupt the settings file AFTER the GUI (store) started clean.
-        std::fs::write(&settings_path, "{corrupt").expect("corrupt settings");
+        std::fs::write(settings_path, "{corrupt").expect("corrupt settings");
         let err = execute_scan_job_plan(
-            &state,
-            job.job_id.clone(),
+            state,
+            job_id.to_string(),
             "1".to_string(),
             "exec-1".to_string(),
         )
@@ -352,15 +375,25 @@ mod tests {
         // No execution claim may be left behind by the refusal: with the
         // settings readable again, the same key executes FRESH (a created
         // claim would replay or finalize instead).
-        std::fs::write(&settings_path, "{}").expect("restore valid settings");
+        std::fs::write(settings_path, "{}").expect("restore valid settings");
         let retry = execute_scan_job_plan(
-            &state,
-            job.job_id.clone(),
+            state,
+            job_id.to_string(),
             "1".to_string(),
             "exec-1".to_string(),
         )
         .expect("retry with readable settings executes fresh");
         assert!(!retry.replayed, "refusal must have created no claim");
+    }
+
+    /// Round-10 #2: settings.json corrupted AFTER GUI startup must refuse
+    /// fresh GUI execution (fresh sample at execute time), leaving no
+    /// claim record and running no removal.
+    #[test]
+    fn gui_execute_refuses_when_settings_corrupted_after_startup() {
+        let (_dir, settings_path, state, job_id) = corrupted_settings_state();
+
+        assert_refusal_leaves_no_claim(&state, &job_id, &settings_path);
     }
 
     #[test]

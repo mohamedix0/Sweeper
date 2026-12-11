@@ -1032,21 +1032,28 @@ mod tests {
         }
     }
 
-    fn fake_runner(calls: Arc<AtomicUsize>) -> CleanRunner {
+    /// The counting fake runner behind `fake_runner`/`slow_runner`: it
+    /// optionally pauses first (so a duplicate execution launched
+    /// concurrently observes the first claim still in progress), counts
+    /// the items it was handed, and reports every item deleted.
+    fn counting_runner(calls: Arc<AtomicUsize>, pause: std::time::Duration) -> CleanRunner {
         Arc::new(move |items: Vec<ValidatedItem>, _opts| {
+            if !pause.is_zero() {
+                std::thread::sleep(pause);
+            }
             calls.fetch_add(items.len(), Ordering::SeqCst);
             Ok(deleted_report(items))
         })
     }
 
+    fn fake_runner(calls: Arc<AtomicUsize>) -> CleanRunner {
+        counting_runner(calls, std::time::Duration::ZERO)
+    }
+
     /// A fake runner that pauses first, so a duplicate execution launched
     /// concurrently observes the first claim still in progress.
     fn slow_runner(calls: Arc<AtomicUsize>) -> CleanRunner {
-        Arc::new(move |items: Vec<ValidatedItem>, _opts| {
-            std::thread::sleep(std::time::Duration::from_millis(100));
-            calls.fetch_add(items.len(), Ordering::SeqCst);
-            Ok(deleted_report(items))
-        })
+        counting_runner(calls, std::time::Duration::from_millis(100))
     }
 
     struct ExecuteSpec<'a> {
@@ -1509,6 +1516,45 @@ mod tests {
         assert_replay_results_unchanged(first, replay, calls);
     }
 
+    /// Inputs of [`first_and_replay`]: the first execution presents
+    /// `version`, the same-key replay presents `replay_version`; the
+    /// labels keep each caller's original `expect` messages.
+    struct FirstReplaySpec<'a> {
+        store: &'a JobStore,
+        job_id: &'a str,
+        version: u64,
+        replay_version: u64,
+        runner: &'a CleanRunner,
+        first_label: &'a str,
+        replay_label: &'a str,
+    }
+
+    /// Run the first `exec-1` execution and its same-key replay,
+    /// returning both executions (single source for the replay tests).
+    fn first_and_replay(
+        spec: FirstReplaySpec<'_>,
+    ) -> (crate::jobs::PlanExecution, crate::jobs::PlanExecution) {
+        let first = execute(ExecuteSpec {
+            store: spec.store,
+            job_id: spec.job_id,
+            version: spec.version,
+            key: "exec-1",
+            runner: spec.runner,
+            min_age_hours: 0,
+        })
+        .expect(spec.first_label);
+        let replay = execute(ExecuteSpec {
+            store: spec.store,
+            job_id: spec.job_id,
+            version: spec.replay_version,
+            key: "exec-1",
+            runner: spec.runner,
+            min_age_hours: 0,
+        })
+        .expect(spec.replay_label);
+        (first, replay)
+    }
+
     #[test]
     fn execution_replay_returns_recorded_results_without_rerunning() {
         let SingleApprovedJob {
@@ -1520,25 +1566,16 @@ mod tests {
         } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let runner = fake_runner(Arc::clone(&calls));
 
-        let first = execute(ExecuteSpec {
+        let (first, replay) = first_and_replay(FirstReplaySpec {
             store: &store,
             job_id: &job_id,
             version,
-            key: "exec-1",
+            replay_version: version,
             runner: &runner,
-            min_age_hours: 0,
-        })
-        .expect("execute");
+            first_label: "execute",
+            replay_label: "replay",
+        });
         assert!(!first.replayed);
-        let replay = execute(ExecuteSpec {
-            store: &store,
-            job_id: &job_id,
-            version,
-            key: "exec-1",
-            runner: &runner,
-            min_age_hours: 0,
-        })
-        .expect("replay");
         assert_replay_without_rerun(&first, &replay, &calls);
     }
 
@@ -1892,18 +1929,6 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
-    /// The replay assertions of
-    /// `execution_replay_returns_recorded_completed_regardless_of_presented_version`.
-    fn assert_recorded_completed_replay(
-        first: &crate::jobs::PlanExecution,
-        replay: &crate::jobs::PlanExecution,
-        version: u64,
-        calls: &AtomicUsize,
-    ) {
-        assert_recorded_replay_version(replay, version);
-        assert_replay_results_unchanged(first, replay, calls);
-    }
-
     #[test]
     fn execution_replay_returns_recorded_completed_regardless_of_presented_version() {
         let SingleApprovedJob {
@@ -1914,28 +1939,20 @@ mod tests {
             version,
         } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let runner = fake_runner(Arc::clone(&calls));
-        let first = execute(ExecuteSpec {
+        // Replay with a wrong (stale) presented version: key+job is the
+        // replay identity for a Completed record.
+        let (first, replay) = first_and_replay(FirstReplaySpec {
             store: &store,
             job_id: &job_id,
             version,
-            key: "exec-1",
+            replay_version: 999,
             runner: &runner,
-            min_age_hours: 0,
-        })
-        .expect("first");
+            first_label: "first",
+            replay_label: "replay regardless of presented version",
+        });
         assert_eq!(first.plan_version, version);
-        // Replay with a wrong (stale) presented version: key+job is the
-        // replay identity for a Completed record.
-        let replay = execute(ExecuteSpec {
-            store: &store,
-            job_id: &job_id,
-            version: 999,
-            key: "exec-1",
-            runner: &runner,
-            min_age_hours: 0,
-        })
-        .expect("replay regardless of presented version");
-        assert_recorded_completed_replay(&first, &replay, version, &calls);
+        assert_recorded_replay_version(&replay, version);
+        assert_replay_results_unchanged(&first, &replay, &calls);
     }
 
     #[test]
@@ -2666,9 +2683,14 @@ mod tests {
         );
     }
 
-    /// Number of execution records stored for one job (claim readback).
-    fn execution_record_count(store: &JobStore, job_id: &str) -> usize {
-        let mut count = 0;
+    /// Count records over one exclusive locked read of the store state
+    /// (the single locked-readback shape behind the count helpers).
+    fn locked_count(
+        store: &JobStore,
+        label: &str,
+        count: impl FnOnce(&crate::jobs::store::JobsState) -> usize,
+    ) -> usize {
+        let mut total = 0;
         store
             .with_locked_state(
                 crate::jobs::store::LockedStateContext {
@@ -2676,33 +2698,29 @@ mod tests {
                     lock_deadline: None,
                 },
                 |state| {
-                    count = state
-                        .executions
-                        .iter()
-                        .filter(|record| record.job_id == job_id)
-                        .count();
+                    total = count(state);
                     (Ok(()), false)
                 },
             )
-            .expect("read executions");
-        count
+            .expect(label);
+        total
+    }
+
+    /// Number of execution records stored for one job (claim readback).
+    fn execution_record_count(store: &JobStore, job_id: &str) -> usize {
+        locked_count(store, "read executions", |state| {
+            state
+                .executions
+                .iter()
+                .filter(|record| record.job_id == job_id)
+                .count()
+        })
     }
 
     fn audit_event_count(store: &JobStore, event: &str) -> usize {
-        let mut count = 0;
-        store
-            .with_locked_state(
-                crate::jobs::store::LockedStateContext {
-                    exclusive: true,
-                    lock_deadline: None,
-                },
-                |state| {
-                    count = state.audit.iter().filter(|e| e.event == event).count();
-                    (Ok(()), false)
-                },
-            )
-            .expect("read audit");
-        count
+        locked_count(store, "read audit", |state| {
+            state.audit.iter().filter(|e| e.event == event).count()
+        })
     }
 
     /// Arrange one approved item whose completion writes keep failing,
@@ -3184,21 +3202,26 @@ mod tests {
             .expect("read A record");
     }
 
+    /// Inputs of the direct GUI-surface `execute_plan` helper.
+    struct GuiExecuteSpec<'a> {
+        store: &'a JobStore,
+        job_id: &'a str,
+        version: u64,
+        key: &'a str,
+        runner: &'a CleanRunner,
+    }
+
     /// Direct GUI-surface `execute_plan` (pairing `None` = local user).
     fn gui_execute(
-        store: &JobStore,
-        job_id: &str,
-        version: u64,
-        key: &str,
-        runner: &CleanRunner,
+        spec: GuiExecuteSpec<'_>,
     ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
         super::execute_plan(
-            store,
+            spec.store,
             ExecutePlanParams {
-                job_id,
+                job_id: spec.job_id,
                 pairing_id: None,
-                expected_plan_version: version,
-                idempotency_key: key,
+                expected_plan_version: spec.version,
+                idempotency_key: spec.key,
                 now_unix_secs: derived_fixture_now_secs(),
                 lock_deadline: None,
                 settings: SweeperSettings {
@@ -3206,7 +3229,7 @@ mod tests {
                     ..Default::default()
                 },
                 settings_read_failed: false,
-                runner,
+                runner: spec.runner,
                 journal_base_dir: None,
                 before_run_hook: None,
             },
@@ -3239,8 +3262,14 @@ mod tests {
             })
             .expect("GUI claim");
         mutate_owner_token(&store, Some(0), Some(0));
-        let result = gui_execute(&store, &job_id, version, "gui-fresh", &runner)
-            .expect("dead GUI claim must be reclaimable via the GUI path");
+        let result = gui_execute(GuiExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "gui-fresh",
+            runner: &runner,
+        })
+        .expect("dead GUI claim must be reclaimable via the GUI path");
         assert_item_status(&result, "item-1", "deleted");
     }
 
@@ -3266,7 +3295,14 @@ mod tests {
                 settings_read_failed: false,
             })
             .expect("live GUI claim");
-        let err = gui_execute(&store, &job_id, version, "gui-fresh", &runner).unwrap_err();
+        let err = gui_execute(GuiExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "gui-fresh",
+            runner: &runner,
+        })
+        .unwrap_err();
         assert_eq!(
             err,
             crate::jobs::DecisionError::ExecutionInProgress {

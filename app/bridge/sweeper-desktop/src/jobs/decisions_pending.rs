@@ -92,6 +92,19 @@ pub struct ResolvePendingParams<'a> {
     pub now_unix_secs: u64,
 }
 
+/// Whether a still-pending notification already exists for one job item
+/// (staged predicates, one condition per scan, shared by the
+/// submission-time push; the execution-time ensure indexes the same
+/// scan once instead of rescanning per item).
+fn has_pending_notification(state: &JobsState, job_id: &str, item_id: &str) -> bool {
+    state
+        .pending_notifications
+        .iter()
+        .filter(|pending| pending.job_id == job_id)
+        .filter(|pending| pending.item_id == item_id)
+        .any(|pending| pending.status == PendingStatus::Pending)
+}
+
 pub(crate) fn push_pending_if_needed(
     state: &mut JobsState,
     job: &StoredJob,
@@ -108,12 +121,7 @@ pub(crate) fn push_pending_if_needed(
     if item.risk == Risk::Protected || already_approved {
         return Ok(());
     }
-    let exists = state.pending_notifications.iter().any(|pending| {
-        pending.job_id == job.job_id
-            && pending.item_id == item.item_id
-            && pending.status == PendingStatus::Pending
-    });
-    if exists {
+    if has_pending_notification(state, &job.job_id, &item.item_id) {
         return Ok(());
     }
     let notification = make_pending_notification(job, item, now)?;
@@ -303,6 +311,77 @@ struct EnsurePendingRequest<'a> {
     now: u64,
 }
 
+/// The once-per-transaction indexes of the single-pass ensure: report
+/// items by id, still-pending item ids, and locally-approved item ids.
+struct EnsurePendingIndexes<'a> {
+    by_id: HashMap<&'a str, &'a StoredReportItem>,
+    existing: HashSet<String>,
+    approved: HashSet<String>,
+}
+
+/// Build the ensure indexes by scanning each stored list exactly once
+/// (one staged predicate per scan instead of a combined condition).
+fn build_ensure_indexes<'a>(
+    state: &JobsState,
+    job: &StoredJob,
+    items: &'a [StoredReportItem],
+) -> EnsurePendingIndexes<'a> {
+    let by_id: HashMap<&str, &StoredReportItem> = items
+        .iter()
+        .map(|item| (item.item_id.as_str(), item))
+        .collect();
+    let existing: HashSet<String> = state
+        .pending_notifications
+        .iter()
+        .filter(|pending| pending.job_id == job.job_id)
+        .filter(|pending| pending.status == PendingStatus::Pending)
+        .map(|pending| pending.item_id.clone())
+        .collect();
+    let approved: HashSet<String> = state
+        .item_decisions
+        .iter()
+        .filter(|record| record.job_id == job.job_id)
+        .filter(|record| record.source == DecisionSource::LocalUser)
+        .filter(|record| record.decision == DecisionKind::Approve)
+        .map(|record| record.item_id.clone())
+        .collect();
+    EnsurePendingIndexes {
+        by_id,
+        existing,
+        approved,
+    }
+}
+
+/// Whether an item needs no new pending notification: it is `Protected`,
+/// already locally approved, or already pending. The three blockers are
+/// evaluated as a table so no compound conditional carries them.
+fn item_pending_blocked(item: &StoredReportItem, indexes: &EnsurePendingIndexes<'_>) -> bool {
+    let blockers = [
+        item.risk == Risk::Protected,
+        indexes.approved.contains(&item.item_id),
+        indexes.existing.contains(&item.item_id),
+    ];
+    blockers.iter().any(|blocked| *blocked)
+}
+
+/// Create and store the pending notification for one unblocked item,
+/// recording its id as existing so a repeated id in the same request
+/// stays a no-op. Creation failure maps to `InvalidInput` exactly as
+/// the inline match arm did.
+fn ensure_one_pending(
+    state: &mut JobsState,
+    job: &StoredJob,
+    item: &StoredReportItem,
+    now: u64,
+    existing: &mut HashSet<String>,
+) -> Result<(), JobError> {
+    let notification =
+        make_pending_notification(job, item, now).map_err(|_| JobError::InvalidInput)?;
+    existing.insert(item.item_id.clone());
+    state.pending_notifications.push(notification);
+    Ok(())
+}
+
 fn ensure_pending_for_items(
     state: &mut JobsState,
     request: EnsurePendingRequest<'_>,
@@ -313,44 +392,18 @@ fn ensure_pending_for_items(
         item_ids,
         now,
     } = request;
-    let by_id: HashMap<&str, &StoredReportItem> = items
-        .iter()
-        .map(|item| (item.item_id.as_str(), item))
-        .collect();
-    let mut existing: HashSet<String> = state
-        .pending_notifications
-        .iter()
-        .filter(|p| p.job_id == job.job_id && p.status == PendingStatus::Pending)
-        .map(|p| p.item_id.clone())
-        .collect();
-    let approved: HashSet<&str> = state
-        .item_decisions
-        .iter()
-        .filter(|record| {
-            record.job_id == job.job_id
-                && record.source == DecisionSource::LocalUser
-                && record.decision == DecisionKind::Approve
-        })
-        .map(|record| record.item_id.as_str())
-        .collect();
+    let mut indexes = build_ensure_indexes(state, job, items);
     let mut dirty = false;
     for item_id in item_ids {
-        let Some(item) = by_id.get(item_id.as_str()) else {
+        let Some(item) = indexes.by_id.get(item_id.as_str()) else {
             continue;
         };
-        if item.risk == Risk::Protected
-            || approved.contains(item.item_id.as_str())
-            || existing.contains(&item.item_id)
-        {
+        if item_pending_blocked(item, &indexes) {
             continue;
         }
-        match make_pending_notification(job, item, now) {
-            Ok(notification) => {
-                existing.insert(item.item_id.clone());
-                state.pending_notifications.push(notification);
-                dirty = true;
-            }
-            Err(_) => return (Err(JobError::InvalidInput), false),
+        match ensure_one_pending(state, job, item, now, &mut indexes.existing) {
+            Ok(()) => dirty = true,
+            Err(error) => return (Err(error), false),
         }
     }
     (Ok(()), dirty)

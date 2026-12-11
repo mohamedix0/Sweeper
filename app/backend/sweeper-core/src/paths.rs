@@ -578,6 +578,95 @@ mod tests {
         CanonicalPath::parse_lexical(s).expect("valid lexical path")
     }
 
+    /// Assert one input is rejected with exactly `expected`.
+    fn assert_parse_err(input: &str, expected: PathError) {
+        assert_eq!(CanonicalPath::parse_lexical(input), Err(expected));
+    }
+
+    /// Assert one input parses successfully.
+    fn assert_parse_ok(input: &str) {
+        assert!(
+            CanonicalPath::parse_lexical(input).is_ok(),
+            "expected valid lexical path ({} chars)",
+            input.len()
+        );
+    }
+
+    /// Assert the prefix/length shape of a stable custom-path category id.
+    fn assert_custom_path_id_shape(id: &str) {
+        assert!(id.starts_with("custom-path-"), "id: {id}");
+        let suffix = id.strip_prefix("custom-path-").expect("prefix");
+        assert_eq!(suffix.len(), 16, "id: {id}");
+    }
+
+    /// Assert a stable custom-path category id carries no path text.
+    fn assert_custom_path_id_opaque(id: &str) {
+        let suffix = id.strip_prefix("custom-path-").expect("prefix");
+        assert!(
+            suffix.chars().all(|c| c.is_ascii_hexdigit()),
+            "id must be opaque hex, got {id}"
+        );
+        assert!(!id.contains("Temp"), "id: {id}");
+        assert!(!id.contains('\\'), "id: {id}");
+    }
+
+    /// Build a segmented path of exactly `target_len` chars (segments at
+    /// most `max_segment` chars), shared by the length-boundary tests.
+    fn build_segmented_path(target_len: usize, max_segment: usize) -> String {
+        let mut s = String::from(r"C:\");
+        while s.len() < target_len {
+            let rem = target_len - s.len();
+            if s.ends_with('\\') {
+                let seg_len = std::cmp::min(rem, max_segment);
+                s.push_str(&"a".repeat(seg_len));
+            } else if rem == 1 {
+                s.push('a');
+            } else {
+                let seg_len = std::cmp::min(rem - 1, max_segment);
+                s.push('\\');
+                s.push_str(&"a".repeat(seg_len));
+            }
+        }
+        assert_eq!(s.len(), target_len);
+        s
+    }
+
+    /// Assert a drive root contains its direct child, a deep descendant,
+    /// and itself on the same drive.
+    fn assert_drive_root_contains(drive: char) {
+        let root = parse_drive_root(&format!("{drive}:\\")).expect("drive root");
+        let child = canon(&format!("{drive}:\\Windows\\System32"));
+        let deep = canon(&format!("{drive}:\\A\\B\\C\\D"));
+        assert!(
+            root.is_self_or_ancestor_of(&child),
+            "drive root must contain a direct child on the same drive"
+        );
+        assert!(
+            root.is_self_or_ancestor_of(&deep),
+            "drive root must contain a deep descendant on the same drive"
+        );
+        assert!(root.is_self_or_ancestor_of(&root), "root contains itself");
+    }
+
+    /// Assert every superscript suffix in the shared list turns `prefix`
+    /// into a reserved DOS device name.
+    fn assert_superscript_reserved(prefix: &str) {
+        for suffix in [
+            "\u{00B9}", "\u{00B2}", "\u{00B3}", "\u{2074}", "\u{2075}", "\u{2076}", "\u{2077}",
+            "\u{2078}", "\u{2079}",
+        ] {
+            let name = format!("{prefix}{suffix}");
+            let p = format!(r"C:\{name}");
+            assert!(
+                matches!(
+                    CanonicalPath::parse_lexical(&p),
+                    Err(PathError::ReservedDeviceName)
+                ),
+                "expected reserved for {name}"
+            );
+        }
+    }
+
     /// Stable Custom Path category ids (round-10 #7): the same root
     /// spelled with different case/separators derives the SAME id, a
     /// different root derives a DIFFERENT id, and the id carries no
@@ -585,29 +674,30 @@ mod tests {
     #[test]
     fn stable_custom_path_category_id_is_root_derived_and_spelling_insensitive() {
         let id = stable_custom_path_category_id(r"C:\Temp\Foo");
-        assert_eq!(id, stable_custom_path_category_id(r"c:\temp\foo"));
-        assert_eq!(id, stable_custom_path_category_id("C:/Temp/Foo/"));
+        for spelling in [r"c:\temp\foo", "C:/Temp/Foo/"] {
+            assert_eq!(id, stable_custom_path_category_id(spelling));
+        }
         assert_ne!(id, stable_custom_path_category_id(r"C:\Temp\Bar"));
-        assert!(id.starts_with("custom-path-"), "id: {id}");
-        let suffix = id.strip_prefix("custom-path-").expect("prefix");
-        assert_eq!(suffix.len(), 16, "id: {id}");
-        assert!(
-            suffix.chars().all(|c| c.is_ascii_hexdigit()),
-            "id must be opaque hex, got {id}"
-        );
-        assert!(!id.contains("Temp") && !id.contains('\\'), "id: {id}");
+        assert_custom_path_id_shape(&id);
+        assert_custom_path_id_opaque(&id);
     }
 
     #[test]
     fn segment_aware_prefix() {
         let base = canon(r"C:\Windows");
-        let a = canon(r"C:\Windows.old");
-        let b = canon(r"C:\WindowsApps");
-        let c = canon(r"C:\Windows\Temp");
-        assert!(!is_same_or_under(&a, &base));
-        assert!(!is_same_or_under(&b, &base));
-        assert!(is_same_or_under(&c, &base));
-        assert!(is_same_or_under(&base, &base));
+        let cases = [
+            (r"C:\Windows.old", false),
+            (r"C:\WindowsApps", false),
+            (r"C:\Windows\Temp", true),
+            (r"C:\Windows", true),
+        ];
+        for (candidate, expected) in cases {
+            assert_eq!(
+                is_same_or_under(&canon(candidate), &base),
+                expected,
+                "candidate {candidate}"
+            );
+        }
     }
 
     #[test]
@@ -619,18 +709,7 @@ mod tests {
         let path_str = |drive: char, rest: &str| format!("{drive}:\\{rest}");
 
         for drive in ['C', 'D'] {
-            let root = parse_drive_root(&root_str(drive)).expect("drive root");
-            let child = canon(&path_str(drive, r"Windows\System32"));
-            let deep = canon(&path_str(drive, r"A\B\C\D"));
-            assert!(
-                root.is_self_or_ancestor_of(&child),
-                "drive root must contain a direct child on the same drive"
-            );
-            assert!(
-                root.is_self_or_ancestor_of(&deep),
-                "drive root must contain a deep descendant on the same drive"
-            );
-            assert!(root.is_self_or_ancestor_of(&root), "root contains itself");
+            assert_drive_root_contains(drive);
         }
 
         // Cross-drive paths must still be rejected by the prefix check.
@@ -691,96 +770,48 @@ mod tests {
     #[test]
     fn lexical_parse_length_boundaries() {
         // Overall input length boundary: > 32_767 rejected, 32_767 allowed.
-        fn build_path_len(target_len: usize) -> String {
-            let mut s = String::from(r"C:\");
-            while s.len() < target_len {
-                let rem = target_len - s.len();
-                if s.ends_with('\\') {
-                    let seg_len = std::cmp::min(rem, 250);
-                    s.push_str(&"a".repeat(seg_len));
-                } else if rem == 1 {
-                    s.push('a');
-                } else {
-                    let seg_len = std::cmp::min(rem - 1, 250);
-                    s.push('\\');
-                    s.push_str(&"a".repeat(seg_len));
-                }
-            }
-            assert_eq!(s.len(), target_len);
-            s
-        }
+        let ok = build_segmented_path(32_767, 250);
+        assert_parse_ok(&ok);
 
-        let ok = build_path_len(32_767);
-        assert!(
-            CanonicalPath::parse_lexical(&ok).is_ok(),
-            "input length 32767 should be allowed"
-        );
-
-        let too_long = build_path_len(32_768);
-        assert!(matches!(
-            CanonicalPath::parse_lexical(&too_long),
-            Err(PathError::TooLong)
-        ));
+        let too_long = build_segmented_path(32_768, 250);
+        assert_parse_err(&too_long, PathError::TooLong);
     }
 
     #[test]
     fn lexical_parse_rejects_device_and_unc_prefixes_independently() {
-        assert!(matches!(
-            CanonicalPath::parse_lexical(r"\\?\C:\Temp"),
-            Err(PathError::DevicePrefix)
-        ));
-        assert!(matches!(
-            CanonicalPath::parse_lexical(r"\\.\C:\Temp"),
-            Err(PathError::DevicePrefix)
-        ));
-        assert!(matches!(
-            CanonicalPath::parse_lexical(r"\??\C:\Temp"),
-            Err(PathError::DevicePrefix)
-        ));
-        assert!(matches!(
-            CanonicalPath::parse_lexical(r"\\server\share\file"),
-            Err(PathError::Unc)
-        ));
+        let cases = [
+            (r"\\?\C:\Temp", PathError::DevicePrefix),
+            (r"\\.\C:\Temp", PathError::DevicePrefix),
+            (r"\??\C:\Temp", PathError::DevicePrefix),
+            (r"\\server\share\file", PathError::Unc),
+        ];
+        for (input, expected) in cases {
+            assert_parse_err(input, expected);
+        }
     }
 
     #[test]
     fn lexical_parse_drive_form_boundaries() {
-        // len < 2 -> NotAbsoluteDrivePath (e.g. "C")
-        assert!(matches!(
-            CanonicalPath::parse_lexical("C"),
-            Err(PathError::NotAbsoluteDrivePath)
-        ));
-        // len == 2 -> DriveRelative ("C:")
-        assert!(matches!(
-            CanonicalPath::parse_lexical("C:"),
-            Err(PathError::DriveRelative)
-        ));
-        // drive not alphabetic or missing colon
-        assert!(matches!(
-            CanonicalPath::parse_lexical(r"1:\Temp"),
-            Err(PathError::NotAbsoluteDrivePath)
-        ));
-        assert!(matches!(
-            CanonicalPath::parse_lexical(r"CC\Temp"),
-            Err(PathError::NotAbsoluteDrivePath)
-        ));
-        // "C:foo" drive-relative
-        assert!(matches!(
-            CanonicalPath::parse_lexical("C:foo"),
-            Err(PathError::DriveRelative)
-        ));
+        // len < 2 -> NotAbsoluteDrivePath (e.g. "C"); len == 2 ->
+        // DriveRelative ("C:"); drive not alphabetic or missing colon ->
+        // NotAbsoluteDrivePath; "C:foo" -> DriveRelative.
+        let cases = [
+            ("C", PathError::NotAbsoluteDrivePath),
+            ("C:", PathError::DriveRelative),
+            (r"1:\Temp", PathError::NotAbsoluteDrivePath),
+            (r"CC\Temp", PathError::NotAbsoluteDrivePath),
+            ("C:foo", PathError::DriveRelative),
+        ];
+        for (input, expected) in cases {
+            assert_parse_err(input, expected);
+        }
     }
 
     #[test]
     fn lexical_parse_rejects_embedded_device_markers_independently() {
-        assert!(matches!(
-            CanonicalPath::parse_lexical(r"C:\Temp\??\x"),
-            Err(PathError::DevicePrefix)
-        ));
-        assert!(matches!(
-            CanonicalPath::parse_lexical(r"C:\Temp\GLOBALROOT\Device"),
-            Err(PathError::DevicePrefix)
-        ));
+        for input in [r"C:\Temp\??\x", r"C:\Temp\GLOBALROOT\Device"] {
+            assert_parse_err(input, PathError::DevicePrefix);
+        }
     }
 
     #[test]
@@ -788,48 +819,27 @@ mod tests {
         // segment length 255 ok, 256 TooLong
         let seg255 = "a".repeat(255);
         let ok = format!(r"C:\{seg255}");
-        assert!(CanonicalPath::parse_lexical(&ok).is_ok());
+        assert_parse_ok(&ok);
         let seg256 = "a".repeat(256);
         let bad = format!(r"C:\{seg256}");
-        assert!(matches!(
-            CanonicalPath::parse_lexical(&bad),
-            Err(PathError::TooLong)
-        ));
+        assert_parse_err(&bad, PathError::TooLong);
 
-        // traversal components rejected individually
-        assert!(matches!(
-            CanonicalPath::parse_lexical(r"C:\."),
-            Err(PathError::Traversal)
-        ));
-        assert!(matches!(
-            CanonicalPath::parse_lexical(r"C:\.."),
-            Err(PathError::Traversal)
-        ));
-        // empty segment
-        assert!(matches!(
-            CanonicalPath::parse_lexical(r"C:\a\\b"),
-            Err(PathError::EmptySegment)
-        ));
+        // traversal components and the empty segment rejected individually
+        let cases = [
+            (r"C:\.", PathError::Traversal),
+            (r"C:\..", PathError::Traversal),
+            (r"C:\a\\b", PathError::EmptySegment),
+        ];
+        for (input, expected) in cases {
+            assert_parse_err(input, expected);
+        }
     }
 
     #[test]
     fn lexical_parse_normalized_length_boundary() {
         // Long but valid segmented paths must be accepted (normalized-length guard must not
         // reject valid long paths within parser limits).
-        let mut s = String::from(r"C:\");
-        while s.len() < 8_000 {
-            let rem = 8_000 - s.len();
-            if s.ends_with('\\') {
-                let seg_len = std::cmp::min(rem, 200);
-                s.push_str(&"a".repeat(seg_len));
-            } else if rem == 1 {
-                s.push('a');
-            } else {
-                let seg_len = std::cmp::min(rem - 1, 200);
-                s.push('\\');
-                s.push_str(&"a".repeat(seg_len));
-            }
-        }
+        let s = build_segmented_path(8_000, 200);
         assert_eq!(s.len(), 8_000);
         let parsed = CanonicalPath::parse_lexical(&s).expect("long path should parse");
         assert_eq!(parsed.as_str().len(), 8_000);
@@ -839,62 +849,18 @@ mod tests {
     #[test]
     fn reserved_dos_names_and_unicode_variants() {
         // Basic reserved names rejected
-        assert!(matches!(
-            CanonicalPath::parse_lexical(r"C:\CON"),
-            Err(PathError::ReservedDeviceName)
-        ));
-        assert!(matches!(
-            CanonicalPath::parse_lexical(r"C:\LPT1.txt"),
-            Err(PathError::ReservedDeviceName)
-        ));
+        assert_parse_err(r"C:\CON", PathError::ReservedDeviceName);
+        assert_parse_err(r"C:\LPT1.txt", PathError::ReservedDeviceName);
 
         // Unicode superscript variants map to reserved names (each arm matters).
-        for name in [
-            "COM\u{00B9}",
-            "COM\u{00B2}",
-            "COM\u{00B3}",
-            "COM\u{2074}",
-            "COM\u{2075}",
-            "COM\u{2076}",
-            "COM\u{2077}",
-            "COM\u{2078}",
-            "COM\u{2079}",
-        ] {
-            let p = format!(r"C:\{name}");
-            assert!(
-                matches!(
-                    CanonicalPath::parse_lexical(&p),
-                    Err(PathError::ReservedDeviceName)
-                ),
-                "expected reserved for {name}"
-            );
-        }
-        for name in [
-            "LPT\u{00B9}",
-            "LPT\u{00B2}",
-            "LPT\u{00B3}",
-            "LPT\u{2074}",
-            "LPT\u{2075}",
-            "LPT\u{2076}",
-            "LPT\u{2077}",
-            "LPT\u{2078}",
-            "LPT\u{2079}",
-        ] {
-            let p = format!(r"C:\{name}");
-            assert!(
-                matches!(
-                    CanonicalPath::parse_lexical(&p),
-                    Err(PathError::ReservedDeviceName)
-                ),
-                "expected reserved for {name}"
-            );
-        }
+        assert_superscript_reserved("COM");
+        assert_superscript_reserved("LPT");
         // Superscript zero variant is not mapped to a reserved DOS device name; it must remain allowed.
-        assert!(CanonicalPath::parse_lexical("C:\\COM\u{2070}").is_ok());
-        assert!(CanonicalPath::parse_lexical("C:\\LPT\u{2070}").is_ok());
+        assert_parse_ok("C:\\COM\u{2070}");
+        assert_parse_ok("C:\\LPT\u{2070}");
         // Non-reserved unicode variant-like names return false/are allowed.
-        assert!(CanonicalPath::parse_lexical(r"C:\CONX").is_ok());
-        assert!(CanonicalPath::parse_lexical("C:\\FOO\u{00B9}").is_ok());
+        assert_parse_ok(r"C:\CONX");
+        assert_parse_ok("C:\\FOO\u{00B9}");
     }
 
     #[test]
@@ -903,10 +869,15 @@ mod tests {
         let child = canon(r"C:\Temp\Sub");
         let same = canon(r"C:\Temp");
         let sibling = canon(r"C:\Temp2");
-        assert!(is_strict_ancestor(&parent, &child));
-        assert!(!is_strict_ancestor(&same, &same));
-        assert!(!is_strict_ancestor(&sibling, &parent));
-        assert!(!is_strict_ancestor(&child, &parent));
+        let cases = [
+            (&parent, &child, true),
+            (&same, &same, false),
+            (&sibling, &parent, false),
+            (&child, &parent, false),
+        ];
+        for (ancestor, descendant, expected) in cases {
+            assert_eq!(is_strict_ancestor(ancestor, descendant), expected);
+        }
     }
 
     #[test]
@@ -937,14 +908,9 @@ mod tests {
 
     #[test]
     fn normalize_lexical_returns_expected_string() {
-        assert_eq!(
-            normalize_lexical(r"c:/Sandbox/Sub").unwrap(),
-            r"C:\Sandbox\Sub"
-        );
-        assert_eq!(
-            normalize_lexical(r"C:\Sandbox\Sub").unwrap(),
-            r"C:\Sandbox\Sub"
-        );
+        for input in [r"c:/Sandbox/Sub", r"C:\Sandbox\Sub"] {
+            assert_eq!(normalize_lexical(input).unwrap(), r"C:\Sandbox\Sub");
+        }
         assert!(matches!(
             normalize_lexical(r"\\server\share"),
             Err(PathError::Unc)
