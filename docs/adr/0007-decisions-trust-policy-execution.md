@@ -48,8 +48,9 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   warning, so fresh execution is not bricked before the first save;
   any other read or parse failure still refuses. "Never initialized"
   is proven by an initialization marker (`settings.initialized`)
-  stamped beside `settings.json` on every save — established BEFORE
-  the settings replacement commits, so a marker failure aborts the
+  stamped beside `settings.json` on every successful save. When a
+  settings file ALREADY exists, it is established BEFORE the
+  settings replacement commits, so a marker failure aborts the
   save with the old settings file (and the caller's in-memory
   settings) untouched and never lets disk diverge from memory (and
   is best-effort created on the first load of a pre-marker file,
@@ -66,9 +67,17 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   and over directory heuristics (fragile): it is content-free, its
   mere existence as a file distinguishes first run from loss, and
   establishing it before the settings write means a failed save
-  preserves the old file. The settings write itself is ATOMIC
-  (round-16): after the marker is established, the new JSON goes to a
-  sibling temp file (`settings.json.tmp`) which is renamed over
+  preserves the old file. On the FIRST save (round-20) there is no
+  old file to protect, so the marker is established only AFTER the
+  temp+rename commit: a failed first save (e.g. the temp write blocked)
+  leaves neither a settings file nor a marker, and the next load stays
+  a warning-free genuine first run instead of being poisoned into the
+  lost-settings path until a later save happens to succeed. The narrow
+  first-save crash window (rename committed, marker not yet written) is
+  safe: the next load takes the present-file path, which establishes
+  the marker then and warns if it cannot. The settings write itself is
+  ATOMIC (round-16): the new JSON goes to a sibling temp file
+  (`settings.json.tmp`), renamed over
   `settings.json`, so a mid-write failure leaves the previous file
   byte-identical (or absent only if it never existed) instead of a
   truncated partial file, and the save error still propagates. Both entry paths sample the loader
@@ -149,10 +158,18 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   derives its execution key deterministically per (job, plan version)
   AND persists the outstanding (version, key) pair in `localStorage`
   BEFORE dispatch, reusing it on reopen until the result arrives
-  (cleared on receipt or on a definitive stale-plan answer — in both
-  cases ONLY when the stored identity exactly matches the completing
-  request, so a late older response never clears a newer identity;
-  kept on other errors): a completed execution that bumped the version
+  (cleared on receipt, on a definitive stale-plan answer, or on the
+  TERMINAL outcomes-unrecorded answer (round-20: that key can never
+  replay, so keeping the entry would loop on it forever even after
+  version bumps) — in all cases ONLY when the stored identity exactly
+  matches the completing request, so a late older response never clears
+  a newer identity; kept on other (retryable) errors). The GUI
+  recognises the terminal answer by the anchored `outcomes_unrecorded:`
+  reason prefix: `ContractError` has no dedicated variant for this job
+  error (retryable `ExecutionFailed` shares `Internal`), so the anchored
+  prefix is the same machine-signal convention as `stale plan:`, matched
+  by prefix only, never by free-text substring. A completed execution
+  that bumped the version
   before the GUI received its result therefore still replays under the
   original key instead of minting a fresh one. If persisting the
   identity FAILS, dispatch does not happen (fail closed, error
@@ -260,8 +277,17 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   opened carries the structured kind `attempted_delete_failed`
   (ACCESS_DENIED at the delete attempt included) and maps to `failed`
   with the fixed code `delete_failed` at the plan bridge — an attempted
-  deletion that failed is never reported as a deliberate skip, while
-  pre-removal policy revalidation and lock conflicts that prevented
+  deletion that failed is never reported as a deliberate skip. For a
+  directory whose contents were PARTIALLY cleaned (round-20), a recorded
+  attempted-delete failure likewise reports the root as `skipped` with
+  kind `attempted_delete_failed` and the partial deleted bytes accounted,
+  regardless of sibling order or of siblings already deleted — never as a
+  full `deleted` success — and whole-cache leftover handling preserves
+  that kind instead of collapsing it to a generic skip, so the bridge
+  still maps it to `failed`/`delete_failed`. An all-deleted root stays
+  `deleted`, and an ordinary skip (e.g. `locked`) beside a deleted
+  sibling keeps its prior semantics. Pre-removal policy revalidation and
+  lock conflicts that prevented
   any attempt (`locked`, kind `locked`) stay `skipped`. The bridge
   maps by structured kind ONLY, never by substring-matching free-text
   reasons (a skipped child's path may literally contain the words

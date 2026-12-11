@@ -48,8 +48,16 @@ pub(crate) fn map_error(err: JobError) -> ContractError {
             reason: "execution failed; retry with the original idempotency key (recorded outcomes may be preserved on the claim)"
                 .into(),
         },
+        // Round-20 (MINOR-1): the GUI clears its persisted outstanding
+        // execution identity on this TERMINAL answer (retrying the key
+        // can never replay). `ContractError` has no dedicated variant
+        // for a job error — retryable `ExecutionFailed` shares
+        // `Internal` — so the anchored `outcomes_unrecorded:` reason
+        // prefix is the stable machine signal, the same convention as
+        // the `stale plan:` prefix above. The GUI matches the prefix
+        // only (never a free-text substring); see ADR 0007.
         JobError::OutcomesUnrecorded => ContractError::Internal {
-            reason: "execution outcomes were not recorded; removal may have occurred and cannot be replayed; rescan before making a new decision"
+            reason: "outcomes_unrecorded: execution outcomes were not recorded; removal may have occurred and cannot be replayed; rescan before making a new decision"
                 .into(),
         },
         JobError::AbandonFailed { owner_kind } => ContractError::Internal {
@@ -275,6 +283,10 @@ mod tests {
         let ContractError::Internal { reason } = mapped else {
             panic!("expected Internal, got {mapped:?}");
         };
+        assert!(
+            reason.starts_with("outcomes_unrecorded:"),
+            "anchored terminal prefix is the GUI clear signal: {reason}"
+        );
         assert!(reason.contains("not recorded"), "text: {reason}");
         assert!(
             reason.contains("removal may have occurred"),

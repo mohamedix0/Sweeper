@@ -6,6 +6,7 @@ import {
   clearPendingExecution,
   loadPendingExecution,
   resolvePendingExecution,
+  savePendingExecution,
   stableExecutionKey,
 } from './AgentScanJobs';
 import type { ScanJob, ScanReportPage, SweeperClient } from '../api/client';
@@ -34,6 +35,17 @@ function makeJob(overrides: Partial<ScanJob> = {}): ScanJob {
     planVersion: '1',
     categories: [],
     ...overrides,
+  };
+}
+
+/** The bridge's TERMINAL outcomes-unrecorded contract error (round-20). */
+function outcomesUnrecordedError() {
+  return {
+    code: 'internal',
+    details: {
+      reason:
+        'outcomes_unrecorded: execution outcomes were not recorded; removal may have occurred and cannot be replayed; rescan before making a new decision',
+    },
   };
 }
 
@@ -904,6 +916,90 @@ describe('AgentScanJobs', () => {
     expect(loadPendingExecution({ jobId: JOB_ID })).toEqual({
       planVersion: '7',
       idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+    });
+    window.localStorage.clear();
+  });
+
+  // Round-20 (MINOR-1): the TERMINAL outcomes-unrecorded answer clears
+  // the outstanding entry for that job (same exact-match clear as
+  // stale-plan); a retryable execution-failed answer keeps it.
+  it('clears the persisted key on outcomes-unrecorded but keeps it on retryable errors', async () => {
+    window.localStorage.clear();
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', planVersion: '7' });
+    const terminalExecute = vi.fn<SweeperClient['executeScanJobPlan']>(async () => {
+      throw outcomesUnrecordedError();
+    });
+    const terminalRender = render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan: terminalExecute,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/were not recorded/)).toBeTruthy();
+    expect(loadPendingExecution({ jobId: JOB_ID })).toBeNull();
+    terminalRender.unmount();
+
+    const retryableExecute = vi.fn<SweeperClient['executeScanJobPlan']>(async () => {
+      throw {
+        code: 'internal',
+        details: {
+          reason:
+            'execution failed; retry with the original idempotency key (recorded outcomes may be preserved on the claim)',
+        },
+      };
+    });
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan: retryableExecute,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/retry with the original idempotency key/)).toBeTruthy();
+    expect(loadPendingExecution({ jobId: JOB_ID })).toEqual({
+      planVersion: '7',
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+    });
+    window.localStorage.clear();
+  });
+
+  // Round-20 (MINOR-1): a terminal answer for an OLDER request must not
+  // clear a NEWER outstanding identity stored while it was in flight.
+  it('outcomes-unrecorded for an older request does not clear a newer identity', async () => {
+    window.localStorage.clear();
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', planVersion: '7' });
+    const newer = {
+      jobId: JOB_ID,
+      planVersion: '8',
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '8' }),
+    };
+    const execute = vi.fn<SweeperClient['executeScanJobPlan']>(async () => {
+      savePendingExecution(newer);
+      throw outcomesUnrecordedError();
+    });
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan: execute,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/were not recorded/)).toBeTruthy();
+    expect(loadPendingExecution({ jobId: JOB_ID })).toEqual({
+      planVersion: newer.planVersion,
+      idempotencyKey: newer.idempotencyKey,
     });
     window.localStorage.clear();
   });

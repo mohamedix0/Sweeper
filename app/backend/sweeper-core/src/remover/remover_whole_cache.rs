@@ -11,12 +11,14 @@ use super::{
 
 /// Outcome for a whole-cache clean whose root still holds entries after the
 /// content sweep. The cache was not fully removed, so it is reported Skipped,
-/// but the bytes already deleted are carried into the report.
-pub(super) fn whole_cache_partial_outcome(bytes: u64) -> ProcessOutcome {
+/// but the bytes already deleted are carried into the report. The contents
+/// sweep's structured kind survives leftover handling (round-20 MAJOR-1):
+/// an `AttemptedDeleteFailed` child is never collapsed to a generic skip.
+pub(super) fn whole_cache_partial_outcome(bytes: u64, kind: ItemOutcomeKind) -> ProcessOutcome {
     ProcessOutcome::Skipped(
         "Skipped: whole-cache not fully cleaned (entries remain in cache root)".to_string(),
         bytes,
-        ItemOutcomeKind::SkippedOther,
+        kind,
     )
 }
 
@@ -42,4 +44,32 @@ pub(super) fn age_check_applies(
         && inspection.reparse_tag == 0
         && matches!(inspection.reparse, ReparseTagClass::NotReparse);
     !emptied_directory_carve_out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{whole_cache_partial_outcome, ItemOutcomeKind, ProcessOutcome};
+
+    /// Round-20 (MAJOR-1): whole-cache leftover handling preserves the
+    /// contents sweep's kind and partial bytes end-to-end — an attempted
+    /// delete failure is never flattened to a generic skip here.
+    #[test]
+    fn whole_cache_partial_preserves_attempted_kind_and_bytes() {
+        let outcome = whole_cache_partial_outcome(7, ItemOutcomeKind::AttemptedDeleteFailed);
+        assert!(matches!(
+            outcome,
+            ProcessOutcome::Skipped(_, 7, ItemOutcomeKind::AttemptedDeleteFailed)
+        ));
+    }
+
+    /// Round-20 (MAJOR-1): an ordinary skip kind likewise survives
+    /// leftover handling unchanged (no upgrade, no downgrade).
+    #[test]
+    fn whole_cache_partial_preserves_locked_kind_and_bytes() {
+        let outcome = whole_cache_partial_outcome(7, ItemOutcomeKind::Locked);
+        assert!(matches!(
+            outcome,
+            ProcessOutcome::Skipped(_, 7, ItemOutcomeKind::Locked)
+        ));
+    }
 }

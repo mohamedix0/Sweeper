@@ -105,9 +105,13 @@ impl ContentsState {
     /// reported as Skipped with that reason. `deleted_any` (not a zero byte
     /// count) distinguishes this from a zero-byte file that was really removed:
     /// a genuinely empty root has no skip reason and still finalizes as
-    /// `Deleted(0)`.
+    /// `Deleted(0)`. An attempted-delete failure is the exception
+    /// (round-20 MAJOR-1): it reports Skipped with its structured kind and
+    /// the partial deleted bytes REGARDLESS of `deleted_any`, so a deleted
+    /// sibling can never mask a failed delete attempt as a full success.
     pub(super) fn final_outcome(&self) -> CleanContentsResult {
-        if !self.deleted_any {
+        let attempted_failed = self.skipped_kind == super::ItemOutcomeKind::AttemptedDeleteFailed;
+        if attempted_failed || !self.deleted_any {
             if let Some(reason) = &self.skipped_reason {
                 return self.skipped(reason.clone());
             }
@@ -872,5 +876,62 @@ mod tests {
         let (reason, kind) = root_skip(&state);
         assert_eq!(kind, ItemOutcomeKind::Locked);
         assert!(reason.contains("locked A"), "first skip wins: {reason}");
+    }
+
+    fn root_skip_bytes(state: &ContentsState) -> (u64, ItemOutcomeKind) {
+        match state.final_outcome().outcome {
+            super::ProcessOutcome::Skipped(_, bytes, kind) => (bytes, kind),
+            _ => panic!("expected root Skipped outcome"),
+        }
+    }
+
+    /// Round-20 (MAJOR-1): a deleted sibling must not mask a later
+    /// attempted-delete failure — the root reports Skipped with the
+    /// AttemptedDeleteFailed kind and the partial deleted bytes.
+    #[test]
+    fn deleted_then_attempted_failure_root_is_attempted_with_partial_bytes() {
+        let mut state = ContentsState::new("C:\\Temp\\root");
+        state.deleted_bytes = 11;
+        state.deleted_any = true;
+        state.record_skipped_with_kind(
+            "Skipped: delete failed: access denied (os error 5)".into(),
+            ItemOutcomeKind::AttemptedDeleteFailed,
+        );
+        assert_eq!(
+            root_skip_bytes(&state),
+            (11, ItemOutcomeKind::AttemptedDeleteFailed)
+        );
+        assert!(state.final_outcome().deleted_any);
+    }
+
+    /// Round-20 (MAJOR-1): attempted-delete failure first, deleted
+    /// sibling after — same Skipped/Attempted root, order-independent.
+    #[test]
+    fn attempted_failure_then_deleted_root_is_attempted_with_partial_bytes() {
+        let mut state = ContentsState::new("C:\\Temp\\root");
+        state.record_skipped_with_kind(
+            "Skipped: delete failed: access denied (os error 5)".into(),
+            ItemOutcomeKind::AttemptedDeleteFailed,
+        );
+        state.deleted_bytes = 11;
+        state.deleted_any = true;
+        assert_eq!(
+            root_skip_bytes(&state),
+            (11, ItemOutcomeKind::AttemptedDeleteFailed)
+        );
+        assert!(state.final_outcome().deleted_any);
+    }
+
+    /// Round-20 (MAJOR-1): with every entry deleted and no attempted
+    /// failure, the root still finalizes as Deleted with its bytes.
+    #[test]
+    fn all_deleted_root_stays_deleted_with_bytes() {
+        let mut state = ContentsState::new("C:\\Temp\\root");
+        state.deleted_bytes = 11;
+        state.deleted_any = true;
+        assert!(matches!(
+            state.final_outcome().outcome,
+            super::ProcessOutcome::Deleted(11)
+        ));
     }
 }

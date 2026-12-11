@@ -185,11 +185,25 @@ fn root_is_empty(item_path: &Path) -> bool {
 /// A whole-cache is all-or-nothing (leftovers mean it was not fully cleaned, so
 /// report Skipped with the already-deleted bytes). Tier 3 project directories
 /// keep their existing Deleted outcome.
-fn leftover_entries_outcome(item: &ValidatedItem, bytes: u64) -> ProcessOutcome {
+fn leftover_entries_outcome(
+    item: &ValidatedItem,
+    bytes: u64,
+    contents_kind: ItemOutcomeKind,
+) -> ProcessOutcome {
     if matches!(item.source, ValidatedSource::WholeCache { .. }) {
-        whole_cache_partial_outcome(bytes)
+        whole_cache_partial_outcome(bytes, contents_kind)
     } else {
         ProcessOutcome::Deleted(bytes)
+    }
+}
+
+/// Structured kind recorded by the contents sweep, for whole-cache
+/// leftover handling (round-20 MAJOR-1). A `Deleted` contents outcome
+/// recorded no skip kind; a `Skipped` one carries its kind through.
+fn contents_outcome_kind(contents: &CleanContentsResult) -> ItemOutcomeKind {
+    match &contents.outcome {
+        ProcessOutcome::Skipped(_, _, kind) => *kind,
+        ProcessOutcome::Deleted(_) | ProcessOutcome::Aborted(_, _) => ItemOutcomeKind::SkippedOther,
     }
 }
 
@@ -224,7 +238,8 @@ fn remove_root_after_contents(
         return Ok(outcome);
     }
     if !root_is_empty(fin.item_path) {
-        return Ok(leftover_entries_outcome(fin.item, fin.bytes));
+        let kind = contents_outcome_kind(fin.contents);
+        return Ok(leftover_entries_outcome(fin.item, fin.bytes, kind));
     }
     let result = delete_path_entry_allowing_root(DeleteRootAllowingRootRequest {
         item: fin.item,

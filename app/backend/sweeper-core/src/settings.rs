@@ -497,19 +497,37 @@ fn settings_temp_path(path: &Path) -> PathBuf {
     temp
 }
 
+/// Write the initialization marker beside `path`; its failure is the
+/// error the caller surfaces (round-15 #1/#2).
+fn write_initialization_marker(path: &Path) -> Result<(), String> {
+    fs::write(
+        initialization_marker_path(path),
+        SETTINGS_INITIALIZED_MARKER_CONTENT,
+    )
+    .map_err(|e| format!("failed to write settings initialization marker: {e}"))
+}
+
 /// Persist settings JSON to disk safely (creates parent directories).
 ///
-/// The initialization marker beside the settings file is established
-/// BEFORE the settings replacement commits (round-15 #1): a marker
+/// When a settings file ALREADY exists, the initialization marker is
+/// established BEFORE the replacement commits (round-15 #1): a marker
 /// failure (e.g. the marker path is a directory) fails the save with
-/// the OLD settings file untouched, so disk and the caller's
-/// in-memory settings can never diverge. The new JSON is then written
-/// to a sibling temp file and renamed over `settings.json`
-/// (round-16 #6): a mid-write failure leaves the previous file
-/// byte-identical (or absent only if it never existed) instead of a
-/// truncated partial file, and the error still propagates. A failed
-/// temp write may leave the temp sibling behind; the next save
-/// truncates and reuses it.
+/// the OLD settings file untouched, so disk and the caller's in-memory
+/// settings can never diverge. On the FIRST save (round-20 MINOR-2)
+/// there is no old file to protect, so the marker is established only
+/// AFTER the temp+rename commit: a failed first save (e.g. the temp
+/// write is blocked) leaves neither a settings file nor a marker, and
+/// the next load stays a warning-free genuine first run instead of
+/// being poisoned into the lost-settings path forever. The narrow
+/// first-save crash window (rename committed, marker not yet written)
+/// is safe: the next load takes the present-file path, which
+/// establishes the marker then (round-15 #2) and warns if it cannot.
+/// The new JSON is written to a sibling temp file and renamed over
+/// `settings.json` (round-16 #6): a mid-write failure leaves the
+/// previous file byte-identical (or absent only if it never existed)
+/// instead of a truncated partial file, and the error still
+/// propagates. A failed temp write may leave the temp sibling behind;
+/// the next save truncates and reuses it.
 pub fn persist_settings_json<T>(path: &Path, settings: &T) -> Result<(), String>
 where
     T: Serialize,
@@ -519,14 +537,17 @@ where
     }
     let json = serde_json::to_string_pretty(settings)
         .map_err(|e| format!("failed to serialize settings: {e}"))?;
-    fs::write(
-        initialization_marker_path(path),
-        SETTINGS_INITIALIZED_MARKER_CONTENT,
-    )
-    .map_err(|e| format!("failed to write settings initialization marker: {e}"))?;
+    let had_settings_file = path.is_file();
+    if had_settings_file {
+        write_initialization_marker(path)?;
+    }
     let temp_path = settings_temp_path(path);
     fs::write(&temp_path, json.as_bytes()).map_err(|e| format!("failed to write settings: {e}"))?;
-    fs::rename(&temp_path, path).map_err(|e| format!("failed to write settings: {e}"))
+    fs::rename(&temp_path, path).map_err(|e| format!("failed to write settings: {e}"))?;
+    if !had_settings_file {
+        write_initialization_marker(path)?;
+    }
+    Ok(())
 }
 
 /// Load settings JSON from disk.
@@ -737,6 +758,63 @@ mod tests {
         );
         assert!(reloaded.warnings.is_empty(), "recovered load is clean");
         assert!(!temp_path.exists(), "atomic rename consumes the temp file");
+    }
+
+    /// Round-20 (MINOR-2): a FAILED first-ever save (temp write blocked)
+    /// must not poison first-run detection — no settings file and no
+    /// initialization marker are committed, so a later load is still a
+    /// warning-free genuine first run instead of the loss-warning path.
+    #[test]
+    fn failed_first_save_leaves_no_file_or_marker_and_loads_warning_free() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::create_dir(dir.path().join("settings.json.tmp")).expect("temp path as directory");
+        let new = SweeperSettings {
+            min_age_hours: 168,
+            ..SweeperSettings::default()
+        };
+        let err = persist_settings_json(&path, &new).expect_err("first save must fail");
+        assert!(
+            err.contains("failed to write settings"),
+            "error names settings write: {err}"
+        );
+        assert!(!path.exists(), "no settings file committed");
+        assert!(
+            !path.with_extension("initialized").exists(),
+            "failed first save must not stamp the marker"
+        );
+        let loaded = SweeperSettings::load_untrusted(&path);
+        assert_eq!(loaded.settings, SweeperSettings::default());
+        assert!(
+            loaded.warnings.is_empty(),
+            "later load stays a warning-free first run: {:?}",
+            loaded.warnings
+        );
+    }
+
+    /// Round-20 (MINOR-2): a SUCCESSFUL first save still stamps the
+    /// marker (after the commit), so losing the file afterwards warns
+    /// exactly like the round-13 saved-then-lost path.
+    #[test]
+    fn successful_first_save_then_lost_file_warns_on_load() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let saved = SweeperSettings {
+            min_age_hours: 168,
+            ..SweeperSettings::default()
+        };
+        persist_settings_json(&path, &saved).expect("first save succeeds");
+        assert!(
+            path.with_extension("initialized").is_file(),
+            "successful first save stamps the marker"
+        );
+        std::fs::rename(&path, dir.path().join("lost.json")).expect("simulate file loss");
+        let loaded = SweeperSettings::load_untrusted(&path);
+        assert_eq!(loaded.settings, SweeperSettings::default());
+        assert!(
+            !loaded.warnings.is_empty(),
+            "loss after a committed first save must warn"
+        );
     }
 
     /// A present-but-corrupt settings file keeps its warning, so fresh

@@ -36,13 +36,43 @@ export type { PendingExecutionRequest } from './pendingExecution';
  * Any other error keeps the entry — the result may not have arrived.
  */
 function isStalePlanError(args: { error: unknown }): boolean {
-  const { error: e } = args;
+  return contractReasonStartsWith({ error: args.error, prefix: 'stale plan' });
+}
+
+/**
+ * Anchored machine prefix of the TERMINAL outcomes-unrecorded GUI
+ * error (round-20 MINOR-1). `ContractError` has no dedicated variant
+ * for this job error (retryable execution failures share the
+ * `internal` code), so — exactly like the `stale plan:` prefix above —
+ * the bridge stamps a stable prefix at the START of the reason and
+ * the GUI matches that prefix only, never a free-text substring
+ * (ADR 0007). Retryable errors keep the outstanding entry.
+ */
+const OUTCOMES_UNRECORDED_REASON_PREFIX = 'outcomes_unrecorded:';
+
+function isOutcomesUnrecordedError(args: { error: unknown }): boolean {
+  return contractReasonStartsWith({
+    error: args.error,
+    prefix: OUTCOMES_UNRECORDED_REASON_PREFIX,
+  });
+}
+
+/**
+ * Whether the error's machine reason (contract details, else the
+ * Error message) starts with the anchored `prefix`. Anchoring is the
+ * signal: only the bridge's own mapping produces these prefixes.
+ */
+function contractReasonStartsWith(args: {
+  error: unknown;
+  prefix: string;
+}): boolean {
+  const { error: e, prefix } = args;
   if (typeof e !== 'object' || e === null) return false;
   const details = (e as { details?: { reason?: unknown } }).details;
   if (typeof details?.reason === 'string') {
-    return details.reason.startsWith('stale plan');
+    return details.reason.startsWith(prefix);
   }
-  return e instanceof Error && e.message.startsWith('stale plan');
+  return e instanceof Error && e.message.startsWith(prefix);
 }
 
 function isActiveStatus(args: { status: ScanJob['status'] }): boolean {
@@ -482,11 +512,13 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
   // before the GUI receives its result, a reopened GUI resends the
   // ORIGINAL (version, key) pair and replays the recorded outcomes
   // instead of minting a fresh key that re-runs removal. The stored
-  // entry clears when the result arrives (success, or a definitive
-  // stale-plan answer); other errors keep it for a same-identity
-  // retry. A legitimately new execution (entry cleared) derives the
-  // fresh key for the now-current version. A stale-plan error
-  // surfaces inline via runAction's action-error notice.
+  // entry clears when the result arrives (success, a definitive
+  // stale-plan answer, or the terminal outcomes-unrecorded answer —
+  // round-20 MINOR-1: that key can never replay, so leaving the entry
+  // would loop on it forever); other errors keep it for a
+  // same-identity retry. A legitimately new execution (entry cleared)
+  // derives the fresh key for the now-current version. A stale-plan
+  // error surfaces inline via runAction's action-error notice.
   const onExecute = async (jobId: string, planVersion: string) => {
     setExecutionNotice(null);
     await runAction(async () => {
@@ -508,7 +540,10 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
         setExecutionNotice(summarizeExecution(result.results));
         await reload();
       } catch (e) {
-        if (isStalePlanError({ error: e })) {
+        if (
+          isStalePlanError({ error: e }) ||
+          isOutcomesUnrecordedError({ error: e })
+        ) {
           clearPendingExecution({
             jobId,
             planVersion: request.planVersion,

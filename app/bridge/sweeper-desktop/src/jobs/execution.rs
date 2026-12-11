@@ -1021,7 +1021,9 @@ mod tests {
     use super::super::model::{StoredFileIdentity, StoredReportItem};
     use super::super::profile::profile_by_name;
     use super::super::store::JobStore;
-    use super::{production_clean_runner_with_journal, CleanRunner, ExecutePlanParams};
+    use super::{
+        map_clean_outcome, production_clean_runner_with_journal, CleanRunner, ExecutePlanParams,
+    };
     use crate::jobs::{
         config_fingerprint, CreateJobParams, FinishJobParams, JobOutcome, JobProgress,
     };
@@ -3552,6 +3554,24 @@ mod tests {
         assert_item_reason(&result, "item-1", "link_point");
         assert_item_status(&result, "item-2", "failed");
         assert_item_reason(&result, "item-2", "delete_failed");
+    }
+
+    /// Round-20 (MAJOR-1): a partial-contents result (some siblings
+    /// deleted, bytes accounted) whose kind is AttemptedDeleteFailed
+    /// maps to Failed/`delete_failed` at the bridge — never Deleted.
+    #[test]
+    fn partial_attempted_delete_failure_maps_to_failed() {
+        let result = sweeper_core::remover::ItemCleanResult {
+            id: "item-1".to_string(),
+            path: "fixture.tmp".to_string(),
+            status: "Skipped".to_string(),
+            reason: "Skipped: delete failed: access denied (os error 5)".to_string(),
+            outcome_kind: sweeper_core::remover::ItemOutcomeKind::AttemptedDeleteFailed,
+            bytes_deleted: 42,
+        };
+        let mapped = map_clean_outcome(&result);
+        assert_eq!(mapped.status.label(), "failed");
+        assert_eq!(mapped.reason.as_deref(), Some("delete_failed"));
     }
 
     struct LostSavedSettings {
