@@ -135,54 +135,76 @@ pub fn execute_plan(
         now_unix_secs: params.now_unix_secs,
         lock_deadline: params.lock_deadline,
     })?;
-    let owner_pairing = match &claim {
+    match claim {
         ExecutionClaim::Replay {
             plan_version,
             results,
             pairing_id,
             finalized,
-        } => {
-            // A preserved (abandoned-with-outcomes) replay must complete
-            // its bookkeeping BEFORE success is returned, so the plan
-            // version and audit trail reflect the returned results. A
-            // failed finalize errors instead of presenting success; the
-            // outcomes stay preserved for the next retry.
-            if !finalized {
-                finalize_preserved_bounded(store, &params, pairing_id, results.clone())?;
-            }
-            return Ok(PlanExecution {
-                job_id: params.job_id.to_string(),
-                plan_version: *plan_version,
-                idempotency_key: params.idempotency_key.trim().to_string(),
-                replayed: true,
-                results: results.clone(),
-            });
-        }
-        ExecutionClaim::Claimed { pairing_id, .. } => pairing_id.clone(),
-    };
+        } => replay_execution(
+            store,
+            &params,
+            plan_version,
+            &pairing_id,
+            finalized,
+            results,
+        ),
+        ExecutionClaim::Claimed { pairing_id, .. } => execute_claimed(store, &params, &pairing_id),
+    }
+}
+
+/// Replay phase of [`execute_plan`]: a preserved
+/// (abandoned-with-outcomes) replay must complete its bookkeeping BEFORE
+/// success is returned, so the plan version and audit trail reflect the
+/// returned results. A failed finalize errors instead of presenting
+/// success; the outcomes stay preserved for the next retry.
+fn replay_execution(
+    store: &JobStore,
+    params: &ExecutePlanParams<'_>,
+    plan_version: u64,
+    pairing_id: &str,
+    finalized: bool,
+    results: Vec<ItemExecutionResult>,
+) -> Result<PlanExecution, JobError> {
+    if !finalized {
+        finalize_preserved_bounded(store, params, pairing_id, results.clone())?;
+    }
+    Ok(PlanExecution {
+        job_id: params.job_id.to_string(),
+        plan_version,
+        idempotency_key: params.idempotency_key.trim().to_string(),
+        replayed: true,
+        results,
+    })
+}
+
+/// Fresh-claim phase of [`execute_plan`]: fail closed on an unfaithful
+/// settings read, otherwise evaluate + run + complete, releasing the
+/// claim on every error path (honestly, via [`release_claim`]).
+fn execute_claimed(
+    store: &JobStore,
+    params: &ExecutePlanParams<'_>,
+    owner_pairing: &str,
+) -> Result<PlanExecution, JobError> {
     // Fail closed on an unfaithful settings read: release the claim and
     // refuse before any evaluation or remover invocation. (Replay above
     // already returned, so recorded results stay readable.)
     if params.settings_read_failed {
-        if abandon_claimed(store, &params, &owner_pairing).is_err() {
-            return Err(abandon_failed_error(&params));
-        }
+        release_claim(store, params, owner_pairing)?;
         return Err(JobError::SettingsUnavailable);
     }
-    let results = match run_claimed_execution(store, &params) {
+    let results = match run_claimed_execution(store, params) {
         Ok(results) => results,
         Err(error) => {
             // Release the claim so a retry is not blocked forever; the
             // plan version is unchanged and nothing was recorded. If the
             // release write itself fails, say so honestly instead of
             // claiming the claim was released.
-            if abandon_claimed(store, &params, &owner_pairing).is_err() {
-                return Err(abandon_failed_error(&params));
-            }
+            release_claim(store, params, owner_pairing)?;
             return Err(error);
         }
     };
-    complete_execution_bounded(store, &params, &owner_pairing, results.clone())?;
+    complete_execution_bounded(store, params, owner_pairing, results.clone())?;
     Ok(PlanExecution {
         job_id: params.job_id.to_string(),
         plan_version: params.expected_plan_version,
@@ -190,6 +212,16 @@ pub fn execute_plan(
         replayed: false,
         results,
     })
+}
+
+/// Release one claim, mapping a failed release write to the fixed
+/// `AbandonFailed` error (never a false confirmed-release).
+fn release_claim(
+    store: &JobStore,
+    params: &ExecutePlanParams<'_>,
+    owner_pairing: &str,
+) -> Result<(), JobError> {
+    abandon_claimed(store, params, owner_pairing).map_err(|_| abandon_failed_error(params))
 }
 
 /// The fixed `AbandonFailed` error for one execution: its owner kind is
@@ -1233,6 +1265,107 @@ mod tests {
         }
     }
 
+    /// A single-item sandbox job arranged end-to-end (fixture, store,
+    /// completed plan, trust rule, agent approval) with its call counter
+    /// and decided plan version: the shared arrange phase of the
+    /// single-item execution tests.
+    struct SingleApprovedJob {
+        fixture: SandboxFixture,
+        store: JobStore,
+        job_id: String,
+        calls: Arc<AtomicUsize>,
+        version: u64,
+    }
+
+    fn single_approved_job(category: &str, risk: Risk, rule_risk: &str) -> SingleApprovedJob {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let approved = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.file,
+            root: &fixture.root,
+            category,
+            risk,
+            rule_risk,
+        });
+        SingleApprovedJob {
+            fixture,
+            store,
+            job_id: approved.job_id,
+            calls: approved.calls,
+            version: approved.version,
+        }
+    }
+
+    /// Like [`single_approved_job`], but the caller supplies the stored
+    /// item (built against `fixture`) — for tests that mutate the item
+    /// before completion (e.g. stripping its file identity).
+    fn single_approved_job_from_item(
+        fixture: SandboxFixture,
+        item: StoredReportItem,
+        category: &str,
+        rule_risk: &str,
+    ) -> SingleApprovedJob {
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(&store, "pairing-1", vec![item]);
+        let _ = store.replace_trust_rules(vec![rule(category, rule_risk)], 1500);
+        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
+        let version = store.plan_version(&job_id).expect("version");
+        SingleApprovedJob {
+            fixture,
+            store,
+            job_id,
+            calls: Arc::new(AtomicUsize::new(0)),
+            version,
+        }
+    }
+
+    /// Assert one item's outcome status label.
+    fn assert_item_status(result: &crate::jobs::PlanExecution, item_id: &str, status: &str) {
+        assert_eq!(outcome(result, item_id).status.label(), status);
+    }
+
+    /// Assert one item's fixed reason code.
+    fn assert_item_reason(result: &crate::jobs::PlanExecution, item_id: &str, reason: &str) {
+        assert_eq!(outcome(result, item_id).reason.as_deref(), Some(reason));
+    }
+
+    /// Assert the shared preserved-replay tail: recorded replay, the
+    /// single item deleted, removal ran exactly once.
+    fn assert_preserved_replay(replay: &crate::jobs::PlanExecution, calls: &AtomicUsize) {
+        assert!(replay.replayed);
+        assert_eq!(outcome(replay, "item-1").status.label(), "deleted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
+    }
+
+    /// The mixed-outcome assertions of
+    /// `execution_deletes_only_approved_sufficient_items`.
+    fn assert_mixed_execution_outcomes(
+        result: &crate::jobs::PlanExecution,
+        store: &JobStore,
+        calls: &AtomicUsize,
+    ) {
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "only the sufficient item runs"
+        );
+        assert_eq!(outcome(result, "item-safe").status.label(), "deleted");
+        let caution = outcome(result, "item-caution");
+        assert_eq!(caution.status.label(), "skipped");
+        assert_eq!(
+            caution.reason.as_deref(),
+            Some("pending_local_confirmation")
+        );
+        let rejected = outcome(result, "item-rejected");
+        assert_eq!(rejected.status.label(), "skipped");
+        assert_eq!(rejected.reason.as_deref(), Some("rejected"));
+        assert_eq!(
+            store.list_pending_notifications().expect("pending").len(),
+            1
+        );
+    }
+
     #[test]
     fn execution_deletes_only_approved_sufficient_items() {
         let fixture = sandbox_fixture();
@@ -1278,47 +1411,33 @@ mod tests {
         })
         .expect("execute");
 
+        assert_mixed_execution_outcomes(&result, &store, &calls);
+    }
+
+    fn assert_replay_without_rerun(
+        first: &crate::jobs::PlanExecution,
+        replay: &crate::jobs::PlanExecution,
+        calls: &AtomicUsize,
+    ) {
+        assert!(replay.replayed);
+        assert_eq!(replay.results, first.results);
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
-            "only the sufficient item runs"
-        );
-        assert_eq!(outcome(&result, "item-safe").status.label(), "deleted");
-        let caution = outcome(&result, "item-caution");
-        assert_eq!(caution.status.label(), "skipped");
-        assert_eq!(
-            caution.reason.as_deref(),
-            Some("pending_local_confirmation")
-        );
-        let rejected = outcome(&result, "item-rejected");
-        assert_eq!(rejected.status.label(), "skipped");
-        assert_eq!(rejected.reason.as_deref(), Some("rejected"));
-        assert_eq!(
-            store.list_pending_notifications().expect("pending").len(),
-            1
+            "replay must not re-run removal"
         );
     }
 
     #[test]
     fn execution_replay_returns_recorded_results_without_rerunning() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let runner = fake_runner(Arc::clone(&calls));
-        let version = store.plan_version(&job_id).expect("version");
 
         let first = execute(ExecuteSpec {
             store: &store,
@@ -1339,33 +1458,18 @@ mod tests {
             min_age_hours: 0,
         })
         .expect("replay");
-        assert!(replay.replayed);
-        assert_eq!(replay.results, first.results);
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "replay must not re-run removal"
-        );
+        assert_replay_without_rerun(&first, &replay, &calls);
     }
 
     #[test]
     fn stale_plan_execution_deletes_nothing() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let SingleApprovedJob {
+            fixture,
+            store,
+            job_id,
+            calls,
+            ..
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let runner = fake_runner(Arc::clone(&calls));
 
         let err = execute(ExecuteSpec {
@@ -1396,13 +1500,14 @@ mod tests {
             root: &fixture.root,
         });
         stored.file_identity = None;
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(&store, "pairing-1", vec![stored]);
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let SingleApprovedJob {
+            fixture,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job_from_item(fixture, stored, "user-temp", "Safe");
         let runner = fake_runner(Arc::clone(&calls));
-        let version = store.plan_version(&job_id).expect("version");
 
         let result = execute(ExecuteSpec {
             store: &store,
@@ -1421,26 +1526,24 @@ mod tests {
         assert!(fixture.file.exists());
     }
 
+    fn assert_production_deletion(result: &crate::jobs::PlanExecution, fixture: &SandboxFixture) {
+        assert_eq!(outcome(result, "item-1").status.label(), "deleted");
+        assert!(!fixture.file.exists(), "approved sandbox file removed");
+        assert!(fixture.canary.exists(), "canary outside scope survives");
+        assert!(fixture.root.exists(), "target root kept (contents-only)");
+    }
+
     #[test]
     fn production_execution_deletes_sandbox_file_and_canary_survives() {
-        let fixture = sandbox_fixture();
+        let SingleApprovedJob {
+            fixture,
+            store,
+            job_id,
+            version,
+            ..
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let journal_dir = fixture.root.parent().expect("parent").join("journal");
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
         let runner = production_clean_runner_with_journal(Some(journal_dir));
-        let version = store.plan_version(&job_id).expect("version");
 
         let result = execute(ExecuteSpec {
             store: &store,
@@ -1451,37 +1554,25 @@ mod tests {
             min_age_hours: 0,
         })
         .expect("execute");
-        assert_eq!(outcome(&result, "item-1").status.label(), "deleted");
-        assert!(!fixture.file.exists(), "approved sandbox file removed");
-        assert!(fixture.canary.exists(), "canary outside scope survives");
-        assert!(fixture.root.exists(), "target root kept (contents-only)");
+        assert_production_deletion(&result, &fixture);
     }
 
     #[test]
     fn production_execution_skips_replaced_file_by_identity() {
-        let fixture = sandbox_fixture();
+        let SingleApprovedJob {
+            fixture,
+            store,
+            job_id,
+            version,
+            ..
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let journal_dir = fixture.root.parent().expect("parent").join("journal");
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
         // Replace the file at the same path (different filesystem object).
         let moved = fixture.root.join("moved-away.tmp");
         std::fs::rename(&fixture.file, &moved).expect("move original away");
         std::fs::write(&fixture.file, b"replacement").expect("write replacement");
 
         let runner = production_clean_runner_with_journal(Some(journal_dir));
-        let version = store.plan_version(&job_id).expect("version");
         let result = execute(ExecuteSpec {
             store: &store,
             job_id: &job_id,
@@ -1501,24 +1592,15 @@ mod tests {
 
     #[test]
     fn production_execution_skips_too_recent_by_minimum_age() {
-        let fixture = sandbox_fixture();
+        let SingleApprovedJob {
+            fixture,
+            store,
+            job_id,
+            version,
+            ..
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let journal_dir = fixture.root.parent().expect("parent").join("journal");
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
         let runner = production_clean_runner_with_journal(Some(journal_dir));
-        let version = store.plan_version(&job_id).expect("version");
         // Execute "now" at the file's own wall-clock moment: a just-written
         // file is far inside a 24h Minimum Age, so moment-of-deletion
         // revalidation must skip it.
@@ -1546,20 +1628,13 @@ mod tests {
 
     #[test]
     fn tier_disabled_at_execution_skips_target_disabled_tier_on_proceeds() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let ApprovedDiskJob {
+        let SingleApprovedJob {
+            fixture,
+            store,
             job_id,
             calls,
             version,
-        } = approved_disk_job(ApprovedDiskJobSpec {
-            store: &store,
-            file: &fixture.file,
-            root: &fixture.root,
-            category: "windows-temp",
-            risk: Risk::Caution,
-            rule_risk: "Caution",
-        });
+        } = single_approved_job("windows-temp", Risk::Caution, "Caution");
         let runner = fake_runner(Arc::clone(&calls));
 
         let off = SweeperSettings {
@@ -1576,10 +1651,7 @@ mod tests {
             before_run_hook: None,
         })
         .expect("execute tier off");
-        assert_eq!(
-            outcome(&result, "item-1").reason.as_deref(),
-            Some("target_disabled")
-        );
+        assert_item_reason(&result, "item-1", "target_disabled");
         assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
         assert!(fixture.file.exists(), "file intact when tier disabled");
 
@@ -1600,27 +1672,20 @@ mod tests {
             before_run_hook: None,
         })
         .expect("execute tier on");
-        assert_eq!(outcome(&result, "item-1").status.label(), "deleted");
+        assert_item_status(&result, "item-1", "deleted");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
     fn classification_changed_risk_skips_without_running() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
         // Embedded user-temp is Safe; the stored item claims Caution.
-        let ApprovedDiskJob {
+        let SingleApprovedJob {
+            fixture,
+            store,
             job_id,
             calls,
             version,
-        } = approved_disk_job(ApprovedDiskJobSpec {
-            store: &store,
-            file: &fixture.file,
-            root: &fixture.root,
-            category: "user-temp",
-            risk: Risk::Caution,
-            rule_risk: "Caution",
-        });
+        } = single_approved_job("user-temp", Risk::Caution, "Caution");
         let runner = fake_runner(Arc::clone(&calls));
         let result = execute(ExecuteSpec {
             store: &store,
@@ -1714,10 +1779,7 @@ mod tests {
             before_run_hook: None,
         })
         .expect("execute removed");
-        assert_eq!(
-            outcome(&result, "item-1").reason.as_deref(),
-            Some("custom_path_invalid")
-        );
+        assert_item_reason(&result, "item-1", "custom_path_invalid");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(
             fixture.file.exists(),
@@ -1749,22 +1811,29 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    /// The replay assertions of
+    /// `execution_replay_returns_recorded_completed_regardless_of_presented_version`.
+    fn assert_recorded_completed_replay(
+        first: &crate::jobs::PlanExecution,
+        replay: &crate::jobs::PlanExecution,
+        version: u64,
+        calls: &AtomicUsize,
+    ) {
+        assert!(replay.replayed);
+        assert_eq!(replay.plan_version, version, "recorded plan version");
+        assert_eq!(replay.results, first.results);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no re-run");
+    }
+
     #[test]
     fn execution_replay_returns_recorded_completed_regardless_of_presented_version() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let ApprovedDiskJob {
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
             job_id,
             calls,
             version,
-        } = approved_disk_job(ApprovedDiskJobSpec {
-            store: &store,
-            file: &fixture.file,
-            root: &fixture.root,
-            category: "user-temp",
-            risk: Risk::Safe,
-            rule_risk: "Safe",
-        });
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let runner = fake_runner(Arc::clone(&calls));
         let first = execute(ExecuteSpec {
             store: &store,
@@ -1787,10 +1856,7 @@ mod tests {
             min_age_hours: 0,
         })
         .expect("replay regardless of presented version");
-        assert!(replay.replayed);
-        assert_eq!(replay.plan_version, version, "recorded plan version");
-        assert_eq!(replay.results, first.results);
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "no re-run");
+        assert_recorded_completed_replay(&first, &replay, version, &calls);
     }
 
     #[test]
@@ -1837,7 +1903,7 @@ mod tests {
             before_run_hook: None,
         })
         .expect("execute unknown denied");
-        assert_eq!(outcome(&result, "item-1").status.label(), "skipped");
+        assert_item_status(&result, "item-1", "skipped");
         assert_eq!(calls.load(Ordering::SeqCst), 0, "Unknown gated: no runner");
 
         let version = store.plan_version(&job_id).expect("version");
@@ -1860,10 +1926,7 @@ mod tests {
         // honest outcome is classification_changed, still no runner call
         // for this fixture category. The sufficient-approval gate itself
         // is proven by the direct agent_approval_sufficient tests.
-        assert_eq!(
-            outcome(&result, "item-1").reason.as_deref(),
-            Some("classification_changed")
-        );
+        assert_item_reason(&result, "item-1", "classification_changed");
     }
 
     #[test]
@@ -1934,27 +1997,18 @@ mod tests {
             min_age_hours: 0,
         })
         .expect("fresh execution after abandon");
-        assert_eq!(outcome(&result, "item-1").status.label(), "deleted");
+        assert_item_status(&result, "item-1", "deleted");
     }
 
     #[test]
     fn panicking_runner_abandons_claim_and_returns_actionable_error() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let version = store.plan_version(&job_id).expect("version");
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            version,
+            ..
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let panicky: CleanRunner = Arc::new(|_items, _opts| panic!("runner boom"));
         let err = execute(ExecuteSpec {
             store: &store,
@@ -1982,29 +2036,19 @@ mod tests {
             min_age_hours: 0,
         })
         .expect("re-run after panic abandon");
-        assert_eq!(outcome(&result, "item-1").status.label(), "deleted");
+        assert_item_status(&result, "item-1", "deleted");
     }
 
     #[test]
     fn failing_complete_execution_abandons_claim_and_is_rerunnable() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let runner = fake_runner(Arc::clone(&calls));
-        let version = store.plan_version(&job_id).expect("version");
         store.inject_complete_failures(u32::MAX);
         let err = execute(ExecuteSpec {
             store: &store,
@@ -2034,7 +2078,7 @@ mod tests {
         })
         .expect("same-key re-run after abandon");
         assert!(result.replayed, "recorded outcomes replay, not re-run");
-        assert_eq!(outcome(&result, "item-1").status.label(), "deleted");
+        assert_item_status(&result, "item-1", "deleted");
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -2044,24 +2088,14 @@ mod tests {
 
     #[test]
     fn failing_abandon_reports_claim_may_still_be_held() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let runner = fake_runner(Arc::clone(&calls));
-        let version = store.plan_version(&job_id).expect("version");
         store.inject_complete_failures(u32::MAX);
         // Persistent abandon failure: every bounded retry fails, so the
         // honesty contract (claim may still be held) must survive.
@@ -2100,24 +2134,15 @@ mod tests {
 
     #[test]
     fn complete_failure_after_real_deletion_replays_recorded_deleted_outcome() {
-        let fixture = sandbox_fixture();
+        let SingleApprovedJob {
+            fixture,
+            store,
+            job_id,
+            version,
+            ..
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let journal_dir = fixture.root.parent().expect("parent").join("journal");
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
         let runner = production_clean_runner_with_journal(Some(journal_dir));
-        let version = store.plan_version(&job_id).expect("version");
         store.inject_complete_failures(u32::MAX);
         let err = execute(ExecuteSpec {
             store: &store,
@@ -2141,7 +2166,38 @@ mod tests {
         })
         .expect("replay after abandon preserves outcome");
         assert!(replay.replayed);
-        assert_eq!(outcome(&replay, "item-1").status.label(), "deleted");
+        assert_item_status(&replay, "item-1", "deleted");
+    }
+
+    /// The shifted-phase assertions of
+    /// `custom_path_shifted_by_removed_earlier_root_skips_under_old_rule`.
+    fn assert_shifted_custom_path_skipped(
+        result: &crate::jobs::PlanExecution,
+        calls: &AtomicUsize,
+        file: &std::path::Path,
+    ) {
+        assert_eq!(outcome(result, "item-1").status.label(), "skipped");
+        assert_eq!(
+            outcome(result, "item-1").reason.as_deref(),
+            Some("category_changed")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
+        assert!(file.exists(), "file intact under shifted category");
+    }
+
+    /// The unchanged-phase assertions of
+    /// `custom_path_shifted_by_removed_earlier_root_skips_under_old_rule`.
+    fn assert_unchanged_custom_path_deleted(
+        result: &crate::jobs::PlanExecution,
+        calls: &AtomicUsize,
+    ) {
+        assert_eq!(
+            outcome(result, "item-1").status.label(),
+            "deleted",
+            "reason: {:?}",
+            outcome(result, "item-1").reason
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]
@@ -2188,13 +2244,7 @@ mod tests {
             before_run_hook: None,
         })
         .expect("execute shifted");
-        assert_eq!(outcome(&result, "item-1").status.label(), "skipped");
-        assert_eq!(
-            outcome(&result, "item-1").reason.as_deref(),
-            Some("category_changed")
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
-        assert!(fixture.file.exists(), "file intact under shifted category");
+        assert_shifted_custom_path_skipped(&result, &calls, &fixture.file);
 
         // Unchanged list [A, B]: B is still custom-path-2 and proceeds.
         let version = store.plan_version(&job_id).expect("version");
@@ -2212,13 +2262,7 @@ mod tests {
             before_run_hook: None,
         })
         .expect("execute unchanged");
-        assert_eq!(
-            outcome(&result, "item-1").status.label(),
-            "deleted",
-            "reason: {:?}",
-            outcome(&result, "item-1").reason
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_unchanged_custom_path_deleted(&result, &calls);
     }
 
     #[test]
@@ -2265,20 +2309,13 @@ mod tests {
 
     #[test]
     fn bogus_category_still_skips_unknown_category() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let ApprovedDiskJob {
+        let SingleApprovedJob {
+            fixture,
+            store,
             job_id,
             calls,
             version,
-        } = approved_disk_job(ApprovedDiskJobSpec {
-            store: &store,
-            file: &fixture.file,
-            root: &fixture.root,
-            category: "bogus-category",
-            risk: Risk::Safe,
-            rule_risk: "Safe",
-        });
+        } = single_approved_job("bogus-category", Risk::Safe, "Safe");
         let runner = fake_runner(Arc::clone(&calls));
         let result = execute(ExecuteSpec {
             store: &store,
@@ -2289,32 +2326,20 @@ mod tests {
             min_age_hours: 0,
         })
         .expect("execute bogus");
-        assert_eq!(
-            outcome(&result, "item-1").reason.as_deref(),
-            Some("unknown_category")
-        );
+        assert_item_reason(&result, "item-1", "unknown_category");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(fixture.file.exists());
     }
 
     #[test]
     fn startup_sweep_leaves_live_owner_claim_in_progress() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let version = store.plan_version(&job_id).expect("version");
+        let SingleApprovedJob {
+            fixture,
+            store,
+            job_id,
+            version,
+            ..
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         // Claimed by THIS (live) process, as a GUI execution would be.
         store
             .claim_execution(crate::jobs::ClaimExecutionParams {
@@ -2347,22 +2372,13 @@ mod tests {
 
     #[test]
     fn startup_sweep_abandons_leftover_in_progress_claims() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let version = store.plan_version(&job_id).expect("version");
+        let SingleApprovedJob {
+            fixture,
+            store,
+            job_id,
+            version,
+            ..
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         store
             .claim_execution(crate::jobs::ClaimExecutionParams {
                 job_id: &job_id,
@@ -2403,7 +2419,7 @@ mod tests {
             min_age_hours: 0,
         })
         .expect("execute after sweep");
-        assert_eq!(outcome(&result, "item-1").status.label(), "deleted");
+        assert_item_status(&result, "item-1", "deleted");
     }
 
     /// Mutate every execution record's owner pid/token inside the store
@@ -2473,7 +2489,7 @@ mod tests {
                 |state| {
                     assert_eq!(state.executions.len(), 1);
                     assert_eq!(state.executions[0].owner_pid, std::process::id());
-                    assert_eq!(state.executions[0].owner_creation_token, expected);
+                    assert_eq!(state.executions[0].owner_creation_token, expected.get());
                     (Ok(()), false)
                 },
             )
@@ -2501,7 +2517,7 @@ mod tests {
         // the pid for an unrelated process before the daemon started.
         let live_token =
             sweeper_core::elevation::current_process_creation_token().expect("current token");
-        mutate_owner_token(&store, None, Some(live_token.wrapping_add(1).max(1)));
+        mutate_owner_token(&store, None, Some(live_token.get().wrapping_add(1).max(1)));
         store.mark_interrupted_on_startup(3000).expect("sweep");
         let competing = store.claim_execution(crate::jobs::ClaimExecutionParams {
             job_id: &job_id,
@@ -2536,7 +2552,7 @@ mod tests {
         claim_one_execution(&store, &job_id, version, "exec-live");
         let live_token =
             sweeper_core::elevation::current_process_creation_token().expect("current token");
-        mutate_owner_token(&store, Some(std::process::id()), Some(live_token));
+        mutate_owner_token(&store, Some(std::process::id()), Some(live_token.get()));
         store.mark_interrupted_on_startup(3000).expect("sweep");
         let competing = store.claim_execution(crate::jobs::ClaimExecutionParams {
             job_id: &job_id,
@@ -2574,24 +2590,14 @@ mod tests {
     /// then run the first execution: it errors and abandons the claim
     /// with outcomes preserved. Returns the live arrange state.
     fn abandoned_preserved_job() -> (SandboxFixture, JobStore, String, Arc<AtomicUsize>) {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let SingleApprovedJob {
+            fixture,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let runner = fake_runner(Arc::clone(&calls));
-        let version = store.plan_version(&job_id).expect("version");
         store.inject_complete_failures(u32::MAX);
         let err = execute(ExecuteSpec {
             store: &store,
@@ -2627,24 +2633,14 @@ mod tests {
 
     #[test]
     fn transient_abandon_failure_recovers_without_restart() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let runner = fake_runner(Arc::clone(&calls));
-        let version = store.plan_version(&job_id).expect("version");
         store.inject_complete_failures(u32::MAX);
         store.inject_abandon_failures(1);
         let err = execute(ExecuteSpec {
@@ -2663,8 +2659,42 @@ mod tests {
         );
         store.inject_complete_failures(0);
         let replay = execute_key(&store, &job_id, "exec-1", &calls).expect("replay");
+        assert_preserved_replay(&replay, &calls);
+    }
+
+    /// The bookkeeping assertions after a preserved replay finalizes.
+    fn assert_preserved_finalize_bookkeeping(
+        store: &JobStore,
+        job_id: &str,
+        version_before: u64,
+        replay: &crate::jobs::PlanExecution,
+    ) {
         assert!(replay.replayed);
-        assert_eq!(outcome(&replay, "item-1").status.label(), "deleted");
+        assert_eq!(
+            store.plan_version(job_id).expect("version after replay"),
+            version_before + 1,
+            "finalizing the preserved replay bumps the plan version"
+        );
+        assert_eq!(audit_event_count(store, "plan_executed"), 1);
+        assert!(audit_event_count(store, "execution_item_outcome") >= 1);
+    }
+
+    /// The no-repeat assertions of an already-completed replay.
+    fn assert_completed_replay_is_noop(
+        store: &JobStore,
+        job_id: &str,
+        version_before: u64,
+        again: &crate::jobs::PlanExecution,
+        calls: &AtomicUsize,
+    ) {
+        assert!(again.replayed);
+        assert_eq!(
+            store
+                .plan_version(job_id)
+                .expect("version after second replay"),
+            version_before + 1
+        );
+        assert_eq!(audit_event_count(store, "plan_executed"), 1);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
     }
 
@@ -2675,26 +2705,23 @@ mod tests {
         assert_eq!(audit_event_count(&store, "plan_executed"), 0);
         store.inject_complete_failures(0);
         let replay = execute_key(&store, &job_id, "exec-1", &calls).expect("preserved replay");
-        assert!(replay.replayed);
-        assert_eq!(
-            store.plan_version(&job_id).expect("version after replay"),
-            version_before + 1,
-            "finalizing the preserved replay bumps the plan version"
-        );
-        assert_eq!(audit_event_count(&store, "plan_executed"), 1);
-        assert!(audit_event_count(&store, "execution_item_outcome") >= 1);
+        assert_preserved_finalize_bookkeeping(&store, &job_id, version_before, &replay);
         // A second replay is an already-completed replay: no repeat
         // bookkeeping, no version bump, removal still ran once.
         let again = execute_key(&store, &job_id, "exec-1", &calls).expect("completed replay");
-        assert!(again.replayed);
+        assert_completed_replay_is_noop(&store, &job_id, version_before, &again, &calls);
+    }
+
+    /// The failed-finalize assertions: no version bump, no bookkeeping.
+    fn assert_failed_finalize_preserved(store: &JobStore, job_id: &str, version_before: u64) {
         assert_eq!(
             store
-                .plan_version(&job_id)
-                .expect("version after second replay"),
-            version_before + 1
+                .plan_version(job_id)
+                .expect("version after failed replay"),
+            version_before,
+            "failed finalize must not bump the version"
         );
-        assert_eq!(audit_event_count(&store, "plan_executed"), 1);
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
+        assert_eq!(audit_event_count(store, "plan_executed"), 0);
     }
 
     #[test]
@@ -2705,24 +2732,31 @@ mod tests {
         // preserved results as a completed success.
         let err = execute_key(&store, &job_id, "exec-1", &calls).unwrap_err();
         assert_eq!(err, crate::jobs::DecisionError::ExecutionFailed);
-        assert_eq!(
-            store
-                .plan_version(&job_id)
-                .expect("version after failed replay"),
-            version_before,
-            "failed finalize must not bump the version"
-        );
-        assert_eq!(audit_event_count(&store, "plan_executed"), 0);
+        assert_failed_finalize_preserved(&store, &job_id, version_before);
         // Outcomes survive for the next retry, which finalizes exactly once.
         store.inject_complete_failures(0);
         let replay = execute_key(&store, &job_id, "exec-1", &calls).expect("retry replay");
-        assert!(replay.replayed);
-        assert_eq!(outcome(&replay, "item-1").status.label(), "deleted");
+        assert_preserved_replay(&replay, &calls);
         assert_eq!(
             store.plan_version(&job_id).expect("version after retry"),
             version_before + 1
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
+    }
+
+    /// Assert one execution left the item pending local confirmation and
+    /// never invoked the runner.
+    fn assert_pending_confirmation(
+        result: &crate::jobs::PlanExecution,
+        calls: &AtomicUsize,
+        reason_message: &str,
+        calls_message: &str,
+    ) {
+        assert_eq!(
+            outcome(result, "item-1").reason.as_deref(),
+            Some("pending_local_confirmation"),
+            "{reason_message}"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "{calls_message}");
     }
 
     #[test]
@@ -2744,11 +2778,7 @@ mod tests {
         decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
         let calls = Arc::new(AtomicUsize::new(0));
         let first = execute_key(&store, &job_id, "exec-1", &calls).expect("first execute");
-        assert_eq!(
-            outcome(&first, "item-1").reason.as_deref(),
-            Some("pending_local_confirmation")
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_pending_confirmation(&first, &calls, "", "");
         let pending = store
             .list_pending_notifications()
             .expect("pending list")
@@ -2759,12 +2789,12 @@ mod tests {
         // while the notification is unresolved (pending is sticky).
         let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1600);
         let second = execute_key(&store, &job_id, "exec-2", &calls).expect("second execute");
-        assert_eq!(
-            outcome(&second, "item-1").reason.as_deref(),
-            Some("pending_local_confirmation"),
-            "unresolved pending must survive a later allowing trust rule"
+        assert_pending_confirmation(
+            &second,
+            &calls,
+            "unresolved pending must survive a later allowing trust rule",
+            "runner must not run",
         );
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
         // Local approve resolves the stickiness.
         store
             .resolve_pending_notification(crate::jobs::ResolvePendingParams {
@@ -2774,7 +2804,7 @@ mod tests {
             })
             .expect("local approve");
         let third = execute_key(&store, &job_id, "exec-3", &calls).expect("third execute");
-        assert_eq!(outcome(&third, "item-1").status.label(), "deleted");
+        assert_item_status(&third, "item-1", "deleted");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
@@ -2811,31 +2841,21 @@ mod tests {
             })
             .expect("local reject");
         let held = execute_key(&store, &job_id, "exec-2", &calls).expect("execute held");
-        assert_eq!(outcome(&held, "item-1").status.label(), "skipped");
-        assert_eq!(outcome(&held, "item-1").reason.as_deref(), Some("rejected"));
+        assert_item_status(&held, "item-1", "skipped");
+        assert_item_reason(&held, "item-1", "rejected");
         assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
     }
 
     #[test]
     fn same_key_replay_after_restart_sweep_preserves_recorded_outcomes() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let runner = fake_runner(Arc::clone(&calls));
-        let version = store.plan_version(&job_id).expect("version");
         store.inject_complete_failures(u32::MAX);
         store.inject_abandon_failures(u32::MAX);
         let err = execute(ExecuteSpec {
@@ -2868,31 +2888,24 @@ mod tests {
         mutate_owner_token(&store, Some(0), Some(0));
         store.mark_interrupted_on_startup(3000).expect("sweep");
         let replay = execute_key(&store, &job_id, "exec-1", &calls).expect("same-key replay");
-        assert!(replay.replayed);
-        assert_eq!(outcome(&replay, "item-1").status.label(), "deleted");
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
+        assert_preserved_replay(&replay, &calls);
+    }
+
+    fn assert_settings_refusal(err: crate::jobs::DecisionError, calls: &AtomicUsize) {
+        assert_eq!(err, crate::jobs::DecisionError::SettingsUnavailable);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
     }
 
     #[test]
     fn settings_read_failure_refuses_fresh_execution_but_not_replay() {
-        let fixture = sandbox_fixture();
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-1",
-            vec![item_on_disk(ItemOnDiskSpec {
-                id: "item-1",
-                category: "user-temp",
-                risk: Risk::Safe,
-                path: &fixture.file,
-                root: &fixture.root,
-            })],
-        );
-        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
-        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
-        let calls = Arc::new(AtomicUsize::new(0));
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let runner = fake_runner(Arc::clone(&calls));
-        let version = store.plan_version(&job_id).expect("version");
         let execute_flagged = |store: &JobStore, key: &str, failed: bool| {
             super::execute_plan(
                 store,
@@ -2917,11 +2930,10 @@ mod tests {
         // Fresh execution under a failed settings read: refused before
         // the runner, claim released (same key retries cleanly below).
         let err = execute_flagged(&store, "exec-1", true).unwrap_err();
-        assert_eq!(err, crate::jobs::DecisionError::SettingsUnavailable);
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
+        assert_settings_refusal(err, &calls);
         let _ = version;
         let done = execute_flagged(&store, "exec-1", false).expect("retry with readable settings");
-        assert_eq!(outcome(&done, "item-1").status.label(), "deleted");
+        assert_item_status(&done, "item-1", "deleted");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         // Replay of the recorded result stays independent of a settings
         // read failure.

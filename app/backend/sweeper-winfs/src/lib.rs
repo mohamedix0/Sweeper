@@ -12,7 +12,8 @@ pub mod elevation_relaunch;
 pub use drives::fixed_drive_letters;
 pub use elevation::{
     current_process_creation_token, is_process_elevated, process_instance_liveness,
-    process_is_alive, process_liveness, ProcessInstanceLiveness, ProcessLiveness,
+    process_is_alive, process_liveness, CreationToken, ProcessId, ProcessInstanceLiveness,
+    ProcessLiveness,
 };
 pub use elevation_relaunch::{
     acquire_single_instance, relaunch_current_exe_elevated, RelaunchOutcome, SingleInstanceGuard,

@@ -29,8 +29,8 @@ pub mod elevation {
     pub use sweeper_winfs::{
         acquire_single_instance, current_process_creation_token, is_process_elevated,
         process_instance_liveness, process_is_alive, process_liveness,
-        relaunch_current_exe_elevated, ProcessInstanceLiveness, ProcessLiveness, RelaunchOutcome,
-        SingleInstanceGuard,
+        relaunch_current_exe_elevated, CreationToken, ProcessId, ProcessInstanceLiveness,
+        ProcessLiveness, RelaunchOutcome, SingleInstanceGuard,
     };
 }
 

@@ -6,26 +6,34 @@
 //! independent; the HTTP layer in [`super::http`] is a thin loopback
 //! front end over this seam.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{json, Value};
 use sweeper_core::scanner::{ScanError, ScanProgressCallback, ScanReport, ScanRunControl};
-use sweeper_core::settings::{SanitizedSettings, SweeperSettings};
+use sweeper_core::settings::SweeperSettings;
 
 use crate::clock::Clock;
 use crate::jobs::{
     config_fingerprint, decision_submission_json, effective_settings_with_system_anchor,
     execute_plan, job_json, minimized_item_json, plan_execution_json, production_clean_runner,
-    profile_by_name, trust_rule_json, CancelJobRequest, CategorySummary, CleanRunner,
-    CreateJobParams, ExecutePlanParams, FinishJobParams, ItemDecisionInput, JobError, JobOutcome,
-    JobProgress, JobStore, PlanExecution, ReportPageQuery, StoredFileIdentity, StoredReportItem,
+    profile_by_name, trust_rule_json, CancelJobRequest, CleanRunner, CreateJobParams,
+    ExecutePlanParams, ItemDecisionInput, JobError, JobStore, PlanExecution, ReportPageQuery,
 };
 use crate::pairing::{AuthenticatedPrincipal, PairingError, PairingStore};
 
+use super::settings_provider::clean_sanitized;
+use super::worker::{record_spawn_failure, run_scan_worker, CancelRegistryGuard, ScanWorker};
 use super::SUPPORTED_PROTOCOL_VERSION;
+
+pub use super::settings_provider::{
+    configured_settings_provider, production_system_anchor_provider, settings_provider_for_path,
+    SettingsProvider, SystemAnchorProvider,
+};
+#[cfg(test)]
+use super::target_roots::{completed_report, TargetRootIndex};
 
 /// Injected scan execution seam (production runner in the daemon binary,
 /// canned/blocking runners in tests). Arguments are the profile-effective
@@ -40,34 +48,6 @@ pub type ScanRunner = Arc<
         + Send
         + Sync,
 >;
-
-/// Injected settings source: each job start samples the user's current
-/// settings (the daemon reloads the GUI `settings.json` on every start).
-/// The full sanitized load (settings + warnings) is returned so the
-/// execution path can fail closed when the read reported a failure or
-/// an invalid-field fallback, instead of silently using defaults.
-pub type SettingsProvider = Arc<dyn Fn() -> SanitizedSettings + Send + Sync>;
-
-/// A clean sanitized load of `settings` (no warnings): the test/default
-/// provider value.
-fn clean_sanitized(settings: SweeperSettings) -> SanitizedSettings {
-    SanitizedSettings {
-        settings,
-        warnings: Vec::new(),
-    }
-}
-
-/// Injected system-drive anchor source (#193): each job start samples the
-/// guaranteed Full-profile anchor path from the bridge's system-drive
-/// resolver seam (production reads `SystemDrive` via
-/// `crate::jobs::resolve_system_drive_anchor_path`; tests fake it).
-pub type SystemAnchorProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
-
-/// The production anchor provider: resolves the anchor from the current
-/// process `SystemDrive` environment value.
-pub fn production_system_anchor_provider() -> SystemAnchorProvider {
-    Arc::new(crate::jobs::configured_system_drive_anchor_path)
-}
 
 /// Injected worker-thread spawner seam: production uses the real
 /// `std::thread::Builder`; tests inject a failing spawner to drive the
@@ -84,31 +64,6 @@ pub fn production_thread_spawner() -> ThreadSpawner {
             .name("sweeper-scan-job".to_string())
             .spawn(job)
     })
-}
-
-/// Settings provider reading one explicit settings file through the existing
-/// validated loader. Warnings are preserved (missing/invalid file yields
-/// safe defaults PLUS a warning): scan starts keep the defaults, fresh
-/// execution refuses on any warning.
-pub fn settings_provider_for_path(path: std::path::PathBuf) -> SettingsProvider {
-    Arc::new(move || SweeperSettings::load_untrusted(&path))
-}
-
-/// The daemon binary's settings provider: resolves `settings.json` through
-/// the same shared APPDATA resolver the GUI uses
-/// ([`crate::settings_store::configured_settings_path`]), never beside the
-/// daemon state file — a `SWEEPER_DAEMON_STATE` override relocates state,
-/// not settings, so GUI Custom Paths always reach profile scans. When no
-/// settings path can be derived the provider yields safe defaults with a
-/// warning (scan starts proceed on defaults; fresh execution refuses).
-pub fn configured_settings_provider() -> SettingsProvider {
-    match crate::settings_store::configured_settings_path() {
-        Some(path) => settings_provider_for_path(path),
-        None => Arc::new(|| SanitizedSettings {
-            settings: SweeperSettings::default(),
-            warnings: vec!["settings path unavailable; using safe defaults".to_string()],
-        }),
-    }
 }
 
 /// The production scan runner: the existing settings-driven scanner with
@@ -599,361 +554,6 @@ pub enum JobStartError {
     Internal,
 }
 
-/// Record the terminal outcome for a job whose worker thread could not be
-/// spawned by retaining it in memory ONLY: this runs on the start-request
-/// thread, which must return the persisted job handle within the caller's
-/// deadline even when the store is failing — a durable retry here could
-/// stall the request for seconds. Polling reaches the terminal `Failed`
-/// state through the retained overlay, dedupe never resurrects the dead
-/// handle, and the existing flush-on-next-operation / recovery flush
-/// reconciles it durably once the store recovers.
-fn record_spawn_failure(jobs: &JobStore, job_id: &str, now_unix_secs: u64) {
-    jobs.retain_spawn_failure(job_id, now_unix_secs);
-}
-
-/// Releases one cancel-registry entry on drop, including panic unwinds,
-/// so a dead worker can never leave its handle registered.
-struct CancelRegistryGuard {
-    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
-    job_id: String,
-}
-
-impl Drop for CancelRegistryGuard {
-    fn drop(&mut self) {
-        self.cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.job_id);
-    }
-}
-
-/// Raises the watcher stop flag and joins the watcher on drop, including
-/// panic unwinds, so the watcher can never outlive its worker polling
-/// the store forever.
-struct WatcherGuard {
-    stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl WatcherGuard {
-    fn stop_and_join(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for WatcherGuard {
-    fn drop(&mut self) {
-        self.stop_and_join();
-    }
-}
-
-struct ScanWorker<'a> {
-    job_id: &'a str,
-    jobs: Arc<JobStore>,
-    runner: &'a ScanRunner,
-    settings: &'a SweeperSettings,
-    cancel: Arc<AtomicBool>,
-    now: Arc<dyn Fn() -> u64 + Send + Sync>,
-}
-
-/// How often the cancellation watcher re-reads the persisted cancel flag
-/// while a worker runs. Short enough that a GUI cancel lands promptly even
-/// during progress-silent scanner stretches; long enough that the shared
-/// (file-locked) reload stays cheap.
-const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Spawn the independent cancellation watcher for one worker: it polls the
-/// persisted `cancelRequested` flag on its own cadence and sets the
-/// scanner's cancellation flag, so a GUI-side cancel in another process is
-/// honored even while the scanner emits no progress callbacks (e.g. during
-/// stale-project discovery). The watcher stops when `stop` is raised after
-/// the runner returns; spawn failure simply leaves the progress-callback
-/// poll (below) as the fallback path.
-fn spawn_cancellation_watcher(
-    jobs: Arc<JobStore>,
-    job_id: String,
-    cancel_flag: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-) -> Option<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("sweeper-cancel-watch".to_string())
-        .spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                if jobs.is_cancel_requested(&job_id) {
-                    cancel_flag.store(true, Ordering::Relaxed);
-                    break;
-                }
-                std::thread::sleep(CANCEL_POLL_INTERVAL);
-            }
-        })
-        .ok()
-}
-
-/// Worker body: mark running, scan with progress persisted per callback,
-/// then record the terminal outcome. The persisted cancel flag is polled
-/// on every (already throttled) progress callback as a fast path, and
-/// independently by a watcher thread at [`CANCEL_POLL_INTERVAL`] so a
-/// GUI-side cancel in another process is honored at the next safe boundary
-/// even during progress-silent stretches.
-fn run_scan_worker(worker: ScanWorker<'_>) {
-    let now_fn = Arc::clone(&worker.now);
-    // Best-effort Queued -> Running: if this write is dropped transiently
-    // progress callbacks still land (`update_progress` accepts any active
-    // state, Queued included, and its first landed snapshot promotes the
-    // job to Running) and the terminal finish records the outcome — a
-    // dropped mark_running must never abort the scan, so the discard is
-    // deliberate here.
-    let _ = worker.jobs.mark_running(worker.job_id, now_fn());
-    let jobs = Arc::clone(&worker.jobs);
-    let job_id = worker.job_id.to_string();
-    let cancel_flag = Arc::clone(&worker.cancel);
-    let cb_now = Arc::clone(&now_fn);
-    // In-hand copy of the latest progress (`None` until a progress
-    // callback fires): the terminal snapshot `summarize_outcome`
-    // prefers, because the final callback's persist write may have
-    // been dropped transiently while this copy still advanced.
-    let last_progress: Arc<Mutex<Option<JobProgress>>> = Arc::new(Mutex::new(None));
-    let cb_last_progress = Arc::clone(&last_progress);
-    let progress_cb: ScanProgressCallback = Arc::new(move |progress| {
-        if jobs.is_cancel_requested(&job_id) {
-            cancel_flag.store(true, Ordering::Relaxed);
-        }
-        let mapped = JobProgress {
-            completed_targets: progress.completed_targets,
-            total_targets: progress.total_targets,
-            scanned_items: progress.scanned_items,
-            scanned_bytes: progress.scanned_bytes,
-            current_target_name: progress.current_target_name.clone(),
-        };
-        *cb_last_progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(mapped.clone());
-        let _ = jobs.update_progress(&job_id, mapped, cb_now());
-    });
-    let watcher_stop = Arc::new(AtomicBool::new(false));
-    // Drop-guard owns the watcher: its stop flag is raised and the thread
-    // joined on every path out of this function (panic included), not
-    // only on the happy path below.
-    let mut watcher = WatcherGuard {
-        stop: Arc::clone(&watcher_stop),
-        handle: spawn_cancellation_watcher(
-            Arc::clone(&worker.jobs),
-            worker.job_id.to_string(),
-            Arc::clone(&worker.cancel),
-            Arc::clone(&watcher_stop),
-        ),
-    };
-    // A panicking runner must be converted into the ordinary terminal
-    // failure path below (watcher stop, bounded finish, registry release
-    // by the spawner's guard) instead of unwinding past all of it and
-    // stranding the job active. The panic payload is deliberately NOT
-    // read: it can carry local detail that must never be persisted or
-    // surfaced, and `summarize_outcome` maps every `Targets` error to
-    // the fixed `scan_failed` reason.
-    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        (worker.runner)(
-            worker.settings,
-            Arc::clone(&worker.cancel),
-            Some(progress_cb),
-        )
-    })) {
-        Ok(result) => result,
-        Err(_) => Err(ScanError::Targets("scan runner panicked".to_string())),
-    };
-    watcher.stop_and_join();
-    let in_hand_progress = last_progress
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let (outcome, final_progress) =
-        summarize_outcome(&worker.jobs, worker.job_id, result, in_hand_progress);
-    // Bounded retry/backoff on the terminal write happens HERE, inside the
-    // worker, before ownership (the cancel registry entry) is released by
-    // the spawner. If every attempt still fails transiently, the store
-    // retains the outcome in memory — polling reaches the terminal state
-    // and dedupe will not resurrect this handle.
-    let _ = worker.jobs.finish_with_retry(FinishJobParams {
-        job_id: worker.job_id,
-        outcome,
-        progress: final_progress,
-        now_unix_secs: now_fn(),
-    });
-}
-
-fn summarize_outcome(
-    jobs: &JobStore,
-    job_id: &str,
-    result: Result<ScanReport, ScanError>,
-    in_hand_progress: Option<JobProgress>,
-) -> (JobOutcome, JobProgress) {
-    // Prefer the worker's in-hand latest progress whenever a callback
-    // supplied one: the final callback's persist write may have failed
-    // transiently, and a recovered reread would then return the older
-    // persisted snapshot and strand the newer progress. Only scans
-    // that emitted no progress fall back to the persisted record
-    // (internal worker read: no flush-at-start, see
-    // `get_without_flush`); if that reread also fails, default.
-    let progress = match in_hand_progress {
-        Some(progress) => progress,
-        None => match jobs.get_without_flush(job_id, None) {
-            Ok(job) => job.progress,
-            Err(_) => JobProgress::default(),
-        },
-    };
-    match result {
-        Ok(report) => {
-            let completed = completed_report(&report);
-            (
-                JobOutcome::Completed {
-                    categories: completed.categories,
-                    items: completed.items,
-                },
-                progress,
-            )
-        }
-        Err(ScanError::Cancelled) => (JobOutcome::Cancelled, progress),
-        Err(ScanError::Targets(_)) => (JobOutcome::Failed("scan_failed"), progress),
-    }
-}
-
-struct CompletedReport {
-    categories: Vec<CategorySummary>,
-    items: Vec<StoredReportItem>,
-}
-
-fn completed_report(report: &ScanReport) -> CompletedReport {
-    let mut categories = Vec::new();
-    let mut items = Vec::new();
-    for target in &report.targets {
-        let mut skip_codes: Vec<String> = target.skipped_reasons.keys().cloned().collect();
-        // An unscanned target (e.g. a Custom Path that vanished after
-        // settings loaded) carries a diagnostic but no skip code; project
-        // the fixed `target_not_scanned` reason so report consumers can
-        // distinguish it from a successful empty scan. The scanner
-        // diagnostic itself is never propagated — it can contain the path.
-        if !target.scanned && skip_codes.is_empty() {
-            skip_codes.push("target_not_scanned".to_string());
-        }
-        skip_codes.sort();
-        categories.push(CategorySummary {
-            category: target.target_id.clone(),
-            label: target.target_name.clone(),
-            risk: target.risk,
-            size_bytes: target.eligible_bytes,
-            item_count: target.items.len() as u64,
-            skipped_count: target.skipped_count,
-            skip_reason_codes: skip_codes,
-        });
-        // Index the target's resolved roots ONCE (distinct roots parsed
-        // a single time): stale-project scans emit one root per item, so
-        // re-parsing every root for every item is quadratic.
-        let root_index = TargetRootIndex::build(target);
-        for item in &target.items {
-            items.push(StoredReportItem {
-                item_id: opaque_item_id(target, item),
-                category: target.target_id.clone(),
-                label: target.target_name.clone(),
-                risk: target.risk,
-                size_bytes: item.size,
-                reason_codes: item_reason_codes(item.age_eligible),
-                eligible: item.age_eligible,
-                local_path: item.path.clone(),
-                target_root: root_index.containing_root(&item.path),
-                mtime_unix_secs: Some(item.mtime_unix_secs),
-                file_identity: item.file_identity.map(|identity| StoredFileIdentity {
-                    volume_serial: identity.volume_serial,
-                    file_index: identity.file_index,
-                }),
-            });
-        }
-    }
-    CompletedReport { categories, items }
-}
-
-/// Per-target index over the scanner's resolved roots: each DISTINCT
-/// root is parsed once at build time (duplicates deduped), exact
-/// root==item matches resolve through a hash index, and items below a
-/// root fall back to deepest-ancestor selection over the parsed roots.
-/// Outcomes are identical to the former per-item re-parse.
-struct TargetRootIndex {
-    /// Exact root string -> itself (the root==item fast path).
-    exact: HashMap<String, String>,
-    /// (depth, parsed root, original root string) per distinct root.
-    parsed: Vec<(usize, sweeper_core::paths::CanonicalPath, String)>,
-}
-
-impl TargetRootIndex {
-    fn build(target: &sweeper_core::scanner::TargetScanResult) -> Self {
-        let mut seen: HashSet<&str> = HashSet::new();
-        let mut exact = HashMap::new();
-        let mut parsed = Vec::new();
-        for root_str in &target.resolved_paths {
-            if !seen.insert(root_str.as_str()) {
-                continue;
-            }
-            exact.insert(root_str.clone(), root_str.clone());
-            if let Ok(root) = sweeper_core::paths::CanonicalPath::parse_lexical(root_str) {
-                let depth = root.segment_count();
-                parsed.push((depth, root, root_str.clone()));
-            }
-        }
-        Self { exact, parsed }
-    }
-
-    /// Distinct parsed roots (test observability for the once-per-target
-    /// build).
-    #[cfg(test)]
-    fn parsed_roots(&self) -> &[(usize, sweeper_core::paths::CanonicalPath, String)] {
-        &self.parsed
-    }
-
-    /// Distinct exact-index entries.
-    #[cfg(test)]
-    fn exact_roots(&self) -> usize {
-        self.exact.len()
-    }
-
-    /// Deepest resolved target root containing `item_path` (segment-aware,
-    /// case-insensitive via `CanonicalPath`); empty when none contains it, in
-    /// which case execution later skips the item fail-closed.
-    fn containing_root(&self, item_path: &str) -> String {
-        if let Some(root) = self.exact.get(item_path) {
-            return root.clone();
-        }
-        let Ok(item) = sweeper_core::paths::CanonicalPath::parse_lexical(item_path) else {
-            return String::new();
-        };
-        let mut best: Option<&(usize, sweeper_core::paths::CanonicalPath, String)> = None;
-        for candidate in &self.parsed {
-            let (depth, root, _) = candidate;
-            if root.is_self_or_ancestor_of(&item)
-                && best.is_none_or(|(best_depth, _, _)| *depth > *best_depth)
-            {
-                best = Some(candidate);
-            }
-        }
-        best.map(|(_, _, root)| root.clone()).unwrap_or_default()
-    }
-}
-
-fn opaque_item_id(
-    target: &sweeper_core::scanner::TargetScanResult,
-    item: &sweeper_core::scanner::ScanItem,
-) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(format!("{}|{}", target.target_id, item.id).as_bytes());
-    format!("item-{}", &hex::encode(digest)[..32])
-}
-
-fn item_reason_codes(age_eligible: bool) -> Vec<String> {
-    if age_eligible {
-        vec!["eligible".to_string()]
-    } else {
-        vec!["minimum_age".to_string()]
-    }
-}
-
 /// Extract the credential from a `Bearer` authorization value: the scheme
 /// is matched ASCII case-insensitively and separated from the credential by
 /// the first whitespace run (spaces, tabs, or a mix, of any length). A
@@ -976,9 +576,13 @@ fn unauthorized() -> (u16, Value) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::worker::{run_scan_worker, summarize_outcome, ScanWorker};
     use super::*;
-    use crate::jobs::effective_settings;
+    use crate::jobs::{
+        effective_settings, FinishJobParams, JobOutcome, JobProgress, StoredReportItem,
+    };
     use crate::settings_store::resolve_settings_path;
+    use std::sync::atomic::AtomicUsize;
 
     /// The daemon samples settings through the same APPDATA resolver the GUI
     /// uses: with the daemon-state override pointing at a different directory
@@ -1048,29 +652,10 @@ mod tests {
         // gitignored target-fallback tree, like the sandbox fixtures.
     }
 
-    /// Arrange one daemon service whose settings provider reads `content`
-    /// (or a missing file when `None`) from a temp settings file, plus one
-    /// completed/decided plan. Returns the service, the clean-runner call
-    /// counter, the job id, its plan version, and the tempdir guard.
-    fn settings_failure_service(
-        content: Option<&str>,
-    ) -> (
-        DaemonService<crate::clock::FixedClock>,
-        Arc<std::sync::atomic::AtomicUsize>,
-        String,
-        u64,
-        tempfile::TempDir,
-    ) {
-        use std::sync::atomic::AtomicUsize;
-        let dir = tempfile::tempdir().expect("settings tempdir");
-        let path = dir.path().join("settings.json");
-        if let Some(text) = content {
-            std::fs::write(&path, text).expect("write settings");
-        }
-        let calls = Arc::new(AtomicUsize::new(0));
-        let runner_calls = Arc::clone(&calls);
-        let clean_runner: crate::jobs::CleanRunner = Arc::new(move |_items, _opts| {
-            runner_calls.fetch_add(1, Ordering::SeqCst);
+    /// The counting no-op clean runner of the settings-failure fixture.
+    fn settings_failure_clean_runner(calls: Arc<AtomicUsize>) -> crate::jobs::CleanRunner {
+        Arc::new(move |_items, _opts| {
+            calls.fetch_add(1, Ordering::SeqCst);
             Ok(sweeper_core::remover::CleanReport {
                 items: Vec::new(),
                 bytes_freed: 0,
@@ -1079,20 +664,29 @@ mod tests {
                 abort_reason: None,
                 journal_errors: Vec::new(),
             })
-        });
-        let service = DaemonService::<crate::clock::FixedClock>::with_job_components(
-            Arc::new(PairingStore::new_in_memory()),
-            crate::clock::FixedClock::new(2000),
-            JobComponents {
-                jobs: Arc::new(JobStore::new_in_memory()),
-                runner: production_scan_runner(),
-                settings_provider: settings_provider_for_path(path),
-                spawner: production_thread_spawner(),
-                system_anchor_provider: Arc::new(|| None),
-            },
-        )
-        .with_clean_runner(clean_runner);
-        let jobs = Arc::clone(service.job_store());
+        })
+    }
+
+    /// The single dummy plan item of the settings-failure fixture.
+    fn settings_failure_item() -> StoredReportItem {
+        StoredReportItem {
+            item_id: "item-1".to_string(),
+            category: "user-temp".to_string(),
+            label: "Temp".to_string(),
+            risk: sweeper_core::Risk::Safe,
+            size_bytes: 10,
+            reason_codes: vec!["eligible".to_string()],
+            eligible: true,
+            local_path: "fixture.tmp".to_string(),
+            target_root: String::new(),
+            mtime_unix_secs: None,
+            file_identity: None,
+        }
+    }
+
+    /// Create, complete, trust-rule, and decide the fixture plan in
+    /// `jobs`; returns its job id and current plan version.
+    fn settings_failure_decided_job(jobs: &JobStore) -> (String, u64) {
         let (job, _) = jobs
             .create_or_existing(CreateJobParams {
                 pairing_id: "pairing-1".to_string(),
@@ -1107,19 +701,7 @@ mod tests {
             job_id: &job.job_id,
             outcome: JobOutcome::Completed {
                 categories: Vec::new(),
-                items: vec![StoredReportItem {
-                    item_id: "item-1".to_string(),
-                    category: "user-temp".to_string(),
-                    label: "Temp".to_string(),
-                    risk: sweeper_core::Risk::Safe,
-                    size_bytes: 10,
-                    reason_codes: vec!["eligible".to_string()],
-                    eligible: true,
-                    local_path: "fixture.tmp".to_string(),
-                    target_root: String::new(),
-                    mtime_unix_secs: None,
-                    file_identity: None,
-                }],
+                items: vec![settings_failure_item()],
             },
             progress: JobProgress::default(),
             now_unix_secs: 1001,
@@ -1151,7 +733,43 @@ mod tests {
         })
         .expect("submit decisions");
         let version = jobs.plan_version(&job.job_id).expect("version");
-        (service, calls, job.job_id.clone(), version, dir)
+        (job.job_id, version)
+    }
+
+    /// Arrange one daemon service whose settings provider reads `content`
+    /// (or a missing file when `None`) from a temp settings file, plus one
+    /// completed/decided plan. Returns the service, the clean-runner call
+    /// counter, the job id, its plan version, and the tempdir guard.
+    fn settings_failure_service(
+        content: Option<&str>,
+    ) -> (
+        DaemonService<crate::clock::FixedClock>,
+        Arc<AtomicUsize>,
+        String,
+        u64,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("settings tempdir");
+        let path = dir.path().join("settings.json");
+        if let Some(text) = content {
+            std::fs::write(&path, text).expect("write settings");
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let clean_runner = settings_failure_clean_runner(Arc::clone(&calls));
+        let service = DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(2000),
+            JobComponents {
+                jobs: Arc::new(JobStore::new_in_memory()),
+                runner: production_scan_runner(),
+                settings_provider: settings_provider_for_path(path),
+                spawner: production_thread_spawner(),
+                system_anchor_provider: Arc::new(|| None),
+            },
+        )
+        .with_clean_runner(clean_runner);
+        let (job_id, version) = settings_failure_decided_job(service.job_store());
+        (service, calls, job_id, version, dir)
     }
 
     #[test]
@@ -1203,48 +821,45 @@ mod tests {
             .expect("clean settings load executes");
     }
 
-    #[test]
-    fn completed_report_indexes_distinct_roots_once_per_target() {
-        // Stale-project shape: one resolved root per item (root == item
-        // path), with duplicates. The index parses each DISTINCT root
-        // once per target instead of re-parsing every root per item.
-        // Paths assembled at runtime (Gate A machine-neutrality).
-        let at_root = |rest: &str| format!("{}:\\{rest}", 'C');
-        let mut resolved_paths = vec![at_root("Roots"), at_root("Roots")];
+    /// A `C:` fixture path assembled at runtime (Gate A machine-neutrality).
+    fn at_root_path(rest: &str) -> String {
+        format!("{}:\\{rest}", 'C')
+    }
+
+    /// One stale-project scan item at `path`.
+    fn stale_scan_item(id: &str, path: String) -> sweeper_core::scanner::ScanItem {
+        sweeper_core::scanner::ScanItem {
+            id: id.to_string(),
+            target_id: "stale".to_string(),
+            path,
+            file_identity: None,
+            size: 1,
+            mtime_unix_secs: 1000,
+            age_eligible: true,
+        }
+    }
+
+    /// The stale-project target of the distinct-roots test: one resolved
+    /// root per item (root == item path), each duplicated, plus a child
+    /// of `Root3` and one outside item.
+    fn distinct_roots_target() -> sweeper_core::scanner::TargetScanResult {
+        let mut resolved_paths = vec![at_root_path("Roots"), at_root_path("Roots")];
         let mut items = Vec::new();
         for i in 0..200 {
-            let root = at_root(&format!("Roots\\Root{i}"));
+            let root = at_root_path(&format!("Roots\\Root{i}"));
             resolved_paths.push(root.clone());
             resolved_paths.push(root.clone());
-            items.push(sweeper_core::scanner::ScanItem {
-                id: format!("item-{i}"),
-                target_id: "stale".to_string(),
-                path: root,
-                file_identity: None,
-                size: 1,
-                mtime_unix_secs: 1000,
-                age_eligible: true,
-            });
+            items.push(stale_scan_item(&format!("item-{i}"), root));
         }
-        items.push(sweeper_core::scanner::ScanItem {
-            id: "child".to_string(),
-            target_id: "stale".to_string(),
-            path: at_root(r"Roots\Root3\junk.tmp"),
-            file_identity: None,
-            size: 1,
-            mtime_unix_secs: 1000,
-            age_eligible: true,
-        });
-        items.push(sweeper_core::scanner::ScanItem {
-            id: "outside".to_string(),
-            target_id: "stale".to_string(),
-            path: format!("{}:\\Elsewhere\\junk.tmp", 'D'),
-            file_identity: None,
-            size: 1,
-            mtime_unix_secs: 1000,
-            age_eligible: true,
-        });
-        let target = sweeper_core::scanner::TargetScanResult {
+        items.push(stale_scan_item(
+            "child",
+            at_root_path(r"Roots\Root3\junk.tmp"),
+        ));
+        items.push(stale_scan_item(
+            "outside",
+            format!("{}:\\Elsewhere\\junk.tmp", 'D'),
+        ));
+        sweeper_core::scanner::TargetScanResult {
             target_id: "stale".to_string(),
             target_name: "Stale".to_string(),
             tier: sweeper_core::Tier::Tier3,
@@ -1260,7 +875,16 @@ mod tests {
             skipped_reasons: std::collections::BTreeMap::new(),
             skipped_diagnostics: Vec::new(),
             items,
-        };
+        }
+    }
+
+    #[test]
+    fn completed_report_indexes_distinct_roots_once_per_target() {
+        // Stale-project shape: one resolved root per item (root == item
+        // path), with duplicates. The index parses each DISTINCT root
+        // once per target instead of re-parsing every root per item.
+        // Paths assembled at runtime (Gate A machine-neutrality).
+        let target = distinct_roots_target();
         let index = TargetRootIndex::build(&target);
         assert_eq!(
             index.parsed_roots().len(),
@@ -1277,11 +901,11 @@ mod tests {
         for (i, item) in report.items.iter().enumerate().take(200) {
             assert_eq!(
                 item.target_root,
-                at_root(&format!("Roots\\Root{i}")),
+                at_root_path(&format!("Roots\\Root{i}")),
                 "item {i}"
             );
         }
-        assert_eq!(report.items[200].target_root, at_root(r"Roots\Root3"));
+        assert_eq!(report.items[200].target_root, at_root_path(r"Roots\Root3"));
         assert_eq!(report.items[201].target_root, "");
     }
 

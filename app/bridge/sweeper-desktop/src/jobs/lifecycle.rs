@@ -71,7 +71,9 @@ enum OwnerCheck {
 /// crash-recovery semantics (dead pid reclaims, live pid is left, and an
 /// indeterminate probe is left too).
 fn owner_check(record: &super::decisions::ExecutionRecord) -> OwnerCheck {
-    use sweeper_core::elevation::{ProcessInstanceLiveness, ProcessLiveness};
+    use sweeper_core::elevation::{
+        CreationToken, ProcessId, ProcessInstanceLiveness, ProcessLiveness,
+    };
     if record.owner_pid == 0 {
         // Legacy records predating owner tracking cannot prove liveness
         // and count as dead, preserving crash recovery for them.
@@ -79,8 +81,8 @@ fn owner_check(record: &super::decisions::ExecutionRecord) -> OwnerCheck {
     }
     if record.owner_creation_token != 0 {
         return match sweeper_core::elevation::process_instance_liveness(
-            record.owner_pid,
-            record.owner_creation_token,
+            ProcessId::new(record.owner_pid),
+            CreationToken::new(record.owner_creation_token),
         ) {
             ProcessInstanceLiveness::SameInstance => OwnerCheck::SameInstance,
             ProcessInstanceLiveness::DifferentInstance => OwnerCheck::DifferentInstance,
@@ -88,7 +90,7 @@ fn owner_check(record: &super::decisions::ExecutionRecord) -> OwnerCheck {
             ProcessInstanceLiveness::Indeterminate => OwnerCheck::Indeterminate,
         };
     }
-    match sweeper_core::elevation::process_liveness(record.owner_pid) {
+    match sweeper_core::elevation::process_liveness(ProcessId::new(record.owner_pid)) {
         ProcessLiveness::Alive => OwnerCheck::SameInstance,
         ProcessLiveness::Dead => OwnerCheck::Dead,
         ProcessLiveness::Indeterminate => OwnerCheck::Indeterminate,

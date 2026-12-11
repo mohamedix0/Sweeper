@@ -25,6 +25,9 @@ mod http;
 mod mcp;
 mod server;
 mod service;
+mod settings_provider;
+mod target_roots;
+mod worker;
 
 pub use server::{serve, spawn_loopback};
 pub use service::{

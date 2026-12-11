@@ -36,6 +36,8 @@
 
 mod audit;
 mod decisions;
+mod decisions_pending;
+mod decisions_trust;
 mod execution;
 mod items;
 mod lifecycle;

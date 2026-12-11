@@ -16,11 +16,16 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use sweeper_core::Risk;
 
-use crate::pairing::random_hex;
-
 use super::audit::{record_event, AuditEventInput};
+use super::decisions_pending::{push_pending_for_insufficient_approval, PendingApprovalCheck};
 use super::model::{JobError, StoredJob, StoredReportItem};
 use super::store::{find_owned, JobStore, JobsState, LockedStateContext};
+
+pub use super::decisions_pending::{
+    EnsurePendingParams, PendingStatus, ResolvePendingParams, StoredPendingNotification,
+};
+pub(crate) use super::decisions_trust::dedupe_trust_rules;
+pub use super::decisions_trust::{agent_approval_sufficient, TrustApprovalQuery, TrustRule};
 
 /// Pseudo pairing id recording decisions made by the local GUI user.
 pub const LOCAL_USER_PAIRING_ID: &str = "local-user";
@@ -152,232 +157,6 @@ pub fn risk_label(risk: Risk) -> &'static str {
         Risk::Unknown => "Unknown",
         Risk::Protected => "Protected",
     }
-}
-
-/// One user-only trust-policy rule: whether this principal's approval is
-/// sufficient for a (category, risk, scope) class of items. Written only
-/// through GUI commands; MCP exposes no write operation for it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TrustRule {
-    /// Principal (pairing id) the rule applies to.
-    pub pairing_id: String,
-    /// Target category id, or `*`.
-    pub category: String,
-    /// Risk label (`Safe`/`Caution`/`Unknown`/`Protected`), or `*`.
-    pub risk: String,
-    /// Scope label (job profile name or a job scope label), or `*`.
-    pub scope: String,
-    /// Whether the agent's approval alone is sufficient for this class.
-    pub agent_approval_sufficient: bool,
-}
-
-/// Whether two rules share one (pairing, category, risk, scope) key.
-fn same_trust_key(left: &TrustRule, right: &TrustRule) -> bool {
-    left.pairing_id == right.pairing_id
-        && left.category == right.category
-        && left.risk == right.risk
-        && left.scope == right.scope
-}
-
-/// Collapse duplicate-key rules with logical AND: a deny anywhere among
-/// duplicates governs, so GUI row duplication can never turn a deny into
-/// an allow by ordering. Allow-only duplicates still allow.
-pub(crate) fn dedupe_trust_rules(rules: Vec<TrustRule>) -> Vec<TrustRule> {
-    let mut deduped: Vec<TrustRule> = Vec::with_capacity(rules.len());
-    for rule in rules {
-        if let Some(existing) = deduped
-            .iter_mut()
-            .find(|existing| same_trust_key(existing, &rule))
-        {
-            existing.agent_approval_sufficient &= rule.agent_approval_sufficient;
-        } else {
-            deduped.push(rule);
-        }
-    }
-    deduped
-}
-
-/// Parameters for one trust-policy sufficiency check: the owner's
-/// rules, the approving principal, and the item/job under evaluation.
-#[derive(Debug, Clone, Copy)]
-pub struct TrustApprovalQuery<'a> {
-    /// The user-only trust-policy rules.
-    pub rules: &'a [TrustRule],
-    /// Principal (pairing id) whose approval is being judged.
-    pub pairing_id: &'a str,
-    /// The item under evaluation.
-    pub item: &'a StoredReportItem,
-    /// The job (plan) the item belongs to.
-    pub job: &'a StoredJob,
-    /// Whether the current settings allow deleting `Unknown` items
-    /// (mirrors the GUI preview gate; `Protected` is never sufficient).
-    pub allow_delete_unknown: bool,
-}
-
-/// The per-rule matching inputs of a [`TrustApprovalQuery`] (everything
-/// except the rule list itself).
-#[derive(Debug, Clone, Copy)]
-struct TrustMatchInput<'a> {
-    pairing_id: &'a str,
-    item: &'a StoredReportItem,
-    job: &'a StoredJob,
-}
-
-/// Specificity of one rule dimension against one item field: a wildcard
-/// rule value scores `0`, an exact match scores `specificity`, anything
-/// else does not match.
-fn match_score(rule_value: &str, field: &str, specificity: u32) -> Option<u32> {
-    if rule_value == "*" {
-        Some(0)
-    } else if rule_value == field {
-        Some(specificity)
-    } else {
-        None
-    }
-}
-
-/// Scope specificity of one rule against one job: wildcard `0`, a scope
-/// naming the job profile or one of its scope labels `1`, anything else
-/// no match.
-fn scope_match_score(rule: &TrustRule, job: &StoredJob) -> Option<u32> {
-    if rule.scope == "*" {
-        Some(0)
-    } else if rule.scope == job.profile || job.scope_labels.iter().any(|s| s == &rule.scope) {
-        Some(1)
-    } else {
-        None
-    }
-}
-
-/// Specificity score of `rule` against the matching inputs, or `None`
-/// when the rule does not apply (foreign principal or any dimension
-/// mismatch).
-fn trust_rule_matches(rule: &TrustRule, input: TrustMatchInput<'_>) -> Option<u32> {
-    if rule.pairing_id != input.pairing_id {
-        return None;
-    }
-    Some(
-        match_score(&rule.category, &input.item.category, 2)?
-            + match_score(&rule.risk, risk_label(input.item.risk), 2)?
-            + scope_match_score(rule, input.job)?,
-    )
-}
-
-/// The most specific matching trust verdict so far: a strictly more
-/// specific rule replaces it, an equally specific rule ties into it
-/// (allow and deny both set), a less specific rule is ignored.
-#[derive(Debug, Default)]
-struct BestTrustMatch {
-    score: Option<u32>,
-    allows: bool,
-    denies: bool,
-}
-
-impl BestTrustMatch {
-    fn consider(&mut self, score: u32, sufficient: bool) {
-        match self.score {
-            None => self.replace(score, sufficient),
-            Some(current) if score > current => self.replace(score, sufficient),
-            Some(current) if score == current => {
-                self.allows |= sufficient;
-                self.denies |= !sufficient;
-            }
-            Some(_) => {}
-        }
-    }
-
-    fn replace(&mut self, score: u32, sufficient: bool) {
-        self.score = Some(score);
-        self.allows = sufficient;
-        self.denies = !sufficient;
-    }
-
-    /// Whether the folded verdict approves: some rule matched, no
-    /// equally-best deny tied, and the best verdict allows.
-    fn allows_approval(&self) -> bool {
-        if self.score.is_none() || self.denies {
-            return false;
-        }
-        self.allows
-    }
-}
-
-/// Whether the trust policy deems this principal's approval sufficient for
-/// this item of this job. Default deny: no matching allow rule means the
-/// item is sensitive and waits for local confirmation. `Protected` is
-/// never agent-sufficient; `Unknown` is sufficient only when the current
-/// settings allow deleting unknown items (the GUI preview gate). Among
-/// matching rules the most specific wins; a tie resolves to deny.
-pub fn agent_approval_sufficient(query: TrustApprovalQuery<'_>) -> bool {
-    if query.item.risk == Risk::Protected {
-        return false;
-    }
-    if query.item.risk == Risk::Unknown && !query.allow_delete_unknown {
-        return false;
-    }
-    let input = TrustMatchInput {
-        pairing_id: query.pairing_id,
-        item: query.item,
-        job: query.job,
-    };
-    let mut best = BestTrustMatch::default();
-    for rule in query.rules {
-        let Some(score) = trust_rule_matches(rule, input) else {
-            continue;
-        };
-        best.consider(score, rule.agent_approval_sufficient);
-    }
-    best.allows_approval()
-}
-
-/// Lifecycle of one pending local-confirmation notification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PendingStatus {
-    /// Awaiting the local user. Never deleted by timeout.
-    Pending,
-    /// The local user approved in the notification center.
-    ApprovedLocally,
-    /// The local user rejected (a local hold; wins over approvals).
-    RejectedLocally,
-}
-
-impl PendingStatus {
-    /// Stable wire label.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::ApprovedLocally => "approved_locally",
-            Self::RejectedLocally => "rejected_locally",
-        }
-    }
-}
-
-/// One sensitive item awaiting (or resolved by) local confirmation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoredPendingNotification {
-    /// Notification handle (GUI resolution addresses this, never a path).
-    pub notification_id: String,
-    /// Job (plan) the item belongs to.
-    pub job_id: String,
-    /// Item awaiting confirmation.
-    pub item_id: String,
-    /// Owning principal (pairing id).
-    pub pairing_id: String,
-    /// Owning principal name at submission time.
-    pub principal_name: String,
-    /// Item category (Target id).
-    pub category: String,
-    /// Non-sensitive item label.
-    pub label: String,
-    /// Item risk classification.
-    pub risk: Risk,
-    /// Fixed reason code (`agent_approval_insufficient`).
-    pub reason: String,
-    /// Current lifecycle status.
-    pub status: PendingStatus,
-    /// Creation time (unix seconds).
-    pub created_at_unix_secs: u64,
 }
 
 /// Per-item outcome status of a plan execution.
@@ -638,28 +417,6 @@ pub struct DecisionContextQuery<'a> {
     pub pairing_id: Option<&'a str>,
 }
 
-/// Parameters for ensuring pending notifications for listed items.
-#[derive(Debug, Clone, Copy)]
-pub struct EnsurePendingParams<'a> {
-    /// Job (plan) handle.
-    pub job_id: &'a str,
-    /// Item handles awaiting confirmation.
-    pub item_ids: &'a [String],
-    /// Operation time (unix seconds).
-    pub now_unix_secs: u64,
-}
-
-/// Parameters for resolving one pending notification locally.
-#[derive(Debug, Clone, Copy)]
-pub struct ResolvePendingParams<'a> {
-    /// Notification handle (GUI resolution addresses this, never a path).
-    pub notification_id: &'a str,
-    /// Whether the local user approved the item.
-    pub approve: bool,
-    /// Resolution time (unix seconds).
-    pub now_unix_secs: u64,
-}
-
 /// Snapshot for execution evaluation: job, items, decisions, trust rules.
 #[derive(Debug, Clone)]
 pub struct DecisionContext {
@@ -693,7 +450,7 @@ fn current_version_in_state(state: &JobsState, job: &StoredJob) -> u64 {
     }
 }
 
-fn bump_version_in_state(state: &mut JobsState, job: &StoredJob) -> u64 {
+pub(crate) fn bump_version_in_state(state: &mut JobsState, job: &StoredJob) -> u64 {
     let current = current_version_in_state(state, job);
     let next = if current == 0 { 1 } else { current + 1 };
     match state
@@ -710,16 +467,27 @@ fn bump_version_in_state(state: &mut JobsState, job: &StoredJob) -> u64 {
     next
 }
 
+/// The owning pairing, recorded results, and completion time of one
+/// completion-bookkeeping pass.
+struct CompletionBookkeeping<'a> {
+    pairing_id: &'a str,
+    results: &'a [ItemExecutionResult],
+    now: u64,
+}
+
 /// Completion bookkeeping shared by `complete_execution` and preserved
 /// replay finalization: bump the plan version and audit every item
 /// outcome plus `plan_executed`, exactly once per completed execution.
 fn apply_completion_bookkeeping(
     state: &mut JobsState,
     job: &StoredJob,
-    pairing_id: &str,
-    results: &[ItemExecutionResult],
-    now: u64,
+    bookkeeping: CompletionBookkeeping<'_>,
 ) {
+    let CompletionBookkeeping {
+        pairing_id,
+        results,
+        now,
+    } = bookkeeping;
     bump_version_in_state(state, job);
     for outcome in results {
         let label = match &outcome.reason {
@@ -751,16 +519,28 @@ fn apply_completion_bookkeeping(
     );
 }
 
+/// Identity of the preserved-outcomes execution to finalize, plus the
+/// finalization time.
+struct FinalizePreservedRequest<'a> {
+    job_id: &'a str,
+    pairing_id: &'a str,
+    idempotency_key: &'a str,
+    now: u64,
+}
+
 /// Locked body of [`JobStore::finalize_preserved_execution`]: an
 /// `Abandoned` record with preserved outcomes transitions to `Completed`
 /// with full bookkeeping; a `Completed` record is a no-op success.
 fn finalize_preserved_locked(
     state: &mut JobsState,
-    job_id: &str,
-    pairing_id: &str,
-    idempotency_key: &str,
-    now: u64,
+    request: FinalizePreservedRequest<'_>,
 ) -> (Result<(), JobError>, bool) {
+    let FinalizePreservedRequest {
+        job_id,
+        pairing_id,
+        idempotency_key,
+        now,
+    } = request;
     let Some(existing) = state
         .executions
         .iter()
@@ -785,15 +565,23 @@ fn finalize_preserved_locked(
     {
         record.state = ExecutionState::Completed;
     }
-    apply_completion_bookkeeping(state, &job, pairing_id, &preserved, now);
+    apply_completion_bookkeeping(
+        state,
+        &job,
+        CompletionBookkeeping {
+            pairing_id,
+            results: &preserved,
+            now,
+        },
+    );
     (Ok(()), true)
 }
 
 /// Job + item identity for per-item decision lookups.
 #[derive(Debug, Clone, Copy)]
-struct ItemKey<'a> {
-    job_id: &'a str,
-    item_id: &'a str,
+pub(crate) struct ItemKey<'a> {
+    pub(crate) job_id: &'a str,
+    pub(crate) item_id: &'a str,
 }
 
 fn effective_for_item(state: &JobsState, key: ItemKey<'_>) -> EffectiveDecision {
@@ -806,54 +594,13 @@ fn effective_for_item(state: &JobsState, key: ItemKey<'_>) -> EffectiveDecision 
     effective_decision(&records)
 }
 
-fn has_local_approval(state: &JobsState, key: ItemKey<'_>) -> bool {
+pub(crate) fn has_local_approval(state: &JobsState, key: ItemKey<'_>) -> bool {
     state.item_decisions.iter().any(|record| {
         record.job_id == key.job_id
             && record.item_id == key.item_id
             && record.source == DecisionSource::LocalUser
             && record.decision == DecisionKind::Approve
     })
-}
-
-fn push_pending_if_needed(
-    state: &mut JobsState,
-    job: &StoredJob,
-    item: &StoredReportItem,
-    now: u64,
-) -> Result<(), JobError> {
-    let already_approved = has_local_approval(
-        state,
-        ItemKey {
-            job_id: &job.job_id,
-            item_id: &item.item_id,
-        },
-    );
-    if item.risk == Risk::Protected || already_approved {
-        return Ok(());
-    }
-    let exists = state.pending_notifications.iter().any(|pending| {
-        pending.job_id == job.job_id
-            && pending.item_id == item.item_id
-            && pending.status == PendingStatus::Pending
-    });
-    if exists {
-        return Ok(());
-    }
-    let notification_id = random_hex(16).map_err(|_| JobError::RandomUnavailable)?;
-    state.pending_notifications.push(StoredPendingNotification {
-        notification_id,
-        job_id: job.job_id.clone(),
-        item_id: item.item_id.clone(),
-        pairing_id: job.pairing_id.clone(),
-        principal_name: job.principal_name.clone(),
-        category: item.category.clone(),
-        label: item.label.clone(),
-        risk: item.risk,
-        reason: "agent_approval_insufficient".to_string(),
-        status: PendingStatus::Pending,
-        created_at_unix_secs: now,
-    });
-    Ok(())
 }
 
 const MAX_IDEMPOTENCY_KEY_CHARS: usize = 128;
@@ -953,54 +700,6 @@ fn record_agent_decisions(state: &mut JobsState, params: &SubmitDecisionsParams<
     }
 }
 
-/// The approval context of one submitted decision for pending checks:
-/// the decided item's effective decision plus the plan context the
-/// trust judgment needs.
-struct PendingApprovalCheck<'a> {
-    job: &'a StoredJob,
-    items: &'a [StoredReportItem],
-    decision: &'a ItemDecisionInput,
-    effective: EffectiveDecision,
-}
-
-/// When one submitted decision is an agent approval whose effective
-/// decision is a plain approval and the trust policy does not deem it
-/// sufficient, ensure its pending notification exists.
-fn push_pending_for_insufficient_approval(
-    state: &mut JobsState,
-    params: &SubmitDecisionsParams<'_>,
-    check: PendingApprovalCheck<'_>,
-) -> Result<(), JobError> {
-    if check.decision.decision != DecisionKind::Approve {
-        return Ok(());
-    }
-    if check.effective != EffectiveDecision::Approve {
-        return Ok(());
-    }
-    let Some(item) = check
-        .items
-        .iter()
-        .find(|item| item.item_id == check.decision.item_id)
-    else {
-        return Ok(());
-    };
-    // Submission-time pending creation samples no settings; fail closed
-    // for Unknown here (execution re-checks the raw setting). An approval
-    // that later proves sufficient at execution never needed the pending
-    // notification to be correct, only to exist when insufficient.
-    let sufficient = agent_approval_sufficient(TrustApprovalQuery {
-        rules: &state.trust_rules,
-        pairing_id: params.pairing_id,
-        item,
-        job: check.job,
-        allow_delete_unknown: false,
-    });
-    if !sufficient {
-        push_pending_if_needed(state, check.job, item, params.now_unix_secs)?;
-    }
-    Ok(())
-}
-
 /// Per-item outcomes for one submission, in submission order: the
 /// effective decision per item, its pending-notification check, and
 /// its audit event.
@@ -1065,7 +764,9 @@ fn apply_submission(
 /// no-token sentinel, for which the sweep keeps its pre-instance
 /// dead-pid/alive-pid crash-recovery semantics).
 fn current_owner_creation_token() -> u64 {
-    sweeper_core::elevation::current_process_creation_token().unwrap_or(0)
+    sweeper_core::elevation::current_process_creation_token()
+        .map(|token| token.get())
+        .unwrap_or(0)
 }
 
 /// Whether a record is the execution claim for one job/owner/key (the
@@ -1147,7 +848,7 @@ fn any_execution_in_progress(state: &JobsState) -> bool {
         .any(|record| record.state == ExecutionState::InProgress)
 }
 
-fn ensure_no_execution_in_progress(state: &JobsState) -> Result<(), JobError> {
+pub(crate) fn ensure_no_execution_in_progress(state: &JobsState) -> Result<(), JobError> {
     if any_execution_in_progress(state) {
         return Err(JobError::ExecutionInProgress);
     }
@@ -1385,7 +1086,15 @@ impl JobStore {
                 let Some(job) = find_owned(state, &job_id, None).cloned() else {
                     return (Err(JobError::NotFound), false);
                 };
-                apply_completion_bookkeeping(state, &job, &pairing_id, &results, now);
+                apply_completion_bookkeeping(
+                    state,
+                    &job,
+                    CompletionBookkeeping {
+                        pairing_id: &pairing_id,
+                        results: &results,
+                        now,
+                    },
+                );
                 (Ok(()), true)
             },
         )?;
@@ -1418,7 +1127,17 @@ impl JobStore {
                 exclusive: true,
                 lock_deadline: None,
             },
-            |state| finalize_preserved_locked(state, &job_id, &pairing_id, &idempotency_key, now),
+            |state| {
+                finalize_preserved_locked(
+                    state,
+                    FinalizePreservedRequest {
+                        job_id: &job_id,
+                        pairing_id: &pairing_id,
+                        idempotency_key: &idempotency_key,
+                        now,
+                    },
+                )
+            },
         )?;
         Ok(())
     }
@@ -1501,255 +1220,6 @@ impl JobStore {
         )?;
         Ok(result)
     }
-
-    /// Ensure pending notifications exist for the listed items (execution
-    /// path: policy may have tightened since submission).
-    pub fn ensure_pending_notifications(
-        &self,
-        params: EnsurePendingParams<'_>,
-    ) -> Result<(), JobError> {
-        let EnsurePendingParams {
-            job_id,
-            item_ids,
-            now_unix_secs: now,
-        } = params;
-        let item_ids = item_ids.to_vec();
-        self.with_locked_state(
-            LockedStateContext {
-                exclusive: true,
-                lock_deadline: None,
-            },
-            |state| {
-                let Some(job) = find_owned(state, job_id, None).cloned() else {
-                    return (Err(JobError::NotFound), false);
-                };
-                let items = match self.load_all_items_from_state(state, job_id) {
-                    Ok(items) => items,
-                    Err(error) => return (Err(error), false),
-                };
-                for item_id in &item_ids {
-                    if let Some(item) = items.iter().find(|i| &i.item_id == item_id) {
-                        if push_pending_if_needed(state, &job, item, now).is_err() {
-                            return (Err(JobError::InvalidInput), false);
-                        }
-                    }
-                }
-                (Ok(()), true)
-            },
-        )?;
-        Ok(())
-    }
-
-    /// Every trust-policy rule (GUI surface; daemon filters by principal).
-    pub fn trust_rules(&self) -> Result<Vec<TrustRule>, JobError> {
-        let result = self.with_locked_state(
-            LockedStateContext {
-                exclusive: false,
-                lock_deadline: None,
-            },
-            |state| (Ok(state.trust_rules.clone()), false),
-        )?;
-        Ok(result)
-    }
-
-    /// Replace the whole user-only trust policy (GUI commands only — the
-    /// MCP surface has no write operation for this setting).
-    pub fn replace_trust_rules(
-        &self,
-        rules: Vec<TrustRule>,
-        now: u64,
-    ) -> Result<Vec<TrustRule>, JobError> {
-        for rule in &rules {
-            validate_trust_rule(rule)?;
-        }
-        // Storage-level deny-wins collapse (see `dedupe_trust_rules`): the
-        // GUI path dedupes too, but no caller can store a later allow over
-        // an earlier deny for the same key.
-        let rules = dedupe_trust_rules(rules);
-        let result = self.with_locked_state(
-            LockedStateContext {
-                exclusive: true,
-                lock_deadline: None,
-            },
-            |state| {
-                // Mid-run mutation block: the trust policy must not change
-                // underneath a claimed execution.
-                if let Err(error) = ensure_no_execution_in_progress(state) {
-                    return (Err(error), false);
-                }
-                state.trust_rules = rules.clone();
-                record_event(
-                    state,
-                    AuditEventInput {
-                        now,
-                        event: "trust_policy_updated",
-                        job_id: "",
-                        pairing_id: "",
-                        item_id: None,
-                        outcome: None,
-                    },
-                );
-                (Ok(rules), true)
-            },
-        )?;
-        Ok(result)
-    }
-
-    /// Every pending notification (GUI notification center), oldest first.
-    pub fn list_pending_notifications(&self) -> Result<Vec<StoredPendingNotification>, JobError> {
-        let result = self.with_locked_state(
-            LockedStateContext {
-                exclusive: false,
-                lock_deadline: None,
-            },
-            |state| (Ok(state.pending_notifications.clone()), false),
-        )?;
-        Ok(result)
-    }
-
-    /// Resolve one pending notification locally. Approving records a
-    /// local-user approval; rejecting records a local hold that wins over
-    /// any agent approval. Already-resolved notifications return unchanged
-    /// for the SAME decision (idempotent); the opposite decision conflicts.
-    /// Pending items are never deleted by timeout.
-    pub fn resolve_pending_notification(
-        &self,
-        params: ResolvePendingParams<'_>,
-    ) -> Result<StoredPendingNotification, JobError> {
-        let notification_id = params.notification_id.to_string();
-        let mut params = params;
-        params.notification_id = &notification_id;
-        self.with_locked_state(
-            LockedStateContext {
-                exclusive: true,
-                lock_deadline: None,
-            },
-            |state| resolve_pending_locked(state, &params),
-        )
-    }
-}
-
-/// The already-resolved outcome for a repeat resolution: `Ok(Some(_))` for
-/// the same decision (unchanged), a conflict for the opposite decision,
-/// `Ok(None)` when the notification is still pending.
-fn already_resolved_outcome(
-    pending: &StoredPendingNotification,
-    approve: bool,
-) -> Result<Option<StoredPendingNotification>, JobError> {
-    if pending.status == PendingStatus::Pending {
-        return Ok(None);
-    }
-    let same = matches!(
-        (pending.status, approve),
-        (PendingStatus::ApprovedLocally, true) | (PendingStatus::RejectedLocally, false)
-    );
-    if same {
-        Ok(Some(pending.clone()))
-    } else {
-        Err(JobError::IdempotencyConflict)
-    }
-}
-
-/// Apply a fresh local resolution to a still-pending notification: flip
-/// its status, record the local decision, bump the plan version, audit.
-fn apply_pending_resolution(
-    state: &mut JobsState,
-    index: usize,
-    approve: bool,
-    now: u64,
-) -> Result<StoredPendingNotification, JobError> {
-    let mut snapshot = state.pending_notifications[index].clone();
-    let Some(job) = find_owned(state, &snapshot.job_id, None).cloned() else {
-        return Err(JobError::NotFound);
-    };
-    snapshot.status = if approve {
-        PendingStatus::ApprovedLocally
-    } else {
-        PendingStatus::RejectedLocally
-    };
-    state.pending_notifications[index].status = snapshot.status;
-    state.item_decisions.push(StoredItemDecision {
-        job_id: snapshot.job_id.clone(),
-        item_id: snapshot.item_id.clone(),
-        pairing_id: LOCAL_USER_PAIRING_ID.to_string(),
-        source: DecisionSource::LocalUser,
-        decision: if approve {
-            DecisionKind::Approve
-        } else {
-            DecisionKind::Reject
-        },
-        idempotency_key: format!("local:{}", snapshot.notification_id),
-        submitted_at_unix_secs: now,
-    });
-    bump_version_in_state(state, &job);
-    record_event(
-        state,
-        AuditEventInput {
-            now,
-            event: if approve {
-                "pending_approved_locally"
-            } else {
-                "pending_rejected_locally"
-            },
-            job_id: &snapshot.job_id,
-            pairing_id: LOCAL_USER_PAIRING_ID,
-            item_id: Some(&snapshot.item_id),
-            outcome: Some(if approve { "approve" } else { "reject" }),
-        },
-    );
-    Ok(snapshot)
-}
-
-/// Locked body of [`JobStore::resolve_pending_notification`]: repeat
-/// resolutions short-circuit (same decision unchanged, opposite decision
-/// a conflict); a fresh resolution is blocked while any execution is in
-/// progress (mid-run mutation block — repeats mutate nothing).
-fn resolve_pending_locked(
-    state: &mut JobsState,
-    params: &ResolvePendingParams<'_>,
-) -> (Result<StoredPendingNotification, JobError>, bool) {
-    let Some(index) = state
-        .pending_notifications
-        .iter()
-        .position(|pending| pending.notification_id == params.notification_id)
-    else {
-        return (Err(JobError::NotFound), false);
-    };
-    match already_resolved_outcome(&state.pending_notifications[index], params.approve) {
-        Ok(Some(resolved)) => return (Ok(resolved), false),
-        Ok(None) => {}
-        Err(error) => return (Err(error), false),
-    }
-    if let Err(error) = ensure_no_execution_in_progress(state) {
-        return (Err(error), false);
-    }
-    let applied = apply_pending_resolution(state, index, params.approve, params.now_unix_secs);
-    let dirty = applied.is_ok();
-    (applied, dirty)
-}
-
-/// Whether a trust rule's pairing, category, and scope fields are all
-/// non-blank.
-fn trust_rule_fields_present(rule: &TrustRule) -> bool {
-    [
-        rule.pairing_id.as_str(),
-        rule.category.as_str(),
-        rule.scope.as_str(),
-    ]
-    .iter()
-    .all(|field| !field.trim().is_empty())
-}
-
-/// Whether a trust rule's risk label is a known risk or the wildcard.
-fn trust_risk_label_valid(risk: &str) -> bool {
-    matches!(risk, "Safe" | "Caution" | "Unknown" | "Protected" | "*")
-}
-
-fn validate_trust_rule(rule: &TrustRule) -> Result<(), JobError> {
-    if !trust_rule_fields_present(rule) || !trust_risk_label_valid(&rule.risk) {
-        return Err(JobError::InvalidInput);
-    }
-    Ok(())
 }
 
 #[cfg(test)]
