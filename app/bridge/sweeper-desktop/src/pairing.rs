@@ -500,6 +500,21 @@ pub(crate) fn acquire_file_lock(
     acquire_file_lock_until(path, exclusive, deadline)
 }
 
+/// Open (creating if absent, never truncating) the lock file at
+/// `lock_path`, creating its parent directory first. Shared by the
+/// singleton-lock and bounded-wait acquisition paths so both bind the
+/// interprocess lock to the same kind of handle.
+fn open_lock_file(lock_path: &Path) -> Result<std::fs::File, PairingError> {
+    ensure_parent_dir(lock_path)?;
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .map_err(|_| PairingError::PersistFailed)
+}
+
 /// Try once to take an exclusive lock on `lock_path` (itself a lock file,
 /// not a state file): contention fails IMMEDIATELY with
 /// [`PairingError::PersistFailed`] instead of waiting — this is the daemon
@@ -508,14 +523,7 @@ pub(crate) fn acquire_file_lock(
 /// the new daemon's startup. The returned handle must be kept alive for
 /// the lock's lifetime.
 pub(crate) fn try_acquire_singleton_lock(lock_path: &Path) -> Result<std::fs::File, PairingError> {
-    ensure_parent_dir(lock_path)?;
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(lock_path)
-        .map_err(|_| PairingError::PersistFailed)?;
+    let file = open_lock_file(lock_path)?;
     match try_acquire_once(&file, true) {
         Some(Ok(())) => Ok(file),
         Some(Err(error)) => Err(error),
@@ -567,15 +575,8 @@ fn acquire_file_lock_until_with_seam(
         now,
         sleep,
     } = seam;
-    ensure_parent_dir(path)?;
     let lock_path = suffixed_path(path, ".lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .map_err(|_| PairingError::PersistFailed)?;
+    let file = open_lock_file(&lock_path)?;
     loop {
         // Deadline check before each retry (inside the helper): a lock
         // freed during the final sleep must not be taken by an attempt
@@ -717,27 +718,24 @@ where
 pub(crate) fn persist_text(path: &Path, text: &str) -> Result<(), PairingError> {
     ensure_parent_dir(path)?;
     let (temp_path, mut temp) = create_target_temp(path)?;
-    if let Err(error) = write_and_sync_temp(&mut temp, text.as_bytes()) {
-        // Truncate-on-failure: the deterministic temp stays behind marked
-        // as truncated (see `TEMP_TRUNCATED_MARKER`) for the next attempt
-        // to verify and reuse — never a complete copy. The mark runs on
-        // the still-open handle (checked: a marker/sync failure fails
-        // closed here and leaves a non-marker temp the next save
-        // recovers via quarantine).
+    // The handle stays open across the rename attempt (sec1): on any
+    // failure (write or rename) the truncate-and-mark runs on THIS
+    // handle — the file created exclusively or verified-reused above —
+    // never on a by-path reopen an attacker could have swapped for a
+    // symlink/hard link to a victim in the failure window. The mark is
+    // checked inside `mark_temp_truncated`; its result is discarded
+    // here because the original failure is the error returned, and a
+    // non-marker temp left behind is recovered via quarantine on the
+    // next save. On success the deterministic temp is renamed away, so
+    // no complete copy is left behind; on failure it stays behind
+    // marked as truncated (see `TEMP_TRUNCATED_MARKER`) for the next
+    // attempt to verify and reuse — never a complete copy.
+    let result = write_and_sync_temp(&mut temp, text.as_bytes())
+        .and_then(|()| rename_into_place(&temp_path, path));
+    if result.is_err() {
         let _ = mark_temp_truncated(&mut temp);
-        return Err(error);
     }
-    // The handle stays open across the rename attempt (sec1): on rename
-    // failure the truncate-and-mark below runs on THIS handle — the file
-    // created exclusively or verified-reused above — never on a by-path
-    // reopen an attacker could have swapped for a symlink/hard link to
-    // a victim in the rename-failure window.
-    if let Err(error) = rename_into_place(&temp_path, path) {
-        let _ = mark_temp_truncated(&mut temp);
-        Err(error)
-    } else {
-        Ok(())
-    }
+    result
 }
 
 /// Deterministic temp suffix per target: retries of a failed save reuse
@@ -767,15 +765,23 @@ const TEMP_TRUNCATED_MARKER: &[u8] = b"SWPTRUNC1";
 /// a non-marker temp left behind is recovered by quarantine on the
 /// next save. This never reopens by path.
 fn mark_temp_truncated(temp: &mut std::fs::File) -> Result<(), PairingError> {
-    use std::io::{Seek, SeekFrom, Write};
+    truncate_temp_to_zero(temp)?;
+    write_and_sync_temp(temp, TEMP_TRUNCATED_MARKER)
+}
+
+/// Verify `temp` is a plain regular file from its open handle, then
+/// truncate it to zero and seek to the start — every step checked, all
+/// through the SAME open handle. Shared by the truncate-on-failure mark
+/// ([`mark_temp_truncated`]) and verified marker reuse
+/// ([`reuse_verified_temp`]), so both paths bind truncation to the
+/// exact file object whose handle metadata was just verified (sec1).
+fn truncate_temp_to_zero(temp: &mut std::fs::File) -> Result<(), PairingError> {
+    use std::io::{Seek, SeekFrom};
     verify_temp_handle(temp)?;
     temp.set_len(0).map_err(|_| PairingError::PersistFailed)?;
     temp.seek(SeekFrom::Start(0))
         .map_err(|_| PairingError::PersistFailed)?;
-    temp.write_all(TEMP_TRUNCATED_MARKER)
-        .map_err(|_| PairingError::PersistFailed)?;
-    temp.flush().map_err(|_| PairingError::PersistFailed)?;
-    temp.sync_all().map_err(|_| PairingError::PersistFailed)
+    Ok(())
 }
 
 /// Verify an OPEN temp handle is a plain regular file — never a
@@ -910,7 +916,7 @@ fn quarantine_temp_aside(
 /// rejected here and quarantine-renamed aside by the caller instead —
 /// never truncated through.
 fn reuse_verified_temp(temp_path: &Path) -> Result<(PathBuf, std::fs::File), PairingError> {
-    use std::io::{Read, Seek, SeekFrom};
+    use std::io::Read;
     // Single no-follow open (sec1): a symlink/junction swapped in at
     // this path — before or during the attempt — opens as the link
     // itself and is rejected from the handle metadata, never followed;
@@ -927,9 +933,9 @@ fn reuse_verified_temp(temp_path: &Path) -> Result<(PathBuf, std::fs::File), Pai
     if content.as_slice() != TEMP_TRUNCATED_MARKER {
         return Err(PairingError::PersistFailed);
     }
-    file.set_len(0).map_err(|_| PairingError::PersistFailed)?;
-    file.seek(SeekFrom::Start(0))
-        .map_err(|_| PairingError::PersistFailed)?;
+    // Re-verify from the same open handle before truncating to zero
+    // for reuse (no stale tail survives into the next rename).
+    truncate_temp_to_zero(&mut file)?;
     Ok((temp_path.to_path_buf(), file))
 }
 
@@ -1042,22 +1048,25 @@ mod tests {
         );
     }
 
+    /// Clock probe for the inside-lock sampling cases: returns the flag
+    /// the test asserts on plus a clock that sets it and yields `at`.
+    fn sampling_clock(at: u64) -> (std::sync::Arc<AtomicBool>, impl Fn() -> u64) {
+        let sampled = std::sync::Arc::new(AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&sampled);
+        (sampled, move || {
+            flag.store(true, Ordering::SeqCst);
+            at
+        })
+    }
+
     #[test]
     fn redeem_samples_clock_inside_lock_and_rejects_past_expiry() {
         let store = PairingStore::new_in_memory();
         let (_, code) = store.create("Host", || 1_000).expect("create pairing");
-        let sampled = std::sync::Arc::new(AtomicBool::new(false));
-        let flag = std::sync::Arc::clone(&sampled);
-        let result = store.redeem(
-            &code,
-            || {
-                flag.store(true, Ordering::SeqCst);
-                // Expiry is creation (1_000) + TTL (600) = 1_600; the lock wait
-                // carried the transaction to 1_601.
-                1_601
-            },
-            None,
-        );
+        // Expiry is creation (1_000) + TTL (600) = 1_600; the lock wait
+        // carried the transaction to 1_601.
+        let (sampled, clock) = sampling_clock(1_601);
+        let result = store.redeem(&code, clock, None);
         assert!(result.is_err());
         assert_eq!(result.err(), Some(PairingError::CodeInvalid));
         assert!(sampled.load(Ordering::SeqCst), "clock sampled by redeem");
@@ -1151,6 +1160,55 @@ mod tests {
         );
     }
 
+    /// Shared tail of the crash-leftover recovery cases: the save past
+    /// the plant recovers the target state and quarantines the leftover
+    /// bytes aside intact.
+    fn assert_leftover_quarantined(planted: &PlantedTemp, expected: &[u8], message: &str) {
+        assert_recovered_state(&planted.state_path);
+        assert_quarantined_bytes(&planted.state_path, expected, message);
+    }
+
+    /// Shared tail of the symlink-plant cases: the victim bytes are
+    /// untouched, the target state is recovered, and the link itself
+    /// (not its target) is quarantined aside.
+    fn assert_symlink_plant_quarantined(
+        planted: &PlantedTemp,
+        expected_victim: &[u8],
+        victim_message: &str,
+        quarantine_message: &str,
+    ) {
+        let victim_path = planted
+            .victim_path
+            .as_deref()
+            .expect("symlink victim planted");
+        assert_file_bytes(victim_path, expected_victim, victim_message);
+        assert_recovered_state(&planted.state_path);
+        assert_quarantined_symlink(&planted.state_path, quarantine_message);
+    }
+
+    /// Paths of the deterministic per-target temp files beside a
+    /// `state.json` in `dir` (failed-save reuse accounting).
+    fn temp_files_in(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("dir readable")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("state.json.tmp"))
+            })
+            .collect()
+    }
+
+    /// A stale-content file in a fresh tempdir, returned with the dir
+    /// so callers keep it alive for the case (checked-marker tests).
+    fn stale_temp_file(contents: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("temp.bin");
+        std::fs::write(&path, contents).expect("write stale temp");
+        (dir, path)
+    }
+
     #[test]
     fn persist_does_not_truncate_through_planted_predictable_temp_name() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1167,16 +1225,15 @@ mod tests {
 
         persist_json(&state_path, &DaemonState::default()).expect("persist succeeds");
 
-        assert_eq!(
-            std::fs::read_to_string(&victim_path).expect("victim readable"),
-            "VICTIM-MUST-SURVIVE",
-            "atomic save must never truncate through a pre-planted temp path"
+        assert_file_bytes(
+            &victim_path,
+            b"VICTIM-MUST-SURVIVE",
+            "atomic save must never truncate through a pre-planted temp path",
         );
-        let stale_path = suffixed_path(&state_path, TEMP_STALE_SUFFIX);
-        assert_eq!(
-            std::fs::read_to_string(&stale_path).expect("quarantined link readable"),
-            "VICTIM-MUST-SURVIVE",
-            "quarantine moves the planted link path itself; its content is untouched"
+        assert_quarantined_bytes(
+            &state_path,
+            b"VICTIM-MUST-SURVIVE",
+            "quarantine moves the planted link path itself; its content is untouched",
         );
         let saved: DaemonState =
             serde_json::from_str(&std::fs::read_to_string(&state_path).expect("state readable"))
@@ -1201,9 +1258,8 @@ mod tests {
 
         persist_past_plant(&planted);
 
-        assert_recovered_state(&planted.state_path);
-        assert_quarantined_bytes(
-            &planted.state_path,
+        assert_leftover_quarantined(
+            &planted,
             leftover.as_bytes(),
             "crash leftover is quarantined aside intact, never truncated through",
         );
@@ -1227,9 +1283,8 @@ mod tests {
 
         persist_past_plant(&planted);
 
-        assert_recovered_state(&planted.state_path);
-        assert_quarantined_bytes(
-            &planted.state_path,
+        assert_leftover_quarantined(
+            &planted,
             garbage,
             "garbage leftover is quarantined aside intact",
         );
@@ -1250,18 +1305,10 @@ mod tests {
 
         persist_past_plant(&planted);
 
-        let victim_path = planted
-            .victim_path
-            .as_deref()
-            .expect("symlink victim planted");
-        assert_file_bytes(
-            victim_path,
+        assert_symlink_plant_quarantined(
+            &planted,
             b"VICTIM-MUST-SURVIVE",
             "symlink target must never be truncated or written through",
-        );
-        assert_recovered_state(&planted.state_path);
-        assert_quarantined_symlink(
-            &planted.state_path,
             "quarantine moves the symlink itself aside, not its target",
         );
     }
@@ -1284,23 +1331,13 @@ mod tests {
 
         persist_text(&state_path, "recovered state").expect("save succeeds past junction plant");
 
-        assert_eq!(
-            std::fs::read_to_string(&victim_path).expect("victim readable"),
-            "VICTIM-MUST-SURVIVE",
-            "junction target directory must never be written through"
+        assert_file_bytes(
+            &victim_path,
+            b"VICTIM-MUST-SURVIVE",
+            "junction target directory must never be written through",
         );
-        assert_eq!(
-            std::fs::read_to_string(&state_path).expect("target readable"),
-            "recovered state"
-        );
-        let stale_path = suffixed_path(&state_path, TEMP_STALE_SUFFIX);
-        assert!(
-            std::fs::symlink_metadata(&stale_path)
-                .expect("quarantined junction exists")
-                .file_type()
-                .is_symlink(),
-            "quarantine moves the junction itself aside"
-        );
+        assert_recovered_state(&state_path);
+        assert_quarantined_symlink(&state_path, "quarantine moves the junction itself aside");
     }
 
     /// Failed saves must not accumulate temp files (#193 CR): the temp name
@@ -1321,15 +1358,7 @@ mod tests {
                 "rename over a directory must fail"
             );
         }
-        let temps: Vec<std::path::PathBuf> = std::fs::read_dir(dir.path())
-            .expect("dir readable")
-            .map(|entry| entry.expect("entry").path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("state.json.tmp"))
-            })
-            .collect();
+        let temps = temp_files_in(dir.path());
         assert!(
             temps.len() <= 1,
             "retries must reuse a single per-target temp, found {temps:?}"
@@ -1355,15 +1384,7 @@ mod tests {
             std::fs::read_to_string(&target).expect("target readable"),
             "complete new state"
         );
-        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
-            .expect("dir readable")
-            .map(|entry| entry.expect("entry").path())
-            .filter(|path| {
-                path.file_name()
-                    .and_then(|name| name.to_str())
-                    .is_some_and(|name| name.starts_with("state.json.tmp"))
-            })
-            .collect();
+        let leftovers = temp_files_in(dir.path());
         assert!(
             leftovers.is_empty(),
             "successful save leaves no temp: {leftovers:?}"
@@ -1378,9 +1399,7 @@ mod tests {
     /// quarantine (see `persist_recovers_from_empty_temp_...`).
     #[test]
     fn mark_temp_truncated_fails_closed_on_unwritable_handle() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("temp.bin");
-        std::fs::write(&path, "stale-content").expect("write stale temp");
+        let (_dir, path) = stale_temp_file("stale-content");
         let mut read_only = OpenOptions::new()
             .read(true)
             .open(&path)
@@ -1403,9 +1422,7 @@ mod tests {
     /// through the same handle the caller keeps for reuse.
     #[test]
     fn mark_temp_truncated_leaves_checked_marker_on_writable_handle() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("temp.bin");
-        std::fs::write(&path, "stale-content-longer-than-marker").expect("write stale temp");
+        let (_dir, path) = stale_temp_file("stale-content-longer-than-marker");
         let mut writable = OpenOptions::new()
             .write(true)
             .open(&path)
@@ -1435,18 +1452,10 @@ mod tests {
 
         persist_past_plant(&planted);
 
-        let victim_path = planted
-            .victim_path
-            .as_deref()
-            .expect("symlink victim planted");
-        assert_file_bytes(
-            victim_path,
+        assert_symlink_plant_quarantined(
+            &planted,
             TEMP_TRUNCATED_MARKER,
             "marker-content victim must never be truncated through the planted link",
-        );
-        assert_recovered_state(&planted.state_path);
-        assert_quarantined_symlink(
-            &planted.state_path,
             "quarantine moves the symlink itself aside",
         );
     }
@@ -1465,12 +1474,7 @@ mod tests {
 
         persist_past_plant(&planted);
 
-        assert_recovered_state(&planted.state_path);
-        assert_quarantined_bytes(
-            &planted.state_path,
-            b"",
-            "empty temp is quarantined aside intact",
-        );
+        assert_leftover_quarantined(&planted, b"", "empty temp is quarantined aside intact");
     }
 
     #[test]
@@ -1506,16 +1510,10 @@ mod tests {
     #[test]
     fn create_samples_clock_inside_lock_for_expiry_and_created_at() {
         let store = PairingStore::new_in_memory();
-        let sampled = std::sync::Arc::new(AtomicBool::new(false));
-        let flag = std::sync::Arc::clone(&sampled);
-        let (summary, _code) = store
-            .create("Host", || {
-                flag.store(true, Ordering::SeqCst);
-                // Lock contention carried creation to this instant; expiry
-                // must be measured from here, not from a pre-lock sample.
-                2_000
-            })
-            .expect("create pairing");
+        // Lock contention carried creation to the sampled instant;
+        // expiry must be measured from there, not a pre-lock sample.
+        let (sampled, clock) = sampling_clock(2_000);
+        let (summary, _code) = store.create("Host", clock).expect("create pairing");
         assert!(sampled.load(Ordering::SeqCst), "clock sampled by create");
         assert_eq!(
             summary.expires_at_unix_secs, 2_600,
@@ -1531,21 +1529,9 @@ mod tests {
 
     #[test]
     fn acquire_file_lock_fails_closed_within_bound_when_lock_is_held() {
-        use fs2::FileExt;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let state_path = dir.path().join("daemon-state.json");
-        let lock_path = suffixed_path(&state_path, ".lock");
-        let holder = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .expect("open lock file");
-        holder
-            .lock_exclusive()
-            .expect("holder takes exclusive lock");
+        let holder = locked_holder_for(&state_path);
 
         // A separate handle attempting either lock mode while the exclusive
         // holder lives must fail closed within the bound — never hang.
@@ -1578,16 +1564,7 @@ mod tests {
 
         // Shared/exclusive distinction is preserved: a shared holder admits
         // another shared lock but blocks an exclusive one.
-        let shared_holder = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .expect("open lock file for shared holder");
-        shared_holder
-            .lock_shared()
-            .expect("holder takes shared lock");
+        let _shared_holder = lock_holder_for(&state_path, false);
         assert!(
             acquire_file_lock_until(
                 &state_path,
@@ -1642,7 +1619,21 @@ mod tests {
         }
     }
 
-    fn locked_holder_for(state_path: &Path) -> std::fs::File {
+    /// Fake clock starting at `start` whose holder releases once a
+    /// sleep reaches `start + release_offset` (seam deadline cases).
+    fn fake_lock_clock_for(
+        state_path: &Path,
+        start: Instant,
+        release_offset: Duration,
+    ) -> std::sync::Arc<FakeLockClock> {
+        std::sync::Arc::new(FakeLockClock {
+            now: Mutex::new(start),
+            holder: Mutex::new(Some(locked_holder_for(state_path))),
+            release_at: start + release_offset,
+        })
+    }
+
+    fn lock_holder_for(state_path: &Path, exclusive: bool) -> std::fs::File {
         use fs2::FileExt;
         let lock_path = suffixed_path(state_path, ".lock");
         let holder = OpenOptions::new()
@@ -1652,10 +1643,41 @@ mod tests {
             .write(true)
             .open(&lock_path)
             .expect("open lock file");
+        if exclusive {
+            holder
+                .lock_exclusive()
+                .expect("holder takes exclusive lock");
+        } else {
+            holder.lock_shared().expect("holder takes shared lock");
+        }
         holder
-            .lock_exclusive()
-            .expect("holder takes exclusive lock");
-        holder
+    }
+
+    fn locked_holder_for(state_path: &Path) -> std::fs::File {
+        lock_holder_for(state_path, true)
+    }
+
+    /// Spawn the seam waiter shared by the two fake-clock deadline
+    /// cases: a thread running `acquire_file_lock_until_with_seam`
+    /// (exclusive) against `state_path` with `clock`'s fake now/sleep.
+    fn spawn_seam_waiter(
+        state_path: PathBuf,
+        clock: std::sync::Arc<FakeLockClock>,
+        deadline: Instant,
+    ) -> std::thread::JoinHandle<Result<std::fs::File, PairingError>> {
+        let waiter_clock = std::sync::Arc::clone(&clock);
+        let sleep_clock = std::sync::Arc::clone(&clock);
+        std::thread::spawn(move || {
+            let now_fn = move || waiter_clock.now();
+            let sleep_fn = move |duration| sleep_clock.sleep(duration);
+            acquire_file_lock_until_with_seam(LockAcquireSeam {
+                path: &state_path,
+                exclusive: true,
+                deadline,
+                now: &now_fn,
+                sleep: &sleep_fn,
+            })
+        })
     }
 
     /// A lock that becomes available during the waiter's final sleep (just
@@ -1671,28 +1693,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state_path = dir.path().join("daemon-state.json");
         let start = Instant::now();
-        let clock = std::sync::Arc::new(FakeLockClock {
-            now: Mutex::new(start),
-            holder: Mutex::new(Some(locked_holder_for(&state_path))),
-            release_at: start + Duration::from_millis(190),
-        });
+        let clock = fake_lock_clock_for(&state_path, start, Duration::from_millis(190));
 
-        let waiter_path = state_path.clone();
-        let waiter_clock = std::sync::Arc::clone(&clock);
-        let waiter_sleep_clock = std::sync::Arc::clone(&clock);
         let deadline = start + Duration::from_millis(200);
-        let waiter = std::thread::spawn(move || {
-            let now_fn = move || waiter_clock.now();
-            let sleep_fn = move |duration| waiter_sleep_clock.sleep(duration);
-            acquire_file_lock_until_with_seam(LockAcquireSeam {
-                path: &waiter_path,
-                exclusive: true,
-                deadline,
-                now: &now_fn,
-                sleep: &sleep_fn,
-            })
-            .map(|_file| ())
-        });
+        let waiter = spawn_seam_waiter(state_path.clone(), std::sync::Arc::clone(&clock), deadline);
 
         let result = waiter.join().expect("waiter thread joins");
         assert!(
@@ -1721,27 +1725,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let state_path = dir.path().join("daemon-state.json");
         let start = Instant::now();
-        let clock = std::sync::Arc::new(FakeLockClock {
-            now: Mutex::new(start),
-            holder: Mutex::new(Some(locked_holder_for(&state_path))),
-            release_at: start + Duration::from_millis(40),
-        });
+        let clock = fake_lock_clock_for(&state_path, start, Duration::from_millis(40));
 
-        let waiter_path = state_path.clone();
-        let waiter_clock = std::sync::Arc::clone(&clock);
-        let waiter_sleep_clock = std::sync::Arc::clone(&clock);
         let deadline = start + Duration::from_millis(200);
-        let waiter = std::thread::spawn(move || {
-            let now_fn = move || waiter_clock.now();
-            let sleep_fn = move |duration| waiter_sleep_clock.sleep(duration);
-            acquire_file_lock_until_with_seam(LockAcquireSeam {
-                path: &waiter_path,
-                exclusive: true,
-                deadline,
-                now: &now_fn,
-                sleep: &sleep_fn,
-            })
-        });
+        let waiter = spawn_seam_waiter(state_path.clone(), std::sync::Arc::clone(&clock), deadline);
 
         let acquired = waiter
             .join()
@@ -1773,8 +1760,6 @@ mod tests {
 
     #[test]
     fn redeem_and_authenticate_fail_promptly_when_lock_deadline_expired() {
-        use fs2::FileExt;
-
         let dir = tempfile::tempdir().expect("tempdir");
         let state_path = dir.path().join("daemon-state.json");
         let store = PairingStore::with_path(state_path.clone());
@@ -1784,17 +1769,7 @@ mod tests {
 
         // Hold the exclusive interprocess lock, as a wedged GUI process
         // would: any further acquisition must wait on the caller's bound.
-        let lock_path = suffixed_path(&state_path, ".lock");
-        let holder = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&lock_path)
-            .expect("open lock file");
-        holder
-            .lock_exclusive()
-            .expect("holder takes exclusive lock");
+        let holder = locked_holder_for(&state_path);
 
         // Already-expired deadline: immediate PersistFailed, never a fresh
         // full lock timeout (the daemon connection deadline has passed).
