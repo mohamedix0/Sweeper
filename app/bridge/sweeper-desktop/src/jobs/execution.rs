@@ -1021,10 +1021,54 @@ mod tests {
         canary: std::path::PathBuf,
     }
 
+    /// Canonical (long-form, extended-prefix-stripped) spelling of an
+    /// existing path: the same form handle final paths resolve to.
+    fn canonical_stripped(path: &std::path::Path) -> std::path::PathBuf {
+        let canon = std::fs::canonicalize(path).expect("canonicalize sandbox path");
+        let text = canon.to_string_lossy();
+        match text.strip_prefix(r"\\?\") {
+            Some(rest) => std::path::PathBuf::from(rest.to_string()),
+            None => canon,
+        }
+    }
+
+    #[test]
+    fn sandbox_fixture_paths_are_canonical_long_form() {
+        // Regression (CI-only escape failures): `%TEMP%` may arrive in 8.3
+        // short-name form, while handle final paths are long-form. Stored
+        // fixture paths must use the canonical spelling the remover's
+        // lexical-vs-final comparison (and Tier 3 short-name rejection)
+        // expects — the form a real scan emits.
+        let fixture = sandbox_fixture();
+        for path in [&fixture.root, &fixture.file, &fixture.canary] {
+            assert_eq!(
+                canonical_stripped(path),
+                *path,
+                "fixture path must already be canonical: {}",
+                path.display()
+            );
+            assert!(
+                !path
+                    .components()
+                    .any(|c| c.as_os_str().to_string_lossy().contains('~')),
+                "fixture path must not contain a short-name segment: {}",
+                path.display()
+            );
+        }
+    }
+
     fn sandbox_fixture() -> SandboxFixture {
         let dir = tempfile::tempdir().expect("tempdir");
-        let root = dir.path().join("cache-root");
-        let outside = dir.path().join("outside");
+        // Derive every stored path from the canonical spelling of the
+        // tempdir: `%TEMP%` can arrive in 8.3 short-name form (observed on
+        // GitHub runners), while handle final paths and Tier 3 resolution
+        // are long-form — a lexical short-name path would (fail-closed)
+        // read as an escape. Real scans only ever emit canonical paths;
+        // the fixture must do the same. (The TempDir guard still owns and
+        // removes the same directory; only the spelling changes.)
+        let base = canonical_stripped(dir.path());
+        let root = base.join("cache-root");
+        let outside = base.join("outside");
         std::fs::create_dir_all(&root).expect("root");
         std::fs::create_dir_all(&outside).expect("outside");
         let file = root.join("junk.tmp");
