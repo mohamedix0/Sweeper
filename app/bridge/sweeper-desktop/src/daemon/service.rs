@@ -532,10 +532,11 @@ fn spawn_cancellation_watcher(
 fn run_scan_worker(worker: ScanWorker<'_>) {
     let now_fn = Arc::clone(&worker.now);
     // Best-effort Queued -> Running: if this write is dropped transiently
-    // the job stays Queued, progress callbacks still land
-    // (`update_progress` accepts any active state, Queued included) and
-    // the terminal finish records the outcome — a dropped mark_running
-    // must never abort the scan, so the discard is deliberate here.
+    // progress callbacks still land (`update_progress` accepts any active
+    // state, Queued included, and its first landed snapshot promotes the
+    // job to Running) and the terminal finish records the outcome — a
+    // dropped mark_running must never abort the scan, so the discard is
+    // deliberate here.
     let _ = worker.jobs.mark_running(worker.job_id, now_fn());
     let jobs = Arc::clone(&worker.jobs);
     let job_id = worker.job_id.to_string();

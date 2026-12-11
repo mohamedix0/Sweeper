@@ -498,6 +498,13 @@ impl JobStore {
     ) -> Result<(), JobError> {
         self.update_job(job_id, now, |job| {
             if job.status.is_active() {
+                // First successful progress promotes Queued -> Running:
+                // `mark_running` shares the bounded lock budget and can
+                // be dropped under contention, and a started worker must
+                // never sit in Queued while progress keeps landing.
+                if job.status == JobStatus::Queued {
+                    job.status = JobStatus::Running;
+                }
                 job.progress = progress;
                 true
             } else {
@@ -1418,7 +1425,8 @@ mod tests {
 
     /// `mark_running` fallback semantics: when the Queued -> Running write
     /// is dropped transiently, progress callbacks still land (active
-    /// includes Queued) instead of aborting the scan.
+    /// includes Queued) instead of aborting the scan — and the first
+    /// landed snapshot promotes the job to Running.
     #[test]
     fn progress_lands_while_job_still_queued() {
         let store = JobStore::new_in_memory();
@@ -1442,8 +1450,89 @@ mod tests {
             .update_progress(&job.job_id, progress.clone(), 1001)
             .expect("progress on queued job");
         let stored = store.get(&job.job_id, None).expect("stored job");
-        assert_eq!(stored.status, JobStatus::Queued);
+        assert_eq!(stored.status, JobStatus::Running);
         assert_eq!(stored.progress, progress);
+    }
+
+    /// Queued-stuck fallback: when `mark_running` is dropped under a held
+    /// store lock (the bounded 250 ms budget), the first successful
+    /// progress snapshot still promotes the job Queued -> Running, so a
+    /// scan whose worker already started never displays as queued.
+    #[test]
+    fn first_progress_promotes_queued_job_when_mark_running_was_dropped() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let (job, deduped) = store
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        assert!(!deduped);
+
+        let held_lock =
+            crate::pairing::acquire_file_lock(&path, true, None).expect("hold store lock");
+        let dropped = store.mark_running(&job.job_id, 1000);
+        assert_eq!(
+            dropped.err(),
+            Some(JobError::PersistFailed),
+            "mark_running under a held lock must fail bounded"
+        );
+        drop(held_lock);
+        assert_eq!(
+            store.get(&job.job_id, None).expect("stored").status,
+            JobStatus::Queued
+        );
+
+        let progress = JobProgress {
+            completed_targets: 1,
+            total_targets: 2,
+            scanned_items: 5,
+            scanned_bytes: 50,
+            current_target_name: Some("User Temp".to_string()),
+        };
+        store
+            .update_progress(&job.job_id, progress.clone(), 1001)
+            .expect("first progress lands");
+        let stored = store.get(&job.job_id, None).expect("stored job");
+        assert_eq!(stored.status, JobStatus::Running);
+        assert_eq!(stored.progress, progress);
+    }
+
+    /// The promotion is Queued-only: an already-Running job keeps its
+    /// status on progress saves, and a terminal job's status is never
+    /// moved by a late progress save.
+    #[test]
+    fn progress_save_only_promotes_queued_status() {
+        let store = JobStore::new_in_memory();
+        let job = create_running_job(&store);
+        store
+            .update_progress(&job.job_id, JobProgress::default(), 1001)
+            .expect("progress on running job");
+        assert_eq!(
+            store.get(&job.job_id, None).expect("stored").status,
+            JobStatus::Running
+        );
+
+        store
+            .finish(FinishJobParams {
+                job_id: &job.job_id,
+                outcome: completed_outcome(),
+                progress: JobProgress::default(),
+                now_unix_secs: 1002,
+            })
+            .expect("finish job");
+        store
+            .update_progress(&job.job_id, JobProgress::default(), 1003)
+            .expect("late progress on terminal job is a no-op success");
+        assert_eq!(
+            store.get(&job.job_id, None).expect("stored").status,
+            JobStatus::Completed
+        );
     }
 
     /// Scanner-thread progress must fail bounded, not after a fresh 10 s
@@ -1483,9 +1572,27 @@ mod tests {
             store.is_cancel_requested(&job.job_id),
             "cancel flag must be observable once the emitter is not stalled"
         );
+        // The retry must submit a snapshot DISTINCT from the stored one
+        // and the persisted record must read back exactly that snapshot
+        // from a fresh store — an unchanged-success no-op in
+        // `update_progress` must redden this test, not pass it.
+        let distinct_progress = JobProgress {
+            completed_targets: 3,
+            total_targets: 7,
+            scanned_items: 99,
+            scanned_bytes: 1234,
+            current_target_name: Some("Distinct Target".to_string()),
+        };
         store
-            .update_progress(&job.job_id, JobProgress::default(), 1003)
+            .update_progress(&job.job_id, distinct_progress.clone(), 1003)
             .expect("progress lands after the lock releases");
+        drop(store);
+        let reopened = JobStore::with_path(path.clone());
+        let persisted = reopened
+            .get(&job.job_id, Some("pairing-1"))
+            .expect("persisted job");
+        assert_eq!(persisted.progress, distinct_progress);
+        assert!(persisted.cancel_requested);
     }
 
     /// Internal watcher/progress reads must NOT flush retained terminals:

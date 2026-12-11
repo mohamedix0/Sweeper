@@ -168,7 +168,40 @@ fn append_items_page_line(input: ItemsPageLineInput<'_>) -> Result<bool, JobErro
     }
     let line = line.map_err(|_| JobError::PersistFailed)?;
     page.push(serde_json::from_str(&line).map_err(|_| JobError::PersistFailed)?);
-    Ok(false)
+    // Report completion from THIS push so the caller breaks before
+    // pulling another line (the pre-check above only ever fires on a
+    // line that was already read). The post-loop exact-row check still
+    // fails closed when the file ends early.
+    Ok(page.len() >= window.limit || page.len() >= expected_rows)
+}
+
+/// Stream one NDJSON page window from already-opened lines: the
+/// per-line deadline gate runs before each fold, the fold reports
+/// completion, and the exact-row check after the loop fails closed on
+/// an early-ending file. Generic over the line iterator so tests can
+/// pull-count the reads (the file path passes `BufReader::lines`).
+fn collect_items_page(
+    lines: impl Iterator<Item = Result<String, std::io::Error>>,
+    window: PageWindow,
+    expected_rows: usize,
+    lock_deadline: Option<Instant>,
+) -> Result<Vec<StoredReportItem>, JobError> {
+    let mut page = Vec::new();
+    for (index, line) in lines.enumerate() {
+        check_items_stream_deadline(index, lock_deadline)?;
+        let complete = append_items_page_line(ItemsPageLineInput {
+            page: &mut page,
+            line,
+            index,
+            window,
+            expected_rows,
+        })?;
+        if complete {
+            break;
+        }
+    }
+    validate_expected_items_rows(page.len(), expected_rows)?;
+    Ok(page)
 }
 
 /// Assemble the caller-visible page from the locked section's result:
@@ -256,22 +289,7 @@ impl JobStore {
         };
         let file = std::fs::File::open(&items_path).map_err(|_| JobError::PersistFailed)?;
         let reader = std::io::BufReader::new(file);
-        let mut page = Vec::new();
-        for (index, line) in reader.lines().enumerate() {
-            check_items_stream_deadline(index, lock_deadline)?;
-            let complete = append_items_page_line(ItemsPageLineInput {
-                page: &mut page,
-                line,
-                index,
-                window,
-                expected_rows,
-            })?;
-            if complete {
-                break;
-            }
-        }
-        validate_expected_items_rows(page.len(), expected_rows)?;
-        Ok(page)
+        collect_items_page(reader.lines(), window, expected_rows, lock_deadline)
     }
 
     /// One bounded report page for a job: metadata plus only the requested
@@ -531,8 +549,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{
-        check_items_stream_deadline, ItemsPageQuery, JobStore, LockedReportSnapshot, PageWindow,
-        ReportPage, ReportPageSource,
+        check_items_stream_deadline, collect_items_page, ItemsPageQuery, JobStore,
+        LockedReportSnapshot, PageWindow, ReportPage, ReportPageSource,
     };
     use crate::jobs::{
         config_fingerprint, profile_by_name, CreateJobParams, FinishJobParams, JobOutcome,
@@ -967,6 +985,59 @@ mod tests {
         assert_eq!(final_page.total_item_count, 3);
         let first_page = report_page(&store, &job_id, 0, 2);
         assert_eq!(first_page.items, vec![stored_item(1), stored_item(2)]);
+    }
+
+    /// Pull-counting NDJSON lines for the stream seam: every `next()`
+    /// increments the shared counter, and the line past the window is a
+    /// huge lazily-built string that only exists if it is ever pulled.
+    struct CountingLines {
+        index: usize,
+        pulled: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl Iterator for CountingLines {
+        type Item = Result<String, std::io::Error>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            self.pulled.set(self.pulled.get() + 1);
+            let line = match self.index {
+                0 => serde_json::to_string(&stored_item(1)).expect("serialize item"),
+                1 => serde_json::to_string(&stored_item(2)).expect("serialize item"),
+                2 => "x".repeat(1024 * 1024),
+                _ => return None,
+            };
+            self.index += 1;
+            Some(Ok(line))
+        }
+    }
+
+    /// The stream must stop pulling lines as soon as the append pushes
+    /// the last window row: one line past the window (here a huge tail
+    /// line) is never read, so it can neither allocate nor fail an
+    /// already-complete page, while the exact-row check still applies.
+    #[test]
+    fn items_page_stream_stops_reading_after_last_window_row() {
+        let pulled = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let lines = CountingLines {
+            index: 0,
+            pulled: pulled.clone(),
+        };
+        let page = collect_items_page(
+            lines,
+            PageWindow {
+                offset: 0,
+                limit: 2,
+            },
+            2,
+            None,
+        )
+        .expect("complete window page");
+        assert_eq!(page, vec![stored_item(1), stored_item(2)]);
+        assert_eq!(
+            pulled.get(),
+            2,
+            "no line past the window may be pulled from the stream"
+        );
     }
 
     /// Arrange (cg1): a file-backed store whose committed `Completed`

@@ -81,9 +81,10 @@ function JobEntry(props: {
       {isActive(job) ? (
         <>
           {' '}
+          {job.cancelRequested ? <span>Cancellation requested</span> : null}
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || job.cancelRequested}
             onClick={() => onCancel(job.jobId)}
             aria-label={`Cancel scan job (${job.principalName})`}
           >

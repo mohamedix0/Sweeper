@@ -506,3 +506,114 @@ fn system_drive_anchor_at_protected_location_is_excluded() {
     assert!(anchor_target.items.is_empty());
     assert_eq!(anchor_target.file_count, 0);
 }
+
+fn anchor_canon_string(path: &std::path::Path) -> String {
+    CanonicalPath::from_existing_path(&path.to_string_lossy())
+        .unwrap()
+        .into_canonical()
+        .as_str()
+        .to_string()
+}
+
+fn seed_old_anchor_file(dir: &std::path::Path) {
+    let file = dir.join("seed.bin");
+    std::fs::write(&file, vec![b'x'; 64]).unwrap();
+    let old_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        .saturating_sub(48 * 3600);
+    sweeper_testkit::set_last_write_time(&file, sweeper_testkit::filetime_from_unix_secs(old_secs))
+        .unwrap();
+}
+
+fn run_elevated_anchor_scan(
+    wu_root: &std::path::Path,
+    anchor_root: &std::path::Path,
+) -> ScanReport {
+    let mut overrides = std::collections::BTreeMap::new();
+    overrides.insert(
+        "windows-update-download-cache".to_string(),
+        anchor_canon_string(wu_root),
+    );
+    let settings = crate::settings::SweeperSettings {
+        enable_tier1: false,
+        enable_tier2: false,
+        enable_tier3: true,
+        enable_elevation_targets: true,
+        min_age_hours: 0,
+        system_drive_anchor_path: Some(anchor_root.to_string_lossy().into_owned()),
+        ..crate::settings::SweeperSettings::default()
+    };
+    scan_with_settings_options_and_elevation_with_progress(
+        &settings,
+        ScanSettingsOptions {
+            elevation_target_root_overrides: overrides,
+            ..ScanSettingsOptions::default()
+        },
+        crate::ScanElevationContext {
+            process_elevated: true,
+        },
+        ScanRunControl::default(),
+    )
+    .expect("elevated anchor scan")
+}
+
+/// Elevated Full: the allowlisted Windows Update cache and the guaranteed
+/// anchor resolve to the same directory, so its contents must be counted
+/// once. The anchor plan entry stays in the report (progress slot kept)
+/// but contributes no second copy of the items.
+#[test]
+fn elevated_anchor_overlapping_wu_cache_is_counted_once() {
+    let sb = sweeper_testkit::Sandbox::new();
+    let shared = sb
+        .create_dir("Windows/SoftwareDistribution/Download")
+        .unwrap();
+    seed_old_anchor_file(&shared);
+
+    let report = run_elevated_anchor_scan(&shared, &shared);
+
+    let wu = report
+        .targets
+        .iter()
+        .find(|target| target.target_id == "windows-update-download-cache")
+        .expect("wu cache target present");
+    assert!(wu.scanned, "wu cache must scan: {wu:?}");
+    assert!(!wu.items.is_empty(), "wu cache contents observed: {wu:?}");
+    let anchor = report
+        .targets
+        .iter()
+        .find(|target| target.target_id == "system-drive-anchor")
+        .expect("anchor plan entry retained");
+    assert!(
+        anchor.items.is_empty(),
+        "overlapping anchor must not recount items: {anchor:?}"
+    );
+    assert_eq!(anchor.file_count, 0);
+    assert_eq!(anchor.eligible_bytes, 0);
+}
+
+/// A distinct anchor root (not covered by any prior target) is still
+/// scanned in the same elevated run.
+#[test]
+fn elevated_anchor_distinct_root_is_still_scanned() {
+    let sb = sweeper_testkit::Sandbox::new();
+    let wu_root = sb.create_dir("wu-cache-root").unwrap();
+    seed_old_anchor_file(&wu_root);
+    let anchor_root = sb.create_dir("distinct-anchor-root").unwrap();
+    seed_old_anchor_file(&anchor_root);
+
+    let report = run_elevated_anchor_scan(&wu_root, &anchor_root);
+
+    let anchor = report
+        .targets
+        .iter()
+        .find(|target| target.target_id == "system-drive-anchor")
+        .expect("anchor target present");
+    assert!(anchor.scanned, "distinct anchor must scan: {anchor:?}");
+    assert!(
+        anchor.file_count >= 1,
+        "distinct anchor contents observed: {anchor:?}"
+    );
+    assert!(!anchor.items.is_empty());
+}

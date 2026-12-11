@@ -37,6 +37,14 @@ pub(super) fn append_system_drive_anchor_target(
         return Err(ScanError::Cancelled);
     }
     match resolve_anchor_root(anchor) {
+        Ok(canon) if anchor_already_covered(report, &canon) => {
+            // An earlier target (e.g. the elevated allowlisted Windows
+            // Update cache on the system drive) already resolved this
+            // exact root and counted its contents. Retain the anchor plan
+            // entry and its progress slot, but do not scan/count it again.
+            out.resolved_paths = vec![canon.to_string()];
+            out.status_reason = Some("already covered by an earlier target".to_string());
+        }
         Ok(canon) => {
             scan_anchor_root(&mut out, canon, ctx)?;
         }
@@ -53,6 +61,17 @@ pub(super) fn append_system_drive_anchor_target(
     ctx.progress.emit(None, None);
     report.targets.push(out);
     Ok(())
+}
+
+/// Whether an earlier target in this run already resolved the exact
+/// anchor root (case-insensitive canonical equality), so scanning the
+/// anchor again would count the same contents twice.
+fn anchor_already_covered(report: &ScanReport, canon: &CanonicalPath) -> bool {
+    report.targets.iter().any(|target| {
+        target.resolved_paths.iter().any(|resolved| {
+            CanonicalPath::parse_lexical(resolved).is_ok_and(|prior| prior.is_same_path(canon))
+        })
+    })
 }
 
 /// Validate the anchor like a Tier 3 target root and canonicalize it.

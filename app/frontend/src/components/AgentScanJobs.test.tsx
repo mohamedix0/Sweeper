@@ -69,6 +69,40 @@ describe('AgentScanJobs', () => {
     expect(screen.queryByRole('button', { name: /cancel scan job/i })).toBeNull();
   });
 
+  it('shows cancellation pending while the worker is still running', async () => {
+    const user = userEvent.setup();
+    let phase: 'running' | 'pending' | 'cancelled' = 'running';
+    const listScanJobs = vi.fn<SweeperClient['listScanJobs']>(async () =>
+      phase === 'running'
+        ? [makeJob()]
+        : phase === 'pending'
+          ? [makeJob({ status: 'Running', cancelRequested: true })]
+          : [makeJob({ status: 'Cancelled', cancelRequested: true })],
+    );
+    const cancelScanJob = vi.fn<SweeperClient['cancelScanJob']>(async (jobId: string) => {
+      phase = 'pending';
+      return makeJob({ jobId, status: 'Running', cancelRequested: true });
+    });
+    render(<AgentScanJobs client={clientWith({ listScanJobs, cancelScanJob })} />);
+
+    expect(await screen.findByText(/Running/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /cancel scan job/i }));
+    await waitFor(() => expect(cancelScanJob).toHaveBeenCalledWith(JOB_ID));
+
+    // Worker still Running after cancel: pending copy is visible, the
+    // actual status stays Running, and Cancel is disabled.
+    expect(await screen.findByText(/Cancellation requested/)).toBeTruthy();
+    expect(screen.getByText(/Running/)).toBeTruthy();
+    expect(screen.getByRole('button', { name: /cancel scan job/i })).toBeDisabled();
+
+    // Once the worker lands Cancelled, the pending copy clears.
+    phase = 'cancelled';
+    await user.click(screen.getByRole('button', { name: /reload jobs/i }));
+    await waitFor(() => expect(screen.getByText(/Cancelled/)).toBeTruthy());
+    expect(screen.queryByText(/Cancellation requested/)).toBeNull();
+    expect(screen.queryByRole('button', { name: /cancel scan job/i })).toBeNull();
+  });
+
   it('shows completed summaries and fetches a minimized report page', async () => {
     const user = userEvent.setup();
     const completed = makeJob({
