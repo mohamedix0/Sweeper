@@ -21,6 +21,14 @@ mod report;
 mod runtime;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_common;
+#[cfg(test)]
+mod tests_progress;
+#[cfg(test)]
+mod tests_system_anchor;
+#[cfg(test)]
+mod tests_temp_guard;
 mod walk;
 pub use walk::file_identity_for_path;
 
