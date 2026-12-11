@@ -114,6 +114,63 @@ fn validate_report_limit(limit: usize) -> Result<(), JobError> {
     Ok(())
 }
 
+/// One NDJSON line fed into the page stream: the accumulating page, the
+/// raw line result, its stream index, the page window, and the exact row
+/// count an intact file must yield for the window.
+struct ItemsPageLineInput<'a> {
+    page: &'a mut Vec<StoredReportItem>,
+    line: Result<String, std::io::Error>,
+    index: usize,
+    window: PageWindow,
+    expected_rows: usize,
+}
+
+/// Per-line deadline gate for the unlocked NDJSON stream: every ~1024
+/// lines the operation deadline is re-checked, and an expired deadline
+/// aborts the read (no partial page reaches the caller) with the same
+/// `PersistFailed` shape as a lock timeout. `None` (deadline-less local
+/// reads) never aborts.
+fn check_items_stream_deadline(index: usize, deadline: Option<Instant>) -> Result<(), JobError> {
+    if index.is_multiple_of(1024) && deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+        return Err(JobError::PersistFailed);
+    }
+    Ok(())
+}
+
+/// Exact-row validation: an in-range window must yield exactly the
+/// metadata-committed row count; fewer means the file ended early
+/// (truncated/corrupt) and the short read must not be presented as the
+/// last page.
+fn validate_expected_items_rows(page_len: usize, expected_rows: usize) -> Result<(), JobError> {
+    if page_len != expected_rows {
+        return Err(JobError::PersistFailed);
+    }
+    Ok(())
+}
+
+/// Fold one streamed line into the page, returning `true` when the
+/// window is complete (the caller stops reading). Lines before the
+/// window are skipped unparsed; a malformed line inside it (or a stream
+/// read error) fails closed as `PersistFailed`.
+fn append_items_page_line(input: ItemsPageLineInput<'_>) -> Result<bool, JobError> {
+    let ItemsPageLineInput {
+        page,
+        line,
+        index,
+        window,
+        expected_rows,
+    } = input;
+    if index < window.offset {
+        return Ok(false);
+    }
+    if page.len() >= window.limit || page.len() >= expected_rows {
+        return Ok(true);
+    }
+    let line = line.map_err(|_| JobError::PersistFailed)?;
+    page.push(serde_json::from_str(&line).map_err(|_| JobError::PersistFailed)?);
+    Ok(false)
+}
+
 /// Assemble the caller-visible page from the locked section's result:
 /// apply the retained-outcome overlay (snapshotted inside the lock) to
 /// the job metadata, then hand back metadata, items, and total.
@@ -192,30 +249,19 @@ impl JobStore {
         let reader = std::io::BufReader::new(file);
         let mut page = Vec::new();
         for (index, line) in reader.lines().enumerate() {
-            // The stream runs unlocked after the lock section, so the
-            // operation deadline is re-checked here every ~1024 lines: an
-            // expired deadline aborts the read (no partial page reaches
-            // the caller) with the same PersistFailed shape as a lock
-            // timeout. `None` (deadline-less local reads) never aborts.
-            if index % 1024 == 0 && lock_deadline.is_some_and(|deadline| Instant::now() >= deadline)
-            {
-                return Err(JobError::PersistFailed);
-            }
-            if index < window.offset {
-                continue;
-            }
-            if page.len() >= window.limit || page.len() >= expected_rows {
+            check_items_stream_deadline(index, lock_deadline)?;
+            let complete = append_items_page_line(ItemsPageLineInput {
+                page: &mut page,
+                line,
+                index,
+                window,
+                expected_rows,
+            })?;
+            if complete {
                 break;
             }
-            let line = line.map_err(|_| JobError::PersistFailed)?;
-            page.push(serde_json::from_str(&line).map_err(|_| JobError::PersistFailed)?);
         }
-        // An in-range window must yield exactly the metadata-committed row
-        // count; fewer means the file ended early (truncated/corrupt) and
-        // the short read must not be presented as the last page.
-        if page.len() != expected_rows {
-            return Err(JobError::PersistFailed);
-        }
+        validate_expected_items_rows(page.len(), expected_rows)?;
         Ok(page)
     }
 

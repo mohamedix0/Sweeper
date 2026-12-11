@@ -543,28 +543,52 @@ fn acquire_file_lock_until(
         .open(&lock_path)
         .map_err(|_| PairingError::PersistFailed)?;
     loop {
-        // Deadline check before each retry: a lock freed during the final
-        // sleep must not be taken by an attempt that starts at/after the
-        // deadline (the pre-loop check in `acquire_file_lock` covers only
-        // the first attempt).
-        if Instant::now() >= deadline {
-            return Err(PairingError::PersistFailed);
+        // Deadline check before each retry (inside the helper): a lock
+        // freed during the final sleep must not be taken by an attempt
+        // that starts at/after the deadline (the pre-loop check in
+        // `acquire_file_lock` covers only the first attempt).
+        if try_acquire_once_before_deadline(&file, exclusive, deadline)?.is_some() {
+            // Acquired during the final sleep but past the deadline:
+            // release immediately and fail closed instead of running the
+            // caller's transaction after its budget expired.
+            ensure_lock_acquired_before_deadline(&file, deadline)?;
+            return Ok(file);
         }
-        match try_acquire_once(&file, exclusive) {
-            Some(Ok(())) => {
-                // Acquired during the final sleep but past the deadline:
-                // release immediately and fail closed instead of running
-                // the caller's transaction after its budget expired.
-                if Instant::now() >= deadline {
-                    let _ = fs2::FileExt::unlock(&file);
-                    return Err(PairingError::PersistFailed);
-                }
-                return Ok(file);
-            }
-            Some(Err(error)) => return Err(error),
-            None => wait_before_retry(deadline)?,
-        }
+        wait_before_retry(deadline)?;
     }
+}
+
+/// One lock attempt that starts only strictly before `deadline`:
+/// `Ok(Some(()))` means the lock was taken, `Ok(None)` means contention
+/// (retry worthwhile), and `Err` is a genuine failure — or the deadline
+/// had already elapsed before the attempt could start — failing closed
+/// immediately.
+fn try_acquire_once_before_deadline(
+    file: &std::fs::File,
+    exclusive: bool,
+    deadline: Instant,
+) -> Result<Option<()>, PairingError> {
+    if Instant::now() >= deadline {
+        return Err(PairingError::PersistFailed);
+    }
+    match try_acquire_once(file, exclusive) {
+        Some(result) => result.map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Post-acquisition deadline check: a lock taken in the final sleep but
+/// only observed at/after `deadline` is released immediately and fails
+/// closed instead of running the caller's transaction past its budget.
+fn ensure_lock_acquired_before_deadline(
+    file: &std::fs::File,
+    deadline: Instant,
+) -> Result<(), PairingError> {
+    if Instant::now() >= deadline {
+        let _ = fs2::FileExt::unlock(file);
+        return Err(PairingError::PersistFailed);
+    }
+    Ok(())
 }
 
 /// One non-blocking lock attempt on an already-open lock file. `Some(Ok)`

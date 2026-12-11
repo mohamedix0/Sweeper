@@ -835,13 +835,12 @@ mod tests {
         assert_eq!(persisted.status, crate::jobs::JobStatus::Failed);
     }
 
-    /// Full jobs carry the resolver-provided system-drive anchor into the
-    /// settings the runner receives (configured Custom Paths kept);
-    /// developer-caches never does. The anchor provider is the injectable
-    /// seam — tests fake it with sandbox-shaped values.
-    #[test]
-    fn full_start_injects_system_anchor_developer_caches_does_not() {
-        let seen: Arc<Mutex<Vec<SweeperSettings>>> = Arc::new(Mutex::new(Vec::new()));
+    /// Arrange for the anchor-injection test: a capturing runner, the
+    /// fake anchor provider, and the marker settings provider.
+    fn anchor_service_with_captured_settings(
+        seen: Arc<Mutex<Vec<SweeperSettings>>>,
+        fake_anchor: String,
+    ) -> DaemonService<crate::clock::FixedClock> {
         let runner_seen = Arc::clone(&seen);
         let runner: ScanRunner = Arc::new(move |settings, _cancel, _progress| {
             runner_seen
@@ -854,12 +853,8 @@ mod tests {
                 targets: Vec::new(),
             })
         });
-        let fake_anchor = "anchor-from-resolver".to_string();
-        let anchor_provider: SystemAnchorProvider = {
-            let fake_anchor = fake_anchor.clone();
-            Arc::new(move || Some(fake_anchor.clone()))
-        };
-        let service = DaemonService::<crate::clock::FixedClock>::with_job_components(
+        let anchor_provider: SystemAnchorProvider = Arc::new(move || Some(fake_anchor.clone()));
+        DaemonService::<crate::clock::FixedClock>::with_job_components(
             Arc::new(PairingStore::new_in_memory()),
             crate::clock::FixedClock::new(1000),
             JobComponents {
@@ -875,33 +870,52 @@ mod tests {
                 spawner: production_thread_spawner(),
                 system_anchor_provider: anchor_provider,
             },
-        );
-        let principal = AuthenticatedPrincipal {
+        )
+    }
+
+    /// Principal authorized for both profiles in the anchor test.
+    fn anchor_test_principal() -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
             principal_name: "Host".to_string(),
             pairing_id: "pairing-1".to_string(),
             scopes: vec!["scan:full".to_string(), "scan:developer-caches".to_string()],
-        };
-        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        }
+    }
 
-        let wait_captured = |count: usize| {
-            let until = Instant::now() + std::time::Duration::from_secs(5);
-            loop {
-                if seen.lock().unwrap_or_else(|e| e.into_inner()).len() >= count {
-                    break;
-                }
-                assert!(Instant::now() < until, "runner never captured settings");
-                std::thread::sleep(std::time::Duration::from_millis(10));
+    /// Poll until the runner has captured `count` settings snapshots.
+    fn wait_for_captured_settings(seen: &Arc<Mutex<Vec<SweeperSettings>>>, count: usize) {
+        let until = Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if seen.lock().unwrap_or_else(|e| e.into_inner()).len() >= count {
+                break;
             }
-        };
+            assert!(Instant::now() < until, "runner never captured settings");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    /// Full jobs carry the resolver-provided system-drive anchor into the
+    /// settings the runner receives (configured Custom Paths kept);
+    /// developer-caches never does. The anchor provider is the injectable
+    /// seam — tests fake it with sandbox-shaped values.
+    #[test]
+    fn full_start_injects_system_anchor_developer_caches_does_not() {
+        let seen: Arc<Mutex<Vec<SweeperSettings>>> = Arc::new(Mutex::new(Vec::new()));
+        let service = anchor_service_with_captured_settings(
+            Arc::clone(&seen),
+            "anchor-from-resolver".to_string(),
+        );
+        let principal = anchor_test_principal();
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
 
         service
             .start_profile_scan(&principal, "full", deadline)
             .expect("start full");
-        wait_captured(1);
+        wait_for_captured_settings(&seen, 1);
         let captured = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(
             captured[0].system_drive_anchor_path,
-            Some(fake_anchor),
+            Some("anchor-from-resolver".to_string()),
             "Full must inject the system-drive anchor"
         );
         assert_eq!(
@@ -914,7 +928,7 @@ mod tests {
         service
             .start_profile_scan(&principal, "developer-caches", deadline)
             .expect("start developer-caches");
-        wait_captured(2);
+        wait_for_captured_settings(&seen, 2);
         let captured = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
         assert_eq!(
             captured[1].system_drive_anchor_path, None,
