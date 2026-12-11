@@ -11,6 +11,7 @@
 //! Age, target-root containment) stays authoritative — agent approval is
 //! input to policy here, never a bypass of the remover.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -345,61 +346,99 @@ fn evaluate_item(mut evaluation: ItemEvaluation<'_>, item: &StoredReportItem) {
     }
 }
 
-fn evaluate_approval(mut evaluation: ItemEvaluation<'_>, item: &StoredReportItem) {
+/// Hard-skip gate for an approved item: `Protected` is never allowed
+/// through, and `Unknown` is hard-skipped unless the CURRENT settings
+/// allow deleting unknown items — for agent and local approval alike
+/// (the GUI preview gate).
+fn hard_skip_reason(item: &StoredReportItem, settings: &SweeperSettings) -> Option<&'static str> {
     if item.risk == Risk::Protected {
-        insert_skipped(&mut evaluation, item, "protected_path");
-        return;
+        return Some("protected_path");
     }
-    // `Unknown` is hard-skipped unless the CURRENT settings allow deleting
-    // unknown items — for agent and local approval alike (the GUI preview
-    // gate). `Protected` above is never allowed through.
-    if item.risk == Risk::Unknown && !evaluation.settings.allow_delete_unknown {
-        insert_skipped(&mut evaluation, item, "unknown_not_allowed");
-        return;
+    if item.risk == Risk::Unknown && !settings.allow_delete_unknown {
+        return Some("unknown_not_allowed");
     }
-    // Custom Path categories are positional (`custom-path-N`): derive the
-    // category the item's root holds in the CURRENT settings list. A stored
-    // category that no longer names this root (an earlier root was removed
-    // and later roots shifted) must not execute under a grant made for a
-    // different root — skip fail-closed as `category_changed`, the same
-    // classification-skip family as `classification_changed`, whatever the
-    // approval source. The trust lookup below judges the DERIVED category.
-    let derived_category = if item.category.starts_with("custom-path-") {
-        current_custom_category(item, evaluation.settings)
-    } else {
-        None
-    };
-    if let Some(derived) = &derived_category {
-        if derived != &item.category {
-            insert_skipped(&mut evaluation, item, "category_changed");
-            return;
+    None
+}
+
+/// The item the trust lookup judges. Custom Path categories are
+/// positional (`custom-path-N`): derive the category the item's root
+/// holds in the CURRENT settings list. A stored category that no
+/// longer names this root (an earlier root was removed and later roots
+/// shifted) must not execute under a grant made for a different root —
+/// skip fail-closed as `category_changed`, the same classification-skip
+/// family as `classification_changed`, whatever the approval source.
+/// A custom root no longer configured (`None`) keeps the stored item,
+/// mirroring the pre-extraction behaviour (classification revalidation
+/// later skips it fail-closed).
+fn approval_item_for<'a>(
+    item: &'a StoredReportItem,
+    settings: &SweeperSettings,
+) -> Result<Cow<'a, StoredReportItem>, &'static str> {
+    if !item.category.starts_with("custom-path-") {
+        return Ok(Cow::Borrowed(item));
+    }
+    match current_custom_category(item, settings) {
+        Some(derived) if derived != item.category => Err("category_changed"),
+        Some(derived) => {
+            let mut derived_item = item.clone();
+            derived_item.category = derived;
+            Ok(Cow::Owned(derived_item))
         }
+        None => Ok(Cow::Borrowed(item)),
     }
-    let mut derived_item;
-    let approval_item = match &derived_category {
-        Some(category) => {
-            derived_item = item.clone();
-            derived_item.category = category.clone();
-            &derived_item
-        }
-        None => item,
-    };
-    let sufficient = has_local_approval(evaluation.context, &item.item_id)
+}
+
+/// Whether approval is sufficient for an item: a local-user approval of
+/// record, or an agent approval the owner's trust rules deem sufficient
+/// for the (possibly derived-category) approval item.
+fn approval_sufficient(
+    evaluation: &ItemEvaluation<'_>,
+    item: &StoredReportItem,
+    approval_item: &StoredReportItem,
+) -> bool {
+    has_local_approval(evaluation.context, &item.item_id)
         || agent_approval_sufficient(TrustApprovalQuery {
             rules: &evaluation.context.trust_rules,
             pairing_id: &evaluation.context.job.pairing_id,
             item: approval_item,
             job: &evaluation.context.job,
             allow_delete_unknown: evaluation.settings.allow_delete_unknown,
-        });
-    if !sufficient {
-        evaluation.pending_ids.push(item.item_id.clone());
-        insert_skipped(&mut evaluation, item, "pending_local_confirmation");
-        return;
-    }
+        })
+}
+
+/// Record the pending-local-confirmation outcome for an approved item
+/// whose approval is not sufficient.
+fn record_pending_outcome(evaluation: &mut ItemEvaluation<'_>, item: &StoredReportItem) {
+    evaluation.pending_ids.push(item.item_id.clone());
+    insert_skipped(evaluation, item, "pending_local_confirmation");
+}
+
+/// Record the outcome for an approved item whose approval is
+/// sufficient: queue it as a removal candidate, or skip it with the
+/// validated-item reason when it cannot be built.
+fn record_sufficient_outcome(evaluation: &mut ItemEvaluation<'_>, item: &StoredReportItem) {
     match build_validated_item(item, evaluation.settings, evaluation.targets) {
         Ok(validated) => evaluation.candidates.push(validated),
-        Err(reason) => insert_skipped(&mut evaluation, item, reason),
+        Err(reason) => insert_skipped(evaluation, item, reason),
+    }
+}
+
+fn evaluate_approval(mut evaluation: ItemEvaluation<'_>, item: &StoredReportItem) {
+    if let Some(reason) = hard_skip_reason(item, evaluation.settings) {
+        insert_skipped(&mut evaluation, item, reason);
+        return;
+    }
+    let approval_item = match approval_item_for(item, evaluation.settings) {
+        Ok(approval_item) => approval_item,
+        Err(reason) => {
+            insert_skipped(&mut evaluation, item, reason);
+            return;
+        }
+    };
+    if approval_sufficient(&evaluation, item, &approval_item) {
+        record_sufficient_outcome(&mut evaluation, item);
+    } else {
+        record_pending_outcome(&mut evaluation, item);
     }
 }
 
