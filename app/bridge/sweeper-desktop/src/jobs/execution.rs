@@ -303,7 +303,7 @@ fn complete_execution_bounded(
     // for later steps. EACH settlement step (outcome checkpoint,
     // completion attempts, abandon fallback) gets its OWN bounded
     // lock window starting at that step: bounded, never unbounded.
-    checkpoint_outcomes_bounded(store, params, owner_pairing, &results);
+    let checkpointed = checkpoint_outcomes_bounded(store, params, owner_pairing, &results);
     let completion_deadline = super::lifecycle::bounded_lock_deadline(None);
     let attempt = CompleteExecutionParams {
         job_id: params.job_id.to_string(),
@@ -325,19 +325,28 @@ fn complete_execution_bounded(
     if abandon_claimed(store, params, owner_pairing, Some(abandon_deadline)).is_err() {
         return Err(abandon_failed_error(params));
     }
+    // Round-17: with no recorded checkpoint the abandoned claim is
+    // terminally unreplayable, so surface `OutcomesUnrecorded` NOW —
+    // the retryable `ExecutionFailed` would mislead the caller into
+    // an original-key retry that can only meet the same terminal
+    // error. A recorded checkpoint keeps the preserved-outcomes
+    // `ExecutionFailed` path (the retry replays and finalizes).
+    if !checkpointed {
+        return Err(JobError::OutcomesUnrecorded);
+    }
     Err(JobError::ExecutionFailed)
 }
 
 /// Outcome-checkpoint step of settlement: each attempt gets its own
 /// bounded lock window. Failure is not fatal here — completion records
 /// the same results durably — but success preserves them across every
-/// later failure.
+/// later failure. Returns whether a checkpoint was durably recorded.
 fn checkpoint_outcomes_bounded(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
     owner_pairing: &str,
     results: &[ItemExecutionResult],
-) {
+) -> bool {
     for _ in 0..3 {
         let checkpoint = RecordExecutionOutcomesParams {
             job_id: params.job_id.to_string(),
@@ -347,9 +356,10 @@ fn checkpoint_outcomes_bounded(
             lock_deadline: Some(super::lifecycle::bounded_lock_deadline(None)),
         };
         if store.record_execution_outcomes(checkpoint).is_ok() {
-            return;
+            return true;
         }
     }
+    false
 }
 
 /// Finalize a preserved-outcomes replay with bounded retry (3 attempts).
@@ -3873,12 +3883,13 @@ mod tests {
         assert_item_status(&done, "item-1", "deleted");
     }
 
-    /// Round-15 (#4) + round-16 (#2): after removal ran, a failed
-    /// outcome checkpoint plus failed completion must never settle
-    /// into a re-runnable Abandoned claim. The same-key retry surfaces
-    /// the distinct TERMINAL `OutcomesUnrecorded` (every time, never
-    /// the retryable `ExecutionFailed`) and does NOT invoke the
-    /// runner a second time.
+    /// Round-15 (#4) + round-16 (#2) + round-17: after removal ran, a
+    /// failed outcome checkpoint plus failed completion must never
+    /// settle into a re-runnable Abandoned claim. The FIRST attempt
+    /// already surfaces the distinct TERMINAL `OutcomesUnrecorded`
+    /// (round-17: immediately, not only on retry), every same-key
+    /// retry returns it too (never the retryable `ExecutionFailed`),
+    /// and the runner never runs a second time.
     #[test]
     fn failed_checkpoint_after_removal_never_reruns_removal_on_retry() {
         let SingleApprovedJob {
@@ -3902,9 +3913,10 @@ mod tests {
             })
         };
         let first = attempt(&runner);
-        assert!(
-            first.is_err(),
-            "unrecordable outcomes must surface: {first:?}"
+        assert_eq!(
+            first.err(),
+            Some(crate::jobs::DecisionError::OutcomesUnrecorded),
+            "checkpoint+completion failure surfaces the terminal error on the first attempt (round-17)",
         );
         assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
         store.inject_outcome_failures(0);
@@ -3925,6 +3937,35 @@ mod tests {
             calls.load(Ordering::SeqCst),
             1,
             "same-key retry must never re-run removal"
+        );
+    }
+
+    struct EmptyPlanReplaySpec<'a> {
+        retry: &'a crate::jobs::PlanExecution,
+        invocations: &'a AtomicUsize,
+        store: &'a JobStore,
+        job_id: &'a str,
+        version: u64,
+    }
+
+    /// Assert an empty-plan checkpoint replay: recorded replay, no
+    /// results, recorded version, runner never ran, one version bump.
+    fn assert_empty_plan_replay(spec: EmptyPlanReplaySpec<'_>) {
+        assert!(
+            spec.retry.replayed,
+            "empty checkpoint must replay, not re-execute"
+        );
+        assert!(spec.retry.results.is_empty());
+        assert_eq!(spec.retry.plan_version, spec.version);
+        assert_eq!(
+            spec.invocations.load(Ordering::SeqCst),
+            0,
+            "runner must never run for an empty plan"
+        );
+        assert_eq!(
+            spec.store.plan_version(spec.job_id).expect("version after"),
+            spec.version + 1,
+            "finalizing the empty replay bumps the version once"
         );
     }
 
@@ -3961,22 +4002,13 @@ mod tests {
         assert!(first.is_err(), "failed completion must surface: {first:?}");
         store.inject_complete_failures(0);
         let retry = attempt(&runner).expect("empty checkpoint replays completed-empty");
-        assert!(
-            retry.replayed,
-            "empty checkpoint must replay, not re-execute"
-        );
-        assert!(retry.results.is_empty());
-        assert_eq!(retry.plan_version, version);
-        assert_eq!(
-            invocations.load(Ordering::SeqCst),
-            0,
-            "runner must never run for an empty plan"
-        );
-        assert_eq!(
-            store.plan_version(&job_id).expect("version after"),
-            version + 1,
-            "finalizing the empty replay bumps the version once"
-        );
+        assert_empty_plan_replay(EmptyPlanReplaySpec {
+            retry: &retry,
+            invocations: &invocations,
+            store: &store,
+            job_id: &job_id,
+            version,
+        });
     }
 
     /// Round-16 (#4): the pre-removal marker write obeys the REQUEST
@@ -4140,13 +4172,18 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
     }
 
-    /// Round-16 (#5): with the jobs lock held past the startup sweep's
-    /// 250ms budget, the sweep defers — but a bounded background retry
-    /// reclaims the confirmed-dead claim once the lock frees, so a
-    /// later MCP (daemon) retry with the ORIGINAL key proceeds without
-    /// any GUI action. Live claims stay untouched (tri-state sweep).
-    #[test]
-    fn deferred_startup_sweep_background_retry_reclaims_dead_claim_for_mcp_retry() {
+    /// File-backed arrange phase of the deferred-retry test: a daemon
+    /// jobs store on disk, a sandbox fixture, and the approved disk job
+    /// claimed later under the daemon key.
+    struct DaemonClaimArrange {
+        _dir: tempfile::TempDir,
+        path: std::path::PathBuf,
+        store: JobStore,
+        _fixture: SandboxFixture,
+        approved: ApprovedDiskJob,
+    }
+
+    fn daemon_claim_arrange() -> DaemonClaimArrange {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("daemon-jobs.json");
         let store = JobStore::with_path(path.clone());
@@ -4159,24 +4196,44 @@ mod tests {
             risk: Risk::Safe,
             rule_risk: "Safe",
         });
-        let runner = fake_runner(Arc::clone(&approved.calls));
-        store
+        DaemonClaimArrange {
+            _dir: dir,
+            path,
+            store,
+            _fixture: fixture,
+            approved,
+        }
+    }
+
+    /// Claim the daemon execution, rewrite its owner identity to the
+    /// dead stand-in, and hold the jobs file lock while the startup
+    /// sweep defers. Returns the held lock handle.
+    fn claim_daemon_and_hold_jobs_lock(arrange: &DaemonClaimArrange) -> std::fs::File {
+        arrange
+            .store
             .claim_execution(crate::jobs::ClaimExecutionParams {
-                job_id: &approved.job_id,
+                job_id: &arrange.approved.job_id,
                 pairing_id: Some("pairing-1"),
-                expected_plan_version: approved.version,
+                expected_plan_version: arrange.approved.version,
                 idempotency_key: "mcp-exec",
                 now_unix_secs: 2000,
                 lock_deadline: None,
                 settings_read_failed: false,
             })
             .expect("daemon claim");
-        mutate_owner_token(&store, Some(0), Some(0));
-        let held = crate::pairing::acquire_file_lock(&path, true, None).expect("hold jobs lock");
+        mutate_owner_token(&arrange.store, Some(0), Some(0));
+        let held =
+            crate::pairing::acquire_file_lock(&arrange.path, true, None).expect("hold jobs lock");
         assert!(
-            crate::startup_claim_sweep(&store).is_err(),
+            crate::startup_claim_sweep(&arrange.store).is_err(),
             "startup sweep must defer while the lock is held past its budget"
         );
+        held
+    }
+
+    /// Run the bounded background retry beside the held lock, then
+    /// release the lock so the retry can reclaim the dead claim.
+    fn run_deferred_background_retry(store: JobStore, held: std::fs::File) -> Arc<JobStore> {
         let store = Arc::new(store);
         let handle = crate::schedule_deferred_startup_sweep(Arc::clone(&store))
             .expect("background retry thread spawns");
@@ -4186,6 +4243,11 @@ mod tests {
             .join()
             .expect("retry thread finishes within its bound");
         assert!(recovered, "bounded retry reclaims once the lock frees");
+        store
+    }
+
+    /// Assert the daemon claim record was reclaimed as abandoned.
+    fn assert_dead_claim_reclaimed(store: &JobStore) {
         store
             .with_locked_state(
                 crate::jobs::store::LockedStateContext {
@@ -4207,18 +4269,38 @@ mod tests {
                 },
             )
             .expect("read reclaimed record");
+    }
+
+    /// Assert the original-key MCP retry executed fresh and deleted
+    /// the single item exactly once.
+    fn assert_mcp_retry_deleted(result: &crate::jobs::PlanExecution, calls: &AtomicUsize) {
+        assert!(!result.replayed);
+        assert_item_status(result, "item-1", "deleted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Round-16 (#5): with the jobs lock held past the startup sweep's
+    /// 250ms budget, the sweep defers — but a bounded background retry
+    /// reclaims the confirmed-dead claim once the lock frees, so a
+    /// later MCP (daemon) retry with the ORIGINAL key proceeds without
+    /// any GUI action. Live claims stay untouched (tri-state sweep).
+    #[test]
+    fn deferred_startup_sweep_background_retry_reclaims_dead_claim_for_mcp_retry() {
+        let arrange = daemon_claim_arrange();
+        let runner = fake_runner(Arc::clone(&arrange.approved.calls));
+        let held = claim_daemon_and_hold_jobs_lock(&arrange);
+        let store = run_deferred_background_retry(arrange.store, held);
+        assert_dead_claim_reclaimed(&store);
         let result = execute(ExecuteSpec {
             store: &store,
-            job_id: &approved.job_id,
-            version: approved.version,
+            job_id: &arrange.approved.job_id,
+            version: arrange.approved.version,
             key: "mcp-exec",
             runner: &runner,
             min_age_hours: 0,
         })
         .expect("MCP original-key retry proceeds after background reclaim");
-        assert!(!result.replayed);
-        assert_item_status(&result, "item-1", "deleted");
-        assert_eq!(approved.calls.load(Ordering::SeqCst), 1);
+        assert_mcp_retry_deleted(&result, &arrange.approved.calls);
     }
 
     /// Round-10 #5: a fresh execution under unfaithful settings must be

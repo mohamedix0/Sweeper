@@ -350,11 +350,13 @@ pub enum JobError {
         /// Surface that holds the live claim.
         owner_kind: ClaimOwnerKind,
     },
-    /// Execution failed after claiming (runner panic or unrecordable
-    /// results); the claim was abandoned, but outcomes may have been
-    /// recorded on it — retry with the ORIGINAL idempotency key so a
-    /// preserved outcome replays instead of removal re-running
-    /// (round-10 #13).
+    /// Execution failed after claiming (runner panic, or completion
+    /// failed with outcomes checkpoint-preserved); the claim was
+    /// abandoned, but outcomes may have been recorded on it — retry
+    /// with the ORIGINAL idempotency key so a preserved outcome
+    /// replays instead of removal re-running (round-10 #13). With NO
+    /// recorded checkpoint the failure is the terminal
+    /// `OutcomesUnrecorded` instead (round-17).
     #[error("execution failed; retry with the original idempotency key")]
     ExecutionFailed,
     /// Removal ran but its outcomes were never durably recorded, so

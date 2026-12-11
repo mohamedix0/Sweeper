@@ -104,8 +104,10 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   is terminally unreplayable under that key (round-16: the distinct
   non-retryable `OutcomesUnrecorded` error — removal may have
   occurred, outcomes cannot be replayed, rescan before a new
-  decision; no original-key retry hint on MCP or GUI) and never
-  reactivates into a second removal. Finalizing preserved
+  decision; no original-key retry hint on MCP or GUI; round-17: when
+  checkpoint and completion both fail, that terminal error surfaces
+  on the FIRST attempt itself, not only on a same-key retry) and
+  never reactivates into a second removal. Finalizing preserved
   outcomes REFUSES while another key holds a live claim on the plan
   (no bookkeeping mutation; already-finalized replays stay read-only),
   and every finalization attempt waits on the caller's original lock
@@ -123,11 +125,16 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   removal-started: a failed marker write refuses execution before any
   deletion (safely re-runnable), and once marked, a claim that settles
   without a recorded outcome checkpoint (checkpoint and completion
-  both failed) abandons into a NON-re-runnable TERMINAL state — a
-  same-key retry fails closed with `OutcomesUnrecorded` (round-16)
-  instead of re-running removal or pretending a retry could recover
-  it. The marker write obeys the CALLER's original request lock
-  deadline (e.g. the MCP connection deadline; round-16): removal has
+  both failed) abandons into a NON-re-runnable TERMINAL state — the
+  first attempt already fails closed with `OutcomesUnrecorded`
+  (round-17; round-16 surfaced it on same-key retry), and a same-key
+  retry fails closed likewise, instead of re-running removal or
+  pretending a retry could recover it. (A recorded checkpoint with
+  failed completion still abandons retryably: the first attempt
+  returns `ExecutionFailed` and the original-key retry replays the
+  preserved outcomes.) The marker write obeys the CALLER's original
+  request lock deadline (e.g. the MCP connection deadline;
+  round-16): removal has
   not run yet, so no fresh lock window may carry execution past that
   deadline into deletion. Only post-removal settlement gets the
   per-step budgets above. The GUI
@@ -173,9 +180,16 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   window creation; round-16: a deferred startup sweep is retried by a
   BOUNDED background loop — five attempts at 250ms doubling to 4s —
   so confirmed-dead claims still reclaim without any GUI action once
-  the lock frees, and the execute/policy paths also sweep again),
-  before claiming on its execute path, and before its local mutations
-  (trust-policy saves, pending resolutions), so reopening the GUI
+  the lock frees, and the execute/policy paths also sweep again).
+  That loop is FINITE (round-17): if the lock stays held through all
+  five attempts the background thread ends and the claim stays
+  `InProgress`; the daemon (MCP) execute path does not run the
+  GUI-only pre-claim sweep, so an MCP original-key retry then
+  returns `ExecutionInProgress` until a GUI startup / execute /
+  policy sweep or a restart of the claiming application runs
+  another sweep. The GUI sweep also runs before claiming on its
+  execute path and before its local mutations (trust-policy saves,
+  pending resolutions), so reopening the GUI
   recovers a dead GUI-owned claim without restarting the daemon —
   including for a later MCP retry with the original key; live and
   indeterminate owners are still never reclaimed. If abandoning still
