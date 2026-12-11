@@ -25,14 +25,18 @@
 //! resurrected as a live handle.
 //!
 //! Layout: `model` (data shapes), `profile` (profile contracts +
-//! fingerprint), `store` (locked persistence + lifecycle), `pending`
-//! (retained terminal outcomes), `items` (per-job items + paged reads),
-//! `singleton` (daemon exclusivity guard), and `projection` (minimized
-//! wire shapes). The public surface below is re-exported unchanged.
+//! fingerprint), `store` (backend state + locked persistence),
+//! `lifecycle` (job lifecycle operations), `audit` (audit-event
+//! appends), `pending` (retained terminal outcomes), `items` (per-job
+//! items + paged reads), `singleton` (daemon exclusivity guard), and
+//! `projection` (minimized wire shapes). The public surface below is
+//! re-exported unchanged.
 
+mod audit;
 mod decisions;
 mod execution;
 mod items;
+mod lifecycle;
 mod model;
 mod pending;
 mod profile;
@@ -41,12 +45,13 @@ mod singleton;
 mod store;
 
 pub use decisions::{
-    agent_approval_sufficient, effective_decision, ClaimExecutionParams, CompleteExecutionParams,
-    DecisionContext, DecisionError, DecisionKind, DecisionSource, DecisionSubmissionResult,
-    EffectiveDecision, ExecutionClaim, ExecutionRecord, ExecutionState, ItemDecisionInput,
-    ItemDecisionOutcome, ItemExecutionResult, ItemOutcomeStatus, PendingStatus, PlanVersionRecord,
-    StoredItemDecision, StoredPendingNotification, SubmitDecisionsParams, TrustRule,
-    LOCAL_USER_PAIRING_ID,
+    agent_approval_sufficient, effective_decision, AbandonExecutionParams, ClaimExecutionParams,
+    CompleteExecutionParams, DecisionContext, DecisionContextQuery, DecisionError, DecisionKind,
+    DecisionSource, DecisionSubmissionResult, EffectiveDecision, EnsurePendingParams,
+    ExecutionClaim, ExecutionRecord, ExecutionState, ItemDecisionInput, ItemDecisionOutcome,
+    ItemExecutionResult, ItemOutcomeStatus, PendingStatus, PlanVersionRecord, ResolvePendingParams,
+    StoredItemDecision, StoredPendingNotification, SubmitDecisionsParams, TrustApprovalQuery,
+    TrustRule, LOCAL_USER_PAIRING_ID,
 };
 pub use execution::{
     execute_plan, production_clean_runner, production_clean_runner_with_journal, CleanRunner,

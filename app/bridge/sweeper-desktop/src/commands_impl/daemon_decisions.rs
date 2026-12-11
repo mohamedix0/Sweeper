@@ -15,7 +15,7 @@ use sweeper_contract::{
 use crate::clock::Clock;
 use crate::jobs::{
     effective_settings_with_system_anchor, execute_plan, production_clean_runner, profile_by_name,
-    ExecutePlanParams, TrustRule,
+    ExecutePlanParams, ResolvePendingParams, TrustRule,
 };
 use crate::AppState;
 
@@ -140,7 +140,11 @@ pub fn resolve_pending_notification<C: Clock>(
 ) -> Result<PendingNotificationDto, ContractError> {
     let resolved = state
         .jobs
-        .resolve_pending_notification(&notification_id, approve, state.clock.now_unix_secs())
+        .resolve_pending_notification(ResolvePendingParams {
+            notification_id: &notification_id,
+            approve,
+            now_unix_secs: state.clock.now_unix_secs(),
+        })
         .map_err(map_error)?;
     Ok(pending_dto(&resolved))
 }

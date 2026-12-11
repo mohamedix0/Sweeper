@@ -24,8 +24,10 @@ use sweeper_core::settings::SweeperSettings;
 use sweeper_core::Risk;
 
 use super::decisions::{
-    agent_approval_sufficient, effective_decision, ClaimExecutionParams, CompleteExecutionParams,
-    DecisionContext, EffectiveDecision, ExecutionClaim, ItemExecutionResult, ItemOutcomeStatus,
+    agent_approval_sufficient, effective_decision, AbandonExecutionParams, ClaimExecutionParams,
+    CompleteExecutionParams, DecisionContext, DecisionContextQuery, EffectiveDecision,
+    EnsurePendingParams, ExecutionClaim, ItemExecutionResult, ItemOutcomeStatus,
+    TrustApprovalQuery,
 };
 use super::model::{JobError, StoredReportItem};
 use super::store::JobStore;
@@ -136,11 +138,11 @@ pub fn execute_plan(
         Err(error) => {
             // Release the claim so a retry is not blocked forever; the
             // plan version is unchanged and nothing was recorded.
-            let _ = store.abandon_execution(
-                params.job_id,
-                &owner_pairing,
-                params.idempotency_key.trim(),
-            );
+            let _ = store.abandon_execution(AbandonExecutionParams {
+                job_id: params.job_id,
+                pairing_id: &owner_pairing,
+                idempotency_key: params.idempotency_key.trim(),
+            });
             return Err(error);
         }
     };
@@ -166,24 +168,33 @@ fn run_claimed_execution(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
 ) -> Result<Vec<ItemExecutionResult>, JobError> {
-    let context = store.decision_context(params.job_id, params.pairing_id)?;
+    let context = store.decision_context(DecisionContextQuery {
+        job_id: params.job_id,
+        pairing_id: params.pairing_id,
+    })?;
     let targets = embedded_target_map();
     let mut preliminary: HashMap<String, ItemExecutionResult> = HashMap::new();
     let mut pending_ids: Vec<String> = Vec::new();
     let mut candidates: Vec<ValidatedItem> = Vec::new();
     for item in &context.items {
         evaluate_item(
-            &context,
+            ItemEvaluation {
+                context: &context,
+                targets: &targets,
+                settings: &params.settings,
+                preliminary: &mut preliminary,
+                pending_ids: &mut pending_ids,
+                candidates: &mut candidates,
+            },
             item,
-            &targets,
-            params,
-            &mut preliminary,
-            &mut pending_ids,
-            &mut candidates,
         );
     }
     if !pending_ids.is_empty() {
-        store.ensure_pending_notifications(params.job_id, &pending_ids, params.now_unix_secs)?;
+        store.ensure_pending_notifications(EnsurePendingParams {
+            job_id: params.job_id,
+            item_ids: &pending_ids,
+            now_unix_secs: params.now_unix_secs,
+        })?;
     }
     let candidate_outcomes = run_candidates(candidates, params);
     for (item_id, outcome) in candidate_outcomes {
@@ -200,19 +211,22 @@ fn run_claimed_execution(
         .collect())
 }
 
+/// Everything one item evaluation needs: the plan context, embedded
+/// targets, execution settings, and the accumulating outputs.
+struct ItemEvaluation<'a> {
+    context: &'a DecisionContext,
+    targets: &'a HashMap<String, TargetDefinition>,
+    settings: &'a SweeperSettings,
+    preliminary: &'a mut HashMap<String, ItemExecutionResult>,
+    pending_ids: &'a mut Vec<String>,
+    candidates: &'a mut Vec<ValidatedItem>,
+}
+
 /// Evaluate one item into a preliminary outcome, a pending marker, or a
 /// removal candidate.
-#[allow(clippy::too_many_arguments)]
-fn evaluate_item(
-    context: &DecisionContext,
-    item: &StoredReportItem,
-    targets: &HashMap<String, TargetDefinition>,
-    params: &ExecutePlanParams<'_>,
-    preliminary: &mut HashMap<String, ItemExecutionResult>,
-    pending_ids: &mut Vec<String>,
-    candidates: &mut Vec<ValidatedItem>,
-) {
-    let records: Vec<_> = context
+fn evaluate_item(evaluation: ItemEvaluation<'_>, item: &StoredReportItem) {
+    let records: Vec<_> = evaluation
+        .context
         .decisions
         .iter()
         .filter(|record| record.item_id == item.item_id)
@@ -220,69 +234,60 @@ fn evaluate_item(
         .collect();
     match effective_decision(&records) {
         EffectiveDecision::None => {
-            preliminary.insert(item.item_id.clone(), skipped(&item.item_id, "no_approval"));
+            evaluation
+                .preliminary
+                .insert(item.item_id.clone(), skipped(&item.item_id, "no_approval"));
         }
         EffectiveDecision::Reject => {
-            preliminary.insert(item.item_id.clone(), skipped(&item.item_id, "rejected"));
+            evaluation
+                .preliminary
+                .insert(item.item_id.clone(), skipped(&item.item_id, "rejected"));
         }
         EffectiveDecision::Defer => {
-            preliminary.insert(item.item_id.clone(), skipped(&item.item_id, "deferred"));
+            evaluation
+                .preliminary
+                .insert(item.item_id.clone(), skipped(&item.item_id, "deferred"));
         }
         EffectiveDecision::Approve | EffectiveDecision::ApproveLocal => {
-            evaluate_approval(
-                context,
-                item,
-                targets,
-                params,
-                preliminary,
-                pending_ids,
-                candidates,
-            );
+            evaluate_approval(evaluation, item);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_approval(
-    context: &DecisionContext,
-    item: &StoredReportItem,
-    targets: &HashMap<String, TargetDefinition>,
-    params: &ExecutePlanParams<'_>,
-    preliminary: &mut HashMap<String, ItemExecutionResult>,
-    pending_ids: &mut Vec<String>,
-    candidates: &mut Vec<ValidatedItem>,
-) {
+fn evaluate_approval(evaluation: ItemEvaluation<'_>, item: &StoredReportItem) {
     if item.risk == Risk::Protected {
-        preliminary.insert(
+        evaluation.preliminary.insert(
             item.item_id.clone(),
             skipped(&item.item_id, "protected_path"),
         );
         return;
     }
-    let local = context.decisions.iter().any(|record| {
+    let local = evaluation.context.decisions.iter().any(|record| {
         record.item_id == item.item_id
             && record.source == super::decisions::DecisionSource::LocalUser
             && record.decision == super::decisions::DecisionKind::Approve
     });
     let sufficient = local
-        || agent_approval_sufficient(
-            &context.trust_rules,
-            &context.job.pairing_id,
+        || agent_approval_sufficient(TrustApprovalQuery {
+            rules: &evaluation.context.trust_rules,
+            pairing_id: &evaluation.context.job.pairing_id,
             item,
-            &context.job,
-        );
+            job: &evaluation.context.job,
+        });
     if !sufficient {
-        pending_ids.push(item.item_id.clone());
-        preliminary.insert(
+        evaluation.pending_ids.push(item.item_id.clone());
+        evaluation.preliminary.insert(
             item.item_id.clone(),
             skipped(&item.item_id, "pending_local_confirmation"),
         );
         return;
     }
-    match build_validated_item(item, &params.settings, targets) {
-        Ok(validated) => candidates.push(validated),
+    match build_validated_item(item, evaluation.settings, evaluation.targets) {
+        Ok(validated) => evaluation.candidates.push(validated),
         Err(reason) => {
-            preliminary.insert(item.item_id.clone(), skipped(&item.item_id, reason));
+            evaluation
+                .preliminary
+                .insert(item.item_id.clone(), skipped(&item.item_id, reason));
         }
     }
 }
@@ -363,33 +368,36 @@ fn map_clean_outcome(result: &sweeper_core::remover::ItemCleanResult) -> ItemExe
     }
 }
 
+/// Keyword-to-code rules for remover reason strings, in priority
+/// order: the first rule with any matching keyword wins.
+const CLEAN_REASON_RULES: &[(&[&str], &str)] = &[
+    (&["protected"], "protected_path"),
+    (&["file changed since preview"], "identity_changed"),
+    (
+        &["minimum age", "newer than", "future mtime", "too recent"],
+        "minimum_age",
+    ),
+    (&["cloud"], "cloud_placeholder"),
+    (&["link point"], "link_point"),
+    (&["reparse"], "reparse_skipped"),
+    (&["escape", "final path"], "escape_detected"),
+    (&["target root"], "target_root"),
+];
+
+fn contains_any_keyword(lower: &str, keywords: &[&str]) -> bool {
+    keywords.iter().any(|keyword| lower.contains(keyword))
+}
+
 /// Map a remover reason string to a fixed reason code (no paths, OS detail,
 /// or verbatim internal text ever leaves the execution boundary).
 fn map_clean_reason(reason: &str) -> &'static str {
     let lower = reason.to_ascii_lowercase();
-    if lower.contains("protected") {
-        "protected_path"
-    } else if lower.contains("file changed since preview") {
-        "identity_changed"
-    } else if lower.contains("minimum age")
-        || lower.contains("newer than")
-        || lower.contains("future mtime")
-        || lower.contains("too recent")
-    {
-        "minimum_age"
-    } else if lower.contains("cloud") {
-        "cloud_placeholder"
-    } else if lower.contains("link point") {
-        "link_point"
-    } else if lower.contains("reparse") {
-        "reparse_skipped"
-    } else if lower.contains("escape") || lower.contains("final path") {
-        "escape_detected"
-    } else if lower.contains("target root") {
-        "target_root"
-    } else {
-        "skipped"
+    for &(keywords, code) in CLEAN_REASON_RULES {
+        if contains_any_keyword(&lower, keywords) {
+            return code;
+        }
     }
+    "skipped"
 }
 
 fn embedded_target_map() -> HashMap<String, TargetDefinition> {
@@ -417,24 +425,40 @@ fn check_classification(
     targets: &HashMap<String, TargetDefinition>,
 ) -> Result<(), &'static str> {
     if let Some(definition) = targets.get(&item.category) {
-        if definition.risk != item.risk {
-            return Err("classification_changed");
-        }
-        if !tier_enabled(settings, definition.tier) {
-            return Err("target_disabled");
-        }
-        return Ok(());
+        return check_embedded_classification(definition, item, settings);
     }
     if item.category.starts_with("custom-path-") {
-        if item.risk != Risk::Caution {
-            return Err("classification_changed");
-        }
-        if !policy::validate_custom_path(&item.target_root).allowed {
-            return Err("custom_path_invalid");
-        }
-        return Ok(());
+        return check_custom_path_classification(item);
     }
     Err("unknown_category")
+}
+
+/// An embedded target must still exist with the same risk and an
+/// enabled tier.
+fn check_embedded_classification(
+    definition: &TargetDefinition,
+    item: &StoredReportItem,
+    settings: &SweeperSettings,
+) -> Result<(), &'static str> {
+    if definition.risk != item.risk {
+        return Err("classification_changed");
+    }
+    if !tier_enabled(settings, definition.tier) {
+        return Err("target_disabled");
+    }
+    Ok(())
+}
+
+/// A custom-path category must still validate as a Caution Custom Path
+/// root.
+fn check_custom_path_classification(item: &StoredReportItem) -> Result<(), &'static str> {
+    if item.risk != Risk::Caution {
+        return Err("classification_changed");
+    }
+    if !policy::validate_custom_path(&item.target_root).allowed {
+        return Err("custom_path_invalid");
+    }
+    Ok(())
 }
 
 fn same_path(a: &str, b: &str) -> bool {
@@ -544,25 +568,27 @@ mod tests {
         })
     }
 
-    fn item_on_disk(
-        id: &str,
-        category: &str,
+    struct ItemOnDiskSpec<'a> {
+        id: &'a str,
+        category: &'a str,
         risk: Risk,
-        path: &std::path::Path,
-        root: &std::path::Path,
-    ) -> StoredReportItem {
+        path: &'a std::path::Path,
+        root: &'a std::path::Path,
+    }
+
+    fn item_on_disk(spec: ItemOnDiskSpec<'_>) -> StoredReportItem {
         StoredReportItem {
-            item_id: id.to_string(),
-            category: category.to_string(),
+            item_id: spec.id.to_string(),
+            category: spec.category.to_string(),
             label: "Label".to_string(),
-            risk,
+            risk: spec.risk,
             size_bytes: 10,
             reason_codes: vec!["eligible".to_string()],
             eligible: true,
-            local_path: path.to_string_lossy().into_owned(),
-            target_root: root.to_string_lossy().into_owned(),
+            local_path: spec.path.to_string_lossy().into_owned(),
+            target_root: spec.root.to_string_lossy().into_owned(),
             mtime_unix_secs: None,
-            file_identity: stored_identity(path),
+            file_identity: stored_identity(spec.path),
         }
     }
 
@@ -647,48 +673,56 @@ mod tests {
         })
     }
 
-    fn execute(
-        store: &JobStore,
-        job_id: &str,
+    struct ExecuteSpec<'a> {
+        store: &'a JobStore,
+        job_id: &'a str,
         version: u64,
-        key: &str,
-        runner: &CleanRunner,
+        key: &'a str,
+        runner: &'a CleanRunner,
         min_age_hours: u32,
+    }
+
+    struct ExecuteAtSpec<'a> {
+        store: &'a JobStore,
+        job_id: &'a str,
+        version: u64,
+        key: &'a str,
+        runner: &'a CleanRunner,
+        min_age_hours: u32,
+        now_unix_secs: u64,
+    }
+
+    fn execute(
+        spec: ExecuteSpec<'_>,
     ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
-        execute_at(
-            store,
-            job_id,
-            version,
-            key,
-            runner,
-            min_age_hours,
-            1_800_000_000,
-        )
+        execute_at(ExecuteAtSpec {
+            store: spec.store,
+            job_id: spec.job_id,
+            version: spec.version,
+            key: spec.key,
+            runner: spec.runner,
+            min_age_hours: spec.min_age_hours,
+            now_unix_secs: 1_800_000_000,
+        })
     }
 
     fn execute_at(
-        store: &JobStore,
-        job_id: &str,
-        version: u64,
-        key: &str,
-        runner: &CleanRunner,
-        min_age_hours: u32,
-        now_unix_secs: u64,
+        spec: ExecuteAtSpec<'_>,
     ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
         super::execute_plan(
-            store,
+            spec.store,
             ExecutePlanParams {
-                job_id,
+                job_id: spec.job_id,
                 pairing_id: Some("pairing-1"),
-                expected_plan_version: version,
-                idempotency_key: key,
-                now_unix_secs,
+                expected_plan_version: spec.version,
+                idempotency_key: spec.key,
+                now_unix_secs: spec.now_unix_secs,
                 lock_deadline: None,
                 settings: SweeperSettings {
-                    min_age_hours,
+                    min_age_hours: spec.min_age_hours,
                     ..Default::default()
                 },
-                runner,
+                runner: spec.runner,
                 journal_base_dir: None,
             },
         )
@@ -734,31 +768,22 @@ mod tests {
     fn execution_deletes_only_approved_sufficient_items() {
         let fixture = sandbox_fixture();
         let store = JobStore::new_in_memory();
+        let on_disk = |id: &str, category: &str, risk: Risk| {
+            item_on_disk(ItemOnDiskSpec {
+                id,
+                category,
+                risk,
+                path: &fixture.file,
+                root: &fixture.root,
+            })
+        };
         let job_id = completed_job(
             &store,
             "pairing-1",
             vec![
-                item_on_disk(
-                    "item-safe",
-                    "user-temp",
-                    Risk::Safe,
-                    &fixture.file,
-                    &fixture.root,
-                ),
-                item_on_disk(
-                    "item-caution",
-                    "gradle-caches",
-                    Risk::Caution,
-                    &fixture.file,
-                    &fixture.root,
-                ),
-                item_on_disk(
-                    "item-rejected",
-                    "user-temp",
-                    Risk::Safe,
-                    &fixture.file,
-                    &fixture.root,
-                ),
+                on_disk("item-safe", "user-temp", Risk::Safe),
+                on_disk("item-caution", "gradle-caches", Risk::Caution),
+                on_disk("item-rejected", "user-temp", Risk::Safe),
             ],
         );
         let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
@@ -774,7 +799,15 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let runner = fake_runner(Arc::clone(&calls));
         let version = store.plan_version(&job_id).expect("version");
-        let result = execute(&store, &job_id, version, "exec-1", &runner, 0).expect("execute");
+        let result = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("execute");
 
         assert_eq!(
             calls.load(Ordering::SeqCst),
@@ -804,13 +837,13 @@ mod tests {
         let job_id = completed_job(
             &store,
             "pairing-1",
-            vec![item_on_disk(
-                "item-1",
-                "user-temp",
-                Risk::Safe,
-                &fixture.file,
-                &fixture.root,
-            )],
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
         );
         let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
         decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
@@ -818,9 +851,25 @@ mod tests {
         let runner = fake_runner(Arc::clone(&calls));
         let version = store.plan_version(&job_id).expect("version");
 
-        let first = execute(&store, &job_id, version, "exec-1", &runner, 0).expect("execute");
+        let first = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("execute");
         assert!(!first.replayed);
-        let replay = execute(&store, &job_id, version, "exec-1", &runner, 0).expect("replay");
+        let replay = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("replay");
         assert!(replay.replayed);
         assert_eq!(replay.results, first.results);
         assert_eq!(
@@ -837,20 +886,28 @@ mod tests {
         let job_id = completed_job(
             &store,
             "pairing-1",
-            vec![item_on_disk(
-                "item-1",
-                "user-temp",
-                Risk::Safe,
-                &fixture.file,
-                &fixture.root,
-            )],
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
         );
         let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
         decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
         let calls = Arc::new(AtomicUsize::new(0));
         let runner = fake_runner(Arc::clone(&calls));
 
-        let err = execute(&store, &job_id, 1, "exec-1", &runner, 0).unwrap_err();
+        let err = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version: 1,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .unwrap_err();
         assert_eq!(
             err,
             crate::jobs::DecisionError::StalePlan { current_version: 2 }
@@ -862,13 +919,13 @@ mod tests {
     #[test]
     fn missing_identity_skips_without_running_removal() {
         let fixture = sandbox_fixture();
-        let mut stored = item_on_disk(
-            "item-1",
-            "user-temp",
-            Risk::Safe,
-            &fixture.file,
-            &fixture.root,
-        );
+        let mut stored = item_on_disk(ItemOnDiskSpec {
+            id: "item-1",
+            category: "user-temp",
+            risk: Risk::Safe,
+            path: &fixture.file,
+            root: &fixture.root,
+        });
         stored.file_identity = None;
         let store = JobStore::new_in_memory();
         let job_id = completed_job(&store, "pairing-1", vec![stored]);
@@ -878,7 +935,15 @@ mod tests {
         let runner = fake_runner(Arc::clone(&calls));
         let version = store.plan_version(&job_id).expect("version");
 
-        let result = execute(&store, &job_id, version, "exec-1", &runner, 0).expect("execute");
+        let result = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("execute");
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             outcome(&result, "item-1").reason.as_deref(),
@@ -895,20 +960,28 @@ mod tests {
         let job_id = completed_job(
             &store,
             "pairing-1",
-            vec![item_on_disk(
-                "item-1",
-                "user-temp",
-                Risk::Safe,
-                &fixture.file,
-                &fixture.root,
-            )],
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
         );
         let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
         decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
         let runner = production_clean_runner_with_journal(Some(journal_dir));
         let version = store.plan_version(&job_id).expect("version");
 
-        let result = execute(&store, &job_id, version, "exec-1", &runner, 0).expect("execute");
+        let result = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("execute");
         assert_eq!(outcome(&result, "item-1").status.label(), "deleted");
         assert!(!fixture.file.exists(), "approved sandbox file removed");
         assert!(fixture.canary.exists(), "canary outside scope survives");
@@ -923,13 +996,13 @@ mod tests {
         let job_id = completed_job(
             &store,
             "pairing-1",
-            vec![item_on_disk(
-                "item-1",
-                "user-temp",
-                Risk::Safe,
-                &fixture.file,
-                &fixture.root,
-            )],
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
         );
         let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
         decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
@@ -940,7 +1013,15 @@ mod tests {
 
         let runner = production_clean_runner_with_journal(Some(journal_dir));
         let version = store.plan_version(&job_id).expect("version");
-        let result = execute(&store, &job_id, version, "exec-1", &runner, 0).expect("execute");
+        let result = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("execute");
         assert_eq!(outcome(&result, "item-1").status.label(), "skipped");
         assert_eq!(
             outcome(&result, "item-1").reason.as_deref(),
@@ -957,13 +1038,13 @@ mod tests {
         let job_id = completed_job(
             &store,
             "pairing-1",
-            vec![item_on_disk(
-                "item-1",
-                "user-temp",
-                Risk::Safe,
-                &fixture.file,
-                &fixture.root,
-            )],
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
         );
         let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
         decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
@@ -976,8 +1057,16 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system time")
             .as_secs();
-        let result =
-            execute_at(&store, &job_id, version, "exec-1", &runner, 24, now_secs).expect("execute");
+        let result = execute_at(ExecuteAtSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 24,
+            now_unix_secs: now_secs,
+        })
+        .expect("execute");
         assert_eq!(outcome(&result, "item-1").status.label(), "skipped");
         assert_eq!(
             outcome(&result, "item-1").reason.as_deref(),

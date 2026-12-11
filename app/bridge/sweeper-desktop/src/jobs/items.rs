@@ -175,6 +175,19 @@ fn append_items_page_line(input: ItemsPageLineInput<'_>) -> Result<bool, JobErro
     Ok(page.len() >= window.limit || page.len() >= expected_rows)
 }
 
+/// Parse a whole NDJSON items text (one item per line, blank lines
+/// skipped): any malformed line fails closed as `PersistFailed`.
+fn parse_items_ndjson(text: &str) -> Result<Vec<StoredReportItem>, JobError> {
+    let mut items = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        items.push(serde_json::from_str(line).map_err(|_| JobError::PersistFailed)?);
+    }
+    Ok(items)
+}
+
 /// Stream one NDJSON page window from already-opened lines: the
 /// per-line deadline gate runs before each fold, the fold reports
 /// completion, and the exact-row check after the loop fails closed on
@@ -305,31 +318,37 @@ impl JobStore {
         state: &JobsState,
         job_id: &str,
     ) -> Result<Vec<StoredReportItem>, JobError> {
-        if let Some(pending) = self.pending_terminal(job_id) {
-            if let crate::jobs::JobOutcome::Completed { items, .. } = &pending.outcome {
-                return Ok(items.clone());
-            }
-            return Ok(Vec::new());
+        if let Some(items) = self.retained_items_if_any(job_id) {
+            return Ok(items);
         }
         match &self.backend {
-            Backend::File(path) => {
-                let Some(items_path) = Self::items_path_for(path, job_id) else {
-                    return Err(JobError::PersistFailed);
-                };
-                let text =
-                    std::fs::read_to_string(&items_path).map_err(|_| JobError::PersistFailed)?;
-                let mut items = Vec::new();
-                for line in text.lines() {
-                    if line.trim().is_empty() {
-                        continue;
-                    }
-                    items.push(serde_json::from_str(line).map_err(|_| JobError::PersistFailed)?);
-                }
-                Ok(items)
-            }
+            Backend::File(path) => Self::load_items_from_file(path, job_id),
             Backend::Memory(_) => Ok(state.items_by_job.get(job_id).cloned().unwrap_or_default()),
             Backend::Unconfigured => Err(JobError::PersistFailed),
         }
+    }
+
+    /// The retained (unflushed) completion's items for `job_id`, when a
+    /// retained terminal exists: a completed outcome serves its items, any
+    /// other retained outcome serves none. `None` when nothing is retained
+    /// (the backend source decides instead).
+    fn retained_items_if_any(&self, job_id: &str) -> Option<Vec<StoredReportItem>> {
+        let pending = self.pending_terminal(job_id)?;
+        match &pending.outcome {
+            crate::jobs::JobOutcome::Completed { items, .. } => Some(items.clone()),
+            _ => Some(Vec::new()),
+        }
+    }
+
+    /// Stream every item of one job from its NDJSON items file (file
+    /// backend): blank lines are skipped, and any unreadable file or
+    /// malformed line fails closed as `PersistFailed`.
+    fn load_items_from_file(path: &Path, job_id: &str) -> Result<Vec<StoredReportItem>, JobError> {
+        let Some(items_path) = Self::items_path_for(path, job_id) else {
+            return Err(JobError::PersistFailed);
+        };
+        let text = std::fs::read_to_string(&items_path).map_err(|_| JobError::PersistFailed)?;
+        parse_items_ndjson(&text)
     }
 
     /// One bounded report page for a job: metadata plus only the requested

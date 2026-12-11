@@ -34,6 +34,14 @@ struct StatusToolCall<'a> {
     lock_deadline: Instant,
 }
 
+/// The shared `job_id` + `plan_version` + `idempotency_key` argument
+/// shape of the decision and execution tools.
+struct PlanCallArguments<'a> {
+    job_id: &'a str,
+    plan_version: u64,
+    idempotency_key: &'a str,
+}
+
 impl<C: Clock> DaemonService<C> {
     pub(crate) fn handle_mcp(
         &self,
@@ -132,12 +140,21 @@ impl<C: Clock> DaemonService<C> {
         }
     }
 
+    /// Authenticate a tool call and require one scope, mapping failures
+    /// to the shared JSON-RPC auth shapes.
+    fn authenticate_with_scope(
+        &self,
+        call: &StatusToolCall<'_>,
+        scope: &str,
+    ) -> Result<AuthenticatedPrincipal, (u16, Value)> {
+        let principal = self.authenticate_tool(call)?;
+        Self::require_scope(&principal, scope, call.id)?;
+        Ok(principal)
+    }
+
     fn call_status_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
-        match self.authenticate_tool(&call) {
-            Ok(principal) => match Self::require_scope(&principal, "status", call.id) {
-                Ok(()) => jsonrpc_ok(call.id, self.status_tool_result(&principal)),
-                Err(error) => error,
-            },
+        match self.authenticate_with_scope(&call, "status") {
+            Ok(principal) => jsonrpc_ok(call.id, self.status_tool_result(&principal)),
             Err(error) => error,
         }
     }
@@ -209,13 +226,10 @@ impl<C: Clock> DaemonService<C> {
     }
 
     fn call_permissions_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
-        match self.authenticate_tool(&call) {
-            Ok(principal) => match Self::require_scope(&principal, "status", call.id) {
-                Ok(()) => match self.effective_permissions(&principal) {
-                    Ok(payload) => jsonrpc_ok(call.id, tool_result(payload)),
-                    Err(_) => internal_error_body(call.id.clone()),
-                },
-                Err(error) => error,
+        match self.authenticate_with_scope(&call, "status") {
+            Ok(principal) => match self.effective_permissions(&principal) {
+                Ok(payload) => jsonrpc_ok(call.id, tool_result(payload)),
+                Err(_) => internal_error_body(call.id.clone()),
             },
             Err(error) => error,
         }
@@ -227,20 +241,14 @@ impl<C: Clock> DaemonService<C> {
             Err(error) => return error,
         };
         let arguments = tool_arguments(call.request);
-        if has_unsupported_keys(
+        let parsed = match plan_call_arguments(
+            &call,
             &arguments,
             &["job_id", "plan_version", "idempotency_key", "decisions"],
+            "invalid decision request",
         ) {
-            return jsonrpc_error(call.id, -32602, "invalid decision request");
-        }
-        let Some(job_id) = job_id_argument(&arguments) else {
-            return jsonrpc_error(call.id, -32602, "invalid job_id");
-        };
-        let Some(plan_version) = plan_version_argument(&arguments) else {
-            return jsonrpc_error(call.id, -32602, "invalid plan_version");
-        };
-        let Some(idempotency_key) = idempotency_key_argument(&arguments) else {
-            return jsonrpc_error(call.id, -32602, "invalid idempotency_key");
+            Ok(parsed) => parsed,
+            Err(error) => return error,
         };
         let Some(decisions) = decisions_argument(&arguments) else {
             return jsonrpc_error(call.id, -32602, "invalid decisions");
@@ -248,9 +256,9 @@ impl<C: Clock> DaemonService<C> {
         match self.submit_decisions(
             &principal,
             SubmitDecisionsRequest {
-                job_id,
-                expected_plan_version: plan_version,
-                idempotency_key,
+                job_id: parsed.job_id,
+                expected_plan_version: parsed.plan_version,
+                idempotency_key: parsed.idempotency_key,
                 decisions,
                 lock_deadline: call.lock_deadline,
             },
@@ -266,24 +274,21 @@ impl<C: Clock> DaemonService<C> {
             Err(error) => return error,
         };
         let arguments = tool_arguments(call.request);
-        if has_unsupported_keys(&arguments, &["job_id", "plan_version", "idempotency_key"]) {
-            return jsonrpc_error(call.id, -32602, "invalid execution request");
-        }
-        let Some(job_id) = job_id_argument(&arguments) else {
-            return jsonrpc_error(call.id, -32602, "invalid job_id");
-        };
-        let Some(plan_version) = plan_version_argument(&arguments) else {
-            return jsonrpc_error(call.id, -32602, "invalid plan_version");
-        };
-        let Some(idempotency_key) = idempotency_key_argument(&arguments) else {
-            return jsonrpc_error(call.id, -32602, "invalid idempotency_key");
+        let parsed = match plan_call_arguments(
+            &call,
+            &arguments,
+            &["job_id", "plan_version", "idempotency_key"],
+            "invalid execution request",
+        ) {
+            Ok(parsed) => parsed,
+            Err(error) => return error,
         };
         match self.execute_plan(
             &principal,
             ExecutePlanRequest {
-                job_id,
-                expected_plan_version: plan_version,
-                idempotency_key,
+                job_id: parsed.job_id,
+                expected_plan_version: parsed.plan_version,
+                idempotency_key: parsed.idempotency_key,
                 lock_deadline: call.lock_deadline,
             },
         ) {
@@ -351,19 +356,7 @@ fn tools_list_result() -> Value {
                     "required": ["job_id"],
                 },
             },
-            {
-                "name": GET_REPORT_TOOL,
-                "description": "Read one minimized, paginated page of a scan job's report.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "job_id": { "type": "string" },
-                        "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
-                        "cursor": { "type": "string" },
-                    },
-                    "required": ["job_id"],
-                },
-            },
+            get_report_tool_listing(),
             {
                 "name": CANCEL_JOB_TOOL,
                 "description": "Request cancellation of a running scan job by handle.",
@@ -373,49 +366,101 @@ fn tools_list_result() -> Value {
                     "required": ["job_id"],
                 },
             },
-            {
-                "name": SUBMIT_DECISIONS_TOOL,
-                "description": "Submit per-item approve/reject/defer decisions for a completed scan plan. Requires the current plan version and an idempotency key.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "job_id": { "type": "string" },
-                        "plan_version": { "type": ["integer", "string"] },
-                        "idempotency_key": { "type": "string" },
-                        "decisions": {
-                            "type": "array",
-                            "items": {
-                                "type": "object",
-                                "properties": {
-                                    "item_id": { "type": "string" },
-                                    "decision": { "type": "string", "enum": ["approve", "reject", "defer"] },
-                                },
-                                "required": ["item_id", "decision"],
-                            },
-                        },
-                    },
-                    "required": ["job_id", "plan_version", "idempotency_key", "decisions"],
-                },
-            },
-            {
-                "name": EXECUTE_PLAN_TOOL,
-                "description": "Execute the approved items of a plan. Sweeper revalidates scope, classification, filesystem identity, protected paths, link points, cloud placeholders, and minimum age before any removal, and reports per-item outcomes.",
-                "inputSchema": {
-                    "type": "object",
-                    "properties": {
-                        "job_id": { "type": "string" },
-                        "plan_version": { "type": ["integer", "string"] },
-                        "idempotency_key": { "type": "string" },
-                    },
-                    "required": ["job_id", "plan_version", "idempotency_key"],
-                },
-            },
+            submit_decisions_tool_listing(),
+            execute_plan_tool_listing(),
             {
                 "name": EFFECTIVE_PERMISSIONS_TOOL,
                 "description": "Read your effective scopes and trust-policy permissions. Read-only: the trust policy itself is user-only and can never be modified over MCP.",
                 "inputSchema": { "type": "object", "properties": {} },
             },
         ]
+    })
+}
+
+fn get_report_tool_listing() -> Value {
+    json!({
+        "name": GET_REPORT_TOOL,
+        "description": "Read one minimized, paginated page of a scan job's report.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": { "type": "string" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 200 },
+                "cursor": { "type": "string" },
+            },
+            "required": ["job_id"],
+        },
+    })
+}
+
+fn submit_decisions_tool_listing() -> Value {
+    json!({
+        "name": SUBMIT_DECISIONS_TOOL,
+        "description": "Submit per-item approve/reject/defer decisions for a completed scan plan. Requires the current plan version and an idempotency key.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": { "type": "string" },
+                "plan_version": { "type": ["integer", "string"] },
+                "idempotency_key": { "type": "string" },
+                "decisions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "item_id": { "type": "string" },
+                            "decision": { "type": "string", "enum": ["approve", "reject", "defer"] },
+                        },
+                        "required": ["item_id", "decision"],
+                    },
+                },
+            },
+            "required": ["job_id", "plan_version", "idempotency_key", "decisions"],
+        },
+    })
+}
+
+fn execute_plan_tool_listing() -> Value {
+    json!({
+        "name": EXECUTE_PLAN_TOOL,
+        "description": "Execute the approved items of a plan. Sweeper revalidates scope, classification, filesystem identity, protected paths, link points, cloud placeholders, and minimum age before any removal, and reports per-item outcomes.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": { "type": "string" },
+                "plan_version": { "type": ["integer", "string"] },
+                "idempotency_key": { "type": "string" },
+            },
+            "required": ["job_id", "plan_version", "idempotency_key"],
+        },
+    })
+}
+
+/// Parse the plan-addressed arguments shared by the decision and
+/// execution tools: allowed-key enforcement first, then each typed
+/// argument in order. Failures keep their exact per-argument messages.
+fn plan_call_arguments<'a>(
+    call: &StatusToolCall<'_>,
+    arguments: &'a Value,
+    allowed_keys: &[&str],
+    invalid_request_message: &str,
+) -> Result<PlanCallArguments<'a>, (u16, Value)> {
+    if has_unsupported_keys(arguments, allowed_keys) {
+        return Err(jsonrpc_error(call.id, -32602, invalid_request_message));
+    }
+    let Some(job_id) = job_id_argument(arguments) else {
+        return Err(jsonrpc_error(call.id, -32602, "invalid job_id"));
+    };
+    let Some(plan_version) = plan_version_argument(arguments) else {
+        return Err(jsonrpc_error(call.id, -32602, "invalid plan_version"));
+    };
+    let Some(idempotency_key) = idempotency_key_argument(arguments) else {
+        return Err(jsonrpc_error(call.id, -32602, "invalid idempotency_key"));
+    };
+    Ok(PlanCallArguments {
+        job_id,
+        plan_version,
+        idempotency_key,
     })
 }
 
@@ -560,26 +605,25 @@ fn decisions_argument(arguments: &Value) -> Option<Vec<crate::jobs::ItemDecision
     Some(decisions)
 }
 
-fn insufficient_scope_body(id: Value) -> (u16, Value) {
+/// The shared `(status, JSON-RPC error body)` shape for the fixed-code
+/// error responses that carry their own HTTP status.
+fn error_response_body(id: Value, status: u16, code: i64, message: &str) -> (u16, Value) {
     (
-        403,
+        status,
         json!({
             "jsonrpc": "2.0",
             "id": id,
-            "error": { "code": -32001, "message": "insufficient scope" },
+            "error": { "code": code, "message": message },
         }),
     )
 }
 
+fn insufficient_scope_body(id: Value) -> (u16, Value) {
+    error_response_body(id, 403, -32001, "insufficient scope")
+}
+
 fn internal_error_body(id: Value) -> (u16, Value) {
-    (
-        500,
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": { "code": -32603, "message": "internal error" },
-        }),
-    )
+    error_response_body(id, 500, -32603, "internal error")
 }
 
 fn tool_result(structured: Value) -> Value {
