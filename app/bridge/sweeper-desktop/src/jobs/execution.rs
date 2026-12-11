@@ -2055,6 +2055,26 @@ mod tests {
         assert_item_reason(&result, "item-1", "classification_changed");
     }
 
+    /// Before-run hook standing in for a writer that slipped past the
+    /// mid-run mutation block: clears the store's trust rules under a
+    /// locked-state mutation (defense in depth).
+    fn clear_trust_rules_hook(store: &Arc<JobStore>) -> crate::jobs::BeforeRunHook {
+        let hook_store = Arc::clone(store);
+        Arc::new(move || {
+            use crate::jobs::store::LockedStateContext;
+            let _ = hook_store.with_locked_state(
+                LockedStateContext {
+                    exclusive: true,
+                    lock_deadline: None,
+                },
+                |state| {
+                    state.trust_rules.clear();
+                    (Ok(()), true)
+                },
+            );
+        })
+    }
+
     #[test]
     fn trust_revoked_between_snapshot_and_run_abandons_with_no_deletions() {
         let fixture = sandbox_fixture();
@@ -2078,20 +2098,7 @@ mod tests {
         // Revoke trust AFTER the execution snapshot, via a direct locked
         // mutation standing in for a writer that slipped past the mid-run
         // mutation block (defense in depth).
-        let hook_store = std::sync::Arc::clone(&store);
-        let hook: crate::jobs::BeforeRunHook = std::sync::Arc::new(move || {
-            use crate::jobs::store::LockedStateContext;
-            let _ = hook_store.with_locked_state(
-                LockedStateContext {
-                    exclusive: true,
-                    lock_deadline: None,
-                },
-                |state| {
-                    state.trust_rules.clear();
-                    (Ok(()), true)
-                },
-            );
-        });
+        let hook = clear_trust_rules_hook(&store);
         let err = execute_full(ExecuteFullSpec {
             store: &store,
             job_id: &job_id,
@@ -3235,13 +3242,54 @@ mod tests {
         assert_item_reason(&retry, "item-1", "pending_local_confirmation");
     }
 
-    /// Round-13 (#6): a remover result that OPENED the item but failed
-    /// the delete syscall (`Skipped: delete failed: ...`, e.g.
-    /// ACCESS_DENIED) is an attempted deletion that FAILED — it must
-    /// surface as `Failed` with the fixed `delete_failed` code, while
-    /// genuine pre-removal policy skips (minimum age) stay `Skipped`.
-    #[test]
-    fn delete_syscall_failure_maps_to_failed_not_skipped() {
+    /// Runner for `delete_syscall_failure_maps_to_failed_not_skipped`:
+    /// item-1 opened but its delete syscall failed; item-2 is a genuine
+    /// pre-removal minimum-age skip.
+    fn delete_syscall_failure_runner(calls: Arc<AtomicUsize>) -> CleanRunner {
+        let counting = Arc::clone(&calls);
+        Arc::new(move |items, _opts| {
+            counting.fetch_add(items.len(), Ordering::SeqCst);
+            let result = |item: &ValidatedItem, status: &str, reason: &str| {
+                sweeper_core::remover::ItemCleanResult {
+                    id: item.id().to_string(),
+                    path: item.path().to_string(),
+                    status: status.to_string(),
+                    reason: reason.to_string(),
+                    bytes_deleted: 0,
+                }
+            };
+            Ok(CleanReport {
+                items: items
+                    .iter()
+                    .map(|item| {
+                        if item.id() == "item-1" {
+                            result(item, "Skipped", "Skipped: delete failed: access denied")
+                        } else {
+                            result(item, "Skipped", "Skipped: newer than minimum age")
+                        }
+                    })
+                    .collect(),
+                bytes_freed: 0,
+                skipped_count: 2,
+                aborted: false,
+                abort_reason: None,
+                journal_errors: Vec::new(),
+            })
+        })
+    }
+
+    struct DeleteSyscallFailureJob {
+        _fixture: SandboxFixture,
+        store: JobStore,
+        job_id: String,
+        version: u64,
+        calls: Arc<AtomicUsize>,
+        runner: CleanRunner,
+    }
+
+    /// Arrange phase of `delete_syscall_failure_maps_to_failed_not_skipped`:
+    /// two approved on-disk items under one trust rule.
+    fn delete_syscall_failure_job() -> DeleteSyscallFailureJob {
         let fixture = sandbox_fixture();
         let second = fixture.root.join("junk-2.tmp");
         std::fs::write(&second, b"junk-bytes-2").expect("write second junk");
@@ -3277,50 +3325,172 @@ mod tests {
         );
         let version = store.plan_version(&job_id).expect("version");
         let calls = Arc::new(AtomicUsize::new(0));
-        let counting = Arc::clone(&calls);
-        let runner: CleanRunner = Arc::new(move |items, _opts| {
-            counting.fetch_add(items.len(), Ordering::SeqCst);
-            let result = |item: &ValidatedItem, status: &str, reason: &str| {
-                sweeper_core::remover::ItemCleanResult {
-                    id: item.id().to_string(),
-                    path: item.path().to_string(),
-                    status: status.to_string(),
-                    reason: reason.to_string(),
-                    bytes_deleted: 0,
-                }
-            };
-            Ok(CleanReport {
-                items: items
-                    .iter()
-                    .map(|item| {
-                        if item.id() == "item-1" {
-                            result(item, "Skipped", "Skipped: delete failed: access denied")
-                        } else {
-                            result(item, "Skipped", "Skipped: newer than minimum age")
-                        }
-                    })
-                    .collect(),
-                bytes_freed: 0,
-                skipped_count: 2,
-                aborted: false,
-                abort_reason: None,
-                journal_errors: Vec::new(),
-            })
-        });
-        let result = execute(ExecuteSpec {
-            store: &store,
-            job_id: &job_id,
+        let runner = delete_syscall_failure_runner(Arc::clone(&calls));
+        DeleteSyscallFailureJob {
+            _fixture: fixture,
+            store,
+            job_id,
             version,
+            calls,
+            runner,
+        }
+    }
+
+    /// Assert phase of `delete_syscall_failure_maps_to_failed_not_skipped`:
+    /// the delete-syscall failure maps to Failed/`delete_failed`; the
+    /// genuine minimum-age skip stays Skipped.
+    fn assert_delete_syscall_failure_outcomes(
+        result: &crate::jobs::PlanExecution,
+        calls: &AtomicUsize,
+    ) {
+        assert_item_status(result, "item-1", "failed");
+        assert_item_reason(result, "item-1", "delete_failed");
+        assert_item_status(result, "item-2", "skipped");
+        assert_item_reason(result, "item-2", "minimum_age");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Round-13 (#6): a remover result that OPENED the item but failed
+    /// the delete syscall (`Skipped: delete failed: ...`, e.g.
+    /// ACCESS_DENIED) is an attempted deletion that FAILED — it must
+    /// surface as `Failed` with the fixed `delete_failed` code, while
+    /// genuine pre-removal policy skips (minimum age) stay `Skipped`.
+    #[test]
+    fn delete_syscall_failure_maps_to_failed_not_skipped() {
+        let setup = delete_syscall_failure_job();
+        let result = execute(ExecuteSpec {
+            store: &setup.store,
+            job_id: &setup.job_id,
+            version: setup.version,
             key: "exec-1",
-            runner: &runner,
+            runner: &setup.runner,
             min_age_hours: 0,
         })
         .expect("plan completes");
-        assert_item_status(&result, "item-1", "failed");
-        assert_item_reason(&result, "item-1", "delete_failed");
-        assert_item_status(&result, "item-2", "skipped");
-        assert_item_reason(&result, "item-2", "minimum_age");
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert_delete_syscall_failure_outcomes(&result, &setup.calls);
+    }
+
+    struct LostSavedSettings {
+        _dir: tempfile::TempDir,
+        settings_path: std::path::PathBuf,
+        saved: SweeperSettings,
+        sampled: sweeper_core::settings::SanitizedSettings,
+    }
+
+    /// Arrange phase of `lost_saved_settings_refuse_fresh_execution_on_both_paths`:
+    /// settings saved at 168h Minimum Age (writing the initialization
+    /// marker), then the settings file lost (renamed; Gate A bans
+    /// `remove_file` in these crates, tests included) while the marker
+    /// stays beside it, sampled through the untrusted loader.
+    fn arrange_lost_saved_settings() -> LostSavedSettings {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+        let saved = SweeperSettings {
+            min_age_hours: 168,
+            ..SweeperSettings::default()
+        };
+        sweeper_core::settings::persist_settings_json(&settings_path, &saved)
+            .expect("save settings (writes the initialization marker)");
+        std::fs::rename(&settings_path, dir.path().join("settings.json.lost"))
+            .expect("lose the settings file");
+        let sampled = SweeperSettings::load_untrusted(&settings_path);
+        LostSavedSettings {
+            _dir: dir,
+            settings_path,
+            saved,
+            sampled,
+        }
+    }
+
+    /// Explicit reset of [`arrange_lost_saved_settings`]: saving the
+    /// settings again restores execution; returns the restored sample.
+    fn restore_lost_saved_settings(
+        lost: &LostSavedSettings,
+    ) -> sweeper_core::settings::SanitizedSettings {
+        sweeper_core::settings::persist_settings_json(&lost.settings_path, &lost.saved)
+            .expect("restore settings");
+        SweeperSettings::load_untrusted(&lost.settings_path)
+    }
+
+    /// Assert the lost-settings sample warned.
+    fn assert_lost_settings_warned(sampled: &sweeper_core::settings::SanitizedSettings) {
+        assert!(
+            !sampled.warnings.is_empty(),
+            "loss of saved settings must warn: {:?}",
+            sampled.warnings
+        );
+    }
+
+    /// Assert the restored-settings sample loaded clean.
+    fn assert_restored_settings_load_clean(restored: &sweeper_core::settings::SanitizedSettings) {
+        assert!(restored.warnings.is_empty(), "restored settings load clean");
+    }
+
+    /// Assert both entry paths refuse fresh execution on lost saved
+    /// settings with zero remover calls.
+    fn assert_lost_saved_settings_refuse_both(
+        daemon: Result<crate::jobs::PlanExecution, crate::jobs::DecisionError>,
+        gui: Result<crate::jobs::PlanExecution, crate::jobs::DecisionError>,
+        calls: &AtomicUsize,
+    ) {
+        assert_eq!(
+            daemon.err(),
+            Some(crate::jobs::DecisionError::SettingsUnavailable),
+            "daemon path must refuse on lost saved settings"
+        );
+        assert_eq!(
+            gui.err(),
+            Some(crate::jobs::DecisionError::SettingsUnavailable),
+            "GUI path must refuse on lost saved settings"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
+    }
+
+    /// Assert the restored execution ran fresh: no replayed claim was
+    /// left behind by the refusals, and the remover ran exactly once.
+    fn assert_restored_execution(done: &crate::jobs::PlanExecution, calls: &AtomicUsize) {
+        assert!(!done.replayed, "refusals must leave no claim behind");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "restored execution must run the remover once: {:?}",
+            done.results
+        );
+    }
+
+    /// Inputs of [`execute_sampled_settings`]: one `execute_plan` call
+    /// under a sampled settings pair (settings + read-failed flag).
+    struct SampledSettingsExecuteSpec<'a> {
+        store: &'a JobStore,
+        job_id: &'a str,
+        pairing_id: Option<&'a str>,
+        version: u64,
+        settings: &'a SweeperSettings,
+        settings_read_failed: bool,
+        runner: &'a CleanRunner,
+    }
+
+    /// Direct `execute_plan` under a sampled settings pair (same key
+    /// `exec-1` the lost-settings test has always used).
+    fn execute_sampled_settings(
+        spec: SampledSettingsExecuteSpec<'_>,
+    ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
+        super::execute_plan(
+            spec.store,
+            ExecutePlanParams {
+                job_id: spec.job_id,
+                pairing_id: spec.pairing_id,
+                expected_plan_version: spec.version,
+                idempotency_key: "exec-1",
+                now_unix_secs: derived_fixture_now_secs(),
+                lock_deadline: None,
+                settings: spec.settings.clone(),
+                settings_read_failed: spec.settings_read_failed,
+                runner: spec.runner,
+                journal_base_dir: None,
+                before_run_hook: None,
+            },
+        )
     }
 
     /// Round-13 (#1): settings SAVED (168h Minimum Age) and then LOST
@@ -3340,88 +3510,44 @@ mod tests {
             version,
         } = single_approved_job("user-temp", Risk::Safe, "Safe");
         let runner = fake_runner(Arc::clone(&calls));
-        let dir = tempfile::tempdir().expect("tempdir");
-        let settings_path = dir.path().join("settings.json");
-        let saved = SweeperSettings {
-            min_age_hours: 168,
-            ..SweeperSettings::default()
-        };
-        sweeper_core::settings::persist_settings_json(&settings_path, &saved)
-            .expect("save settings (writes the initialization marker)");
-        // "Lose" the settings file (rename: Gate A bans remove_file in
-        // these crates, tests included); the marker stays beside it.
-        std::fs::rename(&settings_path, dir.path().join("settings.json.lost"))
-            .expect("lose the settings file");
-        let sampled = SweeperSettings::load_untrusted(&settings_path);
-        assert!(
-            !sampled.warnings.is_empty(),
-            "loss of saved settings must warn: {:?}",
-            sampled.warnings
-        );
-        let attempt = |pairing_id: Option<&str>| {
-            super::execute_plan(
-                &store,
-                ExecutePlanParams {
-                    job_id: &job_id,
-                    pairing_id,
-                    expected_plan_version: version,
-                    idempotency_key: "exec-1",
-                    now_unix_secs: derived_fixture_now_secs(),
-                    lock_deadline: None,
-                    settings: sampled.settings.clone(),
-                    settings_read_failed: !sampled.warnings.is_empty(),
-                    runner: &runner,
-                    journal_base_dir: None,
-                    before_run_hook: None,
-                },
-            )
+        let lost = arrange_lost_saved_settings();
+        assert_lost_settings_warned(&lost.sampled);
+        let execute_lost = |pairing_id: Option<&str>| {
+            execute_sampled_settings(SampledSettingsExecuteSpec {
+                store: &store,
+                job_id: &job_id,
+                pairing_id,
+                version,
+                settings: &lost.sampled.settings,
+                settings_read_failed: !lost.sampled.warnings.is_empty(),
+                runner: &runner,
+            })
         };
         // Daemon path (paired principal) and GUI path (local user):
         // both refuse, neither runs the remover.
-        assert_eq!(
-            attempt(Some("pairing-1")).err(),
-            Some(crate::jobs::DecisionError::SettingsUnavailable),
-            "daemon path must refuse on lost saved settings"
+        assert_lost_saved_settings_refuse_both(
+            execute_lost(Some("pairing-1")),
+            execute_lost(None),
+            &calls,
         );
-        assert_eq!(
-            attempt(None).err(),
-            Some(crate::jobs::DecisionError::SettingsUnavailable),
-            "GUI path must refuse on lost saved settings"
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
         // Explicit reset: saving settings again restores execution
         // (same key, no claim was left behind by the refusals).
-        sweeper_core::settings::persist_settings_json(&settings_path, &saved)
-            .expect("restore settings");
-        let restored = SweeperSettings::load_untrusted(&settings_path);
-        assert!(restored.warnings.is_empty(), "restored settings load clean");
-        let done = super::execute_plan(
-            &store,
-            ExecutePlanParams {
-                job_id: &job_id,
-                pairing_id: Some("pairing-1"),
-                expected_plan_version: version,
-                idempotency_key: "exec-1",
-                now_unix_secs: derived_fixture_now_secs(),
-                lock_deadline: None,
-                settings: SweeperSettings {
-                    min_age_hours: 0,
-                    ..Default::default()
-                },
-                settings_read_failed: false,
-                runner: &runner,
-                journal_base_dir: None,
-                before_run_hook: None,
+        let restored = restore_lost_saved_settings(&lost);
+        assert_restored_settings_load_clean(&restored);
+        let done = execute_sampled_settings(SampledSettingsExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            pairing_id: Some("pairing-1"),
+            version,
+            settings: &SweeperSettings {
+                min_age_hours: 0,
+                ..Default::default()
             },
-        )
+            settings_read_failed: false,
+            runner: &runner,
+        })
         .expect("restored settings execute fresh");
-        assert!(!done.replayed, "refusals must leave no claim behind");
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "restored execution must run the remover once: {:?}",
-            done.results
-        );
+        assert_restored_execution(&done, &calls);
     }
 
     /// Round-13 (#5): the request deadline expires DURING removal

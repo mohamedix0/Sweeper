@@ -8,94 +8,25 @@ import {
 } from '../api/client';
 import { formatBytes } from '../utils/format';
 
-/**
- * Restart-stable GUI execution idempotency key (round-10 #3): derived
- * deterministically from the job and the plan version the user is
- * executing, so a retry after a GUI restart resends the ORIGINAL key
- * and replays/finalizes any preserved outcomes instead of starting a
- * second removal. A legitimately new plan version (the version bumps
- * on every completion) derives a different key, so intentional new
- * executions never replay an old result.
- */
-export function stableExecutionKey(jobId: string, planVersion: string): string {
-  return `gui-exec-${jobId}-v${planVersion}`;
-}
+import {
+  clearPendingExecution,
+  loadPendingExecution,
+  resolvePendingExecution,
+  savePendingExecution,
+  stableExecutionKey,
+} from './pendingExecution';
 
-/**
- * One OUTSTANDING GUI execution (round-13 #9): the plan version and
- * idempotency key captured BEFORE dispatch. Persisted per job in
- * `localStorage` so a close/reopen reuses the ORIGINAL identity —
- * crucially when the execution completed (and bumped the plan
- * version) before the GUI received its result: deriving from the
- * reopened job's newer version would mint a fresh key and re-run
- * removal instead of replaying the recorded outcomes.
- */
-export interface PendingExecutionRequest {
-  planVersion: string;
-  idempotencyKey: string;
-}
-
-const pendingExecutionStorageKey = (jobId: string): string =>
-  `sweeper:pending-execution:${jobId}`;
-
-/** The stored outstanding execution for `jobId`, when valid. */
-export function loadPendingExecution(jobId: string): PendingExecutionRequest | null {
-  try {
-    const raw = window.localStorage.getItem(pendingExecutionStorageKey(jobId));
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<PendingExecutionRequest>;
-    if (
-      typeof parsed.planVersion === 'string' &&
-      parsed.planVersion !== '' &&
-      typeof parsed.idempotencyKey === 'string' &&
-      parsed.idempotencyKey !== ''
-    ) {
-      return { planVersion: parsed.planVersion, idempotencyKey: parsed.idempotencyKey };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
-/** Persist the outstanding execution BEFORE dispatch (best effort). */
-export function savePendingExecution(jobId: string, request: PendingExecutionRequest): void {
-  try {
-    window.localStorage.setItem(pendingExecutionStorageKey(jobId), JSON.stringify(request));
-  } catch {
-    // Storage unavailable (private mode/quota): the deterministic key
-    // still covers a same-version retry; nothing else to do.
-  }
-}
-
-/** Drop the outstanding execution for `jobId` (its result arrived). */
-export function clearPendingExecution(jobId: string): void {
-  try {
-    window.localStorage.removeItem(pendingExecutionStorageKey(jobId));
-  } catch {
-    // See savePendingExecution: best-effort only.
-  }
-}
-
-/**
- * The request to dispatch for one execution click: the stored
- * outstanding identity when one exists (per JOB — other jobs are
- * unaffected), otherwise the deterministic key for the presented
- * version, persisted before dispatch.
- */
-export function resolvePendingExecution(
-  jobId: string,
-  planVersion: string,
-): PendingExecutionRequest {
-  const stored = loadPendingExecution(jobId);
-  if (stored) return stored;
-  const request: PendingExecutionRequest = {
-    planVersion,
-    idempotencyKey: stableExecutionKey(jobId, planVersion),
-  };
-  savePendingExecution(jobId, request);
-  return request;
-}
+// The pending-execution persistence helpers live in ./pendingExecution
+// (object-parameter surface); re-exported here so existing imports from
+// this module keep working.
+export {
+  clearPendingExecution,
+  loadPendingExecution,
+  resolvePendingExecution,
+  savePendingExecution,
+  stableExecutionKey,
+};
+export type { PendingExecutionRequest } from './pendingExecution';
 
 /**
  * Whether a thrown contract error definitively answers this execution
@@ -104,7 +35,8 @@ export function resolvePendingExecution(
  * the NEXT click derives the fresh identity for the current version.
  * Any other error keeps the entry — the result may not have arrived.
  */
-function isStalePlanError(e: unknown): boolean {
+function isStalePlanError(args: { error: unknown }): boolean {
+  const { error: e } = args;
   if (typeof e !== 'object' || e === null) return false;
   const details = (e as { details?: { reason?: unknown } }).details;
   if (typeof details?.reason === 'string') {
@@ -113,20 +45,26 @@ function isStalePlanError(e: unknown): boolean {
   return e instanceof Error && e.message.startsWith('stale plan');
 }
 
-function isActiveStatus(status: ScanJob['status']): boolean {
-  return status === 'Queued' || status === 'Running';
+function isActiveStatus(args: { status: ScanJob['status'] }): boolean {
+  return args.status === 'Queued' || args.status === 'Running';
 }
 
 function isActive(job: ScanJob): boolean {
-  return isActiveStatus(job.status);
+  return isActiveStatus({ status: job.status });
 }
 
-function emptyReportCopy(page: ScanReportPage, jobStatus: ScanJob['status']): string {
-  if (isActiveStatus(page.status)) {
+function emptyReportCopy(args: {
+  page: ScanReportPage;
+  jobStatus: ScanJob['status'];
+}): string {
+  const { page, jobStatus } = args;
+  if (isActiveStatus({ status: page.status })) {
     // A still-active cached snapshot for a job that has since reached a
     // terminal state is stale: surface the refresh instead of implying
     // the finished job produced no items.
-    return isActiveStatus(jobStatus) ? 'No report items yet.' : 'Report is refreshing…';
+    return isActiveStatus({ status: jobStatus })
+      ? 'No report items yet.'
+      : 'Report is refreshing…';
   }
   return 'No report items.';
 }
@@ -141,7 +79,7 @@ function JobReport(props: {
   return (
     <>
       {page.items.length === 0 ? (
-        <p>{emptyReportCopy(page, jobStatus)}</p>
+        <p>{emptyReportCopy({ page, jobStatus })}</p>
       ) : (
         <ul aria-label="Scan job report items">
           {page.items.map((item) => (
@@ -170,7 +108,8 @@ function JobReport(props: {
   );
 }
 
-function canExecuteJob(job: ScanJob, canExecute: boolean): boolean {
+function canExecuteJob(args: { job: ScanJob; canExecute: boolean }): boolean {
+  const { job, canExecute } = args;
   // No durable plan-version token, no execution: an absent/`null`/empty
   // version — and the legacy `0` placeholder — must never be presented
   // as an executable version.
@@ -188,10 +127,11 @@ function canExecuteJob(job: ScanJob, canExecute: boolean): boolean {
 /// counts plus the fixed reason codes of any failed items. A thrown
 /// error never reaches this — it surfaces via the action-error notice.
 function summarizeExecution(results: PlanExecutionResult['results']): string {
-  const countStatus = (status: string) => results.filter((r) => r.status === status).length;
-  const deleted = countStatus('deleted');
-  const skipped = countStatus('skipped');
-  const failed = countStatus('failed');
+  const countStatus = (args: { status: string }) =>
+    results.filter((r) => r.status === args.status).length;
+  const deleted = countStatus({ status: 'deleted' });
+  const skipped = countStatus({ status: 'skipped' });
+  const failed = countStatus({ status: 'failed' });
   const summary = `Execution: ${deleted} deleted, ${skipped} skipped, ${failed} failed`;
   if (failed === 0) return summary;
   const reasons = [...new Set(results.filter((r) => r.status === 'failed').map((r) => r.reason ?? 'clean_failed'))];
@@ -257,11 +197,14 @@ function JobCategorySummaries(props: { job: ScanJob }) {
 
 // A cached page still reporting an active status for a job that has since
 // reached a terminal state predates the completion (stale).
-function isStaleSnapshot(
-  jobStatus: ScanJob['status'],
-  pageStatus: ScanReportPage['status'],
-): boolean {
-  return !isActiveStatus(jobStatus) && isActiveStatus(pageStatus);
+function isStaleSnapshot(args: {
+  jobStatus: ScanJob['status'];
+  pageStatus: ScanReportPage['status'];
+}): boolean {
+  return (
+    !isActiveStatus({ status: args.jobStatus }) &&
+    isActiveStatus({ status: args.pageStatus })
+  );
 }
 
 function JobEntry(props: {
@@ -295,7 +238,7 @@ function JobEntry(props: {
       >
         View report
       </button>{' '}
-      {canExecuteJob(job, canExecute) ? (
+      {canExecuteJob({ job, canExecute }) ? (
         <ExecutePlanButton job={job} busy={busy} onExecute={onExecute} />
       ) : null}
       <JobCategorySummaries job={job} />
@@ -409,7 +352,8 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
         if (reportRequestSeqRef.current.get(jobId) !== seq) return 'superseded';
         const currentJob = jobsRef.current.find((job) => job.jobId === jobId);
         const stale =
-          currentJob !== undefined && isStaleSnapshot(currentJob.status, page.status);
+          currentJob !== undefined &&
+          isStaleSnapshot({ jobStatus: currentJob.status, pageStatus: page.status });
         if (!stale) {
           setReport(jobId, page);
           return 'applied';
@@ -438,7 +382,10 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
       // already matches a terminal job are preserved untouched.
       const staleReports = result.filter((job) => {
         const cached = reportsRef.current[job.jobId];
-        return cached !== undefined && isStaleSnapshot(job.status, cached.status);
+        return (
+          cached !== undefined &&
+          isStaleSnapshot({ jobStatus: job.status, pageStatus: cached.status })
+        );
       });
       setJobs(result);
       setListError(null);
@@ -478,7 +425,10 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
   const hasActive = jobs.some(isActive);
   const hasStaleReport = jobs.some((job) => {
     const cached = reports[job.jobId];
-    return cached !== undefined && isStaleSnapshot(job.status, cached.status);
+    return (
+      cached !== undefined &&
+      isStaleSnapshot({ jobStatus: job.status, pageStatus: cached.status })
+    );
   });
   const shouldPoll = hasActive || hasStaleReport;
   useEffect(() => {
@@ -541,20 +491,20 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
     setExecutionNotice(null);
     await runAction(async () => {
       if (typeof client.executeScanJobPlan !== 'function') return;
-      const request = resolvePendingExecution(jobId, planVersion);
+      const request = resolvePendingExecution({ jobId, planVersion });
       try {
         const result = await client.executeScanJobPlan(
           jobId,
           request.planVersion,
           request.idempotencyKey,
         );
-        clearPendingExecution(jobId);
+        clearPendingExecution({ jobId });
         // A successful response can still carry per-item failures: show the
         // outcome summary instead of discarding the results.
         setExecutionNotice(summarizeExecution(result.results));
         await reload();
       } catch (e) {
-        if (isStalePlanError(e)) clearPendingExecution(jobId);
+        if (isStalePlanError({ error: e })) clearPendingExecution({ jobId });
         throw e;
       }
     });

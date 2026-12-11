@@ -729,7 +729,7 @@ describe('AgentScanJobs', () => {
     expect(planVersion).toBe('7');
     expect(typeof idempotencyKey).toBe('string');
     expect(idempotencyKey.length).toBeGreaterThan(0);
-    expect(idempotencyKey).toBe(stableExecutionKey(JOB_ID, '7'));
+    expect(idempotencyKey).toBe(stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }));
     // Busy while the execution is in flight.
     expect(screen.getByRole('button', { name: /execute plan/i })).toBeDisabled();
     resolveExecute({
@@ -841,20 +841,23 @@ describe('AgentScanJobs', () => {
 
   it('keeps persisted execution identities independent per job', () => {
     window.localStorage.clear();
-    const mine = resolvePendingExecution(JOB_ID, '7');
-    expect(mine).toEqual({ planVersion: '7', idempotencyKey: stableExecutionKey(JOB_ID, '7') });
-    expect(loadPendingExecution(JOB_ID)).toEqual(mine);
+    const mine = resolvePendingExecution({ jobId: JOB_ID, planVersion: '7' });
+    expect(mine).toEqual({
+      planVersion: '7',
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+    });
+    expect(loadPendingExecution({ jobId: JOB_ID })).toEqual(mine);
     // A different job derives and persists its OWN identity; the
     // first job's stored entry is untouched, and a later resolve for
     // the first job returns the stored (original) pair verbatim.
-    const other = resolvePendingExecution('job-other', '3');
+    const other = resolvePendingExecution({ jobId: 'job-other', planVersion: '3' });
     expect(other).toEqual({
       planVersion: '3',
-      idempotencyKey: stableExecutionKey('job-other', '3'),
+      idempotencyKey: stableExecutionKey({ jobId: 'job-other', planVersion: '3' }),
     });
-    expect(loadPendingExecution(JOB_ID)).toEqual(mine);
-    expect(resolvePendingExecution(JOB_ID, '8')).toEqual(mine);
-    expect(resolvePendingExecution('job-other', '9')).toEqual(other);
+    expect(loadPendingExecution({ jobId: JOB_ID })).toEqual(mine);
+    expect(resolvePendingExecution({ jobId: JOB_ID, planVersion: '8' })).toEqual(mine);
+    expect(resolvePendingExecution({ jobId: 'job-other', planVersion: '9' })).toEqual(other);
   });
 
   it('clears the persisted key on a stale-plan answer but keeps it on other errors', async () => {
@@ -878,7 +881,7 @@ describe('AgentScanJobs', () => {
     expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: /execute plan/i }));
     expect(await screen.findByText(/stale plan: current plan version is 9/i)).toBeTruthy();
-    expect(loadPendingExecution(JOB_ID)).toBeNull();
+    expect(loadPendingExecution({ jobId: JOB_ID })).toBeNull();
     staleRender.unmount();
 
     const failingExecute = vi.fn<SweeperClient['executeScanJobPlan']>(async () => {
@@ -897,9 +900,9 @@ describe('AgentScanJobs', () => {
     expect(await screen.findByText(/transport down/)).toBeTruthy();
     // The result never arrived: the outstanding identity survives for
     // a same-key retry after reopen.
-    expect(loadPendingExecution(JOB_ID)).toEqual({
+    expect(loadPendingExecution({ jobId: JOB_ID })).toEqual({
       planVersion: '7',
-      idempotencyKey: stableExecutionKey(JOB_ID, '7'),
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
     });
     window.localStorage.clear();
   });
@@ -908,10 +911,10 @@ describe('AgentScanJobs', () => {
     // Round-10 #3: the key must survive a GUI restart so a retry can
     // replay preserved outcomes with the ORIGINAL key; a legitimately
     // new plan version must derive a different key.
-    const key = stableExecutionKey(JOB_ID, '7');
-    expect(stableExecutionKey(JOB_ID, '7')).toBe(key);
-    expect(stableExecutionKey(JOB_ID, '8')).not.toBe(key);
-    expect(stableExecutionKey('job-other', '7')).not.toBe(key);
+    const key = stableExecutionKey({ jobId: JOB_ID, planVersion: '7' });
+    expect(stableExecutionKey({ jobId: JOB_ID, planVersion: '7' })).toBe(key);
+    expect(stableExecutionKey({ jobId: JOB_ID, planVersion: '8' })).not.toBe(key);
+    expect(stableExecutionKey({ jobId: 'job-other', planVersion: '7' })).not.toBe(key);
     expect(key.length).toBeGreaterThan(0);
     expect(key.length).toBeLessThanOrEqual(128);
   });
@@ -937,7 +940,11 @@ describe('AgentScanJobs', () => {
     expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: /execute plan/i }));
     await waitFor(() => expect(firstExecute).toHaveBeenCalledTimes(1));
-    expect(firstExecute.mock.calls[0]).toEqual([JOB_ID, '7', stableExecutionKey(JOB_ID, '7')]);
+    expect(firstExecute.mock.calls[0]).toEqual([
+      JOB_ID,
+      '7',
+      stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+    ]);
     //-close/reopen: execution completed server-side meanwhile, so the
     // job list now presents v8.
     first.unmount();
@@ -945,7 +952,7 @@ describe('AgentScanJobs', () => {
     const secondExecute = vi.fn<SweeperClient['executeScanJobPlan']>(async () => ({
       jobId: JOB_ID,
       planVersion: '8',
-      idempotencyKey: stableExecutionKey(JOB_ID, '7'),
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
       replayed: true,
       results: [{ itemId: 'item-1', status: 'deleted', reason: null }],
     }));
@@ -960,7 +967,11 @@ describe('AgentScanJobs', () => {
     expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
     await user.click(screen.getByRole('button', { name: /execute plan/i }));
     await waitFor(() => expect(secondExecute).toHaveBeenCalledTimes(1));
-    expect(secondExecute.mock.calls[0]).toEqual([JOB_ID, '7', stableExecutionKey(JOB_ID, '7')]);
+    expect(secondExecute.mock.calls[0]).toEqual([
+      JOB_ID,
+      '7',
+      stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+    ]);
   });
 
   // Round-13 (#9): once the GUI RECEIVES the result the persisted key
@@ -977,7 +988,7 @@ describe('AgentScanJobs', () => {
     const executeScanJobPlan = vi.fn<SweeperClient['executeScanJobPlan']>(async () => ({
       jobId: JOB_ID,
       planVersion: '8',
-      idempotencyKey: stableExecutionKey(JOB_ID, '7'),
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
       replayed: false,
       results: [{ itemId: 'item-1', status: 'deleted', reason: null }],
     }));
@@ -989,7 +1000,11 @@ describe('AgentScanJobs', () => {
     // use the fresh v8 identity (the v7 entry was cleared on receipt).
     await user.click(screen.getByRole('button', { name: /execute plan/i }));
     await waitFor(() => expect(executeScanJobPlan).toHaveBeenCalledTimes(2));
-    expect(executeScanJobPlan.mock.calls[1]).toEqual([JOB_ID, '8', stableExecutionKey(JOB_ID, '8')]);
+    expect(executeScanJobPlan.mock.calls[1]).toEqual([
+      JOB_ID,
+      '8',
+      stableExecutionKey({ jobId: JOB_ID, planVersion: '8' }),
+    ]);
   });
 
   it('shows an empty state when there are no jobs', async () => {
