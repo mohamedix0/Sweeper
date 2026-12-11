@@ -81,7 +81,7 @@ function JobEntry(props: {
       {isActive(job) ? (
         <>
           {' '}
-          {job.cancelRequested ? <span>Cancellation requested</span> : null}
+          <span role="status">{job.cancelRequested ? 'Cancellation requested' : ''}</span>
           <button
             type="button"
             disabled={busy || job.cancelRequested}

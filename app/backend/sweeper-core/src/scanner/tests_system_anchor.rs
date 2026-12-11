@@ -15,6 +15,41 @@ fn anchor_canon_string(path: &std::path::Path) -> String {
         .to_string()
 }
 
+/// Assert that every elevation target enabled in this scan (enumerated
+/// from the same embedded definitions the scanner collects) plus the
+/// recycle-bin target resolved only sandbox-owned roots, so the test
+/// never discovers real machine locations.
+fn assert_elevated_scan_stays_in_sandbox(sb: &sweeper_testkit::Sandbox, report: &ScanReport) {
+    let canon = std::fs::canonicalize(sb.root()).unwrap();
+    let prefix = canon
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_ascii_lowercase();
+    let elevation_ids: Vec<String> = sweeper_knowledge::embedded_targets()
+        .into_iter()
+        .filter(|t| t.requires_elevation)
+        .map(|t| t.id)
+        .collect();
+    for id in &elevation_ids {
+        assert!(
+            report.targets.iter().any(|t| &t.target_id == id),
+            "elevation target {id} present in elevated scan"
+        );
+    }
+    for target in &report.targets {
+        if elevation_ids.contains(&target.target_id) || target.target_id == "recycle-bin" {
+            for resolved in &target.resolved_paths {
+                let r = resolved.trim_start_matches(r"\\?\").to_ascii_lowercase();
+                assert!(
+                    r.starts_with(&prefix),
+                    "{} resolved outside sandbox: {resolved}",
+                    target.target_id
+                );
+            }
+        }
+    }
+}
+
 fn seed_old_anchor_file(dir: &std::path::Path) {
     let file = dir.join("seed.bin");
     std::fs::write(&file, vec![b'x'; 64]).unwrap();
@@ -28,14 +63,30 @@ fn seed_old_anchor_file(dir: &std::path::Path) {
 }
 
 fn run_elevated_anchor_scan(
+    sb: &sweeper_testkit::Sandbox,
     wu_root: &std::path::Path,
     anchor_root: &std::path::Path,
 ) -> ScanReport {
+    // Sandbox-owned roots for every enabled elevation target, enumerated
+    // from the same embedded definitions the scan collects, so no target
+    // falls back to a real Known Folder on this machine. The Windows
+    // Update cache keeps the caller-provided root (shared with the anchor
+    // in the overlap case).
     let mut overrides = std::collections::BTreeMap::new();
-    overrides.insert(
-        "windows-update-download-cache".to_string(),
-        anchor_canon_string(wu_root),
-    );
+    for target in sweeper_knowledge::embedded_targets()
+        .into_iter()
+        .filter(|t| t.requires_elevation)
+    {
+        let root = if target.id == "windows-update-download-cache" {
+            wu_root.to_path_buf()
+        } else {
+            sb.create_dir(format!("elevated-roots/{}", target.id))
+                .unwrap()
+        };
+        overrides.insert(target.id, anchor_canon_string(&root));
+    }
+    let recycle_root = sb.create_dir("recycle-bin-root").unwrap();
+    let project_search_root = sb.create_dir("tier3-project-search-root").unwrap();
     let settings = crate::settings::SweeperSettings {
         enable_tier1: false,
         enable_tier2: false,
@@ -49,6 +100,8 @@ fn run_elevated_anchor_scan(
         &settings,
         ScanSettingsOptions {
             elevation_target_root_overrides: overrides,
+            recycle_bin_roots: vec![recycle_root.to_string_lossy().into_owned()],
+            tier3_project_search_roots: vec![project_search_root.to_string_lossy().into_owned()],
             ..ScanSettingsOptions::default()
         },
         crate::ScanElevationContext {
@@ -163,7 +216,8 @@ fn elevated_anchor_overlapping_wu_cache_is_counted_once() {
         .unwrap();
     seed_old_anchor_file(&shared);
 
-    let report = run_elevated_anchor_scan(&shared, &shared);
+    let report = run_elevated_anchor_scan(&sb, &shared, &shared);
+    assert_elevated_scan_stays_in_sandbox(&sb, &report);
 
     let wu = report
         .targets
@@ -195,7 +249,8 @@ fn elevated_anchor_distinct_root_is_still_scanned() {
     let anchor_root = sb.create_dir("distinct-anchor-root").unwrap();
     seed_old_anchor_file(&anchor_root);
 
-    let report = run_elevated_anchor_scan(&wu_root, &anchor_root);
+    let report = run_elevated_anchor_scan(&sb, &wu_root, &anchor_root);
+    assert_elevated_scan_stays_in_sandbox(&sb, &report);
 
     let anchor = report
         .targets

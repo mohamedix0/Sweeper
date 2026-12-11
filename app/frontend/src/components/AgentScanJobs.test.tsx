@@ -86,12 +86,17 @@ describe('AgentScanJobs', () => {
     render(<AgentScanJobs client={clientWith({ listScanJobs, cancelScanJob })} />);
 
     expect(await screen.findByText(/Running/)).toBeTruthy();
+    // The live status region is mounted (empty) before any cancellation,
+    // so a later text change is announced without remounting it.
+    expect(screen.getByRole('status')).toHaveTextContent('');
     await user.click(screen.getByRole('button', { name: /cancel scan job/i }));
     await waitFor(() => expect(cancelScanJob).toHaveBeenCalledWith(JOB_ID));
 
-    // Worker still Running after cancel: pending copy is visible, the
-    // actual status stays Running, and Cancel is disabled.
+    // Worker still Running after cancel: pending copy is visible in the
+    // live status region, the actual status stays Running, and Cancel
+    // is disabled.
     expect(await screen.findByText(/Cancellation requested/)).toBeTruthy();
+    expect(screen.getByRole('status')).toHaveTextContent(/Cancellation requested/);
     expect(screen.getByText(/Running/)).toBeTruthy();
     expect(screen.getByRole('button', { name: /cancel scan job/i })).toBeDisabled();
 
