@@ -68,7 +68,7 @@ async explainItem(args: { itemId: string }) : Promise<Result<{ itemId: string; t
     else return { status: "error", error: e  as any };
 }
 },
-async getSettings() : Promise<Result<{ enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; staleProjectDays: number; warnings?: string[] }, ContractError>> {
+async getSettings() : Promise<Result<{ enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; gitWorktreeRoots?: string[]; staleProjectDays: number; warnings?: string[] }, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_settings") };
 } catch (e) {
@@ -76,7 +76,7 @@ async getSettings() : Promise<Result<{ enableTier1: boolean; enableTier2: boolea
     else return { status: "error", error: e  as any };
 }
 },
-async updateSettings(args: { settings: { enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; staleProjectDays: number; warnings?: string[] } }) : Promise<Result<{ enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; staleProjectDays: number; warnings?: string[] }, ContractError>> {
+async updateSettings(args: { settings: { enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; gitWorktreeRoots?: string[]; staleProjectDays: number; warnings?: string[] } }) : Promise<Result<{ enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; gitWorktreeRoots?: string[]; staleProjectDays: number; warnings?: string[] }, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("update_settings", args) };
 } catch (e) {
@@ -231,6 +231,22 @@ async resolvePendingNotification(args: { notificationId: string; approve: boolea
 async executeScanJobPlan(args: { jobId: string; planVersion: string; idempotencyKey: string }) : Promise<Result<{ jobId: string; planVersion: string; idempotencyKey: string; replayed: boolean; results: PlanExecutionItemDto[] }, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("execute_scan_job_plan", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async discoverGitWorktrees() : Promise<Result<{ worktrees: WorktreeDto[]; warnings: string[] }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("discover_git_worktrees") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async validateWorktreeRoot(args: { path: string }) : Promise<Result<{ path: string; allowed: boolean; reason: string }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("validate_worktree_root", args) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -686,6 +702,89 @@ export type TierDto =
  * Heavy or risky items.
  */
 "Tier3"
+
+/**
+ * Worktree classification (#196), mirroring the backend evidence
+ * ladder: fail-closed `Uncertain` whenever evidence is incomplete.
+ */
+export type WorktreeClassificationDto = 
+/**
+ * The repository's main worktree (never an ordinary linked worktree).
+ */
+"main" | 
+/**
+ * Clean, unlocked linked worktree directly merged into the default branch.
+ */
+"safeMerged" | 
+/**
+ * Patch-equivalent to the default branch (likely squash/rebase
+ * merged); sensitive, never automatically safe.
+ */
+"likelyMerged" | 
+/**
+ * Tracked or untracked changes present.
+ */
+"dirty" | 
+/**
+ * Locked via `git worktree lock`.
+ */
+"locked" | 
+/**
+ * Checked-out directory gone; only administrative residue may remain.
+ */
+"prunable" | 
+/**
+ * Bare repository (no working tree).
+ */
+"bare" | 
+/**
+ * Gitdir lives under `.git/modules/` (submodule checkout).
+ */
+"submoduleNested" | 
+/**
+ * `.git` linkage exists but is positively broken.
+ */
+"broken" | 
+/**
+ * Evidence incomplete or ambiguous; fail-closed default.
+ */
+"uncertain"
+
+/**
+ * One discovered Git worktree (#196). Read-only display metadata:
+ * nothing here is ever submitted back as a deletion path.
+ */
+export type WorktreeDto = { 
+/**
+ * Repository path (the main worktree when known).
+ */
+repositoryPath: string; 
+/**
+ * Checked-out worktree path.
+ */
+worktreePath: string; 
+/**
+ * Short branch name when a branch is attached.
+ */
+branch: string | null; 
+/**
+ * Evidence-based classification.
+ */
+classification: WorktreeClassificationDto; 
+/**
+ * Machine-readable reason codes explaining the classification.
+ */
+reasonCodes: string[]; 
+/**
+ * Checked-out content size in bytes (decimal string), excluding
+ * every `.git` entry including the shared object store.
+ */
+sizeBytes: string; 
+/**
+ * Stale administrative residue size in bytes (decimal string),
+ * reported separately from checked-out size.
+ */
+prunableResidueBytes: string }
 
 /** tauri-specta globals **/
 

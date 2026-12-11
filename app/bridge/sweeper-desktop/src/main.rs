@@ -10,6 +10,7 @@ use sweeper_contract::{
     PreviewCleanResponse, PreviewConfirmationsDto, RelaunchResultDto, ScanJobDto,
     ScanProgressEvent, ScanReportPageDto, ScanResultsDto, SettingsDto, StartAnalyzerResponse,
     StartScanResponse, TierDto, TrustRuleDto, ValidateCustomPathResponse,
+    ValidateWorktreeRootResponse, WorktreeDiscoveryDto,
 };
 use sweeper_desktop::close_gate::{CloseApproval, CloseDecision, CloseRequest};
 use sweeper_desktop::{commands_impl, AppState, SystemClock};
@@ -296,6 +297,27 @@ async fn execute_scan_job_plan(
     .await
 }
 
+/// Discover/classify Git worktrees under configured roots (#196).
+/// Read-only; roots come from validated settings, never from the caller.
+#[tauri::command]
+async fn discover_git_worktrees(
+    state: tauri::State<'_, AppState<SystemClock>>,
+) -> Result<WorktreeDiscoveryDto, ContractError> {
+    run_blocking(state, commands_impl::discover_git_worktrees).await
+}
+
+/// Validate a candidate worktree scan root (#196). Side-effect free.
+#[tauri::command]
+async fn validate_worktree_root(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    path: String,
+) -> Result<ValidateWorktreeRootResponse, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::validate_worktree_root(s, path)
+    })
+    .await
+}
+
 /// Webview's answer to a deferred close request. The request id is echoed back
 /// so a late decision for an older request cannot answer a newer one, and a
 /// retried decision is idempotent (#93). Sealing the Clean gate and waiting for
@@ -399,6 +421,8 @@ fn main() {
             list_pending_notifications,
             resolve_pending_notification,
             execute_scan_job_plan,
+            discover_git_worktrees,
+            validate_worktree_root,
             list_logs,
             read_log,
             get_elevation_status,

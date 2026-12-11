@@ -49,6 +49,8 @@ function makeClient(overrides: Partial<SweeperClient> = {}): SweeperClient {
     listPendingNotifications: async () => [],
     resolvePendingNotification: async (notificationId) => { throw new Error(`unknown notification ${notificationId}`); },
     executeScanJobPlan: async () => { throw new Error('no plan execution in this fixture'); },
+    discoverGitWorktrees: async () => ({ worktrees: [], warnings: [] }),
+    validateWorktreeRoot: async (path: string) => ({ path, allowed: true, reason: 'ok' }),
   };
   return { ...base, ...overrides };
 }

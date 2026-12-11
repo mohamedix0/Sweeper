@@ -411,6 +411,11 @@ pub struct SettingsDto {
     pub allow_delete_unknown: bool,
     /// Validated canonical Custom Path roots (contents-only). Protected paths are never stored.
     pub custom_paths: Vec<String>,
+    /// Validated read-only Git worktree scan roots (#196). Search roots
+    /// only: they may contain `.git` descendants. Protected locations,
+    /// missing paths, and duplicates are dropped at the settings layer.
+    #[serde(default)]
+    pub git_worktree_roots: Vec<String>,
     /// Project staleness threshold in days for Tier 3 stale Rust `target/` and `node_modules` discovery.
     pub stale_project_days: u32,
     /// Non-fatal sanitization warnings from the last load/parse (#146).
@@ -432,6 +437,7 @@ impl Default for SettingsDto {
             min_age_hours: 24,
             allow_delete_unknown: false,
             custom_paths: Vec::new(),
+            git_worktree_roots: Vec::new(),
             stale_project_days: 30,
             warnings: Vec::new(),
         }
@@ -771,6 +777,79 @@ pub struct PlanExecutionDto {
     pub replayed: bool,
     /// Per-item outcomes covering every plan item, in plan order.
     pub results: Vec<PlanExecutionItemDto>,
+}
+
+/// Worktree classification (#196), mirroring the backend evidence
+/// ladder: fail-closed `Uncertain` whenever evidence is incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum WorktreeClassificationDto {
+    /// The repository's main worktree (never an ordinary linked worktree).
+    Main,
+    /// Clean, unlocked linked worktree directly merged into the default branch.
+    SafeMerged,
+    /// Patch-equivalent to the default branch (likely squash/rebase
+    /// merged); sensitive, never automatically safe.
+    LikelyMerged,
+    /// Tracked or untracked changes present.
+    Dirty,
+    /// Locked via `git worktree lock`.
+    Locked,
+    /// Checked-out directory gone; only administrative residue may remain.
+    Prunable,
+    /// Bare repository (no working tree).
+    Bare,
+    /// Gitdir lives under `.git/modules/` (submodule checkout).
+    SubmoduleNested,
+    /// `.git` linkage exists but is positively broken.
+    Broken,
+    /// Evidence incomplete or ambiguous; fail-closed default.
+    Uncertain,
+}
+
+/// One discovered Git worktree (#196). Read-only display metadata:
+/// nothing here is ever submitted back as a deletion path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeDto {
+    /// Repository path (the main worktree when known).
+    pub repository_path: String,
+    /// Checked-out worktree path.
+    pub worktree_path: String,
+    /// Short branch name when a branch is attached.
+    pub branch: Option<String>,
+    /// Evidence-based classification.
+    pub classification: WorktreeClassificationDto,
+    /// Machine-readable reason codes explaining the classification.
+    pub reason_codes: Vec<String>,
+    /// Checked-out content size in bytes (decimal string), excluding
+    /// every `.git` entry including the shared object store.
+    pub size_bytes: U64String,
+    /// Stale administrative residue size in bytes (decimal string),
+    /// reported separately from checked-out size.
+    pub prunable_residue_bytes: U64String,
+}
+
+/// Result of one read-only worktree discovery pass (#196).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeDiscoveryDto {
+    /// Discovered worktree records across all configured roots.
+    pub worktrees: Vec<WorktreeDto>,
+    /// Path-free warning codes for skipped roots (e.g. `invalid_worktree_root`).
+    pub warnings: Vec<String>,
+}
+
+/// Verdict from worktree-root validation (#196, no side effects).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidateWorktreeRootResponse {
+    /// Normalized path when available, otherwise the input.
+    pub path: String,
+    /// Whether the path is allowed as a worktree scan root.
+    pub allowed: bool,
+    /// Human-safe reason/verdict text.
+    pub reason: String,
 }
 
 /// Structured contract error variants (no internal paths or stack traces).

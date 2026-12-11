@@ -1,0 +1,249 @@
+//! Read-only Git worktree discovery and classification (#196, ADR 0006).
+//!
+//! Sweeper discovers repositories and linked worktrees under configured
+//! roots (on any drive) and under paths reachable through repository
+//! metadata, then classifies each worktree from Git evidence alone.
+//! This module is strictly READ-ONLY: it never deletes, fetches, checks
+//! out, or runs hooks/pagers/fsmonitor from a repository. Git reads are
+//! plumbing-style queries (`rev-parse`, `worktree list --porcelain`,
+//! `status --porcelain`, `merge-base --is-ancestor`, `cherry`) executed
+//! through the hardened runner in [`runner`].
+//!
+//! ## Classification semantics (fail-closed)
+//!
+//! Evidence is evaluated in this precedence order; the first match wins
+//! and every contributing fact is also emitted as a reason code:
+//!
+//! 1. `Broken` — a `.git` marker exists but points at a missing/unreadable
+//!    gitdir, or Git positively rejects the repository during `rev-parse`
+//!    (other than ownership ambiguity, which is `Uncertain`).
+//! 2. `Bare` — `rev-parse` reports a bare repository; there is no checked
+//!    out working tree, so reclaimable size is always zero.
+//! 3. `Prunable` — `worktree list --porcelain` reports the checked-out
+//!    directory gone, or an administrative directory under
+//!    `<common-dir>/worktrees/<id>` is orphaned from every listed
+//!    worktree. Checked-out size is zero; the stale administrative
+//!    residue is reported separately in `prunable_residue_bytes`.
+//! 4. `SubmoduleNested` — the worktree's gitdir lives under a
+//!    `.git/modules/<name>` directory; submodule checkouts are never
+//!    treated as ordinary expendable linked worktrees in this slice.
+//! 5. `Main` — the repository's main worktree (first porcelain entry).
+//!    Never an ordinary cleanable linked worktree in this slice; dirty
+//!    or locked facts are still reported as additional reason codes.
+//! 6. `Locked` — porcelain reports the worktree locked (`git worktree lock`).
+//! 7. `Dirty` — `status --porcelain` reports tracked or untracked changes.
+//!    Status runs under the hardened neutral config (ADR 0006), so a
+//!    checkout whose line endings were produced solely by a machine-global
+//!    `core.autocrlf` may report dirty: that is the fail-safe direction
+//!    (never a false `SafeMerged`).
+//! 8. `SafeMerged` — clean, unlocked linked worktree whose HEAD is an
+//!    ancestor of (or equal to) the default branch HEAD
+//!    (`merge-base --is-ancestor`): every commit is already reachable.
+//! 9. `LikelyMerged` — clean and unlocked, not an ancestor, but `git cherry`
+//!    shows every unique commit is patch-equivalent (`-` lines) to a commit
+//!    already on the default branch (e.g. squash/rebase merge). Patch
+//!    equivalence is heuristic, so this is sensitive, never `SafeMerged`.
+//! 10. `Uncertain` — everything else, including unmerged unique commits,
+//!     detached HEADs with unique commits, git timeouts, spawn failures,
+//!     dubious ownership, and any incomplete evidence. Fail-closed:
+//!     uncertainty is never rounded up to a safe classification.
+//!
+//! Reported `size_bytes` is the checked-out working-tree content only:
+//! every `.git` entry (the shared object store for linked worktrees, the
+//! repository directory for the main worktree) is excluded.
+
+pub mod runner;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::policy::ValidationVerdict;
+
+mod discover;
+mod parse;
+pub use discover::discover_worktrees_in_roots;
+
+/// Classification of one discovered Git worktree (#196). See the module
+/// docs for the precise, precedence-ordered definition of each variant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WorktreeClassification {
+    /// The repository's main worktree.
+    Main,
+    /// Clean, unlocked linked worktree whose HEAD is an ancestor of the
+    /// default branch HEAD (directly merged).
+    SafeMerged,
+    /// Clean, unlocked linked worktree whose unique commits are all
+    /// patch-equivalent to default-branch commits (likely squash/rebase
+    /// merged). Sensitive by construction.
+    LikelyMerged,
+    /// Tracked or untracked changes present (`status --porcelain`).
+    Dirty,
+    /// Locked via `git worktree lock`.
+    Locked,
+    /// Checked-out directory gone; only administrative residue may remain.
+    Prunable,
+    /// Bare repository (no working tree).
+    Bare,
+    /// Worktree whose gitdir lives under `.git/modules/`.
+    SubmoduleNested,
+    /// `.git` linkage exists but is positively broken.
+    Broken,
+    /// Evidence incomplete or ambiguous; fail-closed default.
+    Uncertain,
+}
+
+impl WorktreeClassification {
+    /// Stable machine-readable label for contracts, reports, and logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Main => "main",
+            Self::SafeMerged => "safe_merged",
+            Self::LikelyMerged => "likely_merged",
+            Self::Dirty => "dirty",
+            Self::Locked => "locked",
+            Self::Prunable => "prunable",
+            Self::Bare => "bare",
+            Self::SubmoduleNested => "submodule_nested",
+            Self::Broken => "broken",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+/// One discovered worktree (or bare/broken repository) with its
+/// classification evidence. Paths are display strings for the local
+/// GUI/reports; nothing in this record is ever a deletion input.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeRecord {
+    /// Repository identity: the main worktree path when known, else the
+    /// discovered repository path (bare/broken candidates).
+    pub repository_path: String,
+    /// Checked-out worktree path (or the stale target path for prunable
+    /// administrative residue).
+    pub worktree_path: String,
+    /// Short branch name (`refs/heads/<name>` stripped), when attached.
+    pub branch: Option<String>,
+    /// Classification from Git evidence (see module docs).
+    pub classification: WorktreeClassification,
+    /// Machine-readable reason codes explaining the classification.
+    pub reason_codes: Vec<String>,
+    /// Checked-out content size in bytes, excluding every `.git` entry
+    /// (notably the shared Git object store).
+    pub size_bytes: u64,
+    /// Size in bytes of stale administrative residue under
+    /// `<common-dir>/worktrees/<id>`, reported separately. Zero unless
+    /// the worktree (or an orphaned admin entry) is prunable.
+    pub prunable_residue_bytes: u64,
+}
+
+/// Outcome of one discovery pass over the configured roots.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorktreeDiscovery {
+    /// Discovered worktree records, deterministically sorted.
+    pub worktrees: Vec<WorktreeRecord>,
+    /// Path-free warning codes (e.g. `invalid_worktree_root`) for roots
+    /// that were skipped. Never contains local paths.
+    pub warnings: Vec<String>,
+}
+
+/// Configuration for hardened Git inspection. All fields are bounded:
+/// unbounded output or a hung child can never stall discovery.
+#[derive(Debug, Clone)]
+pub struct GitInspectionConfig {
+    /// Trusted Git executable (argv[0]); never repository-controlled.
+    pub git_executable: PathBuf,
+    /// Per-invocation timeout; expiry kills the child and the affected
+    /// worktree classifies `Uncertain`.
+    pub timeout: Duration,
+    /// Maximum captured stdout/stderr bytes per invocation.
+    pub max_output_bytes: usize,
+}
+
+impl Default for GitInspectionConfig {
+    fn default() -> Self {
+        Self {
+            git_executable: PathBuf::from("git"),
+            timeout: Duration::from_secs(10),
+            max_output_bytes: 1024 * 1024,
+        }
+    }
+}
+
+/// Validate a configured worktree scan root (#196).
+///
+/// Roots are READ-ONLY search roots, not deletion roots, so the rules
+/// differ from Custom Path validation in two deliberate ways: a root may
+/// legitimately live under a protected container root's subtree (user
+/// profile dev folders), and a root CONTAINING `.git` descendants (the
+/// repositories being searched for) is expected and allowed. Everything
+/// unsafe is still denied: the path must parse lexically, exist on disk
+/// as a directory, not be a link point, not be a drive root, not be a
+/// protected container root itself, and neither be nor sit under a
+/// subtree-protected location (`.git` itself, `Documents`, `OneDrive`,
+/// `Program Files`, system folders, ...). No parent fallback: a missing
+/// root is rejected outright.
+pub fn validate_worktree_root(input: &str) -> ValidationVerdict {
+    let lexical = match crate::paths::CanonicalPath::parse_lexical(input) {
+        Ok(p) => p,
+        Err(e) => return ValidationVerdict::deny(format!("invalid path: {e}")),
+    };
+    if root_is_protected(&lexical) {
+        return ValidationVerdict::deny("worktree root is protected or a protected location");
+    }
+    let resolved = match crate::paths::CanonicalPath::from_existing_path(input) {
+        Ok(v) => v.into_canonical(),
+        Err(crate::paths::PathError::NotFound) => {
+            return ValidationVerdict::deny("path does not exist (no parent fallback)")
+        }
+        Err(crate::paths::PathError::LinkPoint) => {
+            return ValidationVerdict::deny("path is a link point")
+        }
+        Err(e) => return ValidationVerdict::deny(format!("path resolution failed: {e}")),
+    };
+    if root_is_protected(&resolved) {
+        return ValidationVerdict::deny(
+            "resolved worktree root is protected or a protected location",
+        );
+    }
+    match std::fs::metadata(resolved.as_str()) {
+        Ok(m) if m.is_dir() => ValidationVerdict::allow(),
+        Ok(_) => ValidationVerdict::deny("worktree root is not a directory"),
+        Err(_) => ValidationVerdict::deny("worktree root does not exist (no parent fallback)"),
+    }
+}
+
+/// Shared protected-location test for worktree roots (lexical or resolved
+/// canonical forms): drive roots, exact protected container roots,
+/// subtree-protected locations, and ancestors of fixed subtree-protected
+/// locations are denied. Descendants of container roots are allowed —
+/// discovery is read-only and roots sit in ordinary user dev folders.
+fn root_is_protected(path: &crate::paths::CanonicalPath) -> bool {
+    path.is_drive_root()
+        || crate::policy::is_protected_container_root(path)
+        || crate::policy::is_subtree_protected(path)
+        || crate::policy::is_ancestor_of_subtree_protected(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classification_labels_are_stable() {
+        assert_eq!(WorktreeClassification::SafeMerged.as_str(), "safe_merged");
+        assert_eq!(
+            WorktreeClassification::SubmoduleNested.as_str(),
+            "submodule_nested"
+        );
+        assert_eq!(WorktreeClassification::Uncertain.as_str(), "uncertain");
+    }
+
+    #[test]
+    fn drive_and_container_roots_are_rejected_lexically() {
+        // These never reach the filesystem checks: the protected test
+        // fires first (and they must not exist-check against real paths).
+        assert!(!validate_worktree_root(r"C:\").allowed);
+        assert!(!validate_worktree_root(r"C:\").allowed);
+        assert!(!validate_worktree_root(r"C:\Windows").allowed);
+    }
+}

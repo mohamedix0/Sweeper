@@ -44,6 +44,13 @@ pub struct SweeperSettings {
     pub allow_delete_unknown: bool,
     /// Validated canonical Custom Path roots (contents-only). Untrusted/missing/unsafe entries are dropped.
     pub custom_paths: Vec<String>,
+    /// Validated read-only Git worktree scan roots (#196). Unlike Custom
+    /// Paths these are search roots: they may contain `.git` descendants
+    /// and sit under protected container roots' subtrees, but are still
+    /// deny-by-default validated (`validate_worktree_root`); unsafe,
+    /// missing, or duplicate entries are dropped with a warning.
+    #[serde(default)]
+    pub git_worktree_roots: Vec<String>,
     /// Project staleness threshold in days for Tier 3 Rust `target/` and `node_modules` discovery.
     /// Bounded to `1..=3650`; untrusted out-of-bounds values are reset to 30.
     #[serde(default = "default_stale_project_days")]
@@ -72,6 +79,7 @@ impl Default for SweeperSettings {
             min_age_hours: DEFAULT_MIN_AGE_HOURS,
             allow_delete_unknown: false,
             custom_paths: Vec::new(),
+            git_worktree_roots: Vec::new(),
             stale_project_days: DEFAULT_STALE_PROJECT_DAYS,
             system_drive_anchor_path: None,
         }
@@ -252,6 +260,7 @@ impl SweeperSettings {
             &mut warnings,
         );
         parse_custom_paths_field(obj, &mut settings, &mut warnings);
+        parse_git_worktree_roots_field(obj, &mut settings, &mut warnings);
         push_protected_override_warning(obj, &mut warnings);
 
         SanitizedSettings { settings, warnings }
@@ -304,31 +313,64 @@ fn validate_settings_value(value: &serde_json::Value) -> Result<(), String> {
     }
     for key in ["custom_paths", "customPaths"] {
         if let Some(paths) = obj.get(key) {
-            validate_custom_paths_value(paths)?;
+            validate_path_list_value(paths, CUSTOM_PATH_VALIDATE_SPEC)?;
+        }
+    }
+    for key in ["git_worktree_roots", "gitWorktreeRoots"] {
+        if let Some(paths) = obj.get(key) {
+            validate_path_list_value(paths, GIT_WORKTREE_ROOT_VALIDATE_SPEC)?;
         }
     }
     Ok(())
 }
 
-fn validate_custom_paths_value(value: &serde_json::Value) -> Result<(), String> {
+/// Message/validator bundle for one validated path-list field (#196).
+struct PathListValidateSpec {
+    array_message: &'static str,
+    entry_message: &'static str,
+    not_allowed_prefix: &'static str,
+    duplicate_message: &'static str,
+    validate: fn(&str) -> crate::policy::ValidationVerdict,
+}
+
+const CUSTOM_PATH_VALIDATE_SPEC: PathListValidateSpec = PathListValidateSpec {
+    array_message: "custom paths must be an array",
+    entry_message: "custom path entries must be strings",
+    not_allowed_prefix: "custom path not allowed",
+    duplicate_message: "custom path entries must be unique",
+    validate: crate::policy::validate_custom_path,
+};
+
+const GIT_WORKTREE_ROOT_VALIDATE_SPEC: PathListValidateSpec = PathListValidateSpec {
+    array_message: "git worktree roots must be an array",
+    entry_message: "git worktree root entries must be strings",
+    not_allowed_prefix: "git worktree root not allowed",
+    duplicate_message: "git worktree root entries must be unique",
+    validate: crate::git_worktrees::validate_worktree_root,
+};
+
+fn validate_path_list_value(
+    value: &serde_json::Value,
+    spec: PathListValidateSpec,
+) -> Result<(), String> {
     let Some(arr) = value.as_array() else {
-        return Err("custom paths must be an array".to_string());
+        return Err(spec.array_message.to_string());
     };
     let mut seen: HashSet<String> = HashSet::new();
     for p in arr {
         let Some(s) = p.as_str() else {
-            return Err("custom path entries must be strings".to_string());
+            return Err(spec.entry_message.to_string());
         };
-        let verdict = crate::policy::validate_custom_path(s);
+        let verdict = (spec.validate)(s);
         if !verdict.allowed {
-            return Err(format!("custom path not allowed: {}", verdict.reason));
+            return Err(format!("{}: {}", spec.not_allowed_prefix, verdict.reason));
         }
         let canon = CanonicalPath::parse_lexical(s)
-            .map_err(|e| format!("custom path not allowed: {e}"))?
+            .map_err(|e| format!("{}: {e}", spec.not_allowed_prefix))?
             .as_str()
             .to_ascii_uppercase();
         if !seen.insert(canon) {
-            return Err("custom path entries must be unique".to_string());
+            return Err(spec.duplicate_message.to_string());
         }
     }
     Ok(())
@@ -393,7 +435,28 @@ fn parse_custom_paths_field(
     let Some(v) = get_field(obj, &["custom_paths", "customPaths"]) else {
         return;
     };
-    settings.custom_paths = sanitize_custom_paths_value(v, warnings);
+    settings.custom_paths = sanitize_path_list_value(
+        v,
+        warnings,
+        CUSTOM_PATH_LIST_SPEC,
+        try_normalize_custom_path,
+    );
+}
+
+fn parse_git_worktree_roots_field(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    settings: &mut SweeperSettings,
+    warnings: &mut Vec<String>,
+) {
+    let Some(v) = get_field(obj, &["git_worktree_roots", "gitWorktreeRoots"]) else {
+        return;
+    };
+    settings.git_worktree_roots = sanitize_path_list_value(
+        v,
+        warnings,
+        GIT_WORKTREE_ROOT_LIST_SPEC,
+        try_normalize_worktree_root,
+    );
 }
 
 fn push_protected_override_warning(
@@ -427,27 +490,66 @@ fn try_normalize_custom_path(s: &str, seen: &mut HashSet<String>) -> Result<Stri
     Ok(canon)
 }
 
-fn sanitize_custom_paths_value(
+/// Warning texts for one validated path-list settings field (#196):
+/// Custom Paths and Git worktree roots sanitize identically apart from
+/// their validator and labels.
+struct PathListSpec {
+    array_warning: &'static str,
+    entry_warning: &'static str,
+}
+
+const CUSTOM_PATH_LIST_SPEC: PathListSpec = PathListSpec {
+    array_warning: "custom_paths invalid; expected array (dropped)",
+    entry_warning: "custom path entry dropped: not a string",
+};
+
+const GIT_WORKTREE_ROOT_LIST_SPEC: PathListSpec = PathListSpec {
+    array_warning: "git_worktree_roots invalid; expected array (dropped)",
+    entry_warning: "git_worktree_roots entry dropped: not a string",
+};
+
+fn sanitize_path_list_value(
     value: &serde_json::Value,
     warnings: &mut Vec<String>,
+    spec: PathListSpec,
+    normalize: fn(&str, &mut HashSet<String>) -> Result<String, String>,
 ) -> Vec<String> {
     let Some(arr) = value.as_array() else {
-        warnings.push("custom_paths invalid; expected array (dropped)".to_string());
+        warnings.push(spec.array_warning.to_string());
         return Vec::new();
     };
     let mut out = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for p in arr {
         let Some(s) = p.as_str() else {
-            warnings.push("custom path entry dropped: not a string".to_string());
+            warnings.push(spec.entry_warning.to_string());
             continue;
         };
-        match try_normalize_custom_path(s, &mut seen) {
+        match normalize(s, &mut seen) {
             Ok(canon) => out.push(canon),
             Err(msg) => warnings.push(msg),
         }
     }
     out
+}
+
+/// Worktree-root counterpart of [`try_normalize_custom_path`]: roots
+/// validate with `validate_worktree_root` (search roots may contain
+/// `.git` descendants), then canonicalize + dedupe identically.
+fn try_normalize_worktree_root(s: &str, seen: &mut HashSet<String>) -> Result<String, String> {
+    let verdict = crate::git_worktrees::validate_worktree_root(s);
+    if !verdict.allowed {
+        return Err(format!("git_worktree_roots dropped: {}", verdict.reason));
+    }
+    let canon = CanonicalPath::parse_lexical(s)
+        .map_err(|_| "git_worktree_roots dropped: invalid path".to_string())?
+        .as_str()
+        .to_string();
+    let key = canon.to_ascii_uppercase();
+    if !seen.insert(key) {
+        return Err("git_worktree_roots dropped: duplicate".to_string());
+    }
+    Ok(canon)
 }
 
 /// Content of the settings initialization marker (round-13 #1): a
@@ -814,6 +916,36 @@ mod tests {
         assert!(
             !loaded.warnings.is_empty(),
             "loss after a committed first save must warn"
+        );
+    }
+
+    /// #196: worktree roots sanitize like Custom Paths (validated,
+    /// deduped, unsafe dropped with a warning) but roots CONTAINING
+    /// repositories are allowed — the Custom Path descendant rule must
+    /// not apply to read-only search roots.
+    #[test]
+    fn git_worktree_roots_sanitize_valid_and_drop_protected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("scan-root");
+        std::fs::create_dir_all(&root).expect("root");
+        let json = format!(
+            "{{\"git_worktree_roots\":[{:?},\"C:\\\\\",\"C:\\\\Windows\"]}}",
+            root.to_string_lossy()
+        );
+        let loaded = SweeperSettings::parse_untrusted_json(&json);
+        assert_eq!(
+            loaded.settings.git_worktree_roots,
+            vec![root.to_string_lossy().into_owned()],
+            "valid root kept, drive/container roots dropped: {:?}",
+            loaded.warnings
+        );
+        assert!(
+            loaded
+                .warnings
+                .iter()
+                .any(|w| w.contains("git_worktree_roots")),
+            "dropped roots must warn: {:?}",
+            loaded.warnings
         );
     }
 

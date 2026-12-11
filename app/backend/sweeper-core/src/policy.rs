@@ -16,13 +16,15 @@ pub struct ValidationVerdict {
 }
 
 impl ValidationVerdict {
-    fn allow() -> Self {
+    /// Allow verdict (`reason: "ok"`).
+    pub fn allow() -> Self {
         Self {
             allowed: true,
             reason: "ok".to_string(),
         }
     }
-    fn deny(reason: impl Into<String>) -> Self {
+    /// Deny verdict with a human-safe reason.
+    pub fn deny(reason: impl Into<String>) -> Self {
         Self {
             allowed: false,
             reason: reason.into(),
