@@ -1063,6 +1063,94 @@ mod tests {
         assert!(sampled.load(Ordering::SeqCst), "clock sampled by redeem");
     }
 
+    /// Planted-temp arrangement shared by the temp-recovery and
+    /// quarantine cases below: `Leftover` writes the bytes at the
+    /// deterministic temp name (crash leftovers, empty marker-failed
+    /// temps); `SymlinkVictim` writes the bytes to `victim.txt` and
+    /// plants a symlink at the temp name pointing at the victim.
+    enum TempPlant<'a> {
+        Leftover(&'a [u8]),
+        SymlinkVictim(&'a [u8]),
+    }
+
+    struct PlantedTemp {
+        // Kept alive for the duration of the case so the planted
+        // paths remain valid; `_dir` marks the field intentionally
+        // unread beyond its lifetime.
+        _dir: tempfile::TempDir,
+        state_path: PathBuf,
+        victim_path: Option<PathBuf>,
+    }
+
+    /// Returns `None` only when the platform refuses the symlink for
+    /// lack of privilege; callers then skip the case, as before.
+    fn plant_temp(dir: tempfile::TempDir, plant: TempPlant<'_>) -> Option<PlantedTemp> {
+        let state_path = dir.path().join("state.json");
+        let temp_path = suffixed_path(&state_path, TEMP_SUFFIX);
+        let victim_path = match plant {
+            TempPlant::Leftover(contents) => {
+                std::fs::write(&temp_path, contents).expect("plant temp leftover");
+                None
+            }
+            TempPlant::SymlinkVictim(contents) => {
+                let victim_path = dir.path().join("victim.txt");
+                std::fs::write(&victim_path, contents).expect("write victim");
+                match sweeper_testkit::create_file_symlink(&temp_path, &victim_path) {
+                    Ok(()) => Some(victim_path),
+                    Err(e) => {
+                        let msg = e.to_string().to_lowercase();
+                        if msg.contains("privilege") || msg.contains("permission") {
+                            eprintln!("skipping symlink plant test (insufficient privilege): {e}");
+                            return None;
+                        }
+                        panic!("create symlink plant failed: {e}");
+                    }
+                }
+            }
+        };
+        Some(PlantedTemp {
+            _dir: dir,
+            state_path,
+            victim_path,
+        })
+    }
+
+    fn persist_past_plant(planted: &PlantedTemp) {
+        persist_text(&planted.state_path, "recovered state")
+            .expect("save recovers past planted temp");
+    }
+
+    fn assert_recovered_state(state_path: &Path) {
+        assert_eq!(
+            std::fs::read_to_string(state_path).expect("target readable"),
+            "recovered state"
+        );
+    }
+
+    fn assert_file_bytes(path: &Path, expected: &[u8], message: &str) {
+        assert_eq!(
+            std::fs::read(path).expect("file readable").as_slice(),
+            expected,
+            "{message}"
+        );
+    }
+
+    fn assert_quarantined_bytes(state_path: &Path, expected: &[u8], message: &str) {
+        let stale_path = suffixed_path(state_path, TEMP_STALE_SUFFIX);
+        assert_file_bytes(&stale_path, expected, message);
+    }
+
+    fn assert_quarantined_symlink(state_path: &Path, message: &str) {
+        let stale_path = suffixed_path(state_path, TEMP_STALE_SUFFIX);
+        assert!(
+            std::fs::symlink_metadata(&stale_path)
+                .expect("quarantined link exists")
+                .file_type()
+                .is_symlink(),
+            "{message}"
+        );
+    }
+
     #[test]
     fn persist_does_not_truncate_through_planted_predictable_temp_name() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1104,24 +1192,22 @@ mod tests {
     /// `Interrupted`, which otherwise exits the daemon on every launch.
     #[test]
     fn persist_recovers_from_synced_json_crash_leftover_temp() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let state_path = dir.path().join("state.json");
-        let temp_path = suffixed_path(&state_path, TEMP_SUFFIX);
         let leftover = "{\"pairings\": [], \"audit\": []}";
-        std::fs::write(&temp_path, leftover).expect("plant synced-JSON crash leftover");
+        let planted = plant_temp(
+            tempfile::tempdir().expect("tempdir"),
+            TempPlant::Leftover(leftover.as_bytes()),
+        )
+        .expect("plant synced-JSON crash leftover");
 
-        persist_text(&state_path, "recovered state").expect("save recovers from crash leftover");
+        persist_past_plant(&planted);
 
-        assert_eq!(
-            std::fs::read_to_string(&state_path).expect("target readable"),
-            "recovered state"
+        assert_recovered_state(&planted.state_path);
+        assert_quarantined_bytes(
+            &planted.state_path,
+            leftover.as_bytes(),
+            "crash leftover is quarantined aside intact, never truncated through",
         );
-        let stale_path = suffixed_path(&state_path, TEMP_STALE_SUFFIX);
-        assert_eq!(
-            std::fs::read_to_string(&stale_path).expect("quarantined leftover readable"),
-            leftover,
-            "crash leftover is quarantined aside intact, never truncated through"
-        );
+        let temp_path = suffixed_path(&planted.state_path, TEMP_SUFFIX);
         assert!(
             !temp_path.exists(),
             "successful save renames its fresh temp into place: {temp_path:?}"
@@ -1132,23 +1218,20 @@ mod tests {
     /// mid-write) likewise must not deadlock every subsequent save.
     #[test]
     fn persist_recovers_from_partial_garbage_crash_leftover_temp() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let state_path = dir.path().join("state.json");
-        let temp_path = suffixed_path(&state_path, TEMP_SUFFIX);
         let garbage: &[u8] = b"\xff\xfe partial-write-garbage";
-        std::fs::write(&temp_path, garbage).expect("plant partial-garbage crash leftover");
+        let planted = plant_temp(
+            tempfile::tempdir().expect("tempdir"),
+            TempPlant::Leftover(garbage),
+        )
+        .expect("plant partial-garbage crash leftover");
 
-        persist_text(&state_path, "recovered state").expect("save recovers from garbage leftover");
+        persist_past_plant(&planted);
 
-        assert_eq!(
-            std::fs::read_to_string(&state_path).expect("target readable"),
-            "recovered state"
-        );
-        let stale_path = suffixed_path(&state_path, TEMP_STALE_SUFFIX);
-        assert_eq!(
-            std::fs::read(&stale_path).expect("quarantined leftover readable"),
+        assert_recovered_state(&planted.state_path);
+        assert_quarantined_bytes(
+            &planted.state_path,
             garbage,
-            "garbage leftover is quarantined aside intact"
+            "garbage leftover is quarantined aside intact",
         );
     }
 
@@ -1158,39 +1241,28 @@ mod tests {
     /// the link target's content untouched.
     #[test]
     fn persist_quarantines_symlink_plant_without_touching_target() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let state_path = dir.path().join("state.json");
-        let victim_path = dir.path().join("victim.txt");
-        std::fs::write(&victim_path, "VICTIM-MUST-SURVIVE").expect("write victim");
-        let temp_path = suffixed_path(&state_path, TEMP_SUFFIX);
-        match sweeper_testkit::create_file_symlink(&temp_path, &victim_path) {
-            Ok(()) => {}
-            Err(e) => {
-                let msg = e.to_string().to_lowercase();
-                if msg.contains("privilege") || msg.contains("permission") {
-                    eprintln!("skipping symlink plant test (insufficient privilege): {e}");
-                    return;
-                }
-                panic!("create symlink plant failed: {e}");
-            }
-        }
+        let Some(planted) = plant_temp(
+            tempfile::tempdir().expect("tempdir"),
+            TempPlant::SymlinkVictim(b"VICTIM-MUST-SURVIVE"),
+        ) else {
+            return;
+        };
 
-        persist_text(&state_path, "recovered state").expect("save succeeds past symlink plant");
+        persist_past_plant(&planted);
 
-        assert_eq!(
-            std::fs::read_to_string(&victim_path).expect("victim readable"),
-            "VICTIM-MUST-SURVIVE",
-            "symlink target must never be truncated or written through"
+        let victim_path = planted
+            .victim_path
+            .as_deref()
+            .expect("symlink victim planted");
+        assert_file_bytes(
+            victim_path,
+            b"VICTIM-MUST-SURVIVE",
+            "symlink target must never be truncated or written through",
         );
-        assert_eq!(
-            std::fs::read_to_string(&state_path).expect("target readable"),
-            "recovered state"
-        );
-        let stale_path = suffixed_path(&state_path, TEMP_STALE_SUFFIX);
-        let stale_meta = std::fs::symlink_metadata(&stale_path).expect("quarantined link exists");
-        assert!(
-            stale_meta.file_type().is_symlink(),
-            "quarantine moves the symlink itself aside, not its target"
+        assert_recovered_state(&planted.state_path);
+        assert_quarantined_symlink(
+            &planted.state_path,
+            "quarantine moves the symlink itself aside, not its target",
         );
     }
 
@@ -1354,43 +1426,28 @@ mod tests {
     /// and the victim (marker bytes and all) stays untouched.
     #[test]
     fn persist_does_not_truncate_through_marker_content_symlink_plant() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let state_path = dir.path().join("state.json");
-        let victim_path = dir.path().join("victim.txt");
-        std::fs::write(&victim_path, TEMP_TRUNCATED_MARKER).expect("write marker victim");
-        let temp_path = suffixed_path(&state_path, TEMP_SUFFIX);
-        match sweeper_testkit::create_file_symlink(&temp_path, &victim_path) {
-            Ok(()) => {}
-            Err(e) => {
-                let msg = e.to_string().to_lowercase();
-                if msg.contains("privilege") || msg.contains("permission") {
-                    eprintln!("skipping symlink plant test (insufficient privilege): {e}");
-                    return;
-                }
-                panic!("create symlink plant failed: {e}");
-            }
-        }
+        let Some(planted) = plant_temp(
+            tempfile::tempdir().expect("tempdir"),
+            TempPlant::SymlinkVictim(TEMP_TRUNCATED_MARKER),
+        ) else {
+            return;
+        };
 
-        persist_text(&state_path, "recovered state").expect("save succeeds past symlink plant");
+        persist_past_plant(&planted);
 
-        assert_eq!(
-            std::fs::read(&victim_path)
-                .expect("victim readable")
-                .as_slice(),
+        let victim_path = planted
+            .victim_path
+            .as_deref()
+            .expect("symlink victim planted");
+        assert_file_bytes(
+            victim_path,
             TEMP_TRUNCATED_MARKER,
-            "marker-content victim must never be truncated through the planted link"
+            "marker-content victim must never be truncated through the planted link",
         );
-        assert_eq!(
-            std::fs::read_to_string(&state_path).expect("target readable"),
-            "recovered state"
-        );
-        let stale_path = suffixed_path(&state_path, TEMP_STALE_SUFFIX);
-        assert!(
-            std::fs::symlink_metadata(&stale_path)
-                .expect("quarantined link exists")
-                .file_type()
-                .is_symlink(),
-            "quarantine moves the symlink itself aside"
+        assert_recovered_state(&planted.state_path);
+        assert_quarantined_symlink(
+            &planted.state_path,
+            "quarantine moves the symlink itself aside",
         );
     }
 
@@ -1400,23 +1457,19 @@ mod tests {
     /// rejects it and quarantine recovery writes fresh.
     #[test]
     fn persist_recovers_from_empty_temp_left_by_failed_marker_write() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let state_path = dir.path().join("state.json");
-        let temp_path = suffixed_path(&state_path, TEMP_SUFFIX);
-        std::fs::write(&temp_path, b"").expect("plant empty marker-failed temp");
+        let planted = plant_temp(
+            tempfile::tempdir().expect("tempdir"),
+            TempPlant::Leftover(b""),
+        )
+        .expect("plant empty marker-failed temp");
 
-        persist_text(&state_path, "recovered state")
-            .expect("save recovers from marker-failed empty temp");
+        persist_past_plant(&planted);
 
-        assert_eq!(
-            std::fs::read_to_string(&state_path).expect("target readable"),
-            "recovered state"
-        );
-        let stale_path = suffixed_path(&state_path, TEMP_STALE_SUFFIX);
-        assert_eq!(
-            std::fs::read(&stale_path).expect("quarantined empty temp readable"),
+        assert_recovered_state(&planted.state_path);
+        assert_quarantined_bytes(
+            &planted.state_path,
             b"",
-            "empty temp is quarantined aside intact"
+            "empty temp is quarantined aside intact",
         );
     }
 
