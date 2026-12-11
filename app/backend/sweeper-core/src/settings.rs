@@ -90,12 +90,21 @@ pub struct SanitizedSettings {
 impl SweeperSettings {
     /// Load and sanitize untrusted settings JSON from disk.
     ///
-    /// - Missing/unreadable/malformed JSON => safe defaults with a non-fatal warning.
+    /// - A CONFIRMED-ABSENT file (`NotFound`) => safe defaults WITHOUT a
+    ///   warning: first run has never saved settings, and execution must
+    ///   not be bricked by the absence (round-10 #6). Scan and execution
+    ///   sample this same loader, so both stay consistent.
+    /// - Any other read failure / malformed JSON => safe defaults with a
+    ///   non-fatal warning (execution then refuses fail-closed).
     /// - Each field is sanitized independently.
     /// - Protected-path override fields (if injected) are ignored and never stored.
     pub fn load_untrusted(path: &Path) -> SanitizedSettings {
         match fs::read_to_string(path) {
             Ok(s) => Self::parse_untrusted_json(&s),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => SanitizedSettings {
+                settings: Self::default(),
+                warnings: Vec::new(),
+            },
             Err(_) => SanitizedSettings {
                 settings: Self::default(),
                 warnings: vec![
@@ -453,5 +462,36 @@ mod tests {
                 || err.contains("failed to write settings"),
             "unexpected error: {err}"
         );
+    }
+
+    /// First run: a CONFIRMED-ABSENT settings file loads the safe
+    /// defaults WITHOUT a warning, so execution is not bricked before
+    /// the user has ever saved settings (round-10 #6).
+    #[test]
+    fn missing_settings_file_loads_defaults_without_warning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        assert!(!path.exists());
+        let loaded = SweeperSettings::load_untrusted(&path);
+        assert_eq!(
+            loaded,
+            SanitizedSettings {
+                settings: SweeperSettings::default(),
+                warnings: Vec::new(),
+            },
+            "confirmed-absent settings file must load clean defaults"
+        );
+    }
+
+    /// A present-but-corrupt settings file keeps its warning, so fresh
+    /// execution still refuses fail-closed (round-10 #6).
+    #[test]
+    fn corrupt_settings_file_loads_defaults_with_warning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{not json").expect("write corrupt settings");
+        let loaded = SweeperSettings::load_untrusted(&path);
+        assert_eq!(loaded.settings, SweeperSettings::default());
+        assert!(!loaded.warnings.is_empty(), "corrupt file must warn");
     }
 }

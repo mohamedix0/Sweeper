@@ -302,12 +302,20 @@ pub enum JobError {
     /// An idempotency key was reused with a different payload.
     #[error("idempotency conflict")]
     IdempotencyConflict,
-    /// An execution is already in progress for this plan.
+    /// An execution is already in progress for this plan. Carries the
+    /// claiming surface so recovery guidance can name the application
+    /// whose restart releases the claim (round-10 #4).
     #[error("execution in progress")]
-    ExecutionInProgress,
+    ExecutionInProgress {
+        /// Surface that holds the live claim.
+        owner_kind: ClaimOwnerKind,
+    },
     /// Execution failed after claiming (runner panic or unrecordable
-    /// results); the claim was abandoned so a fresh-key retry is safe.
-    #[error("execution failed; the claim was released, retry with a fresh idempotency key")]
+    /// results); the claim was abandoned, but outcomes may have been
+    /// recorded on it — retry with the ORIGINAL idempotency key so a
+    /// preserved outcome replays instead of removal re-running
+    /// (round-10 #13).
+    #[error("execution failed; retry with the original idempotency key")]
     ExecutionFailed,
     /// Execution failed and abandoning its claim ALSO failed: the claim
     /// may still be held, so no release/fresh-key claim is made. The

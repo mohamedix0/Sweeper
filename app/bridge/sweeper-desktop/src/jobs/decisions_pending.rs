@@ -3,6 +3,8 @@
 //! resolution over the shared job store. Nothing here deletes a pending
 //! item by timeout — suite-owned sibling of `decisions`.
 
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 use sweeper_core::Risk;
 
@@ -114,8 +116,20 @@ pub(crate) fn push_pending_if_needed(
     if exists {
         return Ok(());
     }
+    let notification = make_pending_notification(job, item, now)?;
+    state.pending_notifications.push(notification);
+    Ok(())
+}
+
+/// Build one fresh pending notification record (shared by the
+/// submission-time push and the execution-time single-pass ensure).
+fn make_pending_notification(
+    job: &StoredJob,
+    item: &StoredReportItem,
+    now: u64,
+) -> Result<StoredPendingNotification, JobError> {
     let notification_id = random_hex(16).map_err(|_| JobError::RandomUnavailable)?;
-    state.pending_notifications.push(StoredPendingNotification {
+    Ok(StoredPendingNotification {
         notification_id,
         job_id: job.job_id.clone(),
         item_id: item.item_id.clone(),
@@ -127,8 +141,7 @@ pub(crate) fn push_pending_if_needed(
         reason: "agent_approval_insufficient".to_string(),
         status: PendingStatus::Pending,
         created_at_unix_secs: now,
-    });
-    Ok(())
+    })
 }
 
 /// The approval context of one submitted decision for pending checks:
@@ -278,6 +291,71 @@ fn resolve_pending_locked(
     (applied, dirty)
 }
 
+/// Locked body of the single-pass ensure (round-10 #8): report items,
+/// already-pending ids, and locally-approved ids are each indexed ONCE
+/// per transaction instead of rescanning the report and notification
+/// list per requested id under the exclusive lock. Only genuinely new
+/// notifications are created; `dirty` reports whether any were.
+struct EnsurePendingRequest<'a> {
+    job: &'a StoredJob,
+    items: &'a [StoredReportItem],
+    item_ids: &'a [String],
+    now: u64,
+}
+
+fn ensure_pending_for_items(
+    state: &mut JobsState,
+    request: EnsurePendingRequest<'_>,
+) -> (Result<(), JobError>, bool) {
+    let EnsurePendingRequest {
+        job,
+        items,
+        item_ids,
+        now,
+    } = request;
+    let by_id: HashMap<&str, &StoredReportItem> = items
+        .iter()
+        .map(|item| (item.item_id.as_str(), item))
+        .collect();
+    let mut existing: HashSet<String> = state
+        .pending_notifications
+        .iter()
+        .filter(|p| p.job_id == job.job_id && p.status == PendingStatus::Pending)
+        .map(|p| p.item_id.clone())
+        .collect();
+    let approved: HashSet<&str> = state
+        .item_decisions
+        .iter()
+        .filter(|record| {
+            record.job_id == job.job_id
+                && record.source == DecisionSource::LocalUser
+                && record.decision == DecisionKind::Approve
+        })
+        .map(|record| record.item_id.as_str())
+        .collect();
+    let mut dirty = false;
+    for item_id in item_ids {
+        let Some(item) = by_id.get(item_id.as_str()) else {
+            continue;
+        };
+        if item.risk == Risk::Protected
+            || approved.contains(item.item_id.as_str())
+            || existing.contains(&item.item_id)
+        {
+            continue;
+        }
+        match make_pending_notification(job, item, now) {
+            Ok(notification) => {
+                existing.insert(item.item_id.clone());
+                state.pending_notifications.push(notification);
+                dirty = true;
+            }
+            Err(_) => return (Err(JobError::InvalidInput), false),
+        }
+    }
+    (Ok(()), dirty)
+}
+
 impl JobStore {
     /// Ensure pending notifications exist for the listed items (execution
     /// path: policy may have tightened since submission).
@@ -304,14 +382,15 @@ impl JobStore {
                     Ok(items) => items,
                     Err(error) => return (Err(error), false),
                 };
-                for item_id in &item_ids {
-                    if let Some(item) = items.iter().find(|i| &i.item_id == item_id) {
-                        if push_pending_if_needed(state, &job, item, now).is_err() {
-                            return (Err(JobError::InvalidInput), false);
-                        }
-                    }
-                }
-                (Ok(()), true)
+                ensure_pending_for_items(
+                    state,
+                    EnsurePendingRequest {
+                        job: &job,
+                        items: &items,
+                        item_ids: &item_ids,
+                        now,
+                    },
+                )
             },
         )?;
         Ok(())

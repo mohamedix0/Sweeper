@@ -72,8 +72,12 @@ fn settings_scan_cancel_interrupts_custom_path_phase() {
 
     let cancel = std::sync::Arc::new(AtomicBool::new(false));
     let cancel_cb = cancel.clone();
+    // Stable root-derived Custom Path id (round-10 #7), not positional.
+    let expected_id = crate::paths::stable_custom_path_category_id(
+        r"C:\SweeperNonExistentCustomPathCancel\Nested",
+    );
     let cb: ScanProgressCallback = std::sync::Arc::new(move |p| {
-        if p.current_target_id.as_deref() == Some("custom-path-1") {
+        if p.current_target_id.as_deref() == Some(expected_id.as_str()) {
             cancel_cb.store(true, Ordering::Relaxed);
         }
     });

@@ -56,6 +56,22 @@ impl SettingsStore {
         s
     }
 
+    /// Sample the CURRENT on-disk settings through the validated
+    /// loader WITHOUT mutating the cached store (round-10 #2): the
+    /// GUI execute path judges faithfulness against this fresh sample
+    /// (a file corrupted after startup refuses), while scan paths keep
+    /// using the cached snapshot untouched. A store with no backing
+    /// path cannot prove a faithful read, so it reports a warning.
+    pub fn sample_fresh(&self) -> settings::SanitizedSettings {
+        match &self.path {
+            Some(path) => settings::load_untrusted_settings(path),
+            None => settings::SanitizedSettings {
+                settings: SweeperSettings::default(),
+                warnings: vec!["settings path unavailable; using safe defaults".to_string()],
+            },
+        }
+    }
+
     /// Reload from disk, falling back to safe defaults on any error/invalid data.
     /// Uses `sweeper_core` untrusted settings re-validation/sanitization.
     pub fn reload(&mut self) {

@@ -8,6 +8,19 @@ import {
 } from '../api/client';
 import { formatBytes } from '../utils/format';
 
+/**
+ * Restart-stable GUI execution idempotency key (round-10 #3): derived
+ * deterministically from the job and the plan version the user is
+ * executing, so a retry after a GUI restart resends the ORIGINAL key
+ * and replays/finalizes any preserved outcomes instead of starting a
+ * second removal. A legitimately new plan version (the version bumps
+ * on every completion) derives a different key, so intentional new
+ * executions never replay an old result.
+ */
+export function stableExecutionKey(jobId: string, planVersion: string): string {
+  return `gui-exec-${jobId}-v${planVersion}`;
+}
+
 function isActiveStatus(status: ScanJob['status']): boolean {
   return status === 'Queued' || status === 'Running';
 }
@@ -421,15 +434,22 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
     });
 
   // Local plan execution (#194): the GUI user is the confirmation
-  // authority. Always a FRESH idempotency key — a completed execution
-  // replays by key, so reusing one would silently return the old result
-  // instead of executing the current plan version. A stale-plan error
-  // surfaces inline via runAction's action-error notice.
+  // authority. The idempotency key is STABLE per (job, plan version)
+  // (round-10 #3): a completed execution bumps the plan version, so a
+  // new version derives a new key and never replays the old result,
+  // while a retry of the SAME version — including after a GUI
+  // restart — resends the original key and replays preserved
+  // outcomes. A stale-plan error surfaces inline via runAction's
+  // action-error notice.
   const onExecute = async (jobId: string, planVersion: string) => {
     setExecutionNotice(null);
     await runAction(async () => {
       if (typeof client.executeScanJobPlan !== 'function') return;
-      const result = await client.executeScanJobPlan(jobId, planVersion, crypto.randomUUID());
+      const result = await client.executeScanJobPlan(
+        jobId,
+        planVersion,
+        stableExecutionKey(jobId, planVersion),
+      );
       // A successful response can still carry per-item failures: show the
       // outcome summary instead of discarding the results.
       setExecutionNotice(summarizeExecution(result.results));

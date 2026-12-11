@@ -537,16 +537,19 @@ fn job_error_response(id: &Value, error: JobError) -> (u16, Value) {
         JobError::IdempotencyConflict => {
             jsonrpc_error(id, -32011, "idempotency key already used with a different request")
         }
-        JobError::ExecutionInProgress => jsonrpc_error(
+        JobError::ExecutionInProgress { owner_kind } => jsonrpc_error(
             id,
             -32012,
-            "execution already in progress for this plan; if no execution is running, restart the daemon and retry with the original idempotency key",
+            &format!(
+                "execution already in progress for this plan; {}",
+                owner_kind.recovery_hint()
+            ),
         ),
         JobError::JobNotCompleted => jsonrpc_error(id, -32013, "scan job is not completed"),
         JobError::ExecutionFailed => jsonrpc_error(
             id,
             -32014,
-            "execution failed; the claim was released, retry with a fresh idempotency key",
+            "execution failed; retry with the original idempotency key (recorded outcomes may be preserved on the claim)",
         ),
         JobError::AbandonFailed { owner_kind } => jsonrpc_error(
             id,
@@ -710,6 +713,51 @@ mod tests {
         ] {
             assert!(!valid_request_id(&invalid), "{invalid} must be rejected");
         }
+    }
+
+    /// Round-10 #4: held-claim guidance must branch on the claiming
+    /// application — a GUI-owned claim is NOT released by restarting
+    /// the daemon; a daemon-owned claim is.
+    #[test]
+    fn execution_in_progress_guidance_is_owner_aware() {
+        let gui = job_error_response(
+            &json!("req-1"),
+            JobError::ExecutionInProgress {
+                owner_kind: crate::jobs::ClaimOwnerKind::Gui,
+            },
+        );
+        let gui_text = gui.1.to_string();
+        assert!(gui_text.contains("GUI"), "GUI guidance: {gui_text}");
+        assert!(
+            !gui_text.contains("restart the daemon"),
+            "GUI-owned claim must not prescribe a daemon restart: {gui_text}"
+        );
+        let daemon = job_error_response(
+            &json!("req-1"),
+            JobError::ExecutionInProgress {
+                owner_kind: crate::jobs::ClaimOwnerKind::Daemon,
+            },
+        );
+        let daemon_text = daemon.1.to_string();
+        assert!(
+            daemon_text.contains("restart the daemon"),
+            "daemon guidance: {daemon_text}"
+        );
+        assert!(
+            daemon_text.contains("original idempotency key"),
+            "daemon guidance keeps original-key retry: {daemon_text}"
+        );
+    }
+
+    /// Round-10 #13: ExecutionFailed guidance must tell callers to retry
+    /// with the ORIGINAL key (outcomes may be preserved on the claim).
+    #[test]
+    fn execution_failed_guidance_names_original_key() {
+        let (_, body) = job_error_response(&json!("req-1"), JobError::ExecutionFailed);
+        assert!(
+            body.to_string().contains("original idempotency key"),
+            "guidance: {body}"
+        );
     }
 
     #[test]

@@ -159,7 +159,7 @@ fn system_drive_anchor_is_scanned_in_sandbox_run() {
     let custom_target = report
         .targets
         .iter()
-        .find(|target| target.target_id == "custom-path-1")
+        .find(|target| target.target_id.starts_with("custom-path-"))
         .expect("configured custom path kept in the same run");
     assert!(
         custom_target.scanned,

@@ -38,11 +38,14 @@ pub(crate) fn map_error(err: JobError) -> ContractError {
         JobError::IdempotencyConflict => ContractError::InvalidInput {
             reason: "idempotency key already used with a different request".into(),
         },
-        JobError::ExecutionInProgress => ContractError::InvalidInput {
-            reason: "execution already in progress for this plan; retry after the running execution finishes, or close and reopen the GUI if a GUI-owned execution is stuck (restarting the daemon does not release a GUI-owned claim)".into(),
+        JobError::ExecutionInProgress { owner_kind } => ContractError::InvalidInput {
+            reason: format!(
+                "execution already in progress for this plan; {}",
+                owner_kind.recovery_hint()
+            ),
         },
         JobError::ExecutionFailed => ContractError::Internal {
-            reason: "execution failed; the claim was released, retry with a fresh idempotency key"
+            reason: "execution failed; retry with the original idempotency key (recorded outcomes may be preserved on the claim)"
                 .into(),
         },
         JobError::AbandonFailed { owner_kind } => ContractError::Internal {
@@ -262,17 +265,30 @@ mod tests {
 
     #[test]
     fn execution_in_progress_gui_text_says_retry_after_finish() {
-        let mapped = map_error(JobError::ExecutionInProgress);
+        use crate::jobs::ClaimOwnerKind;
+        let mapped = map_error(JobError::ExecutionInProgress {
+            owner_kind: ClaimOwnerKind::Gui,
+        });
         let ContractError::InvalidInput { reason } = mapped else {
             panic!("expected InvalidInput, got {mapped:?}");
         };
         assert!(
-            reason.contains("retry after the running execution finishes"),
-            "GUI in-progress text must be actionable: {reason}"
+            reason.contains("close and reopen the GUI"),
+            "GUI-owned text must name the GUI restart: {reason}"
         );
         assert!(
-            reason.contains("does not release a GUI-owned claim"),
-            "GUI in-progress text must not imply a daemon restart releases it: {reason}"
+            !reason.contains("restart the daemon"),
+            "GUI-owned text must not imply a daemon restart releases it: {reason}"
+        );
+        let daemon = map_error(JobError::ExecutionInProgress {
+            owner_kind: ClaimOwnerKind::Daemon,
+        });
+        let ContractError::InvalidInput { reason } = daemon else {
+            panic!("expected InvalidInput, got {daemon:?}");
+        };
+        assert!(
+            reason.contains("restart the daemon"),
+            "daemon-owned text must name the daemon restart: {reason}"
         );
     }
 

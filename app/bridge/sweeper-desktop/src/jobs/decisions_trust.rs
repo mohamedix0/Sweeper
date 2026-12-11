@@ -122,39 +122,64 @@ fn trust_rule_matches(rule: &TrustRule, input: TrustMatchInput<'_>) -> Option<u3
     )
 }
 
+/// Identity of one trust rule for tie purposes: the dedupe key
+/// (pairing, category, risk, scope). Two rules sharing this key are
+/// the SAME rule (already AND-deduped at storage); distinct keys at
+/// equal specificity are an ambiguity.
+type TrustRuleKey<'a> = (&'a str, &'a str, &'a str, &'a str);
+
+fn trust_rule_key<'a>(rule: &'a TrustRule) -> TrustRuleKey<'a> {
+    (
+        rule.pairing_id.as_str(),
+        rule.category.as_str(),
+        rule.risk.as_str(),
+        rule.scope.as_str(),
+    )
+}
+
 /// The most specific matching trust verdict so far: a strictly more
 /// specific rule replaces it, an equally specific rule ties into it
 /// (allow and deny both set), a less specific rule is ignored.
+/// Round-10 #9: a tie between DISTINCT rules at the best score —
+/// even allow-vs-allow — is ambiguous and denies; only duplicates of
+/// the same rule key collapse into one verdict.
 #[derive(Debug, Default)]
-struct BestTrustMatch {
+struct BestTrustMatch<'a> {
     score: Option<u32>,
     allows: bool,
     denies: bool,
+    best_keys: Vec<TrustRuleKey<'a>>,
 }
 
-impl BestTrustMatch {
-    fn consider(&mut self, score: u32, sufficient: bool) {
+impl<'a> BestTrustMatch<'a> {
+    fn consider(&mut self, score: u32, sufficient: bool, key: TrustRuleKey<'a>) {
         match self.score {
-            None => self.replace(score, sufficient),
-            Some(current) if score > current => self.replace(score, sufficient),
+            None => self.replace(score, sufficient, key),
+            Some(current) if score > current => self.replace(score, sufficient, key),
             Some(current) if score == current => {
                 self.allows |= sufficient;
                 self.denies |= !sufficient;
+                if !self.best_keys.contains(&key) {
+                    self.best_keys.push(key);
+                }
             }
             Some(_) => {}
         }
     }
 
-    fn replace(&mut self, score: u32, sufficient: bool) {
+    fn replace(&mut self, score: u32, sufficient: bool, key: TrustRuleKey<'a>) {
         self.score = Some(score);
         self.allows = sufficient;
         self.denies = !sufficient;
+        self.best_keys.clear();
+        self.best_keys.push(key);
     }
 
     /// Whether the folded verdict approves: some rule matched, no
-    /// equally-best deny tied, and the best verdict allows.
+    /// equally-best deny tied, no distinct-rule tie at the best
+    /// score, and the best verdict allows.
     fn allows_approval(&self) -> bool {
-        if self.score.is_none() || self.denies {
+        if self.score.is_none() || self.denies || self.best_keys.len() > 1 {
             return false;
         }
         self.allows
@@ -184,7 +209,7 @@ pub fn agent_approval_sufficient(query: TrustApprovalQuery<'_>) -> bool {
         let Some(score) = trust_rule_matches(rule, input) else {
             continue;
         };
-        best.consider(score, rule.agent_approval_sufficient);
+        best.consider(score, rule.agent_approval_sufficient, trust_rule_key(rule));
     }
     best.allows_approval()
 }

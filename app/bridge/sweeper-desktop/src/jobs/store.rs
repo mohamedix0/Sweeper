@@ -194,6 +194,16 @@ impl JobStore {
         match &self.backend {
             Backend::File(path) => self.with_file_state(path, &ctx, f),
             Backend::Memory(memory) => {
+                // Honor an already-expired caller deadline exactly like
+                // the file backend's lock timeout (round-10 #11): the
+                // transaction fails closed with NO mutation instead of
+                // silently starting a fresh wait window.
+                if ctx
+                    .lock_deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+                {
+                    return Err(JobError::PersistFailed);
+                }
                 let mut guard = memory.lock().unwrap_or_else(|e| e.into_inner());
                 let (result, _) = f(&mut guard);
                 result

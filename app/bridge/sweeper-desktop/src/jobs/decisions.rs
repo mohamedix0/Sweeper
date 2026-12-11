@@ -18,7 +18,7 @@ use sweeper_core::Risk;
 
 use super::audit::{record_event, AuditEventInput};
 use super::decisions_pending::{push_pending_for_insufficient_approval, PendingApprovalCheck};
-use super::model::{JobError, StoredJob, StoredReportItem};
+use super::model::{ClaimOwnerKind, JobError, StoredJob, StoredReportItem};
 use super::store::{find_owned, JobStore, JobsState, LockedStateContext};
 
 pub use super::decisions_pending::{
@@ -339,6 +339,11 @@ pub struct ClaimExecutionParams<'a> {
     pub now_unix_secs: u64,
     /// Caller's absolute lock deadline, when carried.
     pub lock_deadline: Option<Instant>,
+    /// Whether the caller's settings read was unfaithful (loader
+    /// warning): fresh claims REFUSE inside the claim transaction
+    /// before any record is written (round-10 #5); recorded replays
+    /// are exempt and handled before this gate.
+    pub settings_read_failed: bool,
 }
 
 /// Outcome of an execution claim.
@@ -379,6 +384,10 @@ pub struct CompleteExecutionParams {
     pub results: Vec<ItemExecutionResult>,
     /// Completion time (unix seconds).
     pub now_unix_secs: u64,
+    /// Caller's absolute lock deadline, when carried: completion and
+    /// preserved-replay finalization must wait on the ORIGINAL request
+    /// deadline, never a fresh window (round-10 #11).
+    pub lock_deadline: Option<Instant>,
 }
 
 /// Parameters for durably recording one claimed execution's per-item
@@ -553,6 +562,22 @@ fn finalize_preserved_locked(
     }
     if existing.state != ExecutionState::Abandoned || existing.results.is_empty() {
         return (Err(JobError::NotFound), false);
+    }
+    // Round-10 #10: never finalize while ANOTHER key holds a live claim
+    // on this plan — finalizing would bump the version underneath the
+    // live execution. Leave the preserved outcomes for a later retry
+    // (already-completed records returned above stay read-only).
+    let live_owner = state
+        .executions
+        .iter()
+        .find(|record| {
+            record.job_id == job_id
+                && record.state == ExecutionState::InProgress
+                && record.idempotency_key != idempotency_key
+        })
+        .map(owner_kind_of);
+    if let Some(owner_kind) = live_owner {
+        return (Err(JobError::ExecutionInProgress { owner_kind }), false);
     }
     let Some(job) = find_owned(state, job_id, None).cloned() else {
         return (Err(JobError::NotFound), false);
@@ -812,7 +837,9 @@ fn prior_execution_claim(
             pairing_id: owner.to_string(),
             finalized: true,
         }),
-        ExecutionState::InProgress => Err(JobError::ExecutionInProgress),
+        ExecutionState::InProgress => Err(JobError::ExecutionInProgress {
+            owner_kind: owner_kind_of(existing),
+        }),
         // An abandoned record that already durably recorded its outcomes
         // (removal ran, then completion failed) replays them: the retry
         // must never re-run removal or report the deleted file missing.
@@ -828,12 +855,23 @@ fn prior_execution_claim(
     })
 }
 
-/// Whether any execution of this job is currently claimed in progress.
-fn execution_in_progress(state: &JobsState, job_id: &str) -> bool {
+/// The claiming surface of one stored record (`gui` claims keep the
+/// GUI kind; daemon and legacy records read as daemon-owned).
+fn owner_kind_of(record: &ExecutionRecord) -> ClaimOwnerKind {
+    if record.owner_kind == "gui" {
+        ClaimOwnerKind::Gui
+    } else {
+        ClaimOwnerKind::Daemon
+    }
+}
+
+/// The claiming surface holding a live claim on `job_id`, when one is.
+fn live_claim_owner(state: &JobsState, job_id: &str) -> Option<ClaimOwnerKind> {
     state
         .executions
         .iter()
-        .any(|record| record.job_id == job_id && record.state == ExecutionState::InProgress)
+        .find(|record| record.job_id == job_id && record.state == ExecutionState::InProgress)
+        .map(owner_kind_of)
 }
 
 /// Whether ANY execution in the store is currently claimed in progress.
@@ -841,16 +879,15 @@ fn execution_in_progress(state: &JobsState, job_id: &str) -> bool {
 /// claims snapshot can never be invalidated mid-run underneath it
 /// (execution additionally re-checks its context before invoking the
 /// remover, as defense in depth for writers that slip past this gate).
-fn any_execution_in_progress(state: &JobsState) -> bool {
-    state
+pub(crate) fn ensure_no_execution_in_progress(state: &JobsState) -> Result<(), JobError> {
+    if let Some(record) = state
         .executions
         .iter()
-        .any(|record| record.state == ExecutionState::InProgress)
-}
-
-pub(crate) fn ensure_no_execution_in_progress(state: &JobsState) -> Result<(), JobError> {
-    if any_execution_in_progress(state) {
-        return Err(JobError::ExecutionInProgress);
+        .find(|record| record.state == ExecutionState::InProgress)
+    {
+        return Err(JobError::ExecutionInProgress {
+            owner_kind: owner_kind_of(record),
+        });
     }
     Ok(())
 }
@@ -975,12 +1012,20 @@ impl JobStore {
             return Err(JobError::NotFound);
         };
         let owner = job.pairing_id.clone();
+        // Recorded replays (completed / preserved-outcomes) are decided
+        // first and stay exempt from the settings gate below.
         if let Some(prior) = prior_execution_claim(state, params, &owner) {
             return prior;
         }
+        // Round-10 #5: refuse unfaithful settings BEFORE writing any
+        // fresh claim record — a refusal must never leave a claim
+        // behind for the caller to release.
+        if params.settings_read_failed {
+            return Err(JobError::SettingsUnavailable);
+        }
         require_completed_current_version(state, &job, params.expected_plan_version)?;
-        if execution_in_progress(state, params.job_id) {
-            return Err(JobError::ExecutionInProgress);
+        if let Some(owner_kind) = live_claim_owner(state, params.job_id) {
+            return Err(JobError::ExecutionInProgress { owner_kind });
         }
         // An abandoned record for this key reactivates in place (same-key
         // retry after recovery); its recorded version is refreshed to the
@@ -1068,11 +1113,12 @@ impl JobStore {
             idempotency_key,
             results,
             now_unix_secs: now,
+            lock_deadline,
         } = params;
         self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
-                lock_deadline: None,
+                lock_deadline,
             },
             |state| {
                 let Some(record) = state.executions.iter_mut().find(|record| {
@@ -1120,12 +1166,13 @@ impl JobStore {
             pairing_id,
             idempotency_key,
             now_unix_secs: now,
+            lock_deadline,
             ..
         } = params;
         self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
-                lock_deadline: None,
+                lock_deadline,
             },
             |state| {
                 finalize_preserved_locked(
@@ -1560,6 +1607,7 @@ mod tests {
                 idempotency_key: "exec-1",
                 now_unix_secs: 2500,
                 lock_deadline: None,
+                settings_read_failed: false,
             })
             .expect("claim");
         ExecutionInProgressFixture {
@@ -1589,7 +1637,9 @@ mod tests {
         });
         assert_eq!(
             submit_err.err(),
-            Some(DecisionError::ExecutionInProgress),
+            Some(DecisionError::ExecutionInProgress {
+                owner_kind: crate::jobs::ClaimOwnerKind::Daemon,
+            }),
             "submit during execution must be blocked"
         );
 
@@ -1605,7 +1655,9 @@ mod tests {
         );
         assert_eq!(
             replace_err.err(),
-            Some(DecisionError::ExecutionInProgress),
+            Some(DecisionError::ExecutionInProgress {
+                owner_kind: crate::jobs::ClaimOwnerKind::Daemon,
+            }),
             "trust replace during execution must be blocked"
         );
 
@@ -1616,7 +1668,9 @@ mod tests {
         });
         assert_eq!(
             resolve_err.err(),
-            Some(DecisionError::ExecutionInProgress),
+            Some(DecisionError::ExecutionInProgress {
+                owner_kind: crate::jobs::ClaimOwnerKind::Daemon,
+            }),
             "resolve during execution must be blocked"
         );
     }
@@ -1955,6 +2009,71 @@ mod tests {
         assert!(
             !sufficient(&[tie_allow, tie_deny]),
             "equally specific allow+deny must tie to deny"
+        );
+    }
+
+    /// Round-10 #9: two DISTINCT allow rules tying at the highest
+    /// specificity (category-exact/wildcard-risk vs wildcard-category/
+    /// risk-exact, same scope+principal) are ambiguous and must tie to
+    /// DENY; a single highest allow still allows, and a strictly more
+    /// specific deny still wins over both.
+    #[test]
+    fn trust_tie_between_distinct_allow_rules_denies() {
+        let job = trust_test_job();
+        let caution = item(ItemSpec {
+            id: "i",
+            category: "gradle-cache",
+            risk: Risk::Caution,
+            path: "a",
+            root: "root",
+        });
+        let sufficient = |rules: &[TrustRule]| {
+            agent_approval_sufficient(TrustApprovalQuery {
+                rules,
+                pairing_id: "pairing-1",
+                item: &caution,
+                job: &job,
+                allow_delete_unknown: false,
+            })
+        };
+        let category_allow = TrustRule {
+            pairing_id: "pairing-1".to_string(),
+            category: "gradle-cache".to_string(),
+            risk: "*".to_string(),
+            scope: "*".to_string(),
+            agent_approval_sufficient: true,
+        };
+        let risk_allow = TrustRule {
+            pairing_id: "pairing-1".to_string(),
+            category: "*".to_string(),
+            risk: "Caution".to_string(),
+            scope: "*".to_string(),
+            agent_approval_sufficient: true,
+        };
+        assert!(
+            sufficient(std::slice::from_ref(&category_allow)),
+            "a single highest-scoring allow must allow"
+        );
+        assert!(
+            !sufficient(&[category_allow.clone(), risk_allow.clone()]),
+            "distinct tied allows must deny (tie-deny)"
+        );
+        // The same rule duplicated is not a distinct-rule tie.
+        assert!(
+            sufficient(&[category_allow.clone(), category_allow.clone()]),
+            "duplicated identical allow must still allow"
+        );
+        // A strictly more specific deny still wins over the tied allows.
+        let specific_deny = TrustRule {
+            category: "gradle-cache".to_string(),
+            risk: "Caution".to_string(),
+            scope: "full".to_string(),
+            agent_approval_sufficient: false,
+            ..category_allow.clone()
+        };
+        assert!(
+            !sufficient(&[category_allow, risk_allow, specific_deny]),
+            "specific deny must win over tied allows"
         );
     }
 

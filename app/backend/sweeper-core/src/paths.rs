@@ -547,6 +547,25 @@ pub fn exceeds_legacy_max_path_len(s: &str) -> bool {
 }
 
 /// Convenience for tests/fuzzing: parse lexical and return normalized string.
+/// Stable Custom Path category id for one configured root (round-10
+/// #7): `custom-path-<16 hex>` of the SHA-256 of the root's normalized
+/// (lexically canonical, case-folded) spelling. The id is tied to the
+/// ROOT, not to the root's position in the settings list, so removing
+/// or reordering other roots never rebinds a grant to a different
+/// root. No path text crosses this surface — the id is opaque.
+pub fn stable_custom_path_category_id(root: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let key = match CanonicalPath::parse_lexical(root) {
+        Ok(parsed) => parsed.as_str().trim_end_matches('\\').to_ascii_uppercase(),
+        Err(_) => root
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_ascii_uppercase(),
+    };
+    let digest = Sha256::digest(key.as_bytes());
+    format!("custom-path-{}", &hex::encode(digest)[..16])
+}
+
 pub fn normalize_lexical(input: &str) -> Result<String, PathError> {
     Ok(CanonicalPath::parse_lexical(input)?.normalized)
 }
@@ -557,6 +576,26 @@ mod tests {
 
     fn canon(s: &str) -> CanonicalPath {
         CanonicalPath::parse_lexical(s).expect("valid lexical path")
+    }
+
+    /// Stable Custom Path category ids (round-10 #7): the same root
+    /// spelled with different case/separators derives the SAME id, a
+    /// different root derives a DIFFERENT id, and the id carries no
+    /// path text.
+    #[test]
+    fn stable_custom_path_category_id_is_root_derived_and_spelling_insensitive() {
+        let id = stable_custom_path_category_id(r"C:\Temp\Foo");
+        assert_eq!(id, stable_custom_path_category_id(r"c:\temp\foo"));
+        assert_eq!(id, stable_custom_path_category_id("C:/Temp/Foo/"));
+        assert_ne!(id, stable_custom_path_category_id(r"C:\Temp\Bar"));
+        assert!(id.starts_with("custom-path-"), "id: {id}");
+        let suffix = id.strip_prefix("custom-path-").expect("prefix");
+        assert_eq!(suffix.len(), 16, "id: {id}");
+        assert!(
+            suffix.chars().all(|c| c.is_ascii_hexdigit()),
+            "id must be opaque hex, got {id}"
+        );
+        assert!(!id.contains("Temp") && !id.contains('\\'), "id: {id}");
     }
 
     #[test]

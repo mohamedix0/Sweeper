@@ -127,6 +127,13 @@ pub fn execute_plan(
     store: &JobStore,
     params: ExecutePlanParams<'_>,
 ) -> Result<PlanExecution, JobError> {
+    // Round-10 #12: the GUI execute path first sweeps dead-owner claims
+    // (claim-only; no scan interruption), so reopening the GUI recovers
+    // a dead GUI claim without restarting the daemon. A failed sweep
+    // never fabricates recovery — the claim below still fails closed.
+    if params.pairing_id.is_none() {
+        let _ = store.reclaim_dead_owner_claims();
+    }
     let claim = store.claim_execution(ClaimExecutionParams {
         job_id: params.job_id,
         pairing_id: params.pairing_id,
@@ -134,6 +141,7 @@ pub fn execute_plan(
         idempotency_key: params.idempotency_key,
         now_unix_secs: params.now_unix_secs,
         lock_deadline: params.lock_deadline,
+        settings_read_failed: params.settings_read_failed,
     })?;
     match claim {
         ExecutionClaim::Replay {
@@ -297,6 +305,7 @@ fn complete_execution_bounded(
         idempotency_key: params.idempotency_key.trim().to_string(),
         results,
         now_unix_secs: params.now_unix_secs,
+        lock_deadline: params.lock_deadline,
     };
     let mut last_error = JobError::PersistFailed;
     for _ in 0..3 {
@@ -328,10 +337,17 @@ fn finalize_preserved_bounded(
         idempotency_key: params.idempotency_key.trim().to_string(),
         results,
         now_unix_secs: params.now_unix_secs,
+        // Round-10 #11: every attempt waits on the CALLER's original
+        // deadline, never a fresh window.
+        lock_deadline: params.lock_deadline,
     };
     for _ in 0..3 {
-        if store.finalize_preserved_execution(attempt.clone()).is_ok() {
-            return Ok(());
+        match store.finalize_preserved_execution(attempt.clone()) {
+            Ok(()) => return Ok(()),
+            // Round-10 #10: another key's live claim is not a transient
+            // write failure — surface it immediately, outcomes kept.
+            Err(error @ JobError::ExecutionInProgress { .. }) => return Err(error),
+            Err(_) => {}
         }
     }
     Err(JobError::ExecutionFailed)
@@ -478,15 +494,16 @@ fn hard_skip_reason(item: &StoredReportItem, settings: &SweeperSettings) -> Opti
 }
 
 /// The item the trust lookup judges. Custom Path categories are
-/// positional (`custom-path-N`): derive the category the item's root
-/// holds in the CURRENT settings list. A stored category that no
-/// longer names this root (an earlier root was removed and later roots
-/// shifted) must not execute under a grant made for a different root —
-/// skip fail-closed as `category_changed`, the same classification-skip
-/// family as `classification_changed`, whatever the approval source.
-/// A custom root no longer configured (`None`) keeps the stored item,
-/// mirroring the pre-extraction behaviour (classification revalidation
-/// later skips it fail-closed).
+/// STABLE root-derived ids (`custom-path-<hash>`, round-10 #7): derive
+/// the category the item's root holds in the CURRENT settings list. A
+/// stored category that does not name this root — including every
+/// LEGACY positional `custom-path-N` id, which fails closed and never
+/// transfers to a new scan — must not execute under a grant made for a
+/// different root: skip fail-closed as `category_changed`, the same
+/// classification-skip family as `classification_changed`, whatever
+/// the approval source. A custom root no longer configured (`None`)
+/// keeps the stored item, mirroring the pre-extraction behaviour
+/// (classification revalidation later skips it fail-closed).
 fn approval_item_for<'a>(
     item: &'a StoredReportItem,
     settings: &SweeperSettings,
@@ -563,7 +580,10 @@ fn evaluate_approval(mut evaluation: ItemEvaluation<'_>, item: &StoredReportItem
         }
     };
     if has_unresolved_pending(evaluation.context, &item.item_id) {
-        record_pending_outcome(&mut evaluation, item);
+        // Already pending (round-10 #8): same sticky outcome, but the
+        // store is NOT asked to re-ensure this id — only NEWLY pending
+        // ids travel to `ensure_pending_notifications`.
+        insert_skipped(&mut evaluation, item, "pending_local_confirmation");
     } else if approval_sufficient(&evaluation, item, &approval_item) {
         record_sufficient_outcome(&mut evaluation, item);
     } else {
@@ -749,15 +769,17 @@ fn check_stale_project_classification(
     Ok(())
 }
 
-/// The `custom-path-N` category `item`'s root holds in the CURRENT
-/// settings list (canonical membership), or `None` when the root is no
-/// longer configured.
+/// The stable `custom-path-<hash>` category `item`'s root holds in
+/// the CURRENT settings list (canonical membership), or `None` when
+/// the root is no longer configured. Derived from the matched
+/// configured root, so list reordering/removal of OTHER roots never
+/// changes it (round-10 #7).
 fn current_custom_category(item: &StoredReportItem, settings: &SweeperSettings) -> Option<String> {
     settings
         .custom_paths
         .iter()
-        .position(|configured| same_path(configured, &item.target_root))
-        .map(|index| format!("custom-path-{}", index + 1))
+        .find(|configured| same_path(configured, &item.target_root))
+        .map(|configured| sweeper_core::paths::stable_custom_path_category_id(configured))
 }
 
 /// An embedded target must still exist with the same risk and an
@@ -1806,6 +1828,8 @@ mod tests {
     fn custom_path_removed_from_settings_skips_present_proceeds() {
         let fixture = custom_fixture();
         let store = JobStore::new_in_memory();
+        let root_text = fixture.root.to_string_lossy().into_owned();
+        let category = sweeper_core::paths::stable_custom_path_category_id(&root_text);
         let ApprovedDiskJob {
             job_id,
             calls,
@@ -1814,7 +1838,7 @@ mod tests {
             store: &store,
             file: &fixture.file,
             root: &fixture.root,
-            category: "custom-path-1",
+            category: &category,
             risk: Risk::Caution,
             rule_risk: "Caution",
         });
@@ -2180,10 +2204,13 @@ mod tests {
             idempotency_key: "exec-other",
             now_unix_secs: 2000,
             lock_deadline: None,
+            settings_read_failed: false,
         });
         assert_eq!(
             competing.err(),
-            Some(crate::jobs::DecisionError::ExecutionInProgress)
+            Some(crate::jobs::DecisionError::ExecutionInProgress {
+                owner_kind: crate::jobs::ClaimOwnerKind::Daemon,
+            })
         );
     }
 
@@ -2224,7 +2251,7 @@ mod tests {
         assert_item_status(&replay, "item-1", "deleted");
     }
 
-    /// The shifted-phase assertions of
+    /// The other-root-rule-phase assertions of
     /// `custom_path_shifted_by_removed_earlier_root_skips_under_old_rule`.
     fn assert_shifted_custom_path_skipped(
         result: &crate::jobs::PlanExecution,
@@ -2232,11 +2259,16 @@ mod tests {
         file: &std::path::Path,
     ) {
         assert_item_status(result, "item-1", "skipped");
-        assert_item_reason(result, "item-1", "category_changed");
-        assert_no_runner_and_file_exists(calls, file);
+        assert_item_reason(result, "item-1", "pending_local_confirmation");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "runner ran only in phase 1"
+        );
+        assert!(file.exists(), "file must survive the other-root rule");
     }
 
-    /// The unchanged-phase assertions of
+    /// The stable-id-phase assertions of
     /// `custom_path_shifted_by_removed_earlier_root_skips_under_old_rule`.
     fn assert_unchanged_custom_path_deleted(
         result: &crate::jobs::PlanExecution,
@@ -2255,21 +2287,6 @@ mod tests {
     fn custom_path_shifted_by_removed_earlier_root_skips_under_old_rule() {
         let fixture = custom_fixture();
         let store = JobStore::new_in_memory();
-        // Item was scanned as custom-path-2 = the SECOND root (B). A trust
-        // rule allows custom-path-2.
-        let ApprovedDiskJob {
-            job_id,
-            calls,
-            version,
-        } = approved_disk_job(ApprovedDiskJobSpec {
-            store: &store,
-            file: &fixture.file,
-            root: &fixture.root,
-            category: "custom-path-2",
-            risk: Risk::Caution,
-            rule_risk: "Caution",
-        });
-        let runner = fake_runner(Arc::clone(&calls));
         let root_b = fixture.root.to_string_lossy().into_owned();
         let root_a = fixture
             .root
@@ -2278,9 +2295,26 @@ mod tests {
             .join("RemovedRootA")
             .to_string_lossy()
             .into_owned();
+        // Stable root-derived ids (round-10 #7): B's category is bound
+        // to B itself, and a trust rule allows exactly that id.
+        let category_b = sweeper_core::paths::stable_custom_path_category_id(&root_b);
+        let category_a = sweeper_core::paths::stable_custom_path_category_id(&root_a);
+        let ApprovedDiskJob {
+            job_id,
+            calls,
+            version,
+        } = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.file,
+            root: &fixture.root,
+            category: &category_b,
+            risk: Risk::Caution,
+            rule_risk: "Caution",
+        });
+        let runner = fake_runner(Arc::clone(&calls));
 
-        // Earlier root A removed: B is now custom-path-1, so the stored
-        // custom-path-2 grant names a DIFFERENT root and must not execute.
+        // Earlier root A removed from the list: B's stable id is
+        // UNCHANGED, so B's own grant still binds and B executes.
         let shifted = SweeperSettings {
             custom_paths: vec![root_b.clone()],
             ..Default::default()
@@ -2294,10 +2328,12 @@ mod tests {
             settings: shifted,
             before_run_hook: None,
         })
-        .expect("execute shifted");
-        assert_shifted_custom_path_skipped(&result, &calls, &fixture.file);
+        .expect("execute with earlier root removed");
+        assert_unchanged_custom_path_deleted(&result, &calls);
 
-        // Unchanged list [A, B]: B is still custom-path-2 and proceeds.
+        // Only A's rule remains: it must NOT authorize B's item, even
+        // with both roots configured again.
+        let _ = store.replace_trust_rules(vec![rule(&category_a, "Caution")], 1700);
         let version = store.plan_version(&job_id).expect("version");
         let unchanged = SweeperSettings {
             custom_paths: vec![root_a, root_b],
@@ -2312,8 +2348,8 @@ mod tests {
             settings: unchanged,
             before_run_hook: None,
         })
-        .expect("execute unchanged");
-        assert_unchanged_custom_path_deleted(&result, &calls);
+        .expect("execute under other root rule");
+        assert_shifted_custom_path_skipped(&result, &calls, &fixture.file);
     }
 
     #[test]
@@ -2400,6 +2436,7 @@ mod tests {
                 idempotency_key: "exec-live",
                 now_unix_secs: 2000,
                 lock_deadline: None,
+                settings_read_failed: false,
             })
             .expect("claim");
         store.mark_interrupted_on_startup(3000).expect("sweep");
@@ -2412,10 +2449,13 @@ mod tests {
             idempotency_key: "exec-other",
             now_unix_secs: 3001,
             lock_deadline: None,
+            settings_read_failed: false,
         });
         assert_eq!(
             competing.err(),
-            Some(crate::jobs::DecisionError::ExecutionInProgress),
+            Some(crate::jobs::DecisionError::ExecutionInProgress {
+                owner_kind: crate::jobs::ClaimOwnerKind::Daemon,
+            }),
             "live owner's claim survives the startup sweep"
         );
         assert!(fixture.file.exists(), "sweep deletes nothing");
@@ -2438,6 +2478,7 @@ mod tests {
                 idempotency_key: "exec-stuck",
                 now_unix_secs: 2000,
                 lock_deadline: None,
+                settings_read_failed: false,
             })
             .expect("claim");
         // Simulate a crashed owner (legacy/dead pid): claims from a live
@@ -2505,6 +2546,7 @@ mod tests {
             idempotency_key: key,
             now_unix_secs: 2000,
             lock_deadline: None,
+            settings_read_failed: false,
         });
         assert!(
             matches!(claim, Ok(crate::jobs::ExecutionClaim::Claimed { .. })),
@@ -2577,6 +2619,7 @@ mod tests {
             idempotency_key: "exec-other",
             now_unix_secs: 3001,
             lock_deadline: None,
+            settings_read_failed: false,
         });
         assert!(
             matches!(competing, Ok(crate::jobs::ExecutionClaim::Claimed { .. })),
@@ -2612,12 +2655,37 @@ mod tests {
             idempotency_key: "exec-other",
             now_unix_secs: 3001,
             lock_deadline: None,
+            settings_read_failed: false,
         });
         assert_eq!(
             competing.err(),
-            Some(crate::jobs::DecisionError::ExecutionInProgress),
+            Some(crate::jobs::DecisionError::ExecutionInProgress {
+                owner_kind: crate::jobs::ClaimOwnerKind::Daemon,
+            }),
             "same-instance owner's claim survives the sweep"
         );
+    }
+
+    /// Number of execution records stored for one job (claim readback).
+    fn execution_record_count(store: &JobStore, job_id: &str) -> usize {
+        let mut count = 0;
+        store
+            .with_locked_state(
+                crate::jobs::store::LockedStateContext {
+                    exclusive: true,
+                    lock_deadline: None,
+                },
+                |state| {
+                    count = state
+                        .executions
+                        .iter()
+                        .filter(|record| record.job_id == job_id)
+                        .count();
+                    (Ok(()), false)
+                },
+            )
+            .expect("read executions");
+        count
     }
 
     fn audit_event_count(store: &JobStore, event: &str) -> usize {
@@ -2931,11 +2999,15 @@ mod tests {
         // While the claim is held, retrying with either key is refused.
         assert_eq!(
             execute_key(&store, &job_id, "exec-1", &calls).unwrap_err(),
-            crate::jobs::DecisionError::ExecutionInProgress
+            crate::jobs::DecisionError::ExecutionInProgress {
+                owner_kind: crate::jobs::ClaimOwnerKind::Daemon,
+            }
         );
         assert_eq!(
             execute_key(&store, &job_id, "exec-fresh", &calls).unwrap_err(),
-            crate::jobs::DecisionError::ExecutionInProgress
+            crate::jobs::DecisionError::ExecutionInProgress {
+                owner_kind: crate::jobs::ClaimOwnerKind::Daemon,
+            }
         );
         // Restart: the claiming process is gone (legacy dead owner), the
         // startup sweep abandons the claim preserving recorded outcomes,
@@ -2997,6 +3069,353 @@ mod tests {
         let replay = execute_flagged(&store, "exec-1", true).expect("replay despite settings");
         assert!(replay.replayed);
         assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
+    }
+
+    /// Round-10 #10: preserved-replay finalization of A must REFUSE while
+    /// a fresh key B holds a live claim at the same version (no
+    /// bookkeeping mutation); once B is terminal, A finalizes normally.
+    #[test]
+    fn preserved_replay_finalize_refuses_while_another_key_holds_live_claim() {
+        let (_fixture, store, job_id, calls) = abandoned_preserved_job();
+        store.inject_complete_failures(0);
+        let version = store.plan_version(&job_id).expect("version");
+        store
+            .claim_execution(crate::jobs::ClaimExecutionParams {
+                job_id: &job_id,
+                pairing_id: Some("pairing-1"),
+                expected_plan_version: version,
+                idempotency_key: "exec-b",
+                now_unix_secs: 2000,
+                lock_deadline: None,
+                settings_read_failed: false,
+            })
+            .expect("B claims the plan");
+        let err = execute_key(&store, &job_id, "exec-1", &calls).unwrap_err();
+        assert!(
+            matches!(err, crate::jobs::DecisionError::ExecutionInProgress { .. }),
+            "finalize must refuse under B live claim, got {err:?}"
+        );
+        assert_eq!(
+            store.plan_version(&job_id).expect("version after refusal"),
+            version,
+            "refused finalize must not bump the version"
+        );
+        assert_eq!(audit_event_count(&store, "plan_executed"), 0);
+        store
+            .with_locked_state(
+                crate::jobs::store::LockedStateContext {
+                    exclusive: true,
+                    lock_deadline: None,
+                },
+                |state| {
+                    let a = state
+                        .executions
+                        .iter()
+                        .find(|r| r.idempotency_key == "exec-1")
+                        .expect("A record");
+                    assert_eq!(
+                        a.state,
+                        crate::jobs::decisions::ExecutionState::Abandoned,
+                        "A stays abandoned with outcomes preserved"
+                    );
+                    assert_eq!(a.results.len(), 1);
+                    (Ok(()), false)
+                },
+            )
+            .expect("read A record");
+        // B terminal (abandoned): A replay now finalizes exactly once.
+        store
+            .abandon_execution(crate::jobs::AbandonExecutionParams {
+                job_id: &job_id,
+                pairing_id: "pairing-1",
+                idempotency_key: "exec-b",
+            })
+            .expect("abandon B");
+        let replay = execute_key(&store, &job_id, "exec-1", &calls).expect("A finalize after B");
+        assert!(replay.replayed);
+        assert_eq!(
+            store.plan_version(&job_id).expect("version after finalize"),
+            version + 1
+        );
+    }
+
+    /// Round-10 #11: finalization must carry the caller's lock deadline;
+    /// an already-expired deadline fails closed with NO partial
+    /// bookkeeping (record stays Abandoned, version/audit unchanged).
+    #[test]
+    fn finalize_with_expired_lock_deadline_fails_closed_without_bookkeeping() {
+        let (_fixture, store, job_id, _calls) = abandoned_preserved_job();
+        store.inject_complete_failures(0);
+        let version_before = store.plan_version(&job_id).expect("version before");
+        let expired = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let err = store
+            .finalize_preserved_execution(crate::jobs::CompleteExecutionParams {
+                job_id: job_id.clone(),
+                pairing_id: "pairing-1".to_string(),
+                idempotency_key: "exec-1".to_string(),
+                results: Vec::new(),
+                now_unix_secs: 3000,
+                lock_deadline: Some(expired),
+            })
+            .unwrap_err();
+        assert_eq!(err, crate::jobs::DecisionError::PersistFailed);
+        assert_eq!(
+            store.plan_version(&job_id).expect("version after"),
+            version_before,
+            "expired-deadline finalize must not bump the version"
+        );
+        assert_eq!(audit_event_count(&store, "plan_executed"), 0);
+        store
+            .with_locked_state(
+                crate::jobs::store::LockedStateContext {
+                    exclusive: true,
+                    lock_deadline: None,
+                },
+                |state| {
+                    let a = state
+                        .executions
+                        .iter()
+                        .find(|r| r.idempotency_key == "exec-1")
+                        .expect("A record");
+                    assert_eq!(a.state, crate::jobs::decisions::ExecutionState::Abandoned);
+                    (Ok(()), false)
+                },
+            )
+            .expect("read A record");
+    }
+
+    /// Direct GUI-surface `execute_plan` (pairing `None` = local user).
+    fn gui_execute(
+        store: &JobStore,
+        job_id: &str,
+        version: u64,
+        key: &str,
+        runner: &CleanRunner,
+    ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
+        super::execute_plan(
+            store,
+            ExecutePlanParams {
+                job_id,
+                pairing_id: None,
+                expected_plan_version: version,
+                idempotency_key: key,
+                now_unix_secs: derived_fixture_now_secs(),
+                lock_deadline: None,
+                settings: SweeperSettings {
+                    min_age_hours: 0,
+                    ..Default::default()
+                },
+                settings_read_failed: false,
+                runner,
+                journal_base_dir: None,
+                before_run_hook: None,
+            },
+        )
+    }
+
+    /// Round-10 #12: reopening the GUI recovers a DEAD GUI-owned claim
+    /// without a daemon restart — the GUI execute path sweeps dead-owner
+    /// claims before claiming.
+    #[test]
+    fn gui_execute_reclaims_dead_gui_claim_without_daemon_restart() {
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
+        let runner = fake_runner(Arc::clone(&calls));
+        // A GUI claim whose owner then died (legacy dead pid/token 0).
+        store
+            .claim_execution(crate::jobs::ClaimExecutionParams {
+                job_id: &job_id,
+                pairing_id: None,
+                expected_plan_version: version,
+                idempotency_key: "gui-dead",
+                now_unix_secs: 2000,
+                lock_deadline: None,
+                settings_read_failed: false,
+            })
+            .expect("GUI claim");
+        mutate_owner_token(&store, Some(0), Some(0));
+        let result = gui_execute(&store, &job_id, version, "gui-fresh", &runner)
+            .expect("dead GUI claim must be reclaimable via the GUI path");
+        assert_item_status(&result, "item-1", "deleted");
+    }
+
+    /// Round-10 #12 guard: a LIVE GUI claim still blocks GUI execution.
+    #[test]
+    fn gui_execute_still_blocked_by_live_gui_claim() {
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
+        let runner = fake_runner(Arc::clone(&calls));
+        store
+            .claim_execution(crate::jobs::ClaimExecutionParams {
+                job_id: &job_id,
+                pairing_id: None,
+                expected_plan_version: version,
+                idempotency_key: "gui-live",
+                now_unix_secs: 2000,
+                lock_deadline: None,
+                settings_read_failed: false,
+            })
+            .expect("live GUI claim");
+        let err = gui_execute(&store, &job_id, version, "gui-fresh", &runner).unwrap_err();
+        assert_eq!(
+            err,
+            crate::jobs::DecisionError::ExecutionInProgress {
+                owner_kind: crate::jobs::ClaimOwnerKind::Gui,
+            }
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
+    }
+
+    /// Round-10 #5: a fresh execution under unfaithful settings must be
+    /// refused BEFORE any claim record is committed — no claim may be
+    /// left behind for the refusal to release.
+    #[test]
+    fn settings_failure_refuses_before_any_claim_record_is_created() {
+        let SingleApprovedJob {
+            fixture: _sandbox,
+            store,
+            job_id,
+            calls,
+            version,
+        } = single_approved_job("user-temp", Risk::Safe, "Safe");
+        let runner = fake_runner(Arc::clone(&calls));
+        let err = super::execute_plan(
+            &store,
+            ExecutePlanParams {
+                job_id: &job_id,
+                pairing_id: Some("pairing-1"),
+                expected_plan_version: version,
+                idempotency_key: "exec-1",
+                now_unix_secs: derived_fixture_now_secs(),
+                lock_deadline: None,
+                settings: SweeperSettings {
+                    min_age_hours: 0,
+                    ..Default::default()
+                },
+                settings_read_failed: true,
+                runner: &runner,
+                journal_base_dir: None,
+                before_run_hook: None,
+            },
+        )
+        .unwrap_err();
+        assert_settings_refusal(err, &calls);
+        assert_eq!(
+            execution_record_count(&store, &job_id),
+            0,
+            "settings refusal must not leave a claim record behind"
+        );
+    }
+
+    /// Round-10 #7 migration: a LEGACY positional `custom-path-N` stored
+    /// category fails closed after the stable-id migration — the old
+    /// positional grant must not transfer to whichever root now holds
+    /// that position, even when the settings list is unchanged.
+    #[test]
+    fn legacy_positional_custom_path_category_fails_closed() {
+        let fixture = custom_fixture();
+        let store = JobStore::new_in_memory();
+        let ApprovedDiskJob {
+            job_id,
+            calls,
+            version,
+        } = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.file,
+            root: &fixture.root,
+            category: "custom-path-2",
+            risk: Risk::Caution,
+            rule_risk: "Caution",
+        });
+        let runner = fake_runner(Arc::clone(&calls));
+        let root_b = fixture.root.to_string_lossy().into_owned();
+        let root_a = fixture
+            .root
+            .parent()
+            .expect("parent")
+            .join("RemovedRootA")
+            .to_string_lossy()
+            .into_owned();
+        let result = execute_full(ExecuteFullSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            settings: SweeperSettings {
+                custom_paths: vec![root_a, root_b],
+                ..Default::default()
+            },
+            before_run_hook: None,
+        })
+        .expect("execute legacy-category item");
+        assert_item_status(&result, "item-1", "skipped");
+        assert_item_reason(&result, "item-1", "category_changed");
+        assert_no_runner_and_file_exists(&calls, &fixture.file);
+    }
+
+    /// Round-10 #8 preservation: re-executing items that are ALREADY
+    /// pending keeps the identical outcomes and notification set (the
+    /// single-pass pending path must not duplicate or drop anything).
+    #[test]
+    fn already_pending_items_keep_identical_outcomes_on_reexecution() {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![
+                item_on_disk(ItemOnDiskSpec {
+                    id: "item-1",
+                    category: "user-temp",
+                    risk: Risk::Safe,
+                    path: &fixture.file,
+                    root: &fixture.root,
+                }),
+                item_on_disk(ItemOnDiskSpec {
+                    id: "item-2",
+                    category: "user-temp",
+                    risk: Risk::Safe,
+                    path: &fixture.canary,
+                    root: &fixture.root,
+                }),
+            ],
+        );
+        // No trust rule: agent approvals are insufficient, so both items
+        // become (and stay) pending local confirmation.
+        decide(
+            &store,
+            &job_id,
+            vec![
+                ("item-1", DecisionKind::Approve),
+                ("item-2", DecisionKind::Approve),
+            ],
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first = execute_key(&store, &job_id, "exec-1", &calls).expect("first execute");
+        assert_item_reason(&first, "item-1", "pending_local_confirmation");
+        assert_item_reason(&first, "item-2", "pending_local_confirmation");
+        let second = execute_key(&store, &job_id, "exec-2", &calls).expect("second execute");
+        assert_item_reason(&second, "item-1", "pending_local_confirmation");
+        assert_item_reason(&second, "item-2", "pending_local_confirmation");
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
+        let pending_count = store
+            .list_pending_notifications()
+            .expect("pending list")
+            .iter()
+            .filter(|p| p.job_id == job_id && p.status.label() == "pending")
+            .count();
+        assert_eq!(pending_count, 2, "exactly one notification per item");
     }
 
     #[test]

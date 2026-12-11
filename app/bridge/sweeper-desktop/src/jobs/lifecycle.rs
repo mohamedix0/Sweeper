@@ -360,6 +360,23 @@ impl JobStore {
             },
         )
     }
+
+    /// Claim-only dead-owner sweep for the GUI execute path
+    /// (round-10 #12): abandon still-`InProgress` claims whose owner is
+    /// confirmed dead or pid-reused (the same tri-state rules as the
+    /// startup sweep), WITHOUT interrupting any scan job. Reopening
+    /// the GUI therefore recovers its own dead claims while the daemon
+    /// stays up; a live or indeterminate owner is never reclaimed, and
+    /// recorded outcomes stay preserved on the abandoned record.
+    pub fn reclaim_dead_owner_claims(&self) -> Result<(), JobError> {
+        self.with_locked_state(
+            LockedStateContext {
+                exclusive: true,
+                lock_deadline: None,
+            },
+            |state| (Ok(()), abandon_in_progress_executions(state)),
+        )
+    }
 }
 
 #[cfg(test)]

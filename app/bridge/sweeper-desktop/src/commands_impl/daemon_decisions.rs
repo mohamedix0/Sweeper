@@ -169,14 +169,16 @@ pub fn execute_scan_job_plan<C: Clock>(
         })?;
     // RAW settings at execution: profile forcing is a SCAN contract only
     // and must never resurrect a disabled tier here (see the daemon
-    // service execution path, which does the same). A settings load that
-    // reported a failure/invalid fallback (retained warnings) refuses
-    // fresh execution instead of running on fallback defaults; recorded
-    // replay stays exempt inside `execute_plan`.
+    // service execution path, which does the same). Sampled FRESH from
+    // disk at execute time (round-10 #2): a settings.json that became
+    // unreadable after GUI startup refuses fresh execution exactly as
+    // the daemon path does, while the cached scan snapshot stays
+    // untouched. Recorded replay stays exempt inside `execute_plan`.
     let (settings, settings_read_failed) = {
         let settings = state.settings.lock().map_err(|_| lock_state_error())?;
-        let read_failed = !settings.warnings().is_empty();
-        (settings.core(), read_failed)
+        let sampled = settings.sample_fresh();
+        let read_failed = !sampled.warnings.is_empty();
+        (sampled.settings, read_failed)
     };
     let runner = production_clean_runner();
     let execution = execute_plan(
@@ -268,6 +270,97 @@ mod tests {
         .expect("allow only");
         assert_eq!(allow_only.len(), 1);
         assert!(allow_only[0].agent_approval_sufficient);
+    }
+
+    /// Round-10 #2: settings.json corrupted AFTER GUI startup must refuse
+    /// fresh GUI execution (fresh sample at execute time), leaving no
+    /// claim record and running no removal.
+    #[test]
+    fn gui_execute_refuses_when_settings_corrupted_after_startup() {
+        use crate::jobs::{
+            config_fingerprint, CreateJobParams, FinishJobParams, JobOutcome, JobProgress,
+            StoredReportItem,
+        };
+        use sweeper_core::Risk;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let settings_path = dir.path().join("settings.json");
+        std::fs::write(&settings_path, "{}").expect("write valid settings");
+        let mut state = AppState::with_clock(crate::clock::FixedClock::new(2000));
+        state.settings = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::settings_store::SettingsStore::with_path(settings_path.clone()),
+        ));
+        // One completed plan with a single (unapproved) item.
+        let (job, _) = state
+            .jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: crate::jobs::profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint(
+                    "full",
+                    &sweeper_core::settings::SweeperSettings::default(),
+                ),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        state
+            .jobs
+            .mark_running(&job.job_id, 1000)
+            .expect("mark running");
+        state
+            .jobs
+            .finish(FinishJobParams {
+                job_id: &job.job_id,
+                outcome: JobOutcome::Completed {
+                    categories: Vec::new(),
+                    items: vec![StoredReportItem {
+                        item_id: "item-1".to_string(),
+                        category: "user-temp".to_string(),
+                        label: "Label".to_string(),
+                        risk: Risk::Safe,
+                        size_bytes: 10,
+                        reason_codes: vec!["eligible".to_string()],
+                        eligible: true,
+                        local_path: "item-1-path".to_string(),
+                        target_root: "root".to_string(),
+                        mtime_unix_secs: None,
+                        file_identity: None,
+                    }],
+                },
+                progress: JobProgress::default(),
+                now_unix_secs: 1001,
+            })
+            .expect("finish job");
+
+        // Corrupt the settings file AFTER the GUI (store) started clean.
+        std::fs::write(&settings_path, "{corrupt").expect("corrupt settings");
+        let err = execute_scan_job_plan(
+            &state,
+            job.job_id.clone(),
+            "1".to_string(),
+            "exec-1".to_string(),
+        )
+        .expect_err("corrupt-at-execute settings must refuse GUI execution");
+        assert_eq!(
+            err,
+            ContractError::Internal {
+                reason: "settings could not be read; execution refused until settings can be read"
+                    .into()
+            }
+        );
+        // No execution claim may be left behind by the refusal: with the
+        // settings readable again, the same key executes FRESH (a created
+        // claim would replay or finalize instead).
+        std::fs::write(&settings_path, "{}").expect("restore valid settings");
+        let retry = execute_scan_job_plan(
+            &state,
+            job.job_id.clone(),
+            "1".to_string(),
+            "exec-1".to_string(),
+        )
+        .expect("retry with readable settings executes fresh");
+        assert!(!retry.replayed, "refusal must have created no claim");
     }
 
     #[test]

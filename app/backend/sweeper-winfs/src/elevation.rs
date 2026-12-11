@@ -138,6 +138,7 @@ impl Win32ErrorCode {
 
 /// One zero-time wait probe result: the wait outcome plus the exit code
 /// when the wait itself failed and the exit code could be read.
+#[cfg(windows)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WaitObservation {
     wait_result: u32,
@@ -156,6 +157,7 @@ pub(crate) struct TokenElevationObservation {
 /// Interpret an `OpenProcess` failure's last-error code. Only errors that
 /// prove the pid does not exist are `Dead`; everything else (access
 /// denied included) is `Indeterminate`, never silently dead.
+#[cfg(windows)]
 pub(crate) fn interpret_open_failure(code: Win32ErrorCode) -> ProcessLiveness {
     match code.get() {
         ERROR_INVALID_PARAMETER | ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => {
@@ -173,6 +175,7 @@ pub(crate) fn interpret_open_failure(code: Win32ErrorCode) -> ProcessLiveness {
 /// is consulted only when the wait itself failed; its documented limit
 /// is that `259` then cannot distinguish still-active from
 /// terminated-with-259, so it stays fail-closed `Alive`.
+#[cfg(windows)]
 pub(crate) fn interpret_wait_result(observation: WaitObservation) -> ProcessLiveness {
     if observation.wait_result == WAIT_OBJECT_0 {
         return ProcessLiveness::Dead;

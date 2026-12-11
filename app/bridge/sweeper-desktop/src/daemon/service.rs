@@ -779,9 +779,10 @@ mod tests {
             pairing_id: "pairing-1".to_string(),
             scopes: vec!["execute".to_string()],
         };
-        // Hard failure (missing file) and warning-invalid (bad field
-        // type fell back to a default): both refuse before the runner.
-        for content in [None, Some("{\"min_age_hours\": \"oops\"}")] {
+        // Warning-invalid (bad field type fell back to a default):
+        // refuses before the runner. (A CONFIRMED-ABSENT file is the
+        // round-10 #6 first-run case and executes on defaults below.)
+        for content in [Some("{\"min_age_hours\": \"oops\"}"), Some("{not json")] {
             let (service, calls, job_id, version, _dir) = settings_failure_service(content);
             let err = service
                 .execute_plan(
@@ -805,6 +806,22 @@ mod tests {
                 "clean runner must not run on fallback settings"
             );
         }
+        // First run (round-10 #6): a confirmed-absent settings file
+        // loads clean defaults and execution proceeds on them (the
+        // dummy item skips fail-closed on its empty root, but no
+        // refusal occurs).
+        let (service, _calls, job_id, version, _dir) = settings_failure_service(None);
+        service
+            .execute_plan(
+                &principal,
+                ExecutePlanRequest {
+                    job_id: &job_id,
+                    expected_plan_version: version,
+                    idempotency_key: "exec-missing",
+                    lock_deadline: Instant::now() + std::time::Duration::from_secs(10),
+                },
+            )
+            .expect("missing settings file executes with defaults");
         // Clean load (valid object): execution proceeds (the dummy item
         // skips fail-closed on its empty root, but no refusal occurs).
         let (service, _calls, job_id, version, _dir) = settings_failure_service(Some("{}"));

@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { AgentScanJobs } from './AgentScanJobs';
+import { AgentScanJobs, stableExecutionKey } from './AgentScanJobs';
 import type { ScanJob, ScanReportPage, SweeperClient } from '../api/client';
 
 const JOB_ID = 'job-abc123';
@@ -724,6 +724,7 @@ describe('AgentScanJobs', () => {
     expect(planVersion).toBe('7');
     expect(typeof idempotencyKey).toBe('string');
     expect(idempotencyKey.length).toBeGreaterThan(0);
+    expect(idempotencyKey).toBe(stableExecutionKey(JOB_ID, '7'));
     // Busy while the execution is in flight.
     expect(screen.getByRole('button', { name: /execute plan/i })).toBeDisabled();
     resolveExecute({
@@ -831,6 +832,18 @@ describe('AgentScanJobs', () => {
     );
     expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
     expect(screen.queryByRole('button', { name: /execute plan/i })).toBeNull();
+  });
+
+  it('derives a restart-stable execution key per job and plan version', () => {
+    // Round-10 #3: the key must survive a GUI restart so a retry can
+    // replay preserved outcomes with the ORIGINAL key; a legitimately
+    // new plan version must derive a different key.
+    const key = stableExecutionKey(JOB_ID, '7');
+    expect(stableExecutionKey(JOB_ID, '7')).toBe(key);
+    expect(stableExecutionKey(JOB_ID, '8')).not.toBe(key);
+    expect(stableExecutionKey('job-other', '7')).not.toBe(key);
+    expect(key.length).toBeGreaterThan(0);
+    expect(key.length).toBeLessThanOrEqual(128);
   });
 
   it('shows an empty state when there are no jobs', async () => {
