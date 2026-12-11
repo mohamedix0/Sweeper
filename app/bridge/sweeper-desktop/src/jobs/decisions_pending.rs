@@ -364,17 +364,30 @@ fn item_pending_blocked(item: &StoredReportItem, indexes: &EnsurePendingIndexes<
     blockers.iter().any(|blocked| *blocked)
 }
 
+/// Parameters for creating one pending notification in the single-pass
+/// ensure: the job and item it belongs to, the operation time, and the
+/// already-pending index updated so a repeated id stays a no-op.
+struct EnsureOnePendingRequest<'a> {
+    job: &'a StoredJob,
+    item: &'a StoredReportItem,
+    now: u64,
+    existing: &'a mut HashSet<String>,
+}
+
 /// Create and store the pending notification for one unblocked item,
 /// recording its id as existing so a repeated id in the same request
 /// stays a no-op. Creation failure maps to `InvalidInput` exactly as
 /// the inline match arm did.
 fn ensure_one_pending(
     state: &mut JobsState,
-    job: &StoredJob,
-    item: &StoredReportItem,
-    now: u64,
-    existing: &mut HashSet<String>,
+    request: EnsureOnePendingRequest<'_>,
 ) -> Result<(), JobError> {
+    let EnsureOnePendingRequest {
+        job,
+        item,
+        now,
+        existing,
+    } = request;
     let notification =
         make_pending_notification(job, item, now).map_err(|_| JobError::InvalidInput)?;
     existing.insert(item.item_id.clone());
@@ -401,7 +414,15 @@ fn ensure_pending_for_items(
         if item_pending_blocked(item, &indexes) {
             continue;
         }
-        match ensure_one_pending(state, job, item, now, &mut indexes.existing) {
+        match ensure_one_pending(
+            state,
+            EnsureOnePendingRequest {
+                job,
+                item,
+                now,
+                existing: &mut indexes.existing,
+            },
+        ) {
             Ok(()) => dirty = true,
             Err(error) => return (Err(error), false),
         }
