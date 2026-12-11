@@ -144,13 +144,28 @@ pub fn execute_plan(
         } => replay_execution(
             store,
             &params,
-            plan_version,
-            &pairing_id,
-            finalized,
-            results,
+            ReplayExecutionRequest {
+                plan_version,
+                pairing_id: &pairing_id,
+                finalized,
+                results,
+            },
         ),
         ExecutionClaim::Claimed { pairing_id, .. } => execute_claimed(store, &params, &pairing_id),
     }
+}
+
+/// Recorded-replay inputs from the execution claim (everything replay
+/// needs besides the store and the caller's execution params).
+struct ReplayExecutionRequest<'a> {
+    /// Plan version the recorded execution claimed.
+    plan_version: u64,
+    /// Owner pairing recorded on the claim.
+    pairing_id: &'a str,
+    /// Whether the preserved outcomes were already finalized.
+    finalized: bool,
+    /// Recorded per-item outcomes to return (and finalize, if needed).
+    results: Vec<ItemExecutionResult>,
 }
 
 /// Replay phase of [`execute_plan`]: a preserved
@@ -161,20 +176,17 @@ pub fn execute_plan(
 fn replay_execution(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
-    plan_version: u64,
-    pairing_id: &str,
-    finalized: bool,
-    results: Vec<ItemExecutionResult>,
+    request: ReplayExecutionRequest<'_>,
 ) -> Result<PlanExecution, JobError> {
-    if !finalized {
-        finalize_preserved_bounded(store, params, pairing_id, results.clone())?;
+    if !request.finalized {
+        finalize_preserved_bounded(store, params, request.pairing_id, request.results.clone())?;
     }
     Ok(PlanExecution {
         job_id: params.job_id.to_string(),
-        plan_version,
+        plan_version: request.plan_version,
         idempotency_key: params.idempotency_key.trim().to_string(),
         replayed: true,
-        results,
+        results: request.results,
     })
 }
 
@@ -1338,6 +1350,58 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
     }
 
+    /// Assert the sandbox survivors of a production deletion: the file
+    /// is gone, the canary and the target root remain.
+    fn assert_sandbox_survivors(fixture: &SandboxFixture) {
+        assert!(!fixture.file.exists(), "approved sandbox file removed");
+        assert!(fixture.canary.exists(), "canary outside scope survives");
+        assert!(fixture.root.exists(), "target root kept (contents-only)");
+    }
+
+    /// Assert a replay returned the recorded results without re-running
+    /// removal.
+    fn assert_replay_results_unchanged(
+        first: &crate::jobs::PlanExecution,
+        replay: &crate::jobs::PlanExecution,
+        calls: &AtomicUsize,
+    ) {
+        assert_eq!(replay.results, first.results);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "replay must not re-run removal"
+        );
+    }
+
+    /// Assert a replay is flagged replayed at the recorded plan version.
+    fn assert_recorded_replay_version(replay: &crate::jobs::PlanExecution, version: u64) {
+        assert!(replay.replayed);
+        assert_eq!(replay.plan_version, version, "recorded plan version");
+    }
+
+    /// Assert the runner never ran and the file at `file` is intact.
+    fn assert_no_runner_and_file_exists(calls: &AtomicUsize, file: &std::path::Path) {
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
+        assert!(file.exists(), "file intact under shifted category");
+    }
+
+    /// Assert the stored plan version is exactly `expected` (`context`
+    /// labels the version lookup in failure output).
+    fn assert_plan_version_after(store: &JobStore, job_id: &str, expected: u64, context: &str) {
+        assert_eq!(store.plan_version(job_id).expect(context), expected);
+    }
+
+    /// Assert exactly one `plan_executed` audit event was recorded.
+    fn assert_plan_executed_once(store: &JobStore) {
+        assert_eq!(audit_event_count(store, "plan_executed"), 1);
+    }
+
+    /// Assert the audit trail of one finalized execution.
+    fn assert_finalize_audit_counts(store: &JobStore) {
+        assert_plan_executed_once(store);
+        assert!(audit_event_count(store, "execution_item_outcome") >= 1);
+    }
+
     /// The mixed-outcome assertions of
     /// `execution_deletes_only_approved_sufficient_items`.
     fn assert_mixed_execution_outcomes(
@@ -1420,12 +1484,7 @@ mod tests {
         calls: &AtomicUsize,
     ) {
         assert!(replay.replayed);
-        assert_eq!(replay.results, first.results);
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            1,
-            "replay must not re-run removal"
-        );
+        assert_replay_results_unchanged(first, replay, calls);
     }
 
     #[test]
@@ -1527,10 +1586,8 @@ mod tests {
     }
 
     fn assert_production_deletion(result: &crate::jobs::PlanExecution, fixture: &SandboxFixture) {
-        assert_eq!(outcome(result, "item-1").status.label(), "deleted");
-        assert!(!fixture.file.exists(), "approved sandbox file removed");
-        assert!(fixture.canary.exists(), "canary outside scope survives");
-        assert!(fixture.root.exists(), "target root kept (contents-only)");
+        assert_item_status(result, "item-1", "deleted");
+        assert_sandbox_survivors(fixture);
     }
 
     #[test]
@@ -1819,10 +1876,8 @@ mod tests {
         version: u64,
         calls: &AtomicUsize,
     ) {
-        assert!(replay.replayed);
-        assert_eq!(replay.plan_version, version, "recorded plan version");
-        assert_eq!(replay.results, first.results);
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "no re-run");
+        assert_recorded_replay_version(replay, version);
+        assert_replay_results_unchanged(first, replay, calls);
     }
 
     #[test]
@@ -2176,13 +2231,9 @@ mod tests {
         calls: &AtomicUsize,
         file: &std::path::Path,
     ) {
-        assert_eq!(outcome(result, "item-1").status.label(), "skipped");
-        assert_eq!(
-            outcome(result, "item-1").reason.as_deref(),
-            Some("category_changed")
-        );
-        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
-        assert!(file.exists(), "file intact under shifted category");
+        assert_item_status(result, "item-1", "skipped");
+        assert_item_reason(result, "item-1", "category_changed");
+        assert_no_runner_and_file_exists(calls, file);
     }
 
     /// The unchanged-phase assertions of
@@ -2670,32 +2721,32 @@ mod tests {
         replay: &crate::jobs::PlanExecution,
     ) {
         assert!(replay.replayed);
-        assert_eq!(
-            store.plan_version(job_id).expect("version after replay"),
-            version_before + 1,
-            "finalizing the preserved replay bumps the plan version"
-        );
-        assert_eq!(audit_event_count(store, "plan_executed"), 1);
-        assert!(audit_event_count(store, "execution_item_outcome") >= 1);
+        assert_plan_version_after(store, job_id, version_before + 1, "version after replay");
+        assert_finalize_audit_counts(store);
+    }
+
+    /// Inputs of [`assert_completed_replay_is_noop`]: the store and job
+    /// under test, the plan version before the first replay, the second
+    /// (completed) replay result, and the removal-run counter.
+    struct CompletedReplayNoopSpec<'a> {
+        store: &'a JobStore,
+        job_id: &'a str,
+        version_before: u64,
+        again: &'a crate::jobs::PlanExecution,
+        calls: &'a AtomicUsize,
     }
 
     /// The no-repeat assertions of an already-completed replay.
-    fn assert_completed_replay_is_noop(
-        store: &JobStore,
-        job_id: &str,
-        version_before: u64,
-        again: &crate::jobs::PlanExecution,
-        calls: &AtomicUsize,
-    ) {
-        assert!(again.replayed);
-        assert_eq!(
-            store
-                .plan_version(job_id)
-                .expect("version after second replay"),
-            version_before + 1
+    fn assert_completed_replay_is_noop(spec: CompletedReplayNoopSpec<'_>) {
+        assert!(spec.again.replayed);
+        assert_plan_version_after(
+            spec.store,
+            spec.job_id,
+            spec.version_before + 1,
+            "version after second replay",
         );
-        assert_eq!(audit_event_count(store, "plan_executed"), 1);
-        assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
+        assert_plan_executed_once(spec.store);
+        assert_eq!(spec.calls.load(Ordering::SeqCst), 1, "removal ran once");
     }
 
     #[test]
@@ -2709,7 +2760,13 @@ mod tests {
         // A second replay is an already-completed replay: no repeat
         // bookkeeping, no version bump, removal still ran once.
         let again = execute_key(&store, &job_id, "exec-1", &calls).expect("completed replay");
-        assert_completed_replay_is_noop(&store, &job_id, version_before, &again, &calls);
+        assert_completed_replay_is_noop(CompletedReplayNoopSpec {
+            store: &store,
+            job_id: &job_id,
+            version_before,
+            again: &again,
+            calls: &calls,
+        });
     }
 
     /// The failed-finalize assertions: no version bump, no bookkeeping.
