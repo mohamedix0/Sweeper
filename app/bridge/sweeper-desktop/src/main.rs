@@ -6,9 +6,10 @@
 use sweeper_contract::{
     AnalyzerProgressEvent, CleanProgressEvent, CloseReadyResultDto, CloseRequestDto, ContractError,
     CreatePairingResponse, ElevationStatusDto, ExecuteCleanResponse, ExplainItemResponse,
-    LogMetadataDto, LogReadResponse, PairingDto, PreviewCleanResponse, PreviewConfirmationsDto,
-    RelaunchResultDto, ScanJobDto, ScanProgressEvent, ScanReportPageDto, ScanResultsDto,
-    SettingsDto, StartAnalyzerResponse, StartScanResponse, TierDto, ValidateCustomPathResponse,
+    LogMetadataDto, LogReadResponse, PairingDto, PendingNotificationDto, PlanExecutionDto,
+    PreviewCleanResponse, PreviewConfirmationsDto, RelaunchResultDto, ScanJobDto,
+    ScanProgressEvent, ScanReportPageDto, ScanResultsDto, SettingsDto, StartAnalyzerResponse,
+    StartScanResponse, TierDto, TrustRuleDto, ValidateCustomPathResponse,
 };
 use sweeper_desktop::close_gate::{CloseApproval, CloseDecision, CloseRequest};
 use sweeper_desktop::{commands_impl, AppState, SystemClock};
@@ -241,6 +242,60 @@ async fn cancel_scan_job(
     run_blocking(state, move |s| commands_impl::cancel_scan_job(s, job_id)).await
 }
 
+/// Read the user-only trust policy matrix (#194). GUI-only surface; MCP
+/// exposes no write operation for this setting.
+#[tauri::command]
+async fn get_trust_policy(
+    state: tauri::State<'_, AppState<SystemClock>>,
+) -> Result<Vec<TrustRuleDto>, ContractError> {
+    run_blocking(state, commands_impl::get_trust_policy).await
+}
+
+/// Replace the user-only trust policy matrix (#194). Local GUI user only.
+#[tauri::command]
+async fn update_trust_policy(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    rules: Vec<TrustRuleDto>,
+) -> Result<Vec<TrustRuleDto>, ContractError> {
+    run_blocking(state, move |s| commands_impl::update_trust_policy(s, rules)).await
+}
+
+/// List pending local-confirmation notifications (#194).
+#[tauri::command]
+async fn list_pending_notifications(
+    state: tauri::State<'_, AppState<SystemClock>>,
+) -> Result<Vec<PendingNotificationDto>, ContractError> {
+    run_blocking(state, commands_impl::list_pending_notifications).await
+}
+
+/// Resolve one pending notification locally (#194): approve or reject/hold.
+#[tauri::command]
+async fn resolve_pending_notification(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    notification_id: String,
+    approve: bool,
+) -> Result<PendingNotificationDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::resolve_pending_notification(s, notification_id, approve)
+    })
+    .await
+}
+
+/// Execute a decided plan locally (#194). Handles, plan version, and an
+/// idempotency key only; never a path.
+#[tauri::command]
+async fn execute_scan_job_plan(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    job_id: String,
+    plan_version: String,
+    idempotency_key: String,
+) -> Result<PlanExecutionDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::execute_scan_job_plan(s, job_id, plan_version, idempotency_key)
+    })
+    .await
+}
+
 /// Webview's answer to a deferred close request. The request id is echoed back
 /// so a late decision for an older request cannot answer a newer one, and a
 /// retried decision is idempotent (#93). Sealing the Clean gate and waiting for
@@ -339,6 +394,11 @@ fn main() {
             list_scan_jobs,
             get_scan_job_report,
             cancel_scan_job,
+            get_trust_policy,
+            update_trust_policy,
+            list_pending_notifications,
+            resolve_pending_notification,
+            execute_scan_job_plan,
             list_logs,
             read_log,
             get_elevation_status,

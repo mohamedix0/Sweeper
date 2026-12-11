@@ -4,6 +4,7 @@ import { buildScanAnalyzerApi } from './scanAnalyzerOps';
 import { buildPreviewApi } from './previewOps';
 import { buildCleanApi } from './cleanOps';
 import { buildConfigApi, defaultSettings } from './configOps';
+import { buildDecisionApi } from './decisionOps';
 import { buildJobApi } from './jobOps';
 import { buildPairingApi } from './pairingOps';
 import { buildTestApi } from './testOps';
@@ -30,6 +31,8 @@ export function createMockController(): SweeperClient & {
   setRelaunchResult: (result: { launched: boolean } | { error: ContractError }) => void;
   invalidateItem: (itemId: string, options?: { reason?: string; abort?: boolean }) => void;
   seedScanJob: (job: import('./types').MockJob) => void;
+  seedTrustRule: (rule: import('../client').TrustRule) => void;
+  seedPendingNotification: (pending: import('../client').PendingNotification) => void;
   setScanJobStatus: (jobId: string, status: import('./types').MockJob['status']) => void;
   reset: () => void;
 } {
@@ -50,10 +53,13 @@ export function createMockController(): SweeperClient & {
     logs: defaultSeedLogs({ nowMs: state.nowMs }),
     pairings: [],
     jobs: [],
+    trustRules: [],
+    pendingNotifications: [],
+    planExecutions: new Map(),
     revalidation: new Map<string, RevalidationEntry>(),
     bumpSettings: () => {
       state.settingsGeneration += 1;
     },
   };
-  return { ...buildScanAnalyzerApi(ctx), ...buildPreviewApi(ctx), ...buildCleanApi(ctx), ...buildConfigApi(ctx), ...buildPairingApi(ctx), ...buildJobApi(ctx), ...buildTestApi(ctx) };
+  return { ...buildScanAnalyzerApi(ctx), ...buildPreviewApi(ctx), ...buildCleanApi(ctx), ...buildConfigApi(ctx), ...buildPairingApi(ctx), ...buildJobApi(ctx), ...buildDecisionApi(ctx), ...buildTestApi(ctx) };
 }

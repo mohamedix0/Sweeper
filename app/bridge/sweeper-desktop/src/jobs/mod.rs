@@ -25,30 +25,60 @@
 //! resurrected as a live handle.
 //!
 //! Layout: `model` (data shapes), `profile` (profile contracts +
-//! fingerprint), `store` (locked persistence + lifecycle), `pending`
-//! (retained terminal outcomes), `items` (per-job items + paged reads),
-//! `singleton` (daemon exclusivity guard), and `projection` (minimized
-//! wire shapes). The public surface below is re-exported unchanged.
+//! fingerprint), `store` (backend state + locked persistence),
+//! `lifecycle` (creation/reads/startup sweep), `progress` (worker
+//! progress + cancel requests), `terminal` (terminal-finish writes),
+//! `lifecycle` (job lifecycle operations), `audit` (audit-event
+//! appends), `pending` (retained terminal outcomes), `items` (per-job
+//! items + paged reads), `singleton` (daemon exclusivity guard), and
+//! `projection` (minimized wire shapes). The public surface below is
+//! re-exported unchanged.
 
+mod audit;
+mod decisions;
+mod decisions_pending;
+mod decisions_trust;
+mod execution;
 mod items;
+mod lifecycle;
 mod model;
 mod pending;
 mod profile;
+mod progress;
 mod projection;
 mod singleton;
 mod store;
+mod terminal;
 
+pub(crate) use decisions::dedupe_trust_rules;
+pub use decisions::{
+    agent_approval_sufficient, effective_decision, AbandonExecutionParams, ClaimExecutionParams,
+    CompleteExecutionParams, DecisionContext, DecisionContextQuery, DecisionError, DecisionKind,
+    DecisionSource, DecisionSubmissionResult, EffectiveDecision, EnsurePendingParams,
+    ExecutionClaim, ExecutionRecord, ExecutionState, ItemDecisionInput, ItemDecisionOutcome,
+    ItemExecutionResult, ItemOutcomeStatus, MarkRemovalStartedParams, PendingStatus,
+    PlanVersionRecord, RecordExecutionOutcomesParams, ResolvePendingParams, StoredItemDecision,
+    StoredPendingNotification, SubmitDecisionsParams, TrustApprovalQuery, TrustRule,
+    LOCAL_USER_PAIRING_ID,
+};
+pub use execution::{
+    execute_plan, production_clean_runner, production_clean_runner_with_journal, BeforeRunHook,
+    CleanRunner, ExecutePlanParams, PlanExecution,
+};
 pub(crate) use model::next_report_cursor;
 pub use model::{
-    CancelJobRequest, CategorySummary, CreateJobParams, FinishJobParams, JobError, JobOutcome,
-    JobProgress, JobStatus, ReportPage, ReportPageQuery, StoredJob, StoredReportItem,
-    DEFAULT_REPORT_LIMIT, MAX_REPORT_LIMIT,
+    CancelJobRequest, CategorySummary, ClaimOwnerKind, CreateJobParams, FinishJobParams, JobError,
+    JobOutcome, JobProgress, JobStatus, ReportPage, ReportPageQuery, StoredFileIdentity, StoredJob,
+    StoredReportItem, DEFAULT_REPORT_LIMIT, MAX_REPORT_LIMIT,
 };
 pub use profile::{
     config_fingerprint, configured_system_drive_anchor_path, effective_settings,
     effective_settings_with_system_anchor, profile_by_name, resolve_system_drive_anchor_path,
     ScanProfile, SCAN_PROFILES,
 };
-pub use projection::{job_json, minimized_item_json};
+pub use projection::{
+    decision_submission_json, item_execution_json, job_json, minimized_item_json,
+    plan_execution_json, plan_version_json, trust_rule_json,
+};
 pub use singleton::DaemonSingletonGuard;
 pub use store::JobStore;

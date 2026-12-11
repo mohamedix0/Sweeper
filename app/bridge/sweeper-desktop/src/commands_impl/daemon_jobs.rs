@@ -22,13 +22,56 @@ pub const MAX_REPORT_LIMIT: u32 = crate::jobs::MAX_REPORT_LIMIT as u32;
 /// the jobs model).
 pub const DEFAULT_REPORT_LIMIT: u32 = crate::jobs::DEFAULT_REPORT_LIMIT as u32;
 
-fn map_error(err: JobError) -> ContractError {
+pub(crate) fn map_error(err: JobError) -> ContractError {
     match err {
         JobError::NotFound => ContractError::NotFound {
             reason: "scan job not found".into(),
         },
         JobError::InvalidInput => ContractError::InvalidInput {
-            reason: "invalid limit".into(),
+            reason: "invalid input".into(),
+        },
+        JobError::StalePlan { current_version } => ContractError::InvalidInput {
+            reason: format!(
+                "stale plan: current plan version is {current_version}; re-read the report and resubmit"
+            ),
+        },
+        JobError::IdempotencyConflict => ContractError::InvalidInput {
+            reason: "idempotency key already used with a different request".into(),
+        },
+        JobError::ExecutionInProgress { owner_kind } => ContractError::InvalidInput {
+            reason: format!(
+                "execution already in progress for this plan; {}",
+                owner_kind.wait_hint()
+            ),
+        },
+        JobError::ExecutionFailed => ContractError::Internal {
+            reason: "execution failed; retry with the original idempotency key (recorded outcomes may be preserved on the claim)"
+                .into(),
+        },
+        // Round-20 (MINOR-1): the GUI clears its persisted outstanding
+        // execution identity on this TERMINAL answer (retrying the key
+        // can never replay). `ContractError` has no dedicated variant
+        // for a job error — retryable `ExecutionFailed` shares
+        // `Internal` — so the anchored `outcomes_unrecorded:` reason
+        // prefix is the stable machine signal, the same convention as
+        // the `stale plan:` prefix above. The GUI matches the prefix
+        // only (never a free-text substring); see ADR 0007.
+        JobError::OutcomesUnrecorded => ContractError::Internal {
+            reason: "outcomes_unrecorded: execution outcomes were not recorded; removal may have occurred and cannot be replayed; rescan before making a new decision"
+                .into(),
+        },
+        JobError::AbandonFailed { owner_kind } => ContractError::Internal {
+            reason: format!(
+                "execution failed; the claim may still be held: {}",
+                owner_kind.recovery_hint()
+            ),
+        },
+        JobError::SettingsUnavailable => ContractError::Internal {
+            reason: "settings could not be read; execution refused until settings can be read"
+                .into(),
+        },
+        JobError::JobNotCompleted => ContractError::InvalidInput {
+            reason: "scan job is not completed".into(),
         },
         JobError::PersistFailed => ContractError::Internal {
             reason: "failed to persist scan jobs".into(),
@@ -50,7 +93,23 @@ fn status_dto(status: JobStatus) -> ScanJobStatusDto {
     }
 }
 
-fn job_dto(job: &StoredJob) -> ScanJobDto {
+/// The plan-version token the GUI may act on for `job`, derived from the
+/// DURABLE store only: a version is handed out when the persisted record
+/// yields one (a durably completed job always reports >= 1). A retained
+/// terminal overlaying `Completed` while the persisted job is still
+/// active reads version 0 there — that is NOT a durable token, so the
+/// projection is absent until the write lands. A failed lookup is absent
+/// too, never fabricated as version 0.
+fn durable_plan_version_token(store: &crate::jobs::JobStore, job: &StoredJob) -> Option<U64String> {
+    match store.plan_version(&job.job_id) {
+        Ok(version) if version > 0 => Some(U64String(version)),
+        Ok(0) if job.status != JobStatus::Completed => Some(U64String(0)),
+        _ => None,
+    }
+}
+
+/// Job DTO with the job's current plan version (#194).
+fn job_dto_with_version(job: &StoredJob, plan_version: Option<U64String>) -> ScanJobDto {
     ScanJobDto {
         job_id: job.job_id.clone(),
         principal_name: job.principal_name.clone(),
@@ -69,6 +128,7 @@ fn job_dto(job: &StoredJob) -> ScanJobDto {
         total_item_count: U64String(job.total_item_count),
         total_skipped_count: U64String(job.total_skipped_count),
         total_size_bytes: U64String(job.total_size_bytes),
+        plan_version,
         categories: job
             .categories
             .iter()
@@ -90,7 +150,14 @@ pub fn list_scan_jobs<C: Clock>(state: &AppState<C>) -> Result<Vec<ScanJobDto>, 
     state
         .jobs
         .list()
-        .map(|jobs| jobs.iter().map(job_dto).collect())
+        .map(|jobs| {
+            jobs.iter()
+                .map(|job| {
+                    let version = durable_plan_version_token(&state.jobs, job);
+                    job_dto_with_version(job, version)
+                })
+                .collect()
+        })
         .map_err(map_error)
 }
 
@@ -173,12 +240,96 @@ pub fn cancel_scan_job<C: Clock>(
         .jobs
         .request_cancel(&job_id, None, now)
         .map_err(map_error)?;
-    Ok(job_dto(&job))
+    let version = durable_plan_version_token(&state.jobs, &job);
+    Ok(job_dto_with_version(&job, version))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abandon_failed_maps_owner_aware_recovery_per_kind() {
+        use crate::jobs::ClaimOwnerKind;
+        let gui = map_error(JobError::AbandonFailed {
+            owner_kind: ClaimOwnerKind::Gui,
+        });
+        assert_eq!(
+            gui,
+            ContractError::Internal {
+                reason: "execution failed; the claim may still be held: close and reopen the GUI, then retry with the original idempotency key".into()
+            }
+        );
+        let daemon = map_error(JobError::AbandonFailed {
+            owner_kind: ClaimOwnerKind::Daemon,
+        });
+        assert_eq!(
+            daemon,
+            ContractError::Internal {
+                reason: "execution failed; the claim may still be held: restart the daemon, then retry with the original idempotency key".into()
+            }
+        );
+        assert!(
+            !format!("{daemon:?}").contains("close and reopen"),
+            "daemon-owned recovery must not tell the user to restart the GUI"
+        );
+    }
+
+    /// Round-16 (#2): the GUI terminal mapping names the unrecorded
+    /// outcomes honestly and carries NO original-key retry hint.
+    #[test]
+    fn outcomes_unrecorded_gui_text_is_terminal_without_retry_hint() {
+        let mapped = map_error(JobError::OutcomesUnrecorded);
+        let ContractError::Internal { reason } = mapped else {
+            panic!("expected Internal, got {mapped:?}");
+        };
+        assert!(
+            reason.starts_with("outcomes_unrecorded:"),
+            "anchored terminal prefix is the GUI clear signal: {reason}"
+        );
+        assert!(reason.contains("not recorded"), "text: {reason}");
+        assert!(
+            reason.contains("removal may have occurred"),
+            "text: {reason}"
+        );
+        assert!(reason.contains("rescan"), "text: {reason}");
+        assert!(
+            !reason.to_lowercase().contains("retry"),
+            "terminal text must not suggest retrying: {reason}"
+        );
+        assert!(
+            !reason.contains("original idempotency key"),
+            "terminal text must not name the original key: {reason}"
+        );
+    }
+
+    /// Round-13 (#8) + round-15 (#6): a live (possibly healthy) claim
+    /// tells callers to WAIT first on the GUI surface too; a stuck-claim
+    /// restart fallback follows, still with no key demand (keyless
+    /// operations share this generic mapping).
+    #[test]
+    fn execution_in_progress_gui_text_says_retry_after_finish() {
+        use crate::jobs::ClaimOwnerKind;
+        let expected = [
+            (
+                ClaimOwnerKind::Gui,
+                "execution already in progress for this plan; wait for the running execution \
+                 to finish, then retry; if the claim remains stuck, close and reopen the GUI",
+            ),
+            (
+                ClaimOwnerKind::Daemon,
+                "execution already in progress for this plan; wait for the running execution \
+                 to finish, then retry; if the claim remains stuck, restart the daemon",
+            ),
+        ];
+        for (owner_kind, want) in expected {
+            let mapped = map_error(JobError::ExecutionInProgress { owner_kind });
+            let ContractError::InvalidInput { reason } = mapped else {
+                panic!("expected InvalidInput, got {mapped:?}");
+            };
+            assert_eq!(reason, want, "live-claim text for either owner: {reason}");
+        }
+    }
 
     #[test]
     fn pagination_zero_limit_selects_default_and_bounds_are_inclusive() {
@@ -305,6 +456,9 @@ mod tests {
             reason_codes: Vec::new(),
             eligible: true,
             local_path: "fixture.tmp".to_string(),
+            target_root: String::new(),
+            mtime_unix_secs: None,
+            file_identity: None,
         };
         assert_eq!(
             crate::jobs::minimized_item_json(&item)["risk"],
@@ -318,7 +472,7 @@ mod tests {
     fn every_risk_variant_maps_identically_on_gui_and_mcp_paths() {
         let cases = risk_cases();
         let job = job_with_all_risk_categories(&cases);
-        let gui = job_dto(&job);
+        let gui = job_dto_with_version(&job, Some(U64String(0)));
         let mcp = crate::jobs::job_json(&job, false);
         for (index, case) in cases.iter().enumerate() {
             let ctx = RiskAssertions {
@@ -346,6 +500,71 @@ mod tests {
         );
         assert_eq!(crate::jobs::next_report_cursor(50, 1, 50, 51), None);
         assert_eq!(crate::jobs::next_report_cursor(0, 50, 50, 50), None);
+    }
+
+    /// Arrange one job in `state`'s store, finishing it durably unless
+    /// `retain` leaves its terminal write failing (the retained shape:
+    /// list renders `Completed` from the overlay while the persisted
+    /// record is still active).
+    fn job_in_state(state: &AppState<crate::clock::FixedClock>, retain: bool) -> String {
+        use crate::jobs::{
+            config_fingerprint, profile_by_name, CreateJobParams, FinishJobParams, JobOutcome,
+            JobProgress,
+        };
+        let (job, _) = state
+            .jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint(
+                    "full",
+                    &sweeper_core::settings::SweeperSettings::default(),
+                ),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        state.jobs.mark_running(&job.job_id, 1000).expect("running");
+        if retain {
+            state.jobs.inject_finish_failures(1);
+        }
+        let finished = state.jobs.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: JobOutcome::Completed {
+                categories: Vec::new(),
+                items: Vec::new(),
+            },
+            progress: JobProgress::default(),
+            now_unix_secs: 1001,
+        });
+        if retain {
+            assert_eq!(finished.err(), Some(JobError::PersistFailed));
+            // Keep every flush failing so the outcome stays retained-only.
+            state.jobs.inject_finish_failures(100);
+        } else {
+            finished.expect("finish durably");
+        }
+        job.job_id
+    }
+
+    #[test]
+    fn retained_completed_job_gets_no_plan_version_token_until_durable() {
+        let state = AppState::with_clock(crate::clock::FixedClock::new(2000));
+        let job_id = job_in_state(&state, true);
+        let jobs = list_scan_jobs(&state).expect("list retained");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, ScanJobStatusDto::Completed);
+        assert_eq!(jobs[0].plan_version, None, "retained != durable token");
+        let cancelled = cancel_scan_job(&state, job_id).expect("cancel projection");
+        assert_eq!(cancelled.plan_version, None);
+    }
+
+    #[test]
+    fn durable_completed_job_gets_its_plan_version_token() {
+        let state = AppState::with_clock(crate::clock::FixedClock::new(2000));
+        job_in_state(&state, false);
+        let jobs = list_scan_jobs(&state).expect("list durable");
+        assert_eq!(jobs[0].plan_version, Some(U64String(1)));
     }
 
     #[test]

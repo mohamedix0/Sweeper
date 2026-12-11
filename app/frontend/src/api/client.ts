@@ -61,6 +61,24 @@ export type ScanReportPage = Extract<
   { status: 'ok' }
 >['data'];
 
+// Decisions/trust/execution DTOs (#194) come from the generated bindings:
+// the GUI edits the user-only trust policy and resolves pending items by
+// handle only; MCP exposes no trust-policy write operation.
+export type TrustRule = Extract<
+  Awaited<ReturnType<typeof commands.getTrustPolicy>>,
+  { status: 'ok' }
+>['data'][number];
+
+export type PendingNotification = Extract<
+  Awaited<ReturnType<typeof commands.listPendingNotifications>>,
+  { status: 'ok' }
+>['data'][number];
+
+export type PlanExecutionResult = Extract<
+  Awaited<ReturnType<typeof commands.executeScanJobPlan>>,
+  { status: 'ok' }
+>['data'];
+
 export type ElevationStatus = { isElevated: boolean };
 export type RelaunchResult = { launched: boolean };
 
@@ -160,6 +178,11 @@ export interface SweeperClient {
   listScanJobs(): Promise<ScanJob[]>;
   getScanJobReport(jobId: string, limit: number, cursor: string | null): Promise<ScanReportPage>;
   cancelScanJob(jobId: string): Promise<ScanJob>;
+  getTrustPolicy(): Promise<TrustRule[]>;
+  updateTrustPolicy(rules: TrustRule[]): Promise<TrustRule[]>;
+  listPendingNotifications(): Promise<PendingNotification[]>;
+  resolvePendingNotification(notificationId: string, approve: boolean): Promise<PendingNotification>;
+  executeScanJobPlan(jobId: string, planVersion: string, idempotencyKey: string): Promise<PlanExecutionResult>;
 }
 
 function isTauriRuntime(): boolean {
@@ -252,6 +275,13 @@ export function createTauriClient(): SweeperClient {
     listScanJobs: async () => unwrap(await commands.listScanJobs()),
     getScanJobReport: async (jobId, limit, cursor) => unwrap(await commands.getScanJobReport({ jobId, limit, cursor })),
     cancelScanJob: async (jobId) => unwrap(await commands.cancelScanJob({ jobId })),
+    getTrustPolicy: async () => unwrap(await commands.getTrustPolicy()),
+    updateTrustPolicy: async (rules) => unwrap(await commands.updateTrustPolicy({ rules })),
+    listPendingNotifications: async () => unwrap(await commands.listPendingNotifications()),
+    resolvePendingNotification: async (notificationId, approve) =>
+      unwrap(await commands.resolvePendingNotification({ notificationId, approve })),
+    executeScanJobPlan: async (jobId, planVersion, idempotencyKey) =>
+      unwrap(await commands.executeScanJobPlan({ jobId, planVersion, idempotencyKey })),
   };
 }
 

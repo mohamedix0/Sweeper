@@ -1,4 +1,4 @@
-import type { AnalyzerNodeDto, ContractError, Pairing, ScanJob, ScanReportPage, Settings } from '../client';
+import type { AnalyzerNodeDto, ContractError, Pairing, PendingNotification, PlanExecutionResult, ScanJob, ScanReportPage, Settings, TrustRule } from '../client';
 import type { ScanItemInfo } from './data';
 
 export type ScanSessionState = {
@@ -63,6 +63,9 @@ export type MockCtx = {
   logs: LogEntry[];
   pairings: MockPairing[];
   jobs: MockJob[];
+  trustRules: TrustRule[];
+  pendingNotifications: PendingNotification[];
+  planExecutions: Map<string, PlanExecutionResult>;
   revalidation: Map<string, RevalidationEntry>;
   bumpSettings: () => void;
 };

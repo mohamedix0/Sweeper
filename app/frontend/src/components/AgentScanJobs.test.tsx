@@ -1,49 +1,16 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { AgentScanJobs } from './AgentScanJobs';
+import {
+  AgentScanJobs,
+  clearPendingExecution,
+  loadPendingExecution,
+  resolvePendingExecution,
+  savePendingExecution,
+  stableExecutionKey,
+} from './AgentScanJobs';
 import type { ScanJob, ScanReportPage, SweeperClient } from '../api/client';
-
-const JOB_ID = 'job-abc123';
-
-function makeJob(overrides: Partial<ScanJob> = {}): ScanJob {
-  return {
-    jobId: JOB_ID,
-    principalName: 'Jobs Host',
-    profile: 'full',
-    status: 'Running',
-    includesCScan: true,
-    scopeLabels: ['C:', 'configured-locations'],
-    createdAtUnixSecs: '1800000000',
-    updatedAtUnixSecs: '1800000060',
-    completedTargets: 3,
-    totalTargets: 10,
-    scannedItems: '42',
-    scannedBytes: '2048',
-    cancelRequested: false,
-    failureReason: null,
-    totalItemCount: '0',
-    totalSkippedCount: '0',
-    totalSizeBytes: '0',
-    categories: [],
-    ...overrides,
-  };
-}
-
-function clientWith(overrides: Partial<SweeperClient>): SweeperClient {
-  return {
-    listScanJobs: vi.fn(async () => [] as ScanJob[]),
-    getScanJobReport: vi.fn(async (): Promise<ScanReportPage> => ({
-      jobId: JOB_ID,
-      status: 'Completed',
-      items: [],
-      nextCursor: null,
-      totalItemCount: '0',
-    })),
-    cancelScanJob: vi.fn(async (jobId: string) => makeJob({ jobId, status: 'Cancelled', cancelRequested: true })),
-    ...overrides,
-  } as unknown as SweeperClient;
-}
+import { clientWith, JOB_ID, makeJob, outcomesUnrecordedError, reportItem } from './AgentScanJobs.test-support';
 
 describe('AgentScanJobs', () => {
   it('shows running job state and cancels it from the GUI', async () => {
@@ -132,14 +99,7 @@ describe('AgentScanJobs', () => {
       jobId: JOB_ID,
       status: 'Completed',
       items: [
-        {
-          itemId: 'item-abc',
-          category: 'user-temp',
-          label: 'User Temp',
-          risk: 'Safe',
-          sizeBytes: '100',
-          reasonCodes: ['eligible'],
-        } as ScanReportPage['items'][number],
+        reportItem('item-abc'),
       ],
       nextCursor: null,
       totalItemCount: '3',
@@ -162,14 +122,7 @@ describe('AgentScanJobs', () => {
   it('loads the next report page via nextCursor and hides the control at the end', async () => {
     const user = userEvent.setup();
     const completed = makeJob({ status: 'Completed', totalItemCount: '51' });
-    const pageItem = (n: number): ScanReportPage['items'][number] => ({
-      itemId: `item-${n}`,
-      category: 'user-temp',
-      label: 'User Temp',
-      risk: 'Safe',
-      sizeBytes: '100',
-      reasonCodes: ['eligible'],
-    });
+    const pageItem = (n: number): ScanReportPage['items'][number] => reportItem(`item-${n}`);
     const getScanJobReport = vi.fn<SweeperClient['getScanJobReport']>(
       async (_jobId: string, _limit: number, cursor: string | null) =>
         cursor === '50'
@@ -216,14 +169,7 @@ describe('AgentScanJobs', () => {
       jobId: JOB_ID,
       status: 'Completed',
       items: [
-        {
-          itemId: 'item-only',
-          category: 'user-temp',
-          label: 'User Temp',
-          risk: 'Safe',
-          sizeBytes: '100',
-          reasonCodes: ['eligible'],
-        } as ScanReportPage['items'][number],
+        reportItem('item-only'),
       ],
       nextCursor: null,
       totalItemCount: '1',
@@ -264,14 +210,7 @@ describe('AgentScanJobs', () => {
             jobId: JOB_ID,
             status: 'Completed' as const,
             items: [
-              {
-                itemId: 'item-done',
-                category: 'user-temp',
-                label: 'User Temp',
-                risk: 'Safe',
-                sizeBytes: '100',
-                reasonCodes: ['eligible'],
-              } as ScanReportPage['items'][number],
+              reportItem('item-done'),
             ],
             nextCursor: null,
             totalItemCount: '1',
@@ -320,14 +259,7 @@ describe('AgentScanJobs', () => {
         jobId: JOB_ID,
         status: 'Completed' as const,
         items: [
-          {
-            itemId: 'item-done',
-            category: 'user-temp',
-            label: 'User Temp',
-            risk: 'Safe',
-            sizeBytes: '100',
-            reasonCodes: ['eligible'],
-          } as ScanReportPage['items'][number],
+          reportItem('item-done'),
         ],
         nextCursor: null,
         totalItemCount: '1',
@@ -366,14 +298,7 @@ describe('AgentScanJobs', () => {
       jobId: JOB_ID,
       status: 'Completed',
       items: [
-        {
-          itemId: 'item-kept',
-          category: 'user-temp',
-          label: 'User Temp',
-          risk: 'Safe',
-          sizeBytes: '100',
-          reasonCodes: ['eligible'],
-        } as ScanReportPage['items'][number],
+        reportItem('item-kept'),
       ],
       nextCursor: null,
       totalItemCount: '1',
@@ -497,14 +422,7 @@ describe('AgentScanJobs', () => {
           jobId: JOB_ID,
           status: 'Completed' as const,
           items: [
-            {
-              itemId: 'item-done',
-              category: 'user-temp',
-              label: 'User Temp',
-              risk: 'Safe',
-              sizeBytes: '100',
-              reasonCodes: ['eligible'],
-            } as ScanReportPage['items'][number],
+            reportItem('item-done'),
           ],
           nextCursor: null,
           totalItemCount: '1',
@@ -557,14 +475,7 @@ describe('AgentScanJobs', () => {
       jobId: JOB_ID,
       status: 'Completed',
       items: [
-        {
-          itemId: 'item-done',
-          category: 'user-temp',
-          label: 'User Temp',
-          risk: 'Safe',
-          sizeBytes: '100',
-          reasonCodes: ['eligible'],
-        } as ScanReportPage['items'][number],
+        reportItem('item-done'),
       ],
       nextCursor: null,
       totalItemCount: '1',
@@ -650,14 +561,7 @@ describe('AgentScanJobs', () => {
       jobId: JOB_ID,
       status: 'Completed',
       items: [
-        {
-          itemId: 'item-done',
-          category: 'user-temp',
-          label: 'User Temp',
-          risk: 'Safe',
-          sizeBytes: '100',
-          reasonCodes: ['eligible'],
-        } as ScanReportPage['items'][number],
+        reportItem('item-done'),
       ],
       nextCursor: null,
       totalItemCount: '1',
@@ -693,6 +597,452 @@ describe('AgentScanJobs', () => {
     expect(screen.queryByText(/Report changed — try View report again/)).toBeNull();
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.getByText(/item-done/)).toBeTruthy();
+  });
+
+  it('executes a completed plan with its version and a fresh key, busy while running', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', planVersion: '7' });
+    let resolveExecute: (value: Awaited<ReturnType<SweeperClient['executeScanJobPlan']>>) => void =
+      () => {};
+    const executePromise = new Promise<Awaited<ReturnType<SweeperClient['executeScanJobPlan']>>>(
+      (resolve) => {
+        resolveExecute = resolve;
+      },
+    );
+    const executeScanJobPlan = vi.fn<SweeperClient['executeScanJobPlan']>(() => executePromise);
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    const execute = screen.getByRole('button', { name: /execute plan/i });
+    await user.click(execute);
+    await waitFor(() => expect(executeScanJobPlan).toHaveBeenCalledTimes(1));
+    const [jobId, planVersion, idempotencyKey] = executeScanJobPlan.mock.calls[0];
+    expect(jobId).toBe(JOB_ID);
+    expect(planVersion).toBe('7');
+    expect(typeof idempotencyKey).toBe('string');
+    expect(idempotencyKey.length).toBeGreaterThan(0);
+    expect(idempotencyKey).toBe(stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }));
+    // Busy while the execution is in flight.
+    expect(screen.getByRole('button', { name: /execute plan/i })).toBeDisabled();
+    resolveExecute({
+      jobId: JOB_ID,
+      planVersion: '8',
+      idempotencyKey,
+      replayed: false,
+      results: [],
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /execute plan/i })).not.toBeDisabled(),
+    );
+  });
+
+  it('surfaces a stale-plan execute error inline', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', planVersion: '7' });
+    const executeScanJobPlan = vi.fn<SweeperClient['executeScanJobPlan']>(async () => {
+      throw {
+        code: 'invalidInput',
+        details: { reason: 'stale plan: current plan version is 9; re-read the report and resubmit' },
+      };
+    });
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/stale plan: current plan version is 9/i)).toBeTruthy();
+  });
+
+  it('summarizes per-item execution results including failed reasons', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', planVersion: '7' });
+    const executeScanJobPlan = vi.fn<SweeperClient['executeScanJobPlan']>(async () => ({
+      jobId: JOB_ID,
+      planVersion: '8',
+      idempotencyKey: 'exec-key',
+      replayed: false,
+      results: [
+        { itemId: 'item-1', status: 'deleted', reason: null },
+        { itemId: 'item-2', status: 'failed', reason: 'clean_failed' },
+        { itemId: 'item-3', status: 'skipped', reason: 'pending_local_confirmation' },
+      ],
+    }));
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/1 deleted/)).toBeTruthy();
+    expect(screen.getByText(/1 skipped/)).toBeTruthy();
+    expect(screen.getByText(/1 failed/)).toBeTruthy();
+    expect(screen.getByText(/clean_failed/)).toBeTruthy();
+  });
+
+  it('shows a deleted summary when every item was deleted', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', planVersion: '7' });
+    const executeScanJobPlan = vi.fn<SweeperClient['executeScanJobPlan']>(async () => ({
+      jobId: JOB_ID,
+      planVersion: '8',
+      idempotencyKey: 'exec-key',
+      replayed: false,
+      results: [
+        { itemId: 'item-1', status: 'deleted', reason: null },
+        { itemId: 'item-2', status: 'deleted', reason: null },
+      ],
+    }));
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/2 deleted/)).toBeTruthy();
+    expect(screen.queryByText(/clean_failed/)).toBeNull();
+  });
+
+  it('hides the execute action without a plan version or before completion', async () => {
+    const noVersion = makeJob({ status: 'Completed', planVersion: undefined });
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [noVersion]),
+          executeScanJobPlan: vi.fn(async () => {
+            throw new Error('must not be called');
+          }),
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /execute plan/i })).toBeNull();
+  });
+
+  it('keeps persisted execution identities independent per job', () => {
+    window.localStorage.clear();
+    const mine = resolvePendingExecution({ jobId: JOB_ID, planVersion: '7' });
+    expect(mine).toEqual({
+      planVersion: '7',
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+    });
+    expect(loadPendingExecution({ jobId: JOB_ID })).toEqual(mine);
+    // A different job derives and persists its OWN identity; the
+    // first job's stored entry is untouched, and a later resolve for
+    // the first job returns the stored (original) pair verbatim.
+    const other = resolvePendingExecution({ jobId: 'job-other', planVersion: '3' });
+    expect(other).toEqual({
+      planVersion: '3',
+      idempotencyKey: stableExecutionKey({ jobId: 'job-other', planVersion: '3' }),
+    });
+    expect(loadPendingExecution({ jobId: JOB_ID })).toEqual(mine);
+    expect(resolvePendingExecution({ jobId: JOB_ID, planVersion: '8' })).toEqual(mine);
+    expect(resolvePendingExecution({ jobId: 'job-other', planVersion: '9' })).toEqual(other);
+  });
+
+  it('clears the persisted key on a stale-plan answer but keeps it on other errors', async () => {
+    window.localStorage.clear();
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', planVersion: '7' });
+    const staleExecute = vi.fn<SweeperClient['executeScanJobPlan']>(async () => {
+      throw {
+        code: 'invalidInput',
+        details: { reason: 'stale plan: current plan version is 9; re-read the report and resubmit' },
+      };
+    });
+    const staleRender = render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan: staleExecute,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/stale plan: current plan version is 9/i)).toBeTruthy();
+    expect(loadPendingExecution({ jobId: JOB_ID })).toBeNull();
+    staleRender.unmount();
+
+    const failingExecute = vi.fn<SweeperClient['executeScanJobPlan']>(async () => {
+      throw new Error('transport down');
+    });
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan: failingExecute,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/transport down/)).toBeTruthy();
+    // The result never arrived: the outstanding identity survives for
+    // a same-key retry after reopen.
+    expect(loadPendingExecution({ jobId: JOB_ID })).toEqual({
+      planVersion: '7',
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+    });
+    window.localStorage.clear();
+  });
+
+  // Round-20 (MINOR-1): the TERMINAL outcomes-unrecorded answer clears
+  // the outstanding entry for that job (same exact-match clear as
+  // stale-plan); a retryable execution-failed answer keeps it.
+  it('clears the persisted key on outcomes-unrecorded but keeps it on retryable errors', async () => {
+    window.localStorage.clear();
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', planVersion: '7' });
+    const terminalExecute = vi.fn<SweeperClient['executeScanJobPlan']>(async () => {
+      throw outcomesUnrecordedError();
+    });
+    const terminalRender = render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan: terminalExecute,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/were not recorded/)).toBeTruthy();
+    expect(loadPendingExecution({ jobId: JOB_ID })).toBeNull();
+    terminalRender.unmount();
+
+    const retryableExecute = vi.fn<SweeperClient['executeScanJobPlan']>(async () => {
+      throw {
+        code: 'internal',
+        details: {
+          reason:
+            'execution failed; retry with the original idempotency key (recorded outcomes may be preserved on the claim)',
+        },
+      };
+    });
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan: retryableExecute,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/retry with the original idempotency key/)).toBeTruthy();
+    expect(loadPendingExecution({ jobId: JOB_ID })).toEqual({
+      planVersion: '7',
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+    });
+    window.localStorage.clear();
+  });
+
+  // Round-20 (MINOR-1): a terminal answer for an OLDER request must not
+  // clear a NEWER outstanding identity stored while it was in flight.
+  it('outcomes-unrecorded for an older request does not clear a newer identity', async () => {
+    window.localStorage.clear();
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', planVersion: '7' });
+    const newer = {
+      jobId: JOB_ID,
+      planVersion: '8',
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '8' }),
+    };
+    const execute = vi.fn<SweeperClient['executeScanJobPlan']>(async () => {
+      savePendingExecution(newer);
+      throw outcomesUnrecordedError();
+    });
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan: execute,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/were not recorded/)).toBeTruthy();
+    expect(loadPendingExecution({ jobId: JOB_ID })).toEqual({
+      planVersion: newer.planVersion,
+      idempotencyKey: newer.idempotencyKey,
+    });
+    window.localStorage.clear();
+  });
+
+  it('derives a restart-stable execution key per job and plan version', () => {
+    // Round-10 #3: the key must survive a GUI restart so a retry can
+    // replay preserved outcomes with the ORIGINAL key; a legitimately
+    // new plan version must derive a different key.
+    const key = stableExecutionKey({ jobId: JOB_ID, planVersion: '7' });
+    expect(stableExecutionKey({ jobId: JOB_ID, planVersion: '7' })).toBe(key);
+    expect(stableExecutionKey({ jobId: JOB_ID, planVersion: '8' })).not.toBe(key);
+    expect(stableExecutionKey({ jobId: 'job-other', planVersion: '7' })).not.toBe(key);
+    expect(key.length).toBeGreaterThan(0);
+    expect(key.length).toBeLessThanOrEqual(128);
+  });
+
+  // Round-15 (#8): a late v7 response must NOT clear the newer v8/key8
+  // outstanding identity; only the completing request's own identity clears.
+  it('stale completion does not clear a newer pending identity', () => {
+    window.localStorage.clear();
+    const newer = resolvePendingExecution({ jobId: JOB_ID, planVersion: '8' });
+    clearPendingExecution({
+      jobId: JOB_ID,
+      planVersion: '7',
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+    });
+    expect(loadPendingExecution({ jobId: JOB_ID })).toEqual(newer);
+    clearPendingExecution({
+      jobId: JOB_ID,
+      planVersion: newer.planVersion,
+      idempotencyKey: newer.idempotencyKey,
+    });
+    expect(loadPendingExecution({ jobId: JOB_ID })).toBeNull();
+  });
+
+  // Round-15 (#9): when the outstanding identity cannot be persisted,
+  // execution must NOT dispatch (fail closed) — a lost response could
+  // otherwise never replay under the original key. The deterministic
+  // key is re-derived identically on retry.
+  it('does not dispatch when the pending identity cannot be persisted', async () => {
+    window.localStorage.clear();
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new Error('storage unavailable');
+    });
+    try {
+      const user = userEvent.setup();
+      const completed = makeJob({ status: 'Completed', planVersion: '7' });
+      const executeScanJobPlan = vi.fn<SweeperClient['executeScanJobPlan']>(async () => ({
+        jobId: JOB_ID,
+        planVersion: '8',
+        idempotencyKey: 'exec-key',
+        replayed: false,
+        results: [],
+      }));
+      render(
+        <AgentScanJobs
+          client={clientWith({
+            listScanJobs: vi.fn(async () => [completed]),
+            executeScanJobPlan,
+          })}
+        />,
+      );
+      expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+      await user.click(screen.getByRole('button', { name: /execute plan/i }));
+      expect(await screen.findByText(/could not be persisted/i)).toBeTruthy();
+      expect(executeScanJobPlan).not.toHaveBeenCalled();
+    } finally {
+      setItem.mockRestore();
+      window.localStorage.clear();
+    }
+  });
+
+  // Round-13 (#9): an execution dispatched at v7 that COMPLETES
+  // (advancing the plan to v8) before the GUI receives the result
+  // must replay with the ORIGINAL v7 key after a close/reopen — not
+  // derive a fresh v8 key that re-runs removal against deleted files.
+  it('reuses the persisted execution key across reopen when the plan version advanced', async () => {
+    window.localStorage.clear();
+    const user = userEvent.setup();
+    const atV7 = makeJob({ status: 'Completed', planVersion: '7' });
+    const neverResolves = new Promise<Awaited<ReturnType<SweeperClient['executeScanJobPlan']>>>(() => {});
+    const firstExecute = vi.fn<SweeperClient['executeScanJobPlan']>(() => neverResolves);
+    const first = render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [atV7]),
+          executeScanJobPlan: firstExecute,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    await waitFor(() => expect(firstExecute).toHaveBeenCalledTimes(1));
+    expect(firstExecute.mock.calls[0]).toEqual([
+      JOB_ID,
+      '7',
+      stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+    ]);
+    //-close/reopen: execution completed server-side meanwhile, so the
+    // job list now presents v8.
+    first.unmount();
+    const atV8 = makeJob({ status: 'Completed', planVersion: '8' });
+    const secondExecute = vi.fn<SweeperClient['executeScanJobPlan']>(async () => ({
+      jobId: JOB_ID,
+      planVersion: '8',
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+      replayed: true,
+      results: [{ itemId: 'item-1', status: 'deleted', reason: null }],
+    }));
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [atV8]),
+          executeScanJobPlan: secondExecute,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    await waitFor(() => expect(secondExecute).toHaveBeenCalledTimes(1));
+    expect(secondExecute.mock.calls[0]).toEqual([
+      JOB_ID,
+      '7',
+      stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+    ]);
+  });
+
+  // Round-13 (#9): once the GUI RECEIVES the result the persisted key
+  // is cleared, so the next (new-version) execution derives fresh.
+  it('clears the persisted execution key after the result arrives', async () => {
+    window.localStorage.clear();
+    const user = userEvent.setup();
+    const atV7 = makeJob({ status: 'Completed', planVersion: '7' });
+    const atV8 = makeJob({ status: 'Completed', planVersion: '8' });
+    const listScanJobs = vi
+      .fn<SweeperClient['listScanJobs']>()
+      .mockResolvedValueOnce([atV7])
+      .mockResolvedValue([atV8]);
+    const executeScanJobPlan = vi.fn<SweeperClient['executeScanJobPlan']>(async () => ({
+      jobId: JOB_ID,
+      planVersion: '8',
+      idempotencyKey: stableExecutionKey({ jobId: JOB_ID, planVersion: '7' }),
+      replayed: false,
+      results: [{ itemId: 'item-1', status: 'deleted', reason: null }],
+    }));
+    render(<AgentScanJobs client={clientWith({ listScanJobs, executeScanJobPlan })} />);
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/1 deleted/)).toBeTruthy();
+    // The reload after the result presents v8; executing again must
+    // use the fresh v8 identity (the v7 entry was cleared on receipt).
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    await waitFor(() => expect(executeScanJobPlan).toHaveBeenCalledTimes(2));
+    expect(executeScanJobPlan.mock.calls[1]).toEqual([
+      JOB_ID,
+      '8',
+      stableExecutionKey({ jobId: JOB_ID, planVersion: '8' }),
+    ]);
   });
 
   it('shows an empty state when there are no jobs', async () => {

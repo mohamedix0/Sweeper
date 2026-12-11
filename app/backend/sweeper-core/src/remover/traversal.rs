@@ -57,6 +57,10 @@ pub(super) struct ContentsState {
     /// entirely skipped reports Skipped instead of a fabricated `Deleted(0)`.
     /// A genuinely empty root records nothing here.
     skipped_reason: Option<String>,
+    /// Structured kind of the first skip (round-15 #5), carried to the
+    /// root result so an attempted-delete failure in a child is never
+    /// flattened into a generic skip (and vice versa).
+    skipped_kind: super::ItemOutcomeKind,
 }
 
 impl ContentsState {
@@ -68,13 +72,30 @@ impl ContentsState {
             postorder: Vec::new(),
             root_key: norm_path_key(Path::new(root)),
             skipped_reason: None,
+            skipped_kind: super::ItemOutcomeKind::SkippedOther,
         }
     }
 
     /// Record the first skip reason. Later skips never overwrite it.
     pub(super) fn record_skipped(&mut self, reason: String) {
-        if self.skipped_reason.is_none() {
+        self.record_skipped_with_kind(reason, super::ItemOutcomeKind::SkippedOther);
+    }
+
+    /// Record the first skip with its structured kind. An
+    /// `AttemptedDeleteFailed` kind takes precedence over any earlier
+    /// ordinary skip (round-16 #1), retaining its matching reason, so
+    /// child order can never mask an attempted-deletion failure as a
+    /// deliberate skip. Ordinary kinds keep first-skip behavior.
+    pub(super) fn record_skipped_with_kind(
+        &mut self,
+        reason: String,
+        kind: super::ItemOutcomeKind,
+    ) {
+        let attempted_precedence = kind == super::ItemOutcomeKind::AttemptedDeleteFailed
+            && self.skipped_kind != super::ItemOutcomeKind::AttemptedDeleteFailed;
+        if self.skipped_reason.is_none() || attempted_precedence {
             self.skipped_reason = Some(reason);
+            self.skipped_kind = kind;
         }
     }
 
@@ -84,9 +105,13 @@ impl ContentsState {
     /// reported as Skipped with that reason. `deleted_any` (not a zero byte
     /// count) distinguishes this from a zero-byte file that was really removed:
     /// a genuinely empty root has no skip reason and still finalizes as
-    /// `Deleted(0)`.
+    /// `Deleted(0)`. An attempted-delete failure is the exception
+    /// (round-20 MAJOR-1): it reports Skipped with its structured kind and
+    /// the partial deleted bytes REGARDLESS of `deleted_any`, so a deleted
+    /// sibling can never mask a failed delete attempt as a full success.
     pub(super) fn final_outcome(&self) -> CleanContentsResult {
-        if !self.deleted_any {
+        let attempted_failed = self.skipped_kind == super::ItemOutcomeKind::AttemptedDeleteFailed;
+        if attempted_failed || !self.deleted_any {
             if let Some(reason) = &self.skipped_reason {
                 return self.skipped(reason.clone());
             }
@@ -108,7 +133,7 @@ impl ContentsState {
 
     pub(super) fn skipped(&self, reason: String) -> CleanContentsResult {
         CleanContentsResult {
-            outcome: ProcessOutcome::Skipped(reason, self.deleted_bytes),
+            outcome: ProcessOutcome::Skipped(reason, self.deleted_bytes, self.skipped_kind),
             root_mutated: self.root_mutated(),
             deleted_any: self.deleted_any,
         }
@@ -307,7 +332,9 @@ fn delete_and_apply(
             }
         }
         ProcessOutcome::Aborted(reason, _) => return Ok(Some(req.state.aborted(reason))),
-        ProcessOutcome::Skipped(reason, _) => req.state.record_skipped(reason),
+        ProcessOutcome::Skipped(reason, _, kind) => {
+            req.state.record_skipped_with_kind(reason, kind)
+        }
     }
     Ok(None)
 }
@@ -788,5 +815,123 @@ fn get_handle_logical_size(
         Ok(Some(0))
     } else {
         Ok(Some(inspection.size))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContentsState;
+    use crate::remover::ItemOutcomeKind;
+
+    fn root_skip(state: &ContentsState) -> (String, ItemOutcomeKind) {
+        match state.final_outcome().outcome {
+            super::ProcessOutcome::Skipped(reason, _, kind) => (reason, kind),
+            _ => panic!("expected root Skipped outcome"),
+        }
+    }
+
+    /// Round-16 (#1): an earlier ordinary skip must not mask a later
+    /// attempted-delete failure in the root aggregation.
+    #[test]
+    fn locked_then_attempted_delete_failure_root_is_attempted() {
+        let mut state = ContentsState::new("C:\\Temp\\root");
+        state.record_skipped_with_kind("locked A".into(), ItemOutcomeKind::Locked);
+        state.record_skipped_with_kind(
+            "delete failed: access denied B".into(),
+            ItemOutcomeKind::AttemptedDeleteFailed,
+        );
+        let (reason, kind) = root_skip(&state);
+        assert_eq!(kind, ItemOutcomeKind::AttemptedDeleteFailed);
+        assert!(
+            reason.contains("delete failed"),
+            "reason follows kind: {reason}"
+        );
+    }
+
+    /// Round-16 (#1): attempted-delete failure first still wins over a
+    /// later ordinary skip, regardless of child order.
+    #[test]
+    fn attempted_delete_failure_then_locked_root_is_attempted() {
+        let mut state = ContentsState::new("C:\\Temp\\root");
+        state.record_skipped_with_kind(
+            "delete failed: access denied B".into(),
+            ItemOutcomeKind::AttemptedDeleteFailed,
+        );
+        state.record_skipped_with_kind("locked A".into(), ItemOutcomeKind::Locked);
+        let (reason, kind) = root_skip(&state);
+        assert_eq!(kind, ItemOutcomeKind::AttemptedDeleteFailed);
+        assert!(
+            reason.contains("delete failed"),
+            "reason follows kind: {reason}"
+        );
+    }
+
+    /// Round-16 (#1): with no attempted-delete failure, ordinary
+    /// first-skip behavior is unchanged.
+    #[test]
+    fn all_locked_root_stays_locked_with_first_reason() {
+        let mut state = ContentsState::new("C:\\Temp\\root");
+        state.record_skipped_with_kind("locked A".into(), ItemOutcomeKind::Locked);
+        state.record_skipped_with_kind("locked B".into(), ItemOutcomeKind::Locked);
+        let (reason, kind) = root_skip(&state);
+        assert_eq!(kind, ItemOutcomeKind::Locked);
+        assert!(reason.contains("locked A"), "first skip wins: {reason}");
+    }
+
+    fn root_skip_bytes(state: &ContentsState) -> (u64, ItemOutcomeKind) {
+        match state.final_outcome().outcome {
+            super::ProcessOutcome::Skipped(_, bytes, kind) => (bytes, kind),
+            _ => panic!("expected root Skipped outcome"),
+        }
+    }
+
+    /// Round-20 (MAJOR-1): a deleted sibling must not mask a later
+    /// attempted-delete failure — the root reports Skipped with the
+    /// AttemptedDeleteFailed kind and the partial deleted bytes.
+    #[test]
+    fn deleted_then_attempted_failure_root_is_attempted_with_partial_bytes() {
+        let mut state = ContentsState::new("C:\\Temp\\root");
+        state.deleted_bytes = 11;
+        state.deleted_any = true;
+        state.record_skipped_with_kind(
+            "Skipped: delete failed: access denied (os error 5)".into(),
+            ItemOutcomeKind::AttemptedDeleteFailed,
+        );
+        assert_eq!(
+            root_skip_bytes(&state),
+            (11, ItemOutcomeKind::AttemptedDeleteFailed)
+        );
+        assert!(state.final_outcome().deleted_any);
+    }
+
+    /// Round-20 (MAJOR-1): attempted-delete failure first, deleted
+    /// sibling after — same Skipped/Attempted root, order-independent.
+    #[test]
+    fn attempted_failure_then_deleted_root_is_attempted_with_partial_bytes() {
+        let mut state = ContentsState::new("C:\\Temp\\root");
+        state.record_skipped_with_kind(
+            "Skipped: delete failed: access denied (os error 5)".into(),
+            ItemOutcomeKind::AttemptedDeleteFailed,
+        );
+        state.deleted_bytes = 11;
+        state.deleted_any = true;
+        assert_eq!(
+            root_skip_bytes(&state),
+            (11, ItemOutcomeKind::AttemptedDeleteFailed)
+        );
+        assert!(state.final_outcome().deleted_any);
+    }
+
+    /// Round-20 (MAJOR-1): with every entry deleted and no attempted
+    /// failure, the root still finalizes as Deleted with its bytes.
+    #[test]
+    fn all_deleted_root_stays_deleted_with_bytes() {
+        let mut state = ContentsState::new("C:\\Temp\\root");
+        state.deleted_bytes = 11;
+        state.deleted_any = true;
+        assert!(matches!(
+            state.final_outcome().outcome,
+            super::ProcessOutcome::Deleted(11)
+        ));
     }
 }

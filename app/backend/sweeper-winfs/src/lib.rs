@@ -10,7 +10,11 @@ pub mod elevation;
 pub mod elevation_relaunch;
 
 pub use drives::fixed_drive_letters;
-pub use elevation::is_process_elevated;
+pub use elevation::{
+    current_process_creation_token, is_process_elevated, process_instance_liveness,
+    process_is_alive, process_liveness, CreationToken, ProcessId, ProcessInstanceLiveness,
+    ProcessLiveness,
+};
 pub use elevation_relaunch::{
     acquire_single_instance, relaunch_current_exe_elevated, RelaunchOutcome, SingleInstanceGuard,
 };
@@ -1170,6 +1174,11 @@ pub fn is_not_found(code: u32) -> bool {
 /// Return `true` if an open-for-delete error likely indicates a lock/sharing conflict.
 pub fn is_lock_like_error(code: u32) -> bool {
     is_sharing_violation(code)
+}
+
+/// Return `true` if the Win32 error is ERROR_ACCESS_DENIED (5).
+pub fn is_access_denied(code: u32) -> bool {
+    code == ERROR_ACCESS_DENIED
 }
 
 /// Retire (delete) a single Sweeper journal/log file within `logs_dir`.

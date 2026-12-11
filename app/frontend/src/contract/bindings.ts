@@ -172,7 +172,7 @@ async revokePairing(args: { pairingId: string }) : Promise<Result<null, Contract
     else return { status: "error", error: e  as any };
 }
 },
-async listScanJobs() : Promise<Result<({ jobId: string; principalName: string; profile: string; status: ScanJobStatusDto; includesCScan: boolean; scopeLabels: string[]; createdAtUnixSecs: string; updatedAtUnixSecs: string; completedTargets: number; totalTargets: number; scannedItems: string; scannedBytes: string; cancelRequested: boolean; failureReason: string | null; totalItemCount: string; totalSkippedCount: string; totalSizeBytes: string; categories: ScanJobCategoryDto[] })[], ContractError>> {
+async listScanJobs() : Promise<Result<({ jobId: string; principalName: string; profile: string; status: ScanJobStatusDto; includesCScan: boolean; scopeLabels: string[]; createdAtUnixSecs: string; updatedAtUnixSecs: string; completedTargets: number; totalTargets: number; scannedItems: string; scannedBytes: string; cancelRequested: boolean; failureReason: string | null; totalItemCount: string; totalSkippedCount: string; totalSizeBytes: string; categories: ScanJobCategoryDto[]; planVersion?: string | null })[], ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("list_scan_jobs") };
 } catch (e) {
@@ -188,9 +188,49 @@ async getScanJobReport(args: { jobId: string; limit: number; cursor: string | nu
     else return { status: "error", error: e  as any };
 }
 },
-async cancelScanJob(args: { jobId: string }) : Promise<Result<{ jobId: string; principalName: string; profile: string; status: ScanJobStatusDto; includesCScan: boolean; scopeLabels: string[]; createdAtUnixSecs: string; updatedAtUnixSecs: string; completedTargets: number; totalTargets: number; scannedItems: string; scannedBytes: string; cancelRequested: boolean; failureReason: string | null; totalItemCount: string; totalSkippedCount: string; totalSizeBytes: string; categories: ScanJobCategoryDto[] }, ContractError>> {
+async cancelScanJob(args: { jobId: string }) : Promise<Result<{ jobId: string; principalName: string; profile: string; status: ScanJobStatusDto; includesCScan: boolean; scopeLabels: string[]; createdAtUnixSecs: string; updatedAtUnixSecs: string; completedTargets: number; totalTargets: number; scannedItems: string; scannedBytes: string; cancelRequested: boolean; failureReason: string | null; totalItemCount: string; totalSkippedCount: string; totalSizeBytes: string; categories: ScanJobCategoryDto[]; planVersion?: string | null }, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("cancel_scan_job", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getTrustPolicy() : Promise<Result<{ pairingId: string; principalName: string; category: string; risk: string; scope: string; agentApprovalSufficient: boolean }[], ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_trust_policy") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async updateTrustPolicy(args: { rules: { pairingId: string; principalName: string; category: string; risk: string; scope: string; agentApprovalSufficient: boolean }[] }) : Promise<Result<{ pairingId: string; principalName: string; category: string; risk: string; scope: string; agentApprovalSufficient: boolean }[], ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_trust_policy", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listPendingNotifications() : Promise<Result<{ notificationId: string; jobId: string; itemId: string; pairingId: string; principalName: string; category: string; label: string; risk: RiskDto; reason: string; status: string; createdAtUnixSecs: string }[], ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_pending_notifications") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async resolvePendingNotification(args: { notificationId: string; approve: boolean }) : Promise<Result<{ notificationId: string; jobId: string; itemId: string; pairingId: string; principalName: string; category: string; label: string; risk: RiskDto; reason: string; status: string; createdAtUnixSecs: string }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("resolve_pending_notification", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async executeScanJobPlan(args: { jobId: string; planVersion: string; idempotencyKey: string }) : Promise<Result<{ jobId: string; planVersion: string; idempotencyKey: string; replayed: boolean; results: PlanExecutionItemDto[] }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("execute_scan_job_plan", args) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -379,6 +419,23 @@ export type PairingStatusDto =
  * The one-time code expired before redemption.
  */
 "Expired"
+
+/**
+ * Per-item outcome of a plan execution (#194).
+ */
+export type PlanExecutionItemDto = { 
+/**
+ * Item this outcome concerns.
+ */
+itemId: string; 
+/**
+ * `deleted` / `skipped` / `failed`.
+ */
+status: string; 
+/**
+ * Fixed reason code when not deleted.
+ */
+reason: string | null }
 
 /**
  * Per-target breakdown entry in preview.

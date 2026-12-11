@@ -2,6 +2,7 @@
 //! parameter/result shapes crossing the store boundary. No logic beyond
 //! the status predicates/labels lives here.
 
+use std::fmt;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,37 @@ pub struct StoredReportItem {
     pub eligible: bool,
     /// Local path — local store only, never sent to an agent host.
     pub local_path: String,
+    /// Resolved target root containing this item (or the item itself for
+    /// root-style items) — local store only. Empty for legacy/handcrafted
+    /// records, which execution then skips fail-closed.
+    #[serde(default)]
+    pub target_root: String,
+    /// Scan-time last-write time (unix seconds), when observed.
+    #[serde(default)]
+    pub mtime_unix_secs: Option<u64>,
+    /// Scan-time filesystem identity (volume serial + file index) bound at
+    /// scan completion; execution revalidates it on the opened handle.
+    /// `None` skips execution fail-closed rather than deleting unverified.
+    #[serde(default)]
+    pub file_identity: Option<StoredFileIdentity>,
+}
+
+/// Serializable scan-time filesystem identity stored beside a report item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredFileIdentity {
+    /// Volume serial number.
+    pub volume_serial: u32,
+    /// 64-bit file index.
+    pub file_index: u64,
+}
+
+impl From<StoredFileIdentity> for sweeper_core::remover::FileIdentity {
+    fn from(stored: StoredFileIdentity) -> Self {
+        Self {
+            volume_serial: stored.volume_serial,
+            file_index: stored.file_index,
+        }
+    }
 }
 
 /// One durable profile-scan job.
@@ -218,6 +250,77 @@ pub fn next_report_cursor(
     (next_offset < total).then(|| next_offset.to_string())
 }
 
+/// Which surface claimed an execution: the local GUI (`gui`, local user)
+/// or the daemon serving a paired host (`daemon`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimOwnerKind {
+    /// Claimed by a local GUI execution.
+    Gui,
+    /// Claimed by a daemon (paired-host) execution.
+    Daemon,
+}
+
+impl ClaimOwnerKind {
+    /// Owner-aware recovery instruction appended to `AbandonFailed`:
+    /// only restarting the CLAIMING application releases a held claim
+    /// (the startup sweep reclaims a dead owner's claim), and the retry
+    /// must use the ORIGINAL idempotency key so recorded outcomes replay
+    /// instead of removal re-running. A fresh key cannot release a held
+    /// claim and, after abandonment, would re-execute.
+    pub fn recovery_hint(self) -> &'static str {
+        match self {
+            Self::Gui => "close and reopen the GUI, then retry with the original idempotency key",
+            Self::Daemon => "restart the daemon, then retry with the original idempotency key",
+        }
+    }
+
+    /// Guidance for a LIVE in-progress claim (round-13 #8 + round-15
+    /// #6): the claim may be a healthy running execution, so callers
+    /// WAIT and retry FIRST. If the claim remains stuck — e.g. the
+    /// owning GUI died mid-execution and no sweep has run — the
+    /// fallback names the owning application to restart (its startup
+    /// sweep reclaims the dead owner). No idempotency-key demand here:
+    /// several guarded operations (e.g. pending resolution) carry no
+    /// key at all. Execution retries use [`Self::execution_wait_hint`].
+    pub fn wait_hint(self) -> &'static str {
+        match self {
+            Self::Gui => {
+                "wait for the running execution to finish, then retry; \
+                 if the claim remains stuck, close and reopen the GUI"
+            }
+            Self::Daemon => {
+                "wait for the running execution to finish, then retry; \
+                 if the claim remains stuck, restart the daemon"
+            }
+        }
+    }
+
+    /// [`Self::wait_hint`] for an EXECUTION retry (round-15 #6): the
+    /// retry must reuse the ORIGINAL idempotency key so preserved
+    /// outcomes replay instead of removal re-running.
+    pub fn execution_wait_hint(self) -> &'static str {
+        match self {
+            Self::Gui => {
+                "wait for the running execution to finish, then retry with the original \
+                 idempotency key; if the claim remains stuck, close and reopen the GUI \
+                 and retry with the original idempotency key"
+            }
+            Self::Daemon => {
+                "wait for the running execution to finish, then retry with the original \
+                 idempotency key; if the claim remains stuck, restart the daemon \
+                 and retry with the original idempotency key"
+            }
+        }
+    }
+}
+
+impl fmt::Display for ClaimOwnerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.recovery_hint())
+    }
+}
+
 /// Job-store errors. Messages are fixed categories only: no paths, secrets,
 /// or OS detail ever cross this boundary.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -226,8 +329,65 @@ pub enum JobError {
     #[error("scan job not found")]
     NotFound,
     /// Caller-supplied input failed validation (fixed category only).
-    #[error("invalid limit")]
+    #[error("invalid input")]
     InvalidInput,
+    /// The submitted plan version is stale; nothing was executed. Carries
+    /// the current version so callers can re-read and resubmit (#194).
+    #[error("stale plan")]
+    StalePlan {
+        /// Current plan version.
+        current_version: u64,
+    },
+    /// An idempotency key was reused with a different payload.
+    #[error("idempotency conflict")]
+    IdempotencyConflict,
+    /// An execution is already in progress for this plan. The claim
+    /// may be LIVE and healthy, so guidance is wait-and-retry
+    /// (round-13 #8); the claiming surface rides along for callers
+    /// that need to distinguish surfaces.
+    #[error("execution in progress")]
+    ExecutionInProgress {
+        /// Surface that holds the live claim.
+        owner_kind: ClaimOwnerKind,
+    },
+    /// Execution failed after claiming (runner panic, or completion
+    /// failed with outcomes checkpoint-preserved); the claim was
+    /// abandoned, but outcomes may have been recorded on it — retry
+    /// with the ORIGINAL idempotency key so a preserved outcome
+    /// replays instead of removal re-running (round-10 #13). With NO
+    /// recorded checkpoint the failure is the terminal
+    /// `OutcomesUnrecorded` instead (round-17).
+    #[error("execution failed; retry with the original idempotency key")]
+    ExecutionFailed,
+    /// Removal ran but its outcomes were never durably recorded, so
+    /// the original-key claim cannot be replayed and must never
+    /// reactivate into a fresh removal (round-16 #2). TERMINAL for
+    /// that key: retrying it returns this same error forever, so the
+    /// guidance names the situation honestly (removal may have
+    /// occurred; rescan before a new decision) and carries NO
+    /// original-key retry hint.
+    #[error(
+        "execution outcomes were not recorded; removal may have occurred and cannot be replayed; rescan before making a new decision"
+    )]
+    OutcomesUnrecorded,
+    /// Execution failed and abandoning its claim ALSO failed: the claim
+    /// may still be held, so no release/fresh-key claim is made. The
+    /// recovery names the claiming application (restart it via its
+    /// startup sweep) and requires the original idempotency key.
+    #[error("execution failed; the claim may still be held: {owner_kind}")]
+    AbandonFailed {
+        /// Surface that claimed the held execution.
+        owner_kind: ClaimOwnerKind,
+    },
+    /// Decisions/execution require a completed job (plan).
+    #[error("job not completed")]
+    JobNotCompleted,
+    /// Execution settings could not be read faithfully (the loader
+    /// reported a failure or an invalid-field fallback): fresh execution
+    /// refuses rather than silently running on default tier/min-age/
+    /// custom-path policy. Recorded-result replay is exempt.
+    #[error("settings could not be read; execution refused until settings can be read")]
+    SettingsUnavailable,
     /// Persistence failed (sanitized).
     #[error("failed to persist scan job state")]
     PersistFailed,

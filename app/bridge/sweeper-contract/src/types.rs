@@ -651,6 +651,14 @@ pub struct ScanJobDto {
     pub total_size_bytes: U64String,
     /// Per-category summaries.
     pub categories: Vec<ScanJobCategoryDto>,
+    /// Current plan version (decimal string): decision submission and
+    /// execution must present this version; it bumps on every recorded
+    /// decision submission, local resolution, and completed execution.
+    /// Absent when no durable version can be handed out (a retained
+    /// terminal outcome whose durable write has not landed, or a failed
+    /// version lookup): absence is never a usable execution token.
+    #[serde(default)]
+    pub plan_version: Option<U64String>,
 }
 
 /// One minimized report item (#193): stable opaque id, category, Risk,
@@ -686,6 +694,83 @@ pub struct ScanReportPageDto {
     pub next_cursor: Option<String>,
     /// Total report items across all pages (decimal string).
     pub total_item_count: U64String,
+}
+
+/// One user-only trust-policy rule (#194), as shown in the GUI matrix.
+/// Written only by GUI commands; MCP exposes no write operation for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustRuleDto {
+    /// Principal (pairing id) the rule applies to.
+    pub pairing_id: String,
+    /// Principal name for display (never an authorization input).
+    pub principal_name: String,
+    /// Target category id, or `*`.
+    pub category: String,
+    /// Risk label (`Safe`/`Caution`/`Unknown`/`Protected`), or `*`.
+    pub risk: String,
+    /// Scope label (job profile name or a job scope label), or `*`.
+    pub scope: String,
+    /// Whether the agent's approval alone is sufficient for this class.
+    pub agent_approval_sufficient: bool,
+}
+
+/// One sensitive item awaiting (or resolved by) local confirmation (#194),
+/// as shown in the GUI notification center. Pending items are never
+/// deleted by timeout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingNotificationDto {
+    /// Notification handle (resolution addresses this, never a path).
+    pub notification_id: String,
+    /// Job (plan) the item belongs to.
+    pub job_id: String,
+    /// Item awaiting confirmation (opaque id).
+    pub item_id: String,
+    /// Owning principal (pairing id).
+    pub pairing_id: String,
+    /// Owning principal name.
+    pub principal_name: String,
+    /// Item category (Target id).
+    pub category: String,
+    /// Non-sensitive item label.
+    pub label: String,
+    /// Item risk classification.
+    pub risk: RiskDto,
+    /// Fixed reason code (`agent_approval_insufficient`).
+    pub reason: String,
+    /// `pending` / `approved_locally` / `rejected_locally`.
+    pub status: String,
+    /// Creation time as unix seconds (decimal string).
+    pub created_at_unix_secs: U64String,
+}
+
+/// Per-item outcome of a plan execution (#194).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanExecutionItemDto {
+    /// Item this outcome concerns.
+    pub item_id: String,
+    /// `deleted` / `skipped` / `failed`.
+    pub status: String,
+    /// Fixed reason code when not deleted.
+    pub reason: Option<String>,
+}
+
+/// Recorded result of executing a plan (#194), per item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanExecutionDto {
+    /// Job (plan) executed.
+    pub job_id: String,
+    /// Plan version the execution claimed (decimal string).
+    pub plan_version: U64String,
+    /// Idempotency key used.
+    pub idempotency_key: String,
+    /// Whether this is a recorded replay (no removal re-ran).
+    pub replayed: bool,
+    /// Per-item outcomes covering every plan item, in plan order.
+    pub results: Vec<PlanExecutionItemDto>,
 }
 
 /// Structured contract error variants (no internal paths or stack traces).

@@ -22,6 +22,7 @@ function makeJob(overrides: Partial<MockJob> = {}): MockJob {
     totalItemCount: '3',
     totalSkippedCount: '0',
     totalSizeBytes: '600',
+    planVersion: '1',
     categories: [],
   };
   return {

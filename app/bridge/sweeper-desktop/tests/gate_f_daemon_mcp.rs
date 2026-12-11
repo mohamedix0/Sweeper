@@ -67,16 +67,20 @@ fn assert_listed_tool_names<'a>(
             "sweeper_get_scan_job",
             "sweeper_get_scan_report",
             "sweeper_cancel_scan_job",
+            "sweeper_submit_decisions",
+            "sweeper_execute_plan",
+            "sweeper_get_effective_permissions",
         ],
-        "exactly the status and scan-job tools may be listed: {body}"
+        "exactly the status, scan-job, and #194 decision tools may be listed: {body}"
     );
     names
 }
 
-/// No decision-execution or deletion capability is advertised (#194 owns
-/// decisions/execution; #193 is read-only scan + report + cancel). The
-/// scan covers DESCRIPTIONS as well as names, with negation-aware
-/// matching so honest "never deletes"-style wording cannot false-trip.
+/// No raw clean/delete capability is advertised: the #194 decision and
+/// execution tools are the only removal-shaped surface, and they execute
+/// only previously approved, revalidated plan items — never a free-form
+/// path deletion. The scan covers DESCRIPTIONS as well as names, with
+/// negation-aware matching so honest wording cannot false-trip.
 fn assert_no_dangerous_capability_advertised(tools: &[serde_json::Value], names: &[&str]) {
     let descriptions: Vec<&str> = tools
         .iter()
@@ -91,7 +95,7 @@ fn assert_no_dangerous_capability_advertised(tools: &[serde_json::Value], names:
             description
         })
         .collect();
-    for dangerous in ["clean", "delete", "execute", "approve", "decision"] {
+    for dangerous in ["clean", "delete"] {
         assert!(
             !names.iter().any(|name| name.contains(dangerous)),
             "tools/list must not advertise a {dangerous} capability: {names:?}"
@@ -119,10 +123,11 @@ fn redeem_list_host(fx: &Fixture) -> String {
 }
 
 #[test]
-fn tools_list_returns_status_and_scan_job_tools_only() {
+fn tools_list_returns_status_scan_job_and_decision_tools() {
     let fx = make_fixture();
 
-    // Unauthenticated discovery exposes exactly the status + #193 job tools.
+    // Unauthenticated discovery exposes exactly the status + #193 job tools
+    // plus the #194 decision/execution/permissions tools (no trust write).
     let body = fetch_tools_list(fx.addr, None, "tools/list");
     let tools = body["result"]["tools"].as_array().expect("tools array");
     let names = assert_listed_tool_names(tools, &body);
@@ -132,7 +137,7 @@ fn tools_list_returns_status_and_scan_job_tools_only() {
     let credential = redeem_list_host(&fx);
     let body = fetch_tools_list(fx.addr, Some(&credential), "authenticated tools/list");
     let tools = body["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 5, "exactly five tools may be listed: {body}");
+    assert_eq!(tools.len(), 8, "exactly eight tools may be listed: {body}");
 }
 
 #[test]

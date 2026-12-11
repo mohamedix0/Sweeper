@@ -17,13 +17,23 @@ use sweeper_core::settings::SweeperSettings;
 
 use crate::clock::Clock;
 use crate::jobs::{
-    config_fingerprint, effective_settings_with_system_anchor, job_json, minimized_item_json,
-    profile_by_name, CancelJobRequest, CategorySummary, CreateJobParams, FinishJobParams, JobError,
-    JobOutcome, JobProgress, JobStore, ReportPageQuery, StoredReportItem,
+    config_fingerprint, decision_submission_json, effective_settings_with_system_anchor,
+    execute_plan, job_json, minimized_item_json, plan_execution_json, production_clean_runner,
+    profile_by_name, trust_rule_json, CancelJobRequest, CleanRunner, CreateJobParams,
+    ExecutePlanParams, ItemDecisionInput, JobError, JobStore, PlanExecution, ReportPageQuery,
 };
 use crate::pairing::{AuthenticatedPrincipal, PairingError, PairingStore};
 
+use super::settings_provider::clean_sanitized;
+use super::worker::{record_spawn_failure, run_scan_worker, CancelRegistryGuard, ScanWorker};
 use super::SUPPORTED_PROTOCOL_VERSION;
+
+pub use super::settings_provider::{
+    configured_settings_provider, production_system_anchor_provider, settings_provider_for_path,
+    SettingsProvider, SystemAnchorProvider,
+};
+#[cfg(test)]
+use super::target_roots::{completed_report, TargetRootIndex};
 
 /// Injected scan execution seam (production runner in the daemon binary,
 /// canned/blocking runners in tests). Arguments are the profile-effective
@@ -38,22 +48,6 @@ pub type ScanRunner = Arc<
         + Send
         + Sync,
 >;
-
-/// Injected settings source: each job start samples the user's current
-/// settings (the daemon reloads the GUI `settings.json` on every start).
-pub type SettingsProvider = Arc<dyn Fn() -> SweeperSettings + Send + Sync>;
-
-/// Injected system-drive anchor source (#193): each job start samples the
-/// guaranteed Full-profile anchor path from the bridge's system-drive
-/// resolver seam (production reads `SystemDrive` via
-/// `crate::jobs::resolve_system_drive_anchor_path`; tests fake it).
-pub type SystemAnchorProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
-
-/// The production anchor provider: resolves the anchor from the current
-/// process `SystemDrive` environment value.
-pub fn production_system_anchor_provider() -> SystemAnchorProvider {
-    Arc::new(crate::jobs::configured_system_drive_anchor_path)
-}
 
 /// Injected worker-thread spawner seam: production uses the real
 /// `std::thread::Builder`; tests inject a failing spawner to drive the
@@ -70,25 +64,6 @@ pub fn production_thread_spawner() -> ThreadSpawner {
             .name("sweeper-scan-job".to_string())
             .spawn(job)
     })
-}
-
-/// Settings provider reading one explicit settings file through the existing
-/// validated loader (missing/invalid file yields safe defaults).
-pub fn settings_provider_for_path(path: std::path::PathBuf) -> SettingsProvider {
-    Arc::new(move || SweeperSettings::load_untrusted(&path).settings)
-}
-
-/// The daemon binary's settings provider: resolves `settings.json` through
-/// the same shared APPDATA resolver the GUI uses
-/// ([`crate::settings_store::configured_settings_path`]), never beside the
-/// daemon state file — a `SWEEPER_DAEMON_STATE` override relocates state,
-/// not settings, so GUI Custom Paths always reach profile scans. When no
-/// settings path can be derived the provider yields safe defaults.
-pub fn configured_settings_provider() -> SettingsProvider {
-    match crate::settings_store::configured_settings_path() {
-        Some(path) => settings_provider_for_path(path),
-        None => Arc::new(SweeperSettings::default),
-    }
 }
 
 /// The production scan runner: the existing settings-driven scanner with
@@ -132,6 +107,47 @@ pub struct JobComponents {
     pub system_anchor_provider: SystemAnchorProvider,
 }
 
+/// Request to submit per-item decisions for one owned completed plan (#194).
+pub struct SubmitDecisionsRequest<'a> {
+    /// Durable job (plan) handle.
+    pub job_id: &'a str,
+    /// Plan version the caller observed.
+    pub expected_plan_version: u64,
+    /// Client idempotency key.
+    pub idempotency_key: &'a str,
+    /// Per-item decisions (approve/reject/defer by opaque item id).
+    pub decisions: Vec<ItemDecisionInput>,
+    /// Original MCP connection deadline bounding store lock waits.
+    pub lock_deadline: Instant,
+}
+
+/// Request to execute one owned, decided plan (#194).
+pub struct ExecutePlanRequest<'a> {
+    /// Durable job (plan) handle.
+    pub job_id: &'a str,
+    /// Plan version the caller observed.
+    pub expected_plan_version: u64,
+    /// Client idempotency key for the execution.
+    pub idempotency_key: &'a str,
+    /// Original MCP connection deadline bounding store lock waits.
+    pub lock_deadline: Instant,
+}
+
+/// Why a decision/execution service operation failed (fixed categories).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionServiceError {
+    /// The principal lacks the required scope (`decisions`/`execute`).
+    InsufficientScope,
+    /// Store-level failure (stale plan, conflict, not found, ...).
+    Job(JobError),
+}
+
+impl From<JobError> for DecisionServiceError {
+    fn from(error: JobError) -> Self {
+        Self::Job(error)
+    }
+}
+
 /// Request for one minimized, paginated report page of an owned job.
 pub struct ScanReportPageRequest<'a> {
     /// Authenticated principal owning the job.
@@ -158,6 +174,7 @@ pub struct DaemonService<C: Clock> {
     settings_provider: SettingsProvider,
     spawner: ThreadSpawner,
     system_anchor_provider: SystemAnchorProvider,
+    clean_runner: CleanRunner,
     cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
@@ -173,7 +190,7 @@ impl<C: Clock> DaemonService<C> {
             JobComponents {
                 jobs: Arc::new(JobStore::new_in_memory()),
                 runner: production_scan_runner(),
-                settings_provider: Arc::new(SweeperSettings::default),
+                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
                 spawner: production_thread_spawner(),
                 system_anchor_provider: production_system_anchor_provider(),
             },
@@ -202,8 +219,16 @@ impl<C: Clock> DaemonService<C> {
             settings_provider,
             spawner,
             system_anchor_provider,
+            clean_runner: production_clean_runner(),
             cancels: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Override the plan-execution removal seam (tests inject a fake
+    /// runner; production uses the handle-based remover). Consuming builder.
+    pub fn with_clean_runner(mut self, runner: CleanRunner) -> Self {
+        self.clean_runner = runner;
+        self
     }
 
     /// The durable job store behind this service.
@@ -283,9 +308,12 @@ impl<C: Clock> DaemonService<C> {
         {
             return Err(JobStartError::InsufficientScope);
         }
+        // Scan starts keep the loader's safe-defaults behavior on a
+        // failed read (unchanged); only fresh EXECUTION refuses.
+        let sampled = (self.settings_provider)();
         let settings = effective_settings_with_system_anchor(
             profile,
-            &(self.settings_provider)(),
+            &sampled.settings,
             (self.system_anchor_provider)(),
         );
         let fingerprint = config_fingerprint(profile.name, &settings);
@@ -321,7 +349,9 @@ impl<C: Clock> DaemonService<C> {
             Some(&principal.pairing_id),
             Some(lock_deadline),
         )?;
-        Ok(job_json(&job, false))
+        let mut value = job_json(&job, false);
+        value["plan_version"] = json!(self.jobs.plan_version(&job.job_id).unwrap_or(0));
+        Ok(value)
     }
 
     /// One minimized, paginated report page for an owned job.
@@ -348,6 +378,7 @@ impl<C: Clock> DaemonService<C> {
         Ok(json!({
             "job_id": page.job.job_id,
             "status": page.job.status.label(),
+            "plan_version": self.jobs.plan_version(&page.job.job_id).unwrap_or(0),
             "items": items,
             "next_cursor": next_cursor,
             "total_item_count": page.total_item_count.to_string(),
@@ -371,6 +402,99 @@ impl<C: Clock> DaemonService<C> {
         })?;
         self.signal_cancel(job_id);
         Ok(job_json(&job, false))
+    }
+
+    /// The caller's effective permissions (#194): scopes plus the trust
+    /// rules applying to this principal. Read-only — there is intentionally
+    /// no MCP write operation for the user-only trust policy.
+    pub fn effective_permissions(
+        &self,
+        principal: &AuthenticatedPrincipal,
+    ) -> Result<Value, JobError> {
+        let rules = self.jobs.trust_rules()?;
+        let mine: Vec<Value> = rules
+            .iter()
+            .filter(|rule| rule.pairing_id == principal.pairing_id)
+            .map(trust_rule_json)
+            .collect();
+        Ok(json!({
+            "principal_name": principal.principal_name,
+            "pairing_id": principal.pairing_id,
+            "scopes": principal.scopes,
+            "trust_rules": mine,
+        }))
+    }
+
+    /// Submit per-item approve/reject/defer decisions for an owned plan.
+    /// Requires the `decisions` scope, the current plan version, and an
+    /// idempotency key; replays return the recorded result.
+    pub fn submit_decisions(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        request: SubmitDecisionsRequest<'_>,
+    ) -> Result<Value, DecisionServiceError> {
+        if !principal.scopes.iter().any(|scope| scope == "decisions") {
+            return Err(DecisionServiceError::InsufficientScope);
+        }
+        let result = self
+            .jobs
+            .submit_decisions(crate::jobs::SubmitDecisionsParams {
+                job_id: request.job_id,
+                pairing_id: &principal.pairing_id,
+                principal_name: &principal.principal_name,
+                expected_plan_version: request.expected_plan_version,
+                idempotency_key: request.idempotency_key,
+                decisions: request.decisions,
+                now_unix_secs: self.clock.now_unix_secs(),
+                lock_deadline: Some(request.lock_deadline),
+            })?;
+        Ok(decision_submission_json(&result))
+    }
+
+    /// Execute an owned, decided plan through the handle-based remover.
+    /// Requires the `execute` scope; execution revalidates scope,
+    /// classification, filesystem identity, Protected Paths, Link Points,
+    /// cloud placeholders, and Minimum Age before any removal.
+    pub fn execute_plan(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        request: ExecutePlanRequest<'_>,
+    ) -> Result<Value, DecisionServiceError> {
+        if !principal.scopes.iter().any(|scope| scope == "execute") {
+            return Err(DecisionServiceError::InsufficientScope);
+        }
+        let (settings, settings_read_failed) = self.effective_execution_settings();
+        let execution: PlanExecution = execute_plan(
+            &self.jobs,
+            ExecutePlanParams {
+                job_id: request.job_id,
+                pairing_id: Some(&principal.pairing_id),
+                expected_plan_version: request.expected_plan_version,
+                idempotency_key: request.idempotency_key,
+                now_unix_secs: self.clock.now_unix_secs(),
+                lock_deadline: Some(request.lock_deadline),
+                settings,
+                settings_read_failed,
+                runner: &self.clean_runner,
+                journal_base_dir: None,
+                before_run_hook: None,
+            },
+        )?;
+        Ok(plan_execution_json(&execution))
+    }
+
+    /// RAW settings for execution, sampled fresh: Minimum Age and tier
+    /// toggles are re-read at execution time. Profile forcing applies to
+    /// SCAN only — applying it here would resurrect tiers the user has
+    /// disabled on `full` plans and defeat the execution tier check.
+    /// Returns the settings plus whether the load was unfaithful (any
+    /// loader warning: a read failure or an invalid-field fallback), in
+    /// which case fresh execution must refuse rather than run on the
+    /// fallback defaults.
+    fn effective_execution_settings(&self) -> (SweeperSettings, bool) {
+        let sampled = (self.settings_provider)();
+        let read_failed = !sampled.warnings.is_empty();
+        (sampled.settings, read_failed)
     }
 
     fn signal_cancel(&self, job_id: &str) {
@@ -430,285 +554,6 @@ pub enum JobStartError {
     Internal,
 }
 
-/// Record the terminal outcome for a job whose worker thread could not be
-/// spawned by retaining it in memory ONLY: this runs on the start-request
-/// thread, which must return the persisted job handle within the caller's
-/// deadline even when the store is failing — a durable retry here could
-/// stall the request for seconds. Polling reaches the terminal `Failed`
-/// state through the retained overlay, dedupe never resurrects the dead
-/// handle, and the existing flush-on-next-operation / recovery flush
-/// reconciles it durably once the store recovers.
-fn record_spawn_failure(jobs: &JobStore, job_id: &str, now_unix_secs: u64) {
-    jobs.retain_spawn_failure(job_id, now_unix_secs);
-}
-
-/// Releases one cancel-registry entry on drop, including panic unwinds,
-/// so a dead worker can never leave its handle registered.
-struct CancelRegistryGuard {
-    cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
-    job_id: String,
-}
-
-impl Drop for CancelRegistryGuard {
-    fn drop(&mut self) {
-        self.cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.job_id);
-    }
-}
-
-/// Raises the watcher stop flag and joins the watcher on drop, including
-/// panic unwinds, so the watcher can never outlive its worker polling
-/// the store forever.
-struct WatcherGuard {
-    stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
-}
-
-impl WatcherGuard {
-    fn stop_and_join(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
-    }
-}
-
-impl Drop for WatcherGuard {
-    fn drop(&mut self) {
-        self.stop_and_join();
-    }
-}
-
-struct ScanWorker<'a> {
-    job_id: &'a str,
-    jobs: Arc<JobStore>,
-    runner: &'a ScanRunner,
-    settings: &'a SweeperSettings,
-    cancel: Arc<AtomicBool>,
-    now: Arc<dyn Fn() -> u64 + Send + Sync>,
-}
-
-/// How often the cancellation watcher re-reads the persisted cancel flag
-/// while a worker runs. Short enough that a GUI cancel lands promptly even
-/// during progress-silent scanner stretches; long enough that the shared
-/// (file-locked) reload stays cheap.
-const CANCEL_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
-
-/// Spawn the independent cancellation watcher for one worker: it polls the
-/// persisted `cancelRequested` flag on its own cadence and sets the
-/// scanner's cancellation flag, so a GUI-side cancel in another process is
-/// honored even while the scanner emits no progress callbacks (e.g. during
-/// stale-project discovery). The watcher stops when `stop` is raised after
-/// the runner returns; spawn failure simply leaves the progress-callback
-/// poll (below) as the fallback path.
-fn spawn_cancellation_watcher(
-    jobs: Arc<JobStore>,
-    job_id: String,
-    cancel_flag: Arc<AtomicBool>,
-    stop: Arc<AtomicBool>,
-) -> Option<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("sweeper-cancel-watch".to_string())
-        .spawn(move || {
-            while !stop.load(Ordering::Relaxed) {
-                if jobs.is_cancel_requested(&job_id) {
-                    cancel_flag.store(true, Ordering::Relaxed);
-                    break;
-                }
-                std::thread::sleep(CANCEL_POLL_INTERVAL);
-            }
-        })
-        .ok()
-}
-
-/// Worker body: mark running, scan with progress persisted per callback,
-/// then record the terminal outcome. The persisted cancel flag is polled
-/// on every (already throttled) progress callback as a fast path, and
-/// independently by a watcher thread at [`CANCEL_POLL_INTERVAL`] so a
-/// GUI-side cancel in another process is honored at the next safe boundary
-/// even during progress-silent stretches.
-fn run_scan_worker(worker: ScanWorker<'_>) {
-    let now_fn = Arc::clone(&worker.now);
-    // Best-effort Queued -> Running: if this write is dropped transiently
-    // progress callbacks still land (`update_progress` accepts any active
-    // state, Queued included, and its first landed snapshot promotes the
-    // job to Running) and the terminal finish records the outcome — a
-    // dropped mark_running must never abort the scan, so the discard is
-    // deliberate here.
-    let _ = worker.jobs.mark_running(worker.job_id, now_fn());
-    let jobs = Arc::clone(&worker.jobs);
-    let job_id = worker.job_id.to_string();
-    let cancel_flag = Arc::clone(&worker.cancel);
-    let cb_now = Arc::clone(&now_fn);
-    // In-hand copy of the latest progress (`None` until a progress
-    // callback fires): the terminal snapshot `summarize_outcome`
-    // prefers, because the final callback's persist write may have
-    // been dropped transiently while this copy still advanced.
-    let last_progress: Arc<Mutex<Option<JobProgress>>> = Arc::new(Mutex::new(None));
-    let cb_last_progress = Arc::clone(&last_progress);
-    let progress_cb: ScanProgressCallback = Arc::new(move |progress| {
-        if jobs.is_cancel_requested(&job_id) {
-            cancel_flag.store(true, Ordering::Relaxed);
-        }
-        let mapped = JobProgress {
-            completed_targets: progress.completed_targets,
-            total_targets: progress.total_targets,
-            scanned_items: progress.scanned_items,
-            scanned_bytes: progress.scanned_bytes,
-            current_target_name: progress.current_target_name.clone(),
-        };
-        *cb_last_progress.lock().unwrap_or_else(|e| e.into_inner()) = Some(mapped.clone());
-        let _ = jobs.update_progress(&job_id, mapped, cb_now());
-    });
-    let watcher_stop = Arc::new(AtomicBool::new(false));
-    // Drop-guard owns the watcher: its stop flag is raised and the thread
-    // joined on every path out of this function (panic included), not
-    // only on the happy path below.
-    let mut watcher = WatcherGuard {
-        stop: Arc::clone(&watcher_stop),
-        handle: spawn_cancellation_watcher(
-            Arc::clone(&worker.jobs),
-            worker.job_id.to_string(),
-            Arc::clone(&worker.cancel),
-            Arc::clone(&watcher_stop),
-        ),
-    };
-    // A panicking runner must be converted into the ordinary terminal
-    // failure path below (watcher stop, bounded finish, registry release
-    // by the spawner's guard) instead of unwinding past all of it and
-    // stranding the job active. The panic payload is deliberately NOT
-    // read: it can carry local detail that must never be persisted or
-    // surfaced, and `summarize_outcome` maps every `Targets` error to
-    // the fixed `scan_failed` reason.
-    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        (worker.runner)(
-            worker.settings,
-            Arc::clone(&worker.cancel),
-            Some(progress_cb),
-        )
-    })) {
-        Ok(result) => result,
-        Err(_) => Err(ScanError::Targets("scan runner panicked".to_string())),
-    };
-    watcher.stop_and_join();
-    let in_hand_progress = last_progress
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let (outcome, final_progress) =
-        summarize_outcome(&worker.jobs, worker.job_id, result, in_hand_progress);
-    // Bounded retry/backoff on the terminal write happens HERE, inside the
-    // worker, before ownership (the cancel registry entry) is released by
-    // the spawner. If every attempt still fails transiently, the store
-    // retains the outcome in memory — polling reaches the terminal state
-    // and dedupe will not resurrect this handle.
-    let _ = worker.jobs.finish_with_retry(FinishJobParams {
-        job_id: worker.job_id,
-        outcome,
-        progress: final_progress,
-        now_unix_secs: now_fn(),
-    });
-}
-
-fn summarize_outcome(
-    jobs: &JobStore,
-    job_id: &str,
-    result: Result<ScanReport, ScanError>,
-    in_hand_progress: Option<JobProgress>,
-) -> (JobOutcome, JobProgress) {
-    // Prefer the worker's in-hand latest progress whenever a callback
-    // supplied one: the final callback's persist write may have failed
-    // transiently, and a recovered reread would then return the older
-    // persisted snapshot and strand the newer progress. Only scans
-    // that emitted no progress fall back to the persisted record
-    // (internal worker read: no flush-at-start, see
-    // `get_without_flush`); if that reread also fails, default.
-    let progress = match in_hand_progress {
-        Some(progress) => progress,
-        None => match jobs.get_without_flush(job_id, None) {
-            Ok(job) => job.progress,
-            Err(_) => JobProgress::default(),
-        },
-    };
-    match result {
-        Ok(report) => {
-            let completed = completed_report(&report);
-            (
-                JobOutcome::Completed {
-                    categories: completed.categories,
-                    items: completed.items,
-                },
-                progress,
-            )
-        }
-        Err(ScanError::Cancelled) => (JobOutcome::Cancelled, progress),
-        Err(ScanError::Targets(_)) => (JobOutcome::Failed("scan_failed"), progress),
-    }
-}
-
-struct CompletedReport {
-    categories: Vec<CategorySummary>,
-    items: Vec<StoredReportItem>,
-}
-
-fn completed_report(report: &ScanReport) -> CompletedReport {
-    let mut categories = Vec::new();
-    let mut items = Vec::new();
-    for target in &report.targets {
-        let mut skip_codes: Vec<String> = target.skipped_reasons.keys().cloned().collect();
-        // An unscanned target (e.g. a Custom Path that vanished after
-        // settings loaded) carries a diagnostic but no skip code; project
-        // the fixed `target_not_scanned` reason so report consumers can
-        // distinguish it from a successful empty scan. The scanner
-        // diagnostic itself is never propagated — it can contain the path.
-        if !target.scanned && skip_codes.is_empty() {
-            skip_codes.push("target_not_scanned".to_string());
-        }
-        skip_codes.sort();
-        categories.push(CategorySummary {
-            category: target.target_id.clone(),
-            label: target.target_name.clone(),
-            risk: target.risk,
-            size_bytes: target.eligible_bytes,
-            item_count: target.items.len() as u64,
-            skipped_count: target.skipped_count,
-            skip_reason_codes: skip_codes,
-        });
-        for item in &target.items {
-            items.push(StoredReportItem {
-                item_id: opaque_item_id(target, item),
-                category: target.target_id.clone(),
-                label: target.target_name.clone(),
-                risk: target.risk,
-                size_bytes: item.size,
-                reason_codes: item_reason_codes(item.age_eligible),
-                eligible: item.age_eligible,
-                local_path: item.path.clone(),
-            });
-        }
-    }
-    CompletedReport { categories, items }
-}
-
-fn opaque_item_id(
-    target: &sweeper_core::scanner::TargetScanResult,
-    item: &sweeper_core::scanner::ScanItem,
-) -> String {
-    use sha2::{Digest, Sha256};
-    let digest = Sha256::digest(format!("{}|{}", target.target_id, item.id).as_bytes());
-    format!("item-{}", &hex::encode(digest)[..32])
-}
-
-fn item_reason_codes(age_eligible: bool) -> Vec<String> {
-    if age_eligible {
-        vec!["eligible".to_string()]
-    } else {
-        vec!["minimum_age".to_string()]
-    }
-}
-
 /// Extract the credential from a `Bearer` authorization value: the scheme
 /// is matched ASCII case-insensitively and separated from the credential by
 /// the first whitespace run (spaces, tabs, or a mix, of any length). A
@@ -731,9 +576,13 @@ fn unauthorized() -> (u16, Value) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::worker::{run_scan_worker, summarize_outcome, ScanWorker};
     use super::*;
-    use crate::jobs::effective_settings;
+    use crate::jobs::{
+        effective_settings, FinishJobParams, JobOutcome, JobProgress, StoredReportItem,
+    };
     use crate::settings_store::resolve_settings_path;
+    use std::sync::atomic::AtomicUsize;
 
     /// The daemon samples settings through the same APPDATA resolver the GUI
     /// uses: with the daemon-state override pointing at a different directory
@@ -779,6 +628,12 @@ mod tests {
 
         let provider = settings_provider_for_path(resolved);
         let sampled = provider();
+        assert!(
+            sampled.warnings.is_empty(),
+            "clean load: {:?}",
+            sampled.warnings
+        );
+        let sampled = sampled.settings;
         assert_eq!(sampled.custom_paths.len(), 1, "sampled: {sampled:?}");
         assert!(
             sampled.custom_paths[0].ends_with("CustomFixture"),
@@ -795,6 +650,280 @@ mod tests {
         // No cleanup removal here: Gate A forbids fs removal outside the
         // handle-based remover. The empty fixture dir stays under the
         // gitignored target-fallback tree, like the sandbox fixtures.
+    }
+
+    /// The counting no-op clean runner of the settings-failure fixture.
+    fn settings_failure_clean_runner(calls: Arc<AtomicUsize>) -> crate::jobs::CleanRunner {
+        Arc::new(move |_items, _opts| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Ok(sweeper_core::remover::CleanReport {
+                items: Vec::new(),
+                bytes_freed: 0,
+                skipped_count: 0,
+                aborted: false,
+                abort_reason: None,
+                journal_errors: Vec::new(),
+            })
+        })
+    }
+
+    /// The single dummy plan item of the settings-failure fixture.
+    fn settings_failure_item() -> StoredReportItem {
+        StoredReportItem {
+            item_id: "item-1".to_string(),
+            category: "user-temp".to_string(),
+            label: "Temp".to_string(),
+            risk: sweeper_core::Risk::Safe,
+            size_bytes: 10,
+            reason_codes: vec!["eligible".to_string()],
+            eligible: true,
+            local_path: "fixture.tmp".to_string(),
+            target_root: String::new(),
+            mtime_unix_secs: None,
+            file_identity: None,
+        }
+    }
+
+    /// Create, complete, trust-rule, and decide the fixture plan in
+    /// `jobs`; returns its job id and current plan version.
+    fn settings_failure_decided_job(jobs: &JobStore) -> (String, u64) {
+        let (job, _) = jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        jobs.mark_running(&job.job_id, 1000).expect("mark running");
+        jobs.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: JobOutcome::Completed {
+                categories: Vec::new(),
+                items: vec![settings_failure_item()],
+            },
+            progress: JobProgress::default(),
+            now_unix_secs: 1001,
+        })
+        .expect("finish job");
+        let _ = jobs.replace_trust_rules(
+            vec![crate::jobs::TrustRule {
+                pairing_id: "pairing-1".to_string(),
+                category: "user-temp".to_string(),
+                risk: "Safe".to_string(),
+                scope: "*".to_string(),
+                agent_approval_sufficient: true,
+            }],
+            1500,
+        );
+        let version_after_decide = jobs.plan_version(&job.job_id).expect("version");
+        jobs.submit_decisions(crate::jobs::SubmitDecisionsParams {
+            job_id: &job.job_id,
+            pairing_id: "pairing-1",
+            principal_name: "Host",
+            expected_plan_version: version_after_decide,
+            idempotency_key: "decide-1",
+            decisions: vec![crate::jobs::ItemDecisionInput {
+                item_id: "item-1".to_string(),
+                decision: crate::jobs::DecisionKind::Approve,
+            }],
+            now_unix_secs: 1600,
+            lock_deadline: None,
+        })
+        .expect("submit decisions");
+        let version = jobs.plan_version(&job.job_id).expect("version");
+        (job.job_id, version)
+    }
+
+    /// Arrange one daemon service whose settings provider reads `content`
+    /// (or a missing file when `None`) from a temp settings file, plus one
+    /// completed/decided plan. Returns the service, the clean-runner call
+    /// counter, the job id, its plan version, and the tempdir guard.
+    fn settings_failure_service(
+        content: Option<&str>,
+    ) -> (
+        DaemonService<crate::clock::FixedClock>,
+        Arc<AtomicUsize>,
+        String,
+        u64,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().expect("settings tempdir");
+        let path = dir.path().join("settings.json");
+        if let Some(text) = content {
+            std::fs::write(&path, text).expect("write settings");
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let clean_runner = settings_failure_clean_runner(Arc::clone(&calls));
+        let service = DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(2000),
+            JobComponents {
+                jobs: Arc::new(JobStore::new_in_memory()),
+                runner: production_scan_runner(),
+                settings_provider: settings_provider_for_path(path),
+                spawner: production_thread_spawner(),
+                system_anchor_provider: Arc::new(|| None),
+            },
+        )
+        .with_clean_runner(clean_runner);
+        let (job_id, version) = settings_failure_decided_job(service.job_store());
+        (service, calls, job_id, version, dir)
+    }
+
+    #[test]
+    fn execute_refuses_when_settings_cannot_be_read_faithfully() {
+        let principal = AuthenticatedPrincipal {
+            principal_name: "Host".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            scopes: vec!["execute".to_string()],
+        };
+        // Warning-invalid (bad field type fell back to a default):
+        // refuses before the runner. (A CONFIRMED-ABSENT file is the
+        // round-10 #6 first-run case and executes on defaults below.)
+        for content in [Some("{\"min_age_hours\": \"oops\"}"), Some("{not json")] {
+            let (service, calls, job_id, version, _dir) = settings_failure_service(content);
+            let err = service
+                .execute_plan(
+                    &principal,
+                    ExecutePlanRequest {
+                        job_id: &job_id,
+                        expected_plan_version: version,
+                        idempotency_key: "exec-1",
+                        lock_deadline: Instant::now() + std::time::Duration::from_secs(10),
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                err,
+                DecisionServiceError::Job(JobError::SettingsUnavailable),
+                "content {content:?} must refuse execution"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "clean runner must not run on fallback settings"
+            );
+        }
+        // First run (round-10 #6): a confirmed-absent settings file
+        // loads clean defaults and execution proceeds on them (the
+        // dummy item skips fail-closed on its empty root, but no
+        // refusal occurs).
+        let (service, _calls, job_id, version, _dir) = settings_failure_service(None);
+        service
+            .execute_plan(
+                &principal,
+                ExecutePlanRequest {
+                    job_id: &job_id,
+                    expected_plan_version: version,
+                    idempotency_key: "exec-missing",
+                    lock_deadline: Instant::now() + std::time::Duration::from_secs(10),
+                },
+            )
+            .expect("missing settings file executes with defaults");
+        // Clean load (valid object): execution proceeds (the dummy item
+        // skips fail-closed on its empty root, but no refusal occurs).
+        let (service, _calls, job_id, version, _dir) = settings_failure_service(Some("{}"));
+        service
+            .execute_plan(
+                &principal,
+                ExecutePlanRequest {
+                    job_id: &job_id,
+                    expected_plan_version: version,
+                    idempotency_key: "exec-1",
+                    lock_deadline: Instant::now() + std::time::Duration::from_secs(10),
+                },
+            )
+            .expect("clean settings load executes");
+    }
+
+    /// A `C:` fixture path assembled at runtime (Gate A machine-neutrality).
+    fn at_root_path(rest: &str) -> String {
+        format!("{}:\\{rest}", 'C')
+    }
+
+    /// One stale-project scan item at `path`.
+    fn stale_scan_item(id: &str, path: String) -> sweeper_core::scanner::ScanItem {
+        sweeper_core::scanner::ScanItem {
+            id: id.to_string(),
+            target_id: "stale".to_string(),
+            path,
+            file_identity: None,
+            size: 1,
+            mtime_unix_secs: 1000,
+            age_eligible: true,
+        }
+    }
+
+    /// The stale-project target of the distinct-roots test: one resolved
+    /// root per item (root == item path), each duplicated, plus a child
+    /// of `Root3` and one outside item.
+    fn distinct_roots_target() -> sweeper_core::scanner::TargetScanResult {
+        let mut resolved_paths = vec![at_root_path("Roots"), at_root_path("Roots")];
+        let mut items = Vec::new();
+        for i in 0..200 {
+            let root = at_root_path(&format!("Roots\\Root{i}"));
+            resolved_paths.push(root.clone());
+            resolved_paths.push(root.clone());
+            items.push(stale_scan_item(&format!("item-{i}"), root));
+        }
+        items.push(stale_scan_item(
+            "child",
+            at_root_path(r"Roots\Root3\junk.tmp"),
+        ));
+        items.push(stale_scan_item(
+            "outside",
+            format!("{}:\\Elsewhere\\junk.tmp", 'D'),
+        ));
+        sweeper_core::scanner::TargetScanResult {
+            target_id: "stale".to_string(),
+            target_name: "Stale".to_string(),
+            tier: sweeper_core::Tier::Tier3,
+            risk: sweeper_core::Risk::Caution,
+            resolved_paths,
+            scanned: true,
+            status_reason: None,
+            total_bytes: 0,
+            eligible_bytes: 0,
+            file_count: 0,
+            eligible_count: 0,
+            skipped_count: 0,
+            skipped_reasons: std::collections::BTreeMap::new(),
+            skipped_diagnostics: Vec::new(),
+            items,
+        }
+    }
+
+    #[test]
+    fn completed_report_indexes_distinct_roots_once_per_target() {
+        // Stale-project shape: one resolved root per item (root == item
+        // path), with duplicates. The index parses each DISTINCT root
+        // once per target instead of re-parsing every root per item.
+        // Paths assembled at runtime (Gate A machine-neutrality).
+        let target = distinct_roots_target();
+        let index = TargetRootIndex::build(&target);
+        assert_eq!(
+            index.parsed_roots().len(),
+            201,
+            "one parse per distinct root"
+        );
+        assert_eq!(index.exact_roots(), 201);
+        let report = completed_report(&ScanReport {
+            started_unix_secs: 1,
+            min_age_hours: 24,
+            targets: vec![target],
+        });
+        assert_eq!(report.items.len(), 202);
+        for (i, item) in report.items.iter().enumerate().take(200) {
+            assert_eq!(
+                item.target_root,
+                at_root_path(&format!("Roots\\Root{i}")),
+                "item {i}"
+            );
+        }
+        assert_eq!(report.items[200].target_root, at_root_path(r"Roots\Root3"));
+        assert_eq!(report.items[201].target_root, "");
     }
 
     /// The spawn-failure outcome is retained in memory on the request
@@ -861,12 +990,14 @@ mod tests {
             JobComponents {
                 jobs: Arc::new(JobStore::new_in_memory()),
                 runner,
-                settings_provider: Arc::new(|| SweeperSettings {
-                    enable_tier1: false,
-                    enable_tier2: false,
-                    enable_tier3: false,
-                    custom_paths: vec!["configured-marker".to_string()],
-                    ..Default::default()
+                settings_provider: Arc::new(|| {
+                    clean_sanitized(SweeperSettings {
+                        enable_tier1: false,
+                        enable_tier2: false,
+                        enable_tier3: false,
+                        custom_paths: vec!["configured-marker".to_string()],
+                        ..Default::default()
+                    })
                 }),
                 spawner: production_thread_spawner(),
                 system_anchor_provider: anchor_provider,
@@ -947,7 +1078,7 @@ mod tests {
             JobComponents {
                 jobs: Arc::clone(jobs),
                 runner: production_scan_runner(),
-                settings_provider: Arc::new(SweeperSettings::default),
+                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
                 spawner: failing_spawner,
                 system_anchor_provider: Arc::new(|| None),
             },
@@ -1123,7 +1254,7 @@ mod tests {
             JobComponents {
                 jobs: Arc::new(JobStore::new_in_memory()),
                 runner,
-                settings_provider: Arc::new(SweeperSettings::default),
+                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
                 spawner: production_thread_spawner(),
                 system_anchor_provider: Arc::new(|| None),
             },
@@ -1530,5 +1661,365 @@ mod tests {
             crate::jobs::JobStatus::Cancelled,
             "job must land Cancelled"
         );
+    }
+
+    // ---- #194 decisions/trust/execution service tests ----
+
+    fn decision_service(jobs: &Arc<JobStore>) -> DaemonService<crate::clock::FixedClock> {
+        DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(2000),
+            JobComponents {
+                jobs: Arc::clone(jobs),
+                runner: production_scan_runner(),
+                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
+                spawner: production_thread_spawner(),
+                system_anchor_provider: Arc::new(|| None),
+            },
+        )
+    }
+
+    fn decision_principal(scopes: &[&str]) -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            principal_name: "Host".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            scopes: scopes.iter().map(|scope| scope.to_string()).collect(),
+        }
+    }
+
+    fn completed_plan_job(jobs: &JobStore) -> String {
+        let (job, _) = jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        jobs.mark_running(&job.job_id, 1000).expect("running");
+        jobs.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: JobOutcome::Completed {
+                categories: Vec::new(),
+                items: vec![StoredReportItem {
+                    item_id: "item-1".to_string(),
+                    category: "user-temp".to_string(),
+                    label: "Temp".to_string(),
+                    risk: sweeper_core::Risk::Safe,
+                    size_bytes: 10,
+                    reason_codes: vec!["eligible".to_string()],
+                    eligible: true,
+                    local_path: "fixture.tmp".to_string(),
+                    target_root: "root".to_string(),
+                    mtime_unix_secs: None,
+                    file_identity: None,
+                }],
+            },
+            progress: JobProgress::default(),
+            now_unix_secs: 1001,
+        })
+        .expect("finish");
+        job.job_id
+    }
+
+    fn submit_request<'a>(
+        job_id: &'a str,
+        version: u64,
+        key: &'a str,
+        deadline: Instant,
+    ) -> SubmitDecisionsRequest<'a> {
+        SubmitDecisionsRequest {
+            job_id,
+            expected_plan_version: version,
+            idempotency_key: key,
+            decisions: vec![ItemDecisionInput {
+                item_id: "item-1".to_string(),
+                decision: crate::jobs::DecisionKind::Approve,
+            }],
+            lock_deadline: deadline,
+        }
+    }
+
+    #[test]
+    fn submit_decisions_requires_decisions_scope() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let service = decision_service(&jobs);
+        let job_id = completed_plan_job(&jobs);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let lacking = decision_principal(&["status", "execute"]);
+        let err = service
+            .submit_decisions(&lacking, submit_request(&job_id, 1, "k1", deadline))
+            .unwrap_err();
+        assert_eq!(err, DecisionServiceError::InsufficientScope);
+
+        let allowed = decision_principal(&["decisions"]);
+        let ok = service
+            .submit_decisions(&allowed, submit_request(&job_id, 1, "k1", deadline))
+            .expect("submit with scope");
+        assert_eq!(ok["plan_version"], 2);
+        assert_eq!(ok["replayed"], false);
+    }
+
+    #[test]
+    fn execute_plan_requires_execute_scope_and_stale_plan_is_actionable() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let service = decision_service(&jobs);
+        let job_id = completed_plan_job(&jobs);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let submitter = decision_principal(&["decisions"]);
+        service
+            .submit_decisions(&submitter, submit_request(&job_id, 1, "k1", deadline))
+            .expect("submit");
+
+        let lacking = decision_principal(&["decisions"]);
+        let err = service
+            .execute_plan(&lacking, execute_request(&job_id, 2, "exec-1", deadline))
+            .unwrap_err();
+        assert_eq!(err, DecisionServiceError::InsufficientScope);
+
+        let executor = decision_principal(&["execute"]);
+        let stale = service
+            .execute_plan(&executor, execute_request(&job_id, 1, "exec-1", deadline))
+            .unwrap_err();
+        assert_eq!(
+            stale,
+            DecisionServiceError::Job(JobError::StalePlan { current_version: 2 })
+        );
+    }
+
+    fn execute_request<'a>(
+        job_id: &'a str,
+        version: u64,
+        key: &'a str,
+        deadline: Instant,
+    ) -> ExecutePlanRequest<'a> {
+        ExecutePlanRequest {
+            job_id,
+            expected_plan_version: version,
+            idempotency_key: key,
+            lock_deadline: deadline,
+        }
+    }
+
+    /// On-disk Tier3/Caution job with a trust rule, for the raw-settings
+    /// gate test: the tempdir, file, store, and job handle stay together.
+    struct TierGateFixture {
+        _dir: tempfile::TempDir,
+        file: std::path::PathBuf,
+        jobs: Arc<JobStore>,
+        job_id: String,
+    }
+
+    fn tier_gate_fixture() -> TierGateFixture {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("cache-root");
+        std::fs::create_dir_all(&root).expect("root");
+        let file = root.join("junk.tmp");
+        std::fs::write(&file, b"junk").expect("write");
+        let identity = sweeper_core::remover::capture_file_identity(&file).map(|identity| {
+            crate::jobs::StoredFileIdentity {
+                volume_serial: identity.volume_serial,
+                file_index: identity.file_index,
+            }
+        });
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let (job, _) = jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        jobs.mark_running(&job.job_id, 1000).expect("running");
+        jobs.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: JobOutcome::Completed {
+                categories: Vec::new(),
+                items: vec![StoredReportItem {
+                    item_id: "item-1".to_string(),
+                    category: "windows-temp".to_string(),
+                    label: "Windows Temp".to_string(),
+                    risk: sweeper_core::Risk::Caution,
+                    size_bytes: 10,
+                    reason_codes: vec!["eligible".to_string()],
+                    eligible: true,
+                    local_path: file.to_string_lossy().into_owned(),
+                    target_root: root.to_string_lossy().into_owned(),
+                    mtime_unix_secs: None,
+                    file_identity: identity,
+                }],
+            },
+            progress: JobProgress::default(),
+            now_unix_secs: 1001,
+        })
+        .expect("finish");
+        jobs.replace_trust_rules(
+            vec![crate::jobs::TrustRule {
+                pairing_id: "pairing-1".to_string(),
+                category: "windows-temp".to_string(),
+                risk: "Caution".to_string(),
+                scope: "*".to_string(),
+                agent_approval_sufficient: true,
+            }],
+            1500,
+        )
+        .expect("rules");
+        TierGateFixture {
+            _dir: dir,
+            file,
+            jobs,
+            job_id: job.job_id,
+        }
+    }
+
+    /// A clean runner that reports every item deleted and counts them.
+    fn tier_gate_clean_runner(calls: Arc<std::sync::atomic::AtomicUsize>) -> CleanRunner {
+        Arc::new(move |items, _opts| {
+            calls.fetch_add(items.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(sweeper_core::remover::CleanReport {
+                items: items
+                    .into_iter()
+                    .map(|item| sweeper_core::remover::ItemCleanResult {
+                        id: item.id().to_string(),
+                        path: item.path().to_string(),
+                        status: "deleted".to_string(),
+                        reason: String::new(),
+                        outcome_kind: sweeper_core::remover::ItemOutcomeKind::Deleted,
+                        bytes_deleted: item.size_bytes(),
+                    })
+                    .collect(),
+                bytes_freed: 0,
+                skipped_count: 0,
+                aborted: false,
+                abort_reason: None,
+                journal_errors: Vec::new(),
+            })
+        })
+    }
+
+    /// The service under test with RAW settings (Tier3 forced on/off).
+    fn tier_gate_service(
+        tier3: bool,
+        jobs: Arc<JobStore>,
+        runner: CleanRunner,
+    ) -> DaemonService<crate::clock::FixedClock> {
+        DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(2000),
+            JobComponents {
+                jobs,
+                runner: production_scan_runner(),
+                settings_provider: Arc::new(move || {
+                    clean_sanitized(SweeperSettings {
+                        enable_tier3: tier3,
+                        ..Default::default()
+                    })
+                }),
+                spawner: production_thread_spawner(),
+                system_anchor_provider: Arc::new(|| None),
+            },
+        )
+        .with_clean_runner(runner)
+    }
+
+    /// Tier3-off execution left the file and the runner untouched.
+    fn assert_tier_off_left_file_intact(
+        calls: &std::sync::atomic::AtomicUsize,
+        file: &std::path::Path,
+    ) {
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            file.exists(),
+            "file intact when Tier3 disabled at execution"
+        );
+    }
+
+    #[test]
+    fn decisions_then_execute_end_to_end_raw_settings_gate_tier() {
+        // End-to-end at the service level (the dispatch the MCP tools call):
+        // submit decisions, then execute. The job is a `full` plan whose
+        // item is Tier3/Caution; the RAW settings have Tier3 disabled, so
+        // execution must skip target_disabled even though the scan-time
+        // profile forcing would enable every tier.
+        let fixture = tier_gate_fixture();
+        let jobs = &fixture.jobs;
+        let job_id = &fixture.job_id;
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let clean_runner = tier_gate_clean_runner(Arc::clone(&calls));
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let service = tier_gate_service(false, Arc::clone(jobs), Arc::clone(&clean_runner));
+        let submitter = decision_principal(&["decisions"]);
+        let submitted = service
+            .submit_decisions(&submitter, submit_request(job_id, 1, "weeks-1", deadline))
+            .expect("submit decisions");
+        assert_eq!(submitted["plan_version"], 2);
+        let executor = decision_principal(&["execute"]);
+        let executed = service
+            .execute_plan(
+                &executor,
+                execute_request(job_id, 2, "exec-tier-off", deadline),
+            )
+            .expect("execute tier off");
+        assert_eq!(executed["results"][0]["status"], "skipped");
+        assert_eq!(executed["results"][0]["reason"], "target_disabled");
+        assert_tier_off_left_file_intact(&calls, &fixture.file);
+
+        // Replay of the completed execution ignores the presented version.
+        let replayed = service
+            .execute_plan(
+                &executor,
+                execute_request(job_id, 999, "exec-tier-off", deadline),
+            )
+            .expect("replay");
+        assert_eq!(replayed["replayed"], true);
+        assert_eq!(replayed["plan_version"], 2);
+
+        // With Tier3 enabled in the RAW settings the same plan proceeds.
+        let service_on = tier_gate_service(true, Arc::clone(jobs), Arc::clone(&clean_runner));
+        let current = jobs.plan_version(job_id).expect("version");
+        let executed_on = service_on
+            .execute_plan(
+                &executor,
+                execute_request(job_id, current, "exec-tier-on", deadline),
+            )
+            .expect("execute tier on");
+        assert_eq!(executed_on["results"][0]["status"], "deleted");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn effective_permissions_are_read_only_and_principal_scoped() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let service = decision_service(&jobs);
+        jobs.replace_trust_rules(
+            vec![
+                crate::jobs::TrustRule {
+                    pairing_id: "pairing-1".to_string(),
+                    category: "user-temp".to_string(),
+                    risk: "Safe".to_string(),
+                    scope: "full".to_string(),
+                    agent_approval_sufficient: true,
+                },
+                crate::jobs::TrustRule {
+                    pairing_id: "pairing-2".to_string(),
+                    category: "user-temp".to_string(),
+                    risk: "Safe".to_string(),
+                    scope: "full".to_string(),
+                    agent_approval_sufficient: true,
+                },
+            ],
+            1500,
+        )
+        .expect("rules");
+        let principal = decision_principal(&["status"]);
+        let payload = service
+            .effective_permissions(&principal)
+            .expect("permissions");
+        assert_eq!(payload["trust_rules"].as_array().expect("rules").len(), 1);
+        assert_eq!(payload["trust_rules"][0]["category"], "user-temp");
     }
 }

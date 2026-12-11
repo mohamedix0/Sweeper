@@ -63,6 +63,11 @@ starts an agent session, and runs without administrator rights.
   (`KNOWN_TOOLS`) — still with no decision or deletion capability. Decisions/trust execution
   (#194) and the stdio bridge plus dual-revision hardening (#200) remain dependent tickets.
 
+> **Scope note (#194):** the "Tracer scope" paragraph above describes the #192
+> tracer only. ADR 0007 extends this boundary with decision submission and
+> execution under a user-only trust policy; the loopback, pairing, and
+> fail-closed store rules here are unchanged.
+
 ## Consequences
 
 - Any local process that obtains a credential can call the status tool with that principal's

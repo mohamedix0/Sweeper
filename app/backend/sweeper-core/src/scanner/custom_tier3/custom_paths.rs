@@ -3,7 +3,6 @@ use super::*;
 
 #[derive(Clone, Copy)]
 struct CustomPathSpec<'a> {
-    idx: usize,
     raw: &'a str,
 }
 
@@ -16,11 +15,11 @@ pub(super) fn append_custom_path_targets(
     report: &mut ScanReport,
     ctx: &mut Tier3RunCtx<'_, '_>,
 ) -> Result<(), ScanError> {
-    for (idx, raw) in ctx.settings.custom_paths.iter().enumerate() {
+    for raw in ctx.settings.custom_paths.iter() {
         if ctx.progress.cancelled() {
             return Err(ScanError::Cancelled);
         }
-        let spec = CustomPathSpec { idx, raw };
+        let spec = CustomPathSpec { raw };
         report.targets.push(scan_custom_path_target(spec, ctx)?);
     }
     Ok(())
@@ -30,7 +29,7 @@ fn scan_custom_path_target(
     spec: CustomPathSpec<'_>,
     ctx: &mut Tier3RunCtx<'_, '_>,
 ) -> Result<TargetScanResult, ScanError> {
-    let mut out = empty_custom_path_result(spec.idx);
+    let mut out = empty_custom_path_result(spec.raw);
     emit_target_start(ctx, &out)?;
     if let Err(rejection) = validate_custom_path_for_scan(spec) {
         return Ok(finalize_custom_target(out, ctx, rejection));
@@ -59,9 +58,11 @@ fn emit_target_start(
     Ok(())
 }
 
-fn empty_custom_path_result(idx: usize) -> TargetScanResult {
+fn empty_custom_path_result(raw: &str) -> TargetScanResult {
     super::super::empty_target_result(super::super::TargetResultMeta {
-        target_id: format!("custom-path-{}", idx + 1),
+        // Stable root-derived category id (round-10 #7), never the
+        // positional index: list edits must not rebind grants.
+        target_id: crate::paths::stable_custom_path_category_id(raw),
         target_name: "Custom Path".to_string(),
         tier: Tier::Tier2,
         risk: Risk::Caution,

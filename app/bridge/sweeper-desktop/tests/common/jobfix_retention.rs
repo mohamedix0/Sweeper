@@ -84,7 +84,10 @@ pub fn restarted_daemon_report_body(
         sweeper_desktop::daemon::JobComponents {
             jobs: Arc::new(reopened),
             runner: canned_runner(),
-            settings_provider: Arc::new(sweeper_core::settings::SweeperSettings::default),
+            settings_provider: Arc::new(|| sweeper_core::settings::SanitizedSettings {
+                settings: sweeper_core::settings::SweeperSettings::default(),
+                warnings: Vec::new(),
+            }),
             spawner: sweeper_desktop::daemon::production_thread_spawner(),
             system_anchor_provider: Arc::new(|| None),
         },
