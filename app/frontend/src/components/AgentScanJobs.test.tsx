@@ -10,59 +10,7 @@ import {
   stableExecutionKey,
 } from './AgentScanJobs';
 import type { ScanJob, ScanReportPage, SweeperClient } from '../api/client';
-
-const JOB_ID = 'job-abc123';
-
-function makeJob(overrides: Partial<ScanJob> = {}): ScanJob {
-  return {
-    jobId: JOB_ID,
-    principalName: 'Jobs Host',
-    profile: 'full',
-    status: 'Running',
-    includesCScan: true,
-    scopeLabels: ['C:', 'configured-locations'],
-    createdAtUnixSecs: '1800000000',
-    updatedAtUnixSecs: '1800000060',
-    completedTargets: 3,
-    totalTargets: 10,
-    scannedItems: '42',
-    scannedBytes: '2048',
-    cancelRequested: false,
-    failureReason: null,
-    totalItemCount: '0',
-    totalSkippedCount: '0',
-    totalSizeBytes: '0',
-    planVersion: '1',
-    categories: [],
-    ...overrides,
-  };
-}
-
-/** The bridge's TERMINAL outcomes-unrecorded contract error (round-20). */
-function outcomesUnrecordedError() {
-  return {
-    code: 'internal',
-    details: {
-      reason:
-        'outcomes_unrecorded: execution outcomes were not recorded; removal may have occurred and cannot be replayed; rescan before making a new decision',
-    },
-  };
-}
-
-function clientWith(overrides: Partial<SweeperClient>): SweeperClient {
-  return {
-    listScanJobs: vi.fn(async () => [] as ScanJob[]),
-    getScanJobReport: vi.fn(async (): Promise<ScanReportPage> => ({
-      jobId: JOB_ID,
-      status: 'Completed',
-      items: [],
-      nextCursor: null,
-      totalItemCount: '0',
-    })),
-    cancelScanJob: vi.fn(async (jobId: string) => makeJob({ jobId, status: 'Cancelled', cancelRequested: true })),
-    ...overrides,
-  } as unknown as SweeperClient;
-}
+import { clientWith, JOB_ID, makeJob, outcomesUnrecordedError, reportItem } from './AgentScanJobs.test-support';
 
 describe('AgentScanJobs', () => {
   it('shows running job state and cancels it from the GUI', async () => {
@@ -151,14 +99,7 @@ describe('AgentScanJobs', () => {
       jobId: JOB_ID,
       status: 'Completed',
       items: [
-        {
-          itemId: 'item-abc',
-          category: 'user-temp',
-          label: 'User Temp',
-          risk: 'Safe',
-          sizeBytes: '100',
-          reasonCodes: ['eligible'],
-        } as ScanReportPage['items'][number],
+        reportItem('item-abc'),
       ],
       nextCursor: null,
       totalItemCount: '3',
@@ -181,14 +122,7 @@ describe('AgentScanJobs', () => {
   it('loads the next report page via nextCursor and hides the control at the end', async () => {
     const user = userEvent.setup();
     const completed = makeJob({ status: 'Completed', totalItemCount: '51' });
-    const pageItem = (n: number): ScanReportPage['items'][number] => ({
-      itemId: `item-${n}`,
-      category: 'user-temp',
-      label: 'User Temp',
-      risk: 'Safe',
-      sizeBytes: '100',
-      reasonCodes: ['eligible'],
-    });
+    const pageItem = (n: number): ScanReportPage['items'][number] => reportItem(`item-${n}`);
     const getScanJobReport = vi.fn<SweeperClient['getScanJobReport']>(
       async (_jobId: string, _limit: number, cursor: string | null) =>
         cursor === '50'
@@ -235,14 +169,7 @@ describe('AgentScanJobs', () => {
       jobId: JOB_ID,
       status: 'Completed',
       items: [
-        {
-          itemId: 'item-only',
-          category: 'user-temp',
-          label: 'User Temp',
-          risk: 'Safe',
-          sizeBytes: '100',
-          reasonCodes: ['eligible'],
-        } as ScanReportPage['items'][number],
+        reportItem('item-only'),
       ],
       nextCursor: null,
       totalItemCount: '1',
@@ -283,14 +210,7 @@ describe('AgentScanJobs', () => {
             jobId: JOB_ID,
             status: 'Completed' as const,
             items: [
-              {
-                itemId: 'item-done',
-                category: 'user-temp',
-                label: 'User Temp',
-                risk: 'Safe',
-                sizeBytes: '100',
-                reasonCodes: ['eligible'],
-              } as ScanReportPage['items'][number],
+              reportItem('item-done'),
             ],
             nextCursor: null,
             totalItemCount: '1',
@@ -339,14 +259,7 @@ describe('AgentScanJobs', () => {
         jobId: JOB_ID,
         status: 'Completed' as const,
         items: [
-          {
-            itemId: 'item-done',
-            category: 'user-temp',
-            label: 'User Temp',
-            risk: 'Safe',
-            sizeBytes: '100',
-            reasonCodes: ['eligible'],
-          } as ScanReportPage['items'][number],
+          reportItem('item-done'),
         ],
         nextCursor: null,
         totalItemCount: '1',
@@ -385,14 +298,7 @@ describe('AgentScanJobs', () => {
       jobId: JOB_ID,
       status: 'Completed',
       items: [
-        {
-          itemId: 'item-kept',
-          category: 'user-temp',
-          label: 'User Temp',
-          risk: 'Safe',
-          sizeBytes: '100',
-          reasonCodes: ['eligible'],
-        } as ScanReportPage['items'][number],
+        reportItem('item-kept'),
       ],
       nextCursor: null,
       totalItemCount: '1',
@@ -516,14 +422,7 @@ describe('AgentScanJobs', () => {
           jobId: JOB_ID,
           status: 'Completed' as const,
           items: [
-            {
-              itemId: 'item-done',
-              category: 'user-temp',
-              label: 'User Temp',
-              risk: 'Safe',
-              sizeBytes: '100',
-              reasonCodes: ['eligible'],
-            } as ScanReportPage['items'][number],
+            reportItem('item-done'),
           ],
           nextCursor: null,
           totalItemCount: '1',
@@ -576,14 +475,7 @@ describe('AgentScanJobs', () => {
       jobId: JOB_ID,
       status: 'Completed',
       items: [
-        {
-          itemId: 'item-done',
-          category: 'user-temp',
-          label: 'User Temp',
-          risk: 'Safe',
-          sizeBytes: '100',
-          reasonCodes: ['eligible'],
-        } as ScanReportPage['items'][number],
+        reportItem('item-done'),
       ],
       nextCursor: null,
       totalItemCount: '1',
@@ -669,14 +561,7 @@ describe('AgentScanJobs', () => {
       jobId: JOB_ID,
       status: 'Completed',
       items: [
-        {
-          itemId: 'item-done',
-          category: 'user-temp',
-          label: 'User Temp',
-          risk: 'Safe',
-          sizeBytes: '100',
-          reasonCodes: ['eligible'],
-        } as ScanReportPage['items'][number],
+        reportItem('item-done'),
       ],
       nextCursor: null,
       totalItemCount: '1',
