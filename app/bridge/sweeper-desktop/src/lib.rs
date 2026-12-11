@@ -61,6 +61,66 @@ fn startup_claim_sweep(jobs: &jobs::JobStore) -> Result<(), jobs::JobError> {
     ))
 }
 
+/// Backoff schedule for the deferred startup-sweep recovery
+/// (round-16 #5): five attempts (250ms doubling to 4s, ~7.75s total).
+/// The bound is the schedule itself — after it the background thread
+/// ends, startup paths keep their own sweeps, and app exit simply
+/// terminates the short-lived thread (the "stop" lifecycle allows).
+const STARTUP_SWEEP_RETRY_DELAYS: &[std::time::Duration] = &[
+    std::time::Duration::from_millis(250),
+    std::time::Duration::from_millis(500),
+    std::time::Duration::from_secs(1),
+    std::time::Duration::from_secs(2),
+    std::time::Duration::from_secs(4),
+];
+
+/// Retry `attempt` after each scheduled sleep until it succeeds;
+/// bounded by `delays.len()` attempts, never unbounded spinning.
+/// Returns whether any attempt succeeded.
+fn retry_deferred_startup_sweep_with<A, S>(
+    delays: &[std::time::Duration],
+    mut attempt: A,
+    mut sleep: S,
+) -> bool
+where
+    A: FnMut() -> Result<(), jobs::JobError>,
+    S: FnMut(std::time::Duration),
+{
+    for delay in delays {
+        sleep(*delay);
+        if attempt().is_ok() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Background recovery loop for a deferred startup sweep: re-run the
+/// short-budget sweep on the bounded backoff schedule so a
+/// confirmed-dead claim reclaims once the jobs lock frees — with no
+/// GUI action. The sweep's tri-state liveness rules are unchanged:
+/// live and indeterminate owners are never reclaimed.
+fn retry_deferred_startup_sweep(jobs: &jobs::JobStore) -> bool {
+    retry_deferred_startup_sweep_with(
+        STARTUP_SWEEP_RETRY_DELAYS,
+        || startup_claim_sweep(jobs),
+        std::thread::sleep,
+    )
+}
+
+/// Schedule the bounded deferred-sweep recovery on a short-lived
+/// background thread. Returns the thread handle (`None` if the spawn
+/// fails — the execute/policy paths still sweep again, so recovery
+/// merely falls back to those).
+fn schedule_deferred_startup_sweep(
+    jobs: Arc<jobs::JobStore>,
+) -> Option<std::thread::JoinHandle<bool>> {
+    std::thread::Builder::new()
+        .name("sweeper-startup-sweep-retry".to_string())
+        .spawn(move || retry_deferred_startup_sweep(&jobs))
+        .ok()
+}
+
 fn default_settings_path() -> Option<PathBuf> {
     // Shared with the daemon binary: one APPDATA resolver for both, so a
     // daemon-state override can never make the two processes read different
@@ -99,8 +159,14 @@ impl AppState<SystemClock> {
         // and local-mutation paths) instead of stalling window creation
         // for up to the store's full lock timeout. A failed sweep never
         // fabricates recovery: claims still fail closed on a
-        // live/indeterminate owner.
-        let _ = startup_claim_sweep(&jobs);
+        // live/indeterminate owner. Round-16 (#5): a deferred sweep is
+        // no longer discarded — a bounded background retry (see
+        // `schedule_deferred_startup_sweep`) reclaims confirmed-dead
+        // claims once the lock frees, so an MCP original-key retry can
+        // proceed without waiting for another GUI action.
+        if startup_claim_sweep(&jobs).is_err() {
+            let _ = schedule_deferred_startup_sweep(Arc::clone(&jobs));
+        }
         let clean_gate = CleanGate::default();
         Self {
             sessions: Arc::new(Mutex::new(SessionStore::new())),
@@ -170,5 +236,85 @@ impl<C: Clock> AppState<C> {
             sessions.cancel_all_active_scans();
         }
         request
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    /// Round-16 (#5): the deferred-sweep retry is BOUNDED — a
+    /// persistently failing sweep stops after exactly the scheduled
+    /// attempts, sleeping the backoff schedule (no unbounded spinning).
+    #[test]
+    fn deferred_startup_sweep_retry_is_bounded_with_backoff() {
+        let sleeps = Arc::new(Mutex::new(Vec::new()));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let recorded_sleep = {
+            let sleeps = Arc::clone(&sleeps);
+            move |delay: Duration| sleeps.lock().expect("sleeps lock").push(delay)
+        };
+        let counting_attempt = {
+            let attempts = Arc::clone(&attempts);
+            move || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                Err(jobs::JobError::PersistFailed)
+            }
+        };
+        let recovered = retry_deferred_startup_sweep_with(
+            STARTUP_SWEEP_RETRY_DELAYS,
+            counting_attempt,
+            recorded_sleep,
+        );
+        assert!(!recovered, "persistent failure never fabricates recovery");
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            STARTUP_SWEEP_RETRY_DELAYS.len(),
+            "attempt count is capped by the schedule"
+        );
+        assert_eq!(
+            *sleeps.lock().expect("sleeps lock"),
+            STARTUP_SWEEP_RETRY_DELAYS.to_vec(),
+            "backoff schedule slept exactly once per attempt"
+        );
+    }
+
+    /// Round-16 (#5): the retry stops at the first successful sweep —
+    /// no further attempts or sleeps after recovery.
+    #[test]
+    fn deferred_startup_sweep_retry_stops_on_first_success() {
+        let delays = [
+            Duration::from_millis(10),
+            Duration::from_millis(20),
+            Duration::from_millis(40),
+        ];
+        let sleeps = Arc::new(Mutex::new(Vec::new()));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let recorded_sleep = {
+            let sleeps = Arc::clone(&sleeps);
+            move |delay: Duration| sleeps.lock().expect("sleeps lock").push(delay)
+        };
+        let fail_twice_then_ok = {
+            let attempts = Arc::clone(&attempts);
+            move || {
+                if attempts.fetch_add(1, Ordering::SeqCst) >= 2 {
+                    Ok(())
+                } else {
+                    Err(jobs::JobError::PersistFailed)
+                }
+            }
+        };
+        let recovered =
+            retry_deferred_startup_sweep_with(&delays, fail_twice_then_ok, recorded_sleep);
+        assert!(recovered);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            *sleeps.lock().expect("sleeps lock"),
+            delays.to_vec(),
+            "sleeps precede each attempt up to the first success"
+        );
     }
 }

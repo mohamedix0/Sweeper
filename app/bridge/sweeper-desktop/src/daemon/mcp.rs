@@ -551,6 +551,11 @@ fn job_error_response(id: &Value, error: JobError) -> (u16, Value) {
             -32014,
             "execution failed; retry with the original idempotency key (recorded outcomes may be preserved on the claim)",
         ),
+        JobError::OutcomesUnrecorded => jsonrpc_error(
+            id,
+            -32017,
+            "execution outcomes were not recorded; removal may have occurred and cannot be replayed; rescan before making a new decision",
+        ),
         JobError::AbandonFailed { owner_kind } => jsonrpc_error(
             id,
             -32015,
@@ -795,6 +800,32 @@ mod tests {
                 "execute guidance must carry the stuck fallback: {text}"
             );
         }
+    }
+
+    /// Round-16 (#2): the terminal unrecorded-outcomes mapping names
+    /// the situation honestly (removal may have occurred, rescan
+    /// before a new decision) and carries NO original-key retry hint.
+    #[test]
+    fn outcomes_unrecorded_guidance_is_terminal_without_retry_hint() {
+        let (_, body) = job_error_response(&json!("req-1"), JobError::OutcomesUnrecorded);
+        let text = body.to_string();
+        assert!(text.contains("not recorded"), "guidance: {text}");
+        assert!(
+            text.contains("removal may have occurred"),
+            "guidance: {text}"
+        );
+        assert!(text.contains("rescan"), "guidance: {text}");
+        assert!(
+            !text.to_lowercase().contains("retry"),
+            "terminal guidance must not suggest retrying: {text}"
+        );
+        assert!(
+            !JobError::OutcomesUnrecorded
+                .to_string()
+                .to_lowercase()
+                .contains("retry"),
+            "error display must not suggest retrying"
+        );
     }
 
     /// Round-10 #13: ExecutionFailed guidance must tell callers to retry

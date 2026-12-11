@@ -49,23 +49,29 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   any other read or parse failure still refuses. "Never initialized"
   is proven by an initialization marker (`settings.initialized`)
   stamped beside `settings.json` on every save — established BEFORE
-  `settings.json` is written, so a marker failure aborts the save with
-  the old settings file (and the caller's in-memory settings) untouched
-  and never lets disk diverge from memory (and is best-effort created
-  on the first load of a pre-marker file, where a creation FAILURE —
-  e.g. the marker path is a directory — makes that load warn and thus
-  unfaithful, refusing fresh execution until a successful save
-  establishes the marker): if settings were previously saved and the
-  file is later LOST, the marker survives, the load warns, and fresh
-  execution refuses fail-closed exactly like a corrupt file — fallback
-  defaults must never silently govern (a saved 168h Minimum Age falling
-  back to 24h would delete a 48h item). Saving settings again is the
-  explicit reset that restores execution; scans keep the loader's
-  safe-defaults behavior. The marker is justified over in-file state (a
-  lost file carries none) and over directory heuristics (fragile): it
-  is content-free, its mere existence as a file distinguishes first run
-  from loss, and establishing it before the settings write means a
-  failed save preserves the old file. Both entry paths sample the loader
+  the settings replacement commits, so a marker failure aborts the
+  save with the old settings file (and the caller's in-memory
+  settings) untouched and never lets disk diverge from memory (and
+  is best-effort created on the first load of a pre-marker file,
+  where a creation FAILURE — e.g. the marker path is a directory —
+  makes that load warn and thus unfaithful, refusing fresh execution
+  until a successful save establishes the marker): if settings were
+  previously saved and the file is later LOST, the marker survives,
+  the load warns, and fresh execution refuses fail-closed exactly
+  like a corrupt file — fallback defaults must never silently govern
+  (a saved 168h Minimum Age falling back to 24h would delete a 48h
+  item). Saving settings again is the explicit reset that restores
+  execution; scans keep the loader's safe-defaults behavior. The
+  marker is justified over in-file state (a lost file carries none)
+  and over directory heuristics (fragile): it is content-free, its
+  mere existence as a file distinguishes first run from loss, and
+  establishing it before the settings write means a failed save
+  preserves the old file. The settings write itself is ATOMIC
+  (round-16): after the marker is established, the new JSON goes to a
+  sibling temp file (`settings.json.tmp`) which is renamed over
+  `settings.json`, so a mid-write failure leaves the previous file
+  byte-identical (or absent only if it never existed) instead of a
+  truncated partial file, and the save error still propagates. Both entry paths sample the loader
   fresh at execution time — the GUI does not judge faithfulness from
   its startup-cached snapshot, so a file corrupted after startup
   refuses on the GUI exactly as on the daemon (the cached snapshot
@@ -94,8 +100,12 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   removal instead of replaying the preserved result — the original
   key replays and finalizes it, and the same key also reactivates an
   abandoned attempt that recorded no outcomes — except a
-  removal-started attempt with no recorded outcomes, which never
-  reactivates into a second removal (above). Finalizing preserved
+  removal-started attempt with no recorded outcome CHECKPOINT, which
+  is terminally unreplayable under that key (round-16: the distinct
+  non-retryable `OutcomesUnrecorded` error — removal may have
+  occurred, outcomes cannot be replayed, rescan before a new
+  decision; no original-key retry hint on MCP or GUI) and never
+  reactivates into a second removal. Finalizing preserved
   outcomes REFUSES while another key holds a live claim on the plan
   (no bookkeeping mutation; already-finalized replays stay read-only),
   and every finalization attempt waits on the caller's original lock
@@ -112,9 +122,15 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   may exceed it. Before the remover runs, the claim is durably marked
   removal-started: a failed marker write refuses execution before any
   deletion (safely re-runnable), and once marked, a claim that settles
-  without recorded outcomes (checkpoint and completion both failed)
-  abandons into a NON-re-runnable state — a same-key retry fails
-  closed with the fixed error instead of re-running removal. The GUI
+  without a recorded outcome checkpoint (checkpoint and completion
+  both failed) abandons into a NON-re-runnable TERMINAL state — a
+  same-key retry fails closed with `OutcomesUnrecorded` (round-16)
+  instead of re-running removal or pretending a retry could recover
+  it. The marker write obeys the CALLER's original request lock
+  deadline (e.g. the MCP connection deadline; round-16): removal has
+  not run yet, so no fresh lock window may carry execution past that
+  deadline into deletion. Only post-removal settlement gets the
+  per-step budgets above. The GUI
   derives its execution key deterministically per (job, plan version)
   AND persists the outstanding (version, key) pair in `localStorage`
   BEFORE dispatch, reusing it on reopen until the result arrives
@@ -136,7 +152,13 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   re-running removal, and finalizes its bookkeeping (plan-version bump +
   audit) atomically BEFORE success is returned; if finalization fails the
   caller gets the fixed failure error instead of a presented success, and
-  the outcomes stay preserved for the next retry. Owner identity is the
+  the outcomes stay preserved for the next retry. Checkpoint PRESENCE is
+  tracked separately from removal-started (round-16): a recorded EMPTY
+  checkpoint (a zero-item plan) replays and finalizes as a
+  completed-empty result on same-key retry, while only a
+  removal-started record with NO checkpoint takes the terminal path
+  above; legacy records with non-empty preserved results and no flag
+  still replay. Owner identity is the
   process INSTANCE: claims record pid + creation-time token, and the
   sweep reclaims only a confirmed-dead owner or a confirmed pid reuse
   (live pid, different creation time). Liveness is tri-state — a probe
@@ -147,8 +169,11 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   keep the pre-instance crash-recovery semantics (dead pid reclaims,
   live pid is left). The GUI runs the claim-only dead-owner sweep
   (never the scan-interruption sweep) at STARTUP with a SHORT bounded
-  lock attempt (a daemon-held lock defers it to the execute/policy
-  paths, which sweep again, instead of stalling window creation),
+  lock attempt (a daemon-held lock defers it instead of stalling
+  window creation; round-16: a deferred startup sweep is retried by a
+  BOUNDED background loop — five attempts at 250ms doubling to 4s —
+  so confirmed-dead claims still reclaim without any GUI action once
+  the lock frees, and the execute/policy paths also sweep again),
   before claiming on its execute path, and before its local mutations
   (trust-policy saves, pending resolutions), so reopening the GUI
   recovers a dead GUI-owned claim without restarting the daemon —

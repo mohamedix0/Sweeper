@@ -109,19 +109,34 @@ export function savePendingExecution(record: PendingExecutionRecord): boolean {
  * idempotencyKey) match — a stale completion landing after a newer
  * dispatch leaves the newer identity intact (round-15 #8).
  */
+/** Whether the caller named an expected identity to match against. */
+function hasExpectedIdentity(ref: PendingExecutionRef): boolean {
+  if (ref.planVersion !== undefined) return true;
+  return ref.idempotencyKey !== undefined;
+}
+
+/** Whether the stored outstanding execution exactly matches the expected identity. */
+function storedMatchesExpectedIdentity(
+  stored: PendingExecutionRequest | null,
+  ref: PendingExecutionRef,
+): boolean {
+  if (stored === null) return false;
+  if (stored.planVersion !== ref.planVersion) return false;
+  return stored.idempotencyKey === ref.idempotencyKey;
+}
+
+/** Whether clearing may proceed: unconditionally, or only on an exact identity match. */
+function shouldClearPendingExecution(ref: PendingExecutionRef): boolean {
+  if (!hasExpectedIdentity(ref)) return true;
+  const stored = loadPendingExecution({ jobId: ref.jobId });
+  return storedMatchesExpectedIdentity(stored, ref);
+}
+
 export function clearPendingExecution(ref: PendingExecutionRef): void {
   try {
-    if (ref.planVersion !== undefined || ref.idempotencyKey !== undefined) {
-      const stored = loadPendingExecution({ jobId: ref.jobId });
-      if (
-        stored === null ||
-        stored.planVersion !== ref.planVersion ||
-        stored.idempotencyKey !== ref.idempotencyKey
-      ) {
-        return;
-      }
+    if (shouldClearPendingExecution(ref)) {
+      window.localStorage.removeItem(pendingExecutionStorageKey(ref));
     }
-    window.localStorage.removeItem(pendingExecutionStorageKey(ref));
   } catch {
     // Removal failure only leaves a stale entry that resolve reuses
     // deterministically; never fabricate a clear that did not happen.

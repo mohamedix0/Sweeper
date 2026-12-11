@@ -409,6 +409,7 @@ mod tests {
             owner_creation_token: 42,
             owner_kind: "daemon".to_string(),
             removal_ran: false,
+            outcomes_checkpointed: false,
         }
     }
 

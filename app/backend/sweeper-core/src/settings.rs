@@ -110,40 +110,9 @@ impl SweeperSettings {
     /// - Protected-path override fields (if injected) are ignored and never stored.
     pub fn load_untrusted(path: &Path) -> SanitizedSettings {
         match fs::read_to_string(path) {
-            Ok(s) => {
-                // Upgrade path: a settings file that predates the
-                // initialization marker gains one on first load, so a
-                // LATER loss of the file is detected too. A marker that
-                // cannot be established is NOT silent (round-15 #2): the
-                // load warns, so fresh execution refuses fail-closed
-                // until a successful save establishes the marker,
-                // instead of trusting settings whose later loss would
-                // silently fall back to defaults.
-                let mut loaded = Self::parse_untrusted_json(&s);
-                if ensure_initialization_marker(path).is_err() {
-                    loaded.warnings.push(
-                        "settings initialization marker could not be created; \
-                         settings loss may not be detected"
-                            .to_string(),
-                    );
-                }
-                loaded
-            }
+            Ok(s) => Self::load_present_settings(path, &s),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                if settings_were_initialized(path) {
-                    SanitizedSettings {
-                        settings: Self::default(),
-                        warnings: vec![
-                            "settings file missing after settings were previously saved; using safe defaults"
-                                .to_string(),
-                        ],
-                    }
-                } else {
-                    SanitizedSettings {
-                        settings: Self::default(),
-                        warnings: Vec::new(),
-                    }
-                }
+                Self::load_missing_settings(path)
             }
             Err(_) => SanitizedSettings {
                 settings: Self::default(),
@@ -151,6 +120,47 @@ impl SweeperSettings {
                     "settings file missing or unreadable; using safe defaults".to_string()
                 ],
             },
+        }
+    }
+
+    /// Successful-read path of [`Self::load_untrusted`]: parse the file,
+    /// then apply the initialization-marker upgrade. A settings file
+    /// that predates the marker gains one on first load, so a LATER
+    /// loss of the file is detected too. A marker that cannot be
+    /// established is NOT silent (round-15 #2): the load warns, so
+    /// fresh execution refuses fail-closed until a successful save
+    /// establishes the marker, instead of trusting settings whose
+    /// later loss would silently fall back to defaults.
+    fn load_present_settings(path: &Path, text: &str) -> SanitizedSettings {
+        let mut loaded = Self::parse_untrusted_json(text);
+        if ensure_initialization_marker(path).is_err() {
+            loaded.warnings.push(
+                "settings initialization marker could not be created; \
+                 settings loss may not be detected"
+                    .to_string(),
+            );
+        }
+        loaded
+    }
+
+    /// Confirmed-absent path of [`Self::load_untrusted`]: a genuine
+    /// first run (never initialized) loads clean defaults, while a
+    /// loss after a previous save warns so fresh execution refuses
+    /// fail-closed (round-13 #1).
+    fn load_missing_settings(path: &Path) -> SanitizedSettings {
+        if settings_were_initialized(path) {
+            SanitizedSettings {
+                settings: Self::default(),
+                warnings: vec![
+                    "settings file missing after settings were previously saved; using safe defaults"
+                        .to_string(),
+                ],
+            }
+        } else {
+            SanitizedSettings {
+                settings: Self::default(),
+                warnings: Vec::new(),
+            }
         }
     }
 
@@ -478,16 +488,28 @@ fn ensure_initialization_marker(path: &Path) -> Result<(), std::io::Error> {
     fs::write(&marker, SETTINGS_INITIALIZED_MARKER_CONTENT)
 }
 
+/// Sibling temp path for the atomic settings replacement (round-16
+/// #6): `settings.json` -> `settings.json.tmp` in the same directory,
+/// so the rename over the target stays on one filesystem.
+fn settings_temp_path(path: &Path) -> PathBuf {
+    let mut temp = path.to_path_buf();
+    temp.as_mut_os_string().push(".tmp");
+    temp
+}
+
 /// Persist settings JSON to disk safely (creates parent directories).
 ///
-/// Writes directly to the target path to avoid orphaned temp files and to remain
-/// compatible with gate-a rules (no remove/unlink in production backend code).
 /// The initialization marker beside the settings file is established
-/// BEFORE `settings.json` is written (round-15 #1): a marker failure
-/// (e.g. the marker path is a directory) fails the save with the OLD
-/// settings file untouched, so disk and the caller's in-memory settings
-/// can never diverge. If the settings write then fails, the marker
-/// survives beside a missing/old file and the loader fails closed.
+/// BEFORE the settings replacement commits (round-15 #1): a marker
+/// failure (e.g. the marker path is a directory) fails the save with
+/// the OLD settings file untouched, so disk and the caller's
+/// in-memory settings can never diverge. The new JSON is then written
+/// to a sibling temp file and renamed over `settings.json`
+/// (round-16 #6): a mid-write failure leaves the previous file
+/// byte-identical (or absent only if it never existed) instead of a
+/// truncated partial file, and the error still propagates. A failed
+/// temp write may leave the temp sibling behind; the next save
+/// truncates and reuses it.
 pub fn persist_settings_json<T>(path: &Path, settings: &T) -> Result<(), String>
 where
     T: Serialize,
@@ -502,7 +524,9 @@ where
         SETTINGS_INITIALIZED_MARKER_CONTENT,
     )
     .map_err(|e| format!("failed to write settings initialization marker: {e}"))?;
-    fs::write(path, json.as_bytes()).map_err(|e| format!("failed to write settings: {e}"))
+    let temp_path = settings_temp_path(path);
+    fs::write(&temp_path, json.as_bytes()).map_err(|e| format!("failed to write settings: {e}"))?;
+    fs::rename(&temp_path, path).map_err(|e| format!("failed to write settings: {e}"))
 }
 
 /// Load settings JSON from disk.
@@ -664,6 +688,55 @@ mod tests {
         let reloaded = SweeperSettings::load_untrusted(&path);
         assert_eq!(reloaded.settings.min_age_hours, 168);
         assert!(reloaded.warnings.is_empty(), "recovered load is clean");
+    }
+
+    /// Round-16 (#6): a write failure mid-persist (the sibling temp path
+    /// is a directory, so the temp write fails) must leave the previous
+    /// `settings.json` byte-identical and loadable without warnings —
+    /// the old settings are never truncated away. Once unblocked, the
+    /// success path replaces the file atomically and round-trips.
+    #[test]
+    fn failed_settings_write_mid_persist_leaves_previous_file_byte_identical() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        let old = SweeperSettings {
+            min_age_hours: 168,
+            ..SweeperSettings::default()
+        };
+        persist_settings_json(&path, &old).expect("persist old settings");
+        let old_bytes = std::fs::read(&path).expect("read old settings bytes");
+        let temp_path = dir.path().join("settings.json.tmp");
+        std::fs::create_dir(&temp_path).expect("temp path as directory");
+        let new = SweeperSettings {
+            min_age_hours: 24,
+            ..SweeperSettings::default()
+        };
+        let err = persist_settings_json(&path, &new).expect_err("mid-persist failure propagates");
+        assert!(
+            err.contains("failed to write settings"),
+            "error names settings write: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("settings file survives"),
+            old_bytes,
+            "failed save must leave previous settings.json byte-identical"
+        );
+        let loaded = SweeperSettings::load_untrusted(&path);
+        assert_eq!(
+            loaded.settings.min_age_hours, 168,
+            "old settings still load"
+        );
+        assert!(loaded.warnings.is_empty(), "surviving file loads clean");
+        std::fs::rename(&temp_path, dir.path().join("blocked.tmpdir"))
+            .expect("clear temp blockage");
+        persist_settings_json(&path, &new).expect("save succeeds once unblocked");
+        let reloaded = SweeperSettings::load_untrusted(&path);
+        assert_eq!(
+            reloaded.settings.min_age_hours, 24,
+            "new settings round-trip"
+        );
+        assert!(reloaded.warnings.is_empty(), "recovered load is clean");
+        assert!(!temp_path.exists(), "atomic rename consumes the temp file");
     }
 
     /// A present-but-corrupt settings file keeps its warning, so fresh

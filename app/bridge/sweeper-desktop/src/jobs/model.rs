@@ -357,6 +357,17 @@ pub enum JobError {
     /// (round-10 #13).
     #[error("execution failed; retry with the original idempotency key")]
     ExecutionFailed,
+    /// Removal ran but its outcomes were never durably recorded, so
+    /// the original-key claim cannot be replayed and must never
+    /// reactivate into a fresh removal (round-16 #2). TERMINAL for
+    /// that key: retrying it returns this same error forever, so the
+    /// guidance names the situation honestly (removal may have
+    /// occurred; rescan before a new decision) and carries NO
+    /// original-key retry hint.
+    #[error(
+        "execution outcomes were not recorded; removal may have occurred and cannot be replayed; rescan before making a new decision"
+    )]
+    OutcomesUnrecorded,
     /// Execution failed and abandoning its claim ALSO failed: the claim
     /// may still be held, so no release/fresh-key claim is made. The
     /// recovery names the claiming application (restart it via its

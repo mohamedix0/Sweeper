@@ -248,6 +248,15 @@ pub struct ExecutionRecord {
     /// closed on same-key retry instead of re-running removal.
     #[serde(default)]
     pub removal_ran: bool,
+    /// Durably recorded outcome checkpoint (round-16 #3): true once
+    /// `record_execution_outcomes` (or completion) has stored the
+    /// results — INCLUDING an empty vec for a zero-item plan. Presence
+    /// of the checkpoint, not result count, is the recorded-result
+    /// signal: an abandoned record with this set replays its (possibly
+    /// empty) outcomes; only `removal_ran` WITHOUT it is the
+    /// unreplayable terminal state.
+    #[serde(default)]
+    pub outcomes_checkpointed: bool,
 }
 
 /// One recorded decision submission (idempotency record + result).
@@ -595,9 +604,20 @@ fn live_other_claim_owner(
         .map(owner_kind_of)
 }
 
+/// Whether an abandoned record carries replayable preserved outcomes:
+/// a recorded checkpoint (round-16 #3, possibly empty), or legacy
+/// non-empty results recorded before the checkpoint flag existed.
+fn preserved_outcomes_replayable(record: &ExecutionRecord) -> bool {
+    if record.outcomes_checkpointed {
+        return true;
+    }
+    !record.results.is_empty()
+}
+
 /// Gate one found execution record for finalization: `Ok(None)` when it
 /// is already `Completed` (a no-op success), `Ok(Some(_))` with its
-/// preserved outcomes when it is `Abandoned` with results, and
+/// preserved outcomes when it is `Abandoned` with a recorded checkpoint
+/// (a recorded EMPTY checkpoint finalizes as completed-empty), and
 /// `NotFound` for every other state.
 fn preserved_outcomes_gate(
     existing: &ExecutionRecord,
@@ -605,7 +625,10 @@ fn preserved_outcomes_gate(
     if existing.state == ExecutionState::Completed {
         return Ok(None);
     }
-    if existing.state != ExecutionState::Abandoned || existing.results.is_empty() {
+    if existing.state != ExecutionState::Abandoned {
+        return Err(JobError::NotFound);
+    }
+    if !preserved_outcomes_replayable(existing) {
         return Err(JobError::NotFound);
     }
     Ok(Some(existing.results.clone()))
@@ -625,6 +648,7 @@ fn mark_execution_completed(
         .find(|record| execution_record_matches_claim(record, job_id, pairing_id, idempotency_key))
     {
         record.state = ExecutionState::Completed;
+        record.outcomes_checkpointed = true;
     }
 }
 
@@ -919,18 +943,23 @@ fn prior_execution_claim(
         // must never re-run removal or report the deleted file missing.
         // It is NOT finalized: the caller completes the bookkeeping
         // (version bump + audit) before returning success.
-        ExecutionState::Abandoned if !existing.results.is_empty() => Ok(ExecutionClaim::Replay {
-            plan_version: existing.plan_version,
-            results: existing.results.clone(),
-            pairing_id: owner.to_string(),
-            finalized: false,
-        }),
-        // Round-15 (#4): removal ran but no outcomes were ever recorded
-        // (checkpoint and completion both failed before abandonment).
-        // This record must never reactivate into a fresh removal: fail
-        // closed with the fixed error; outcomes are surfaced as lost,
-        // never silently re-executed against already-removed files.
-        ExecutionState::Abandoned if existing.removal_ran => Err(JobError::ExecutionFailed),
+        ExecutionState::Abandoned if preserved_outcomes_replayable(existing) => {
+            Ok(ExecutionClaim::Replay {
+                plan_version: existing.plan_version,
+                results: existing.results.clone(),
+                pairing_id: owner.to_string(),
+                finalized: false,
+            })
+        }
+        // Round-15 (#4) + round-16 (#2): removal ran but NO outcome
+        // checkpoint was ever recorded (checkpoint and completion both
+        // failed before abandonment). This record must never reactivate
+        // into a fresh removal, and the original key can never replay
+        // it — so the error is the distinct TERMINAL
+        // `OutcomesUnrecorded`, never the retryable `ExecutionFailed`:
+        // every same-key retry returns it, honestly naming that removal
+        // may have occurred and a rescan must precede any new decision.
+        ExecutionState::Abandoned if existing.removal_ran => Err(JobError::OutcomesUnrecorded),
         ExecutionState::Abandoned => return None,
     })
 }
@@ -1131,6 +1160,7 @@ impl JobStore {
             record.owner_creation_token = current_owner_creation_token();
             record.owner_kind = owner_kind;
             record.removal_ran = false;
+            record.outcomes_checkpointed = false;
             return Ok(ExecutionClaim::Claimed {
                 plan_version: params.expected_plan_version,
                 pairing_id: owner,
@@ -1148,6 +1178,7 @@ impl JobStore {
             owner_creation_token: current_owner_creation_token(),
             owner_kind,
             removal_ran: false,
+            outcomes_checkpointed: false,
         });
         Ok(ExecutionClaim::Claimed {
             plan_version: params.expected_plan_version,
@@ -1217,6 +1248,7 @@ impl JobStore {
                 };
                 record.results = results;
                 record.removal_ran = true;
+                record.outcomes_checkpointed = true;
                 (Ok(()), true)
             },
         )?;
@@ -1250,6 +1282,7 @@ impl JobStore {
                 };
                 record.results = results.clone();
                 record.removal_ran = true;
+                record.outcomes_checkpointed = true;
                 record.state = ExecutionState::Completed;
                 let Some(job) = find_owned(state, &job_id, None).cloned() else {
                     return (Err(JobError::NotFound), false);

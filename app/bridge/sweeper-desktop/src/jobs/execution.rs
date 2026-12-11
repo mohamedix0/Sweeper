@@ -449,13 +449,18 @@ fn run_claimed_execution(
     // runs. If the marker write fails, execution refuses here and the
     // claim releases safely re-runnable (removal never ran). Once
     // durable, no later settlement failure can lose the outcomes into
-    // a re-runnable Abandoned claim.
+    // a re-runnable Abandoned claim. Round-16 (#4): removal has NOT
+    // run yet, so the marker write obeys the REQUEST's absolute lock
+    // deadline (`params.lock_deadline`, e.g. the MCP connection
+    // deadline) — never a fresh lock window that could acquire after
+    // the deadline and start removal anyway. Per-step settlement
+    // budgets apply only AFTER removal, as before.
     if !candidates.is_empty() {
         store.mark_execution_removal_started(MarkRemovalStartedParams {
             job_id: params.job_id,
             pairing_id: &context.job.pairing_id,
             idempotency_key: params.idempotency_key.trim(),
-            lock_deadline: None,
+            lock_deadline: params.lock_deadline,
         })?;
     }
     let candidate_outcomes = run_candidates(candidates, params)?;
@@ -3868,10 +3873,12 @@ mod tests {
         assert_item_status(&done, "item-1", "deleted");
     }
 
-    /// Round-15 (#4): after removal ran, a failed outcome checkpoint
-    /// plus failed completion must never settle into a re-runnable
-    /// Abandoned claim. The same-key retry surfaces the fixed failure
-    /// and does NOT invoke the runner a second time.
+    /// Round-15 (#4) + round-16 (#2): after removal ran, a failed
+    /// outcome checkpoint plus failed completion must never settle
+    /// into a re-runnable Abandoned claim. The same-key retry surfaces
+    /// the distinct TERMINAL `OutcomesUnrecorded` (every time, never
+    /// the retryable `ExecutionFailed`) and does NOT invoke the
+    /// runner a second time.
     #[test]
     fn failed_checkpoint_after_removal_never_reruns_removal_on_retry() {
         let SingleApprovedJob {
@@ -3905,13 +3912,139 @@ mod tests {
         let retry = attempt(&runner);
         assert_eq!(
             retry.err(),
-            Some(crate::jobs::DecisionError::ExecutionFailed),
-            "removal-ran claim without recorded outcomes must fail closed"
+            Some(crate::jobs::DecisionError::OutcomesUnrecorded),
+            "removal-ran claim without a recorded checkpoint is terminally unreplayable"
+        );
+        let retry_again = attempt(&runner);
+        assert_eq!(
+            retry_again.err(),
+            Some(crate::jobs::DecisionError::OutcomesUnrecorded),
+            "terminal kind returns on every same-key retry"
         );
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
             "same-key retry must never re-run removal"
+        );
+    }
+
+    /// Round-16 (#3): a zero-item plan whose EMPTY outcome checkpoint
+    /// was recorded before completion failed must replay as
+    /// completed-empty on same-key retry. Checkpoint presence (not
+    /// result count) is the recorded-result signal; the runner never
+    /// runs for an empty plan.
+    #[test]
+    fn empty_plan_checkpoint_replays_completed_empty_on_same_key_retry() {
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(&store, "pairing-1", Vec::new());
+        let version = store.plan_version(&job_id).expect("version");
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let runner: CleanRunner = {
+            let invocations = Arc::clone(&invocations);
+            Arc::new(move |items, _opts| {
+                invocations.fetch_add(1, Ordering::SeqCst);
+                Ok(deleted_report(items))
+            })
+        };
+        let attempt = |runner: &CleanRunner| {
+            execute(ExecuteSpec {
+                store: &store,
+                job_id: &job_id,
+                version,
+                key: "exec-empty",
+                runner,
+                min_age_hours: 0,
+            })
+        };
+        store.inject_complete_failures(u32::MAX);
+        let first = attempt(&runner);
+        assert!(first.is_err(), "failed completion must surface: {first:?}");
+        store.inject_complete_failures(0);
+        let retry = attempt(&runner).expect("empty checkpoint replays completed-empty");
+        assert!(
+            retry.replayed,
+            "empty checkpoint must replay, not re-execute"
+        );
+        assert!(retry.results.is_empty());
+        assert_eq!(retry.plan_version, version);
+        assert_eq!(
+            invocations.load(Ordering::SeqCst),
+            0,
+            "runner must never run for an empty plan"
+        );
+        assert_eq!(
+            store.plan_version(&job_id).expect("version after"),
+            version + 1,
+            "finalizing the empty replay bumps the version once"
+        );
+    }
+
+    /// Round-16 (#4): the pre-removal marker write obeys the REQUEST
+    /// lock deadline. The hook holds the jobs lock past that deadline;
+    /// the marker must fail closed before any deletion (runner never
+    /// invoked) instead of taking a fresh lock window and proceeding.
+    #[test]
+    fn expired_request_deadline_before_removal_marker_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let fixture = sandbox_fixture();
+        let approved = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.file,
+            root: &fixture.root,
+            category: "user-temp",
+            risk: Risk::Safe,
+            rule_risk: "Safe",
+        });
+        let runner = fake_runner(Arc::clone(&approved.calls));
+        let lock_held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_path = path.clone();
+        let hook: crate::jobs::BeforeRunHook = {
+            let lock_held = Arc::clone(&lock_held);
+            Arc::new(move || {
+                let holder_path = hook_path.clone();
+                let held = Arc::clone(&lock_held);
+                std::thread::spawn(move || {
+                    let _lock = crate::pairing::acquire_file_lock(&holder_path, true, None)
+                        .expect("hook holds jobs lock");
+                    held.store(true, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(600));
+                });
+                for _ in 0..500 {
+                    if lock_held.load(Ordering::SeqCst) {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            })
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(120);
+        let err = super::execute_plan(
+            &store,
+            ExecutePlanParams {
+                job_id: &approved.job_id,
+                pairing_id: Some("pairing-1"),
+                expected_plan_version: approved.version,
+                idempotency_key: "exec-deadline",
+                now_unix_secs: derived_fixture_now_secs(),
+                lock_deadline: Some(deadline),
+                settings: SweeperSettings {
+                    min_age_hours: 0,
+                    ..Default::default()
+                },
+                settings_read_failed: false,
+                runner: &runner,
+                journal_base_dir: None,
+                before_run_hook: Some(hook),
+            },
+        )
+        .expect_err("expired request deadline must fail the marker write closed");
+        assert_eq!(err, crate::jobs::DecisionError::PersistFailed);
+        assert_eq!(
+            approved.calls.load(Ordering::SeqCst),
+            0,
+            "runner must not run when the marker write fails closed"
         );
     }
 
@@ -4005,6 +4138,87 @@ mod tests {
             }
         );
         assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
+    }
+
+    /// Round-16 (#5): with the jobs lock held past the startup sweep's
+    /// 250ms budget, the sweep defers — but a bounded background retry
+    /// reclaims the confirmed-dead claim once the lock frees, so a
+    /// later MCP (daemon) retry with the ORIGINAL key proceeds without
+    /// any GUI action. Live claims stay untouched (tri-state sweep).
+    #[test]
+    fn deferred_startup_sweep_background_retry_reclaims_dead_claim_for_mcp_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let fixture = sandbox_fixture();
+        let approved = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.file,
+            root: &fixture.root,
+            category: "user-temp",
+            risk: Risk::Safe,
+            rule_risk: "Safe",
+        });
+        let runner = fake_runner(Arc::clone(&approved.calls));
+        store
+            .claim_execution(crate::jobs::ClaimExecutionParams {
+                job_id: &approved.job_id,
+                pairing_id: Some("pairing-1"),
+                expected_plan_version: approved.version,
+                idempotency_key: "mcp-exec",
+                now_unix_secs: 2000,
+                lock_deadline: None,
+                settings_read_failed: false,
+            })
+            .expect("daemon claim");
+        mutate_owner_token(&store, Some(0), Some(0));
+        let held = crate::pairing::acquire_file_lock(&path, true, None).expect("hold jobs lock");
+        assert!(
+            crate::startup_claim_sweep(&store).is_err(),
+            "startup sweep must defer while the lock is held past its budget"
+        );
+        let store = Arc::new(store);
+        let handle = crate::schedule_deferred_startup_sweep(Arc::clone(&store))
+            .expect("background retry thread spawns");
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        drop(held);
+        let recovered = handle
+            .join()
+            .expect("retry thread finishes within its bound");
+        assert!(recovered, "bounded retry reclaims once the lock frees");
+        store
+            .with_locked_state(
+                crate::jobs::store::LockedStateContext {
+                    exclusive: true,
+                    lock_deadline: None,
+                },
+                |state| {
+                    let record = state
+                        .executions
+                        .iter()
+                        .find(|r| r.idempotency_key == "mcp-exec")
+                        .expect("claim record");
+                    assert_eq!(
+                        record.state,
+                        crate::jobs::decisions::ExecutionState::Abandoned,
+                        "dead claim reclaimed by the background retry"
+                    );
+                    (Ok(()), false)
+                },
+            )
+            .expect("read reclaimed record");
+        let result = execute(ExecuteSpec {
+            store: &store,
+            job_id: &approved.job_id,
+            version: approved.version,
+            key: "mcp-exec",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("MCP original-key retry proceeds after background reclaim");
+        assert!(!result.replayed);
+        assert_item_status(&result, "item-1", "deleted");
+        assert_eq!(approved.calls.load(Ordering::SeqCst), 1);
     }
 
     /// Round-10 #5: a fresh execution under unfaithful settings must be

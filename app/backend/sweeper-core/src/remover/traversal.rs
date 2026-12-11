@@ -81,13 +81,19 @@ impl ContentsState {
         self.record_skipped_with_kind(reason, super::ItemOutcomeKind::SkippedOther);
     }
 
-    /// Record the first skip with its structured kind.
+    /// Record the first skip with its structured kind. An
+    /// `AttemptedDeleteFailed` kind takes precedence over any earlier
+    /// ordinary skip (round-16 #1), retaining its matching reason, so
+    /// child order can never mask an attempted-deletion failure as a
+    /// deliberate skip. Ordinary kinds keep first-skip behavior.
     pub(super) fn record_skipped_with_kind(
         &mut self,
         reason: String,
         kind: super::ItemOutcomeKind,
     ) {
-        if self.skipped_reason.is_none() {
+        let attempted_precedence = kind == super::ItemOutcomeKind::AttemptedDeleteFailed
+            && self.skipped_kind != super::ItemOutcomeKind::AttemptedDeleteFailed;
+        if self.skipped_reason.is_none() || attempted_precedence {
             self.skipped_reason = Some(reason);
             self.skipped_kind = kind;
         }
@@ -805,5 +811,66 @@ fn get_handle_logical_size(
         Ok(Some(0))
     } else {
         Ok(Some(inspection.size))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ContentsState;
+    use crate::remover::ItemOutcomeKind;
+
+    fn root_skip(state: &ContentsState) -> (String, ItemOutcomeKind) {
+        match state.final_outcome().outcome {
+            super::ProcessOutcome::Skipped(reason, _, kind) => (reason, kind),
+            _ => panic!("expected root Skipped outcome"),
+        }
+    }
+
+    /// Round-16 (#1): an earlier ordinary skip must not mask a later
+    /// attempted-delete failure in the root aggregation.
+    #[test]
+    fn locked_then_attempted_delete_failure_root_is_attempted() {
+        let mut state = ContentsState::new("C:\\Temp\\root");
+        state.record_skipped_with_kind("locked A".into(), ItemOutcomeKind::Locked);
+        state.record_skipped_with_kind(
+            "delete failed: access denied B".into(),
+            ItemOutcomeKind::AttemptedDeleteFailed,
+        );
+        let (reason, kind) = root_skip(&state);
+        assert_eq!(kind, ItemOutcomeKind::AttemptedDeleteFailed);
+        assert!(
+            reason.contains("delete failed"),
+            "reason follows kind: {reason}"
+        );
+    }
+
+    /// Round-16 (#1): attempted-delete failure first still wins over a
+    /// later ordinary skip, regardless of child order.
+    #[test]
+    fn attempted_delete_failure_then_locked_root_is_attempted() {
+        let mut state = ContentsState::new("C:\\Temp\\root");
+        state.record_skipped_with_kind(
+            "delete failed: access denied B".into(),
+            ItemOutcomeKind::AttemptedDeleteFailed,
+        );
+        state.record_skipped_with_kind("locked A".into(), ItemOutcomeKind::Locked);
+        let (reason, kind) = root_skip(&state);
+        assert_eq!(kind, ItemOutcomeKind::AttemptedDeleteFailed);
+        assert!(
+            reason.contains("delete failed"),
+            "reason follows kind: {reason}"
+        );
+    }
+
+    /// Round-16 (#1): with no attempted-delete failure, ordinary
+    /// first-skip behavior is unchanged.
+    #[test]
+    fn all_locked_root_stays_locked_with_first_reason() {
+        let mut state = ContentsState::new("C:\\Temp\\root");
+        state.record_skipped_with_kind("locked A".into(), ItemOutcomeKind::Locked);
+        state.record_skipped_with_kind("locked B".into(), ItemOutcomeKind::Locked);
+        let (reason, kind) = root_skip(&state);
+        assert_eq!(kind, ItemOutcomeKind::Locked);
+        assert!(reason.contains("locked A"), "first skip wins: {reason}");
     }
 }

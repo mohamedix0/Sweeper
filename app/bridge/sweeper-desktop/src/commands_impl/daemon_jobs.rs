@@ -48,6 +48,10 @@ pub(crate) fn map_error(err: JobError) -> ContractError {
             reason: "execution failed; retry with the original idempotency key (recorded outcomes may be preserved on the claim)"
                 .into(),
         },
+        JobError::OutcomesUnrecorded => ContractError::Internal {
+            reason: "execution outcomes were not recorded; removal may have occurred and cannot be replayed; rescan before making a new decision"
+                .into(),
+        },
         JobError::AbandonFailed { owner_kind } => ContractError::Internal {
             reason: format!(
                 "execution failed; the claim may still be held: {}",
@@ -260,6 +264,30 @@ mod tests {
         assert!(
             !format!("{daemon:?}").contains("close and reopen"),
             "daemon-owned recovery must not tell the user to restart the GUI"
+        );
+    }
+
+    /// Round-16 (#2): the GUI terminal mapping names the unrecorded
+    /// outcomes honestly and carries NO original-key retry hint.
+    #[test]
+    fn outcomes_unrecorded_gui_text_is_terminal_without_retry_hint() {
+        let mapped = map_error(JobError::OutcomesUnrecorded);
+        let ContractError::Internal { reason } = mapped else {
+            panic!("expected Internal, got {mapped:?}");
+        };
+        assert!(reason.contains("not recorded"), "text: {reason}");
+        assert!(
+            reason.contains("removal may have occurred"),
+            "text: {reason}"
+        );
+        assert!(reason.contains("rescan"), "text: {reason}");
+        assert!(
+            !reason.to_lowercase().contains("retry"),
+            "terminal text must not suggest retrying: {reason}"
+        );
+        assert!(
+            !reason.contains("original idempotency key"),
+            "terminal text must not name the original key: {reason}"
         );
     }
 
