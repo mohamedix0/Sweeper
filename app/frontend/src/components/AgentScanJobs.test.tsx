@@ -696,6 +696,86 @@ describe('AgentScanJobs', () => {
     expect(screen.getByText(/item-done/)).toBeTruthy();
   });
 
+  it('executes a completed plan with its version and a fresh key, busy while running', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', planVersion: '7' });
+    let resolveExecute: (value: Awaited<ReturnType<SweeperClient['executeScanJobPlan']>>) => void =
+      () => {};
+    const executePromise = new Promise<Awaited<ReturnType<SweeperClient['executeScanJobPlan']>>>(
+      (resolve) => {
+        resolveExecute = resolve;
+      },
+    );
+    const executeScanJobPlan = vi.fn<SweeperClient['executeScanJobPlan']>(() => executePromise);
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    const execute = screen.getByRole('button', { name: /execute plan/i });
+    await user.click(execute);
+    await waitFor(() => expect(executeScanJobPlan).toHaveBeenCalledTimes(1));
+    const [jobId, planVersion, idempotencyKey] = executeScanJobPlan.mock.calls[0];
+    expect(jobId).toBe(JOB_ID);
+    expect(planVersion).toBe('7');
+    expect(typeof idempotencyKey).toBe('string');
+    expect(idempotencyKey.length).toBeGreaterThan(0);
+    // Busy while the execution is in flight.
+    expect(screen.getByRole('button', { name: /execute plan/i })).toBeDisabled();
+    resolveExecute({
+      jobId: JOB_ID,
+      planVersion: '8',
+      idempotencyKey,
+      replayed: false,
+      results: [],
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /execute plan/i })).not.toBeDisabled(),
+    );
+  });
+
+  it('surfaces a stale-plan execute error inline', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', planVersion: '7' });
+    const executeScanJobPlan = vi.fn<SweeperClient['executeScanJobPlan']>(async () => {
+      throw {
+        code: 'invalidInput',
+        details: { reason: 'stale plan: current plan version is 9; re-read the report and resubmit' },
+      };
+    });
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/stale plan: current plan version is 9/i)).toBeTruthy();
+  });
+
+  it('hides the execute action without a plan version or before completion', async () => {
+    const noVersion = makeJob({ status: 'Completed', planVersion: undefined });
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [noVersion]),
+          executeScanJobPlan: vi.fn(async () => {
+            throw new Error('must not be called');
+          }),
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    expect(screen.queryByRole('button', { name: /execute plan/i })).toBeNull();
+  });
+
   it('shows an empty state when there are no jobs', async () => {
     render(<AgentScanJobs client={clientWith({})} />);
     expect(await screen.findByText(/No scan jobs yet/i)).toBeTruthy();

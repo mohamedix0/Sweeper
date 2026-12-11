@@ -541,6 +541,11 @@ fn job_error_response(id: &Value, error: JobError) -> (u16, Value) {
             jsonrpc_error(id, -32012, "execution already in progress for this plan")
         }
         JobError::JobNotCompleted => jsonrpc_error(id, -32013, "scan job is not completed"),
+        JobError::ExecutionFailed => jsonrpc_error(
+            id,
+            -32014,
+            "execution failed; the claim was released, retry with a fresh idempotency key",
+        ),
         JobError::PersistFailed | JobError::RandomUnavailable => internal_error_body(id.clone()),
     }
 }

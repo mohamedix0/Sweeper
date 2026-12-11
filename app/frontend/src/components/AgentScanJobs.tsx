@@ -62,12 +62,16 @@ function JobReport(props: {
 function JobEntry(props: {
   job: ScanJob;
   busy: boolean;
+  canExecute: boolean;
   report: ScanReportPage | undefined;
   onCancel: (jobId: string) => void;
   onViewReport: (jobId: string) => void;
   onLoadMore: (jobId: string) => void;
+  onExecute: (jobId: string, planVersion: string) => void;
 }) {
-  const { job, busy, report, onCancel, onViewReport, onLoadMore } = props;
+  const { job, busy, canExecute, report, onCancel, onViewReport, onLoadMore, onExecute } = props;
+  const showExecute =
+    canExecute && job.status === 'Completed' && job.planVersion !== undefined && job.planVersion !== '';
   return (
     <li>
       <span>{job.principalName}</span>{' '}
@@ -100,7 +104,17 @@ function JobEntry(props: {
         aria-label={`View report (${job.principalName})`}
       >
         View report
-      </button>
+      </button>{' '}
+      {showExecute ? (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => onExecute(job.jobId, job.planVersion as string)}
+          aria-label={`Execute plan (${job.principalName})`}
+        >
+          Execute plan
+        </button>
+      ) : null}
       {job.categories.length > 0 ? (
         <ul aria-label="Scan job category summaries">
           {job.categories.map((category) => (
@@ -138,12 +152,14 @@ function JobsErrorNotice(props: { error: string | null; onDismiss?: () => void }
 function JobList(props: {
   jobs: ScanJob[];
   busy: boolean;
+  canExecute: boolean;
   reports: Record<string, ScanReportPage>;
   onCancel: (jobId: string) => void;
   onViewReport: (jobId: string) => void;
   onLoadMore: (jobId: string) => void;
+  onExecute: (jobId: string, planVersion: string) => void;
 }) {
-  const { jobs, busy, reports, onCancel, onViewReport, onLoadMore } = props;
+  const { jobs, busy, canExecute, reports, onCancel, onViewReport, onLoadMore, onExecute } = props;
   if (jobs.length === 0) {
     return <p>No scan jobs yet.</p>;
   }
@@ -154,10 +170,12 @@ function JobList(props: {
           key={job.jobId}
           job={job}
           busy={busy}
+          canExecute={canExecute}
           report={reports[job.jobId]}
           onCancel={onCancel}
           onViewReport={onViewReport}
           onLoadMore={onLoadMore}
+          onExecute={onExecute}
         />
       ))}
     </ul>
@@ -342,6 +360,18 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
       await reload();
     });
 
+  // Local plan execution (#194): the GUI user is the confirmation
+  // authority. Always a FRESH idempotency key — a completed execution
+  // replays by key, so reusing one would silently return the old result
+  // instead of executing the current plan version. A stale-plan error
+  // surfaces inline via runAction's action-error notice.
+  const onExecute = async (jobId: string, planVersion: string) =>
+    runAction(async () => {
+      if (typeof client.executeScanJobPlan !== 'function') return;
+      await client.executeScanJobPlan(jobId, planVersion, crypto.randomUUID());
+      await reload();
+    });
+
   const onViewReport = async (jobId: string) =>
     runAction(async () => {
       // Sequenced + status-guarded inside fetchFreshReport: a response
@@ -393,10 +423,12 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
       <JobList
         jobs={jobs}
         busy={busy}
+        canExecute={typeof client.executeScanJobPlan === 'function'}
         reports={reports}
         onCancel={(jobId) => void onCancel(jobId)}
         onViewReport={(jobId) => void onViewReport(jobId)}
         onLoadMore={(jobId) => void onLoadMore(jobId)}
+        onExecute={(jobId, planVersion) => void onExecute(jobId, planVersion)}
       />
     </section>
   );

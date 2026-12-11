@@ -24,11 +24,46 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   with a different payload is a conflict. Execution claims are single-writer
   per plan (a second live claim fails closed), recorded in the same durable
   job store (`daemon-jobs.json`) under the same interprocess lock.
+  Replays return the RECORDED result: a decision replay returns the
+  version the submission itself produced (stored on the submission
+  record), and a completed execution replays by key+job regardless of the
+  presented plan version — key+job is the replay identity; conflicts arise
+  only from a different payload or a still-in-progress claim.
+- **Execution reads RAW settings; profile forcing is a scan contract.**
+  Execution classification (tier toggles, Minimum Age) and Custom Path
+  membership are checked against the user's current raw settings on both
+  entry paths (daemon service and GUI command). Profile-effective forcing
+  (e.g. `full` forcing every tier on) applies to scans only and must never
+  resurrect a tier the user disabled at execution time. A Custom Path item
+  executes only if its target root is still a member (canonical
+  comparison) of the current settings' Custom Paths.
+- **No mid-run mutation.** While any execution is in progress, fresh
+  decision submissions, trust-policy replacement, and pending resolutions
+  are blocked (replays and repeat resolutions mutate nothing and are not
+  blocked). As defense in depth, execution re-checks the current plan
+  version and the effective decision context (decisions + trust rules)
+  immediately before invoking the remover; any drift abandons the claim
+  with zero deletions.
+- **Claim recovery.** A claim whose completion cannot be recorded after
+  bounded retries, whose runner panics (contained — the release profile
+  unwinds), or that is left `InProgress` by a crashed process (reclaimed
+  by the startup sweep, which deletes nothing) moves to the terminal
+  `Abandoned` state and the caller gets a fixed actionable error naming
+  the recovery (retry with a fresh idempotency key). `Abandoned` records
+  reactivate on a same-key retry at the current version.
 - **Trust policy is user-only.** The GUI trust-policy matrix is keyed by
   principal (pairing), category, risk, and scope (job profile or scope
-  label). Default is deny: with no matching allow rule an agent approval is
+  label). The matrix does not offer the bare `C:` scope label: in matching
+  it names the system-drive anchor label, so it applies to every `full`
+  job regardless of the actual system drive — the offered labels are the
+  honest ones (`full`, `developer-caches`, `configured-locations`, `*`);
+  matching semantics for previously stored rules are unchanged. Default
+  is deny: with no matching allow rule an agent approval is
   not sufficient. The most specific matching rule wins; ties deny.
-  `Protected` and `Unknown` items are never agent-sufficient. MCP exposes
+  `Protected` items are never sufficient (agent or local); `Unknown`
+  items are sufficient only when the current settings allow deleting
+  unknown items — mirroring the GUI preview gate — for agent and local
+  approval alike. MCP exposes
   only a read of the caller's effective permissions
   (`sweeper_get_effective_permissions`) — there is no MCP write operation
   for this setting, and principals can never widen their stored scopes
@@ -62,5 +97,10 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
 - The daemon never self-elevates: a removal the current user cannot perform
   is reported per item by the remover, not prompted through UAC.
 - A crashed in-progress execution claim blocks further executions of that
-  plan (fail closed) until its claiming process abandons it on a handled
-  error path; recorded results are never re-run.
+  plan (fail closed) only until its claiming process abandons it on a
+  handled error path (including runner panics and exhausted completion
+  retries), it is reclaimed by the next startup sweep, or the plan is
+  re-executed after abandonment; recorded results are never re-run. A
+  repeated pending resolution with the opposite decision is an
+  idempotency conflict (the first resolution stands); the same decision
+  is idempotent.

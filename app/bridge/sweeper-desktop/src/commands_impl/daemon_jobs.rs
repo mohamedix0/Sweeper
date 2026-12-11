@@ -41,6 +41,10 @@ pub(crate) fn map_error(err: JobError) -> ContractError {
         JobError::ExecutionInProgress => ContractError::InvalidInput {
             reason: "execution already in progress for this plan".into(),
         },
+        JobError::ExecutionFailed => ContractError::Internal {
+            reason: "execution failed; the claim was released, retry with a fresh idempotency key"
+                .into(),
+        },
         JobError::JobNotCompleted => ContractError::InvalidInput {
             reason: "scan job is not completed".into(),
         },

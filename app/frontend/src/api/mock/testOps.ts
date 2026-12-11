@@ -45,6 +45,9 @@ export function buildTestApi(ctx: MockCtx) {
       ctx.mutable.relaunchResult = 'error' in result ? result : { ...result };
     },
     seedScanJob(job: MockJob) {
+      // Mirror the desktop DTO: planVersion is always present (1 once
+      // completed, 0 while incomplete) so the UI never renders undefined.
+      job.planVersion ??= job.status === 'Completed' ? '1' : '0';
       ctx.jobs.push(job);
     },
     seedTrustRule(rule: TrustRule) {
@@ -58,7 +61,14 @@ export function buildTestApi(ctx: MockCtx) {
     // component poll/transition wiring can be exercised end to end.
     setScanJobStatus(jobId: string, status: MockJob['status']) {
       const job = ctx.jobs.find((candidate) => candidate.jobId === jobId);
-      if (job) job.status = status;
+      if (job) {
+        job.status = status;
+        // Completion starts the plan at version 1 (the mock's version 0
+        // while incomplete never reaches the execute surface).
+        if (status === 'Completed' && (job.planVersion === undefined || job.planVersion === '0')) {
+          job.planVersion = '1';
+        }
+      }
     },
     invalidateItem(itemId: string, options?: { reason?: string; abort?: boolean }) {
       ctx.revalidation.set(itemId, {

@@ -79,6 +79,17 @@ describe('TrustPolicyMatrix', () => {
     expect(saved[0].category).toBe('user-temp');
   });
 
+  it('offers only honest scope options (no bare drive label)', async () => {
+    render(<TrustPolicyMatrix client={clientWith({})} />);
+    await screen.findByText(/user-temp/);
+    const scopeSelect = document.getElementById('trust-rule-scope') as HTMLSelectElement;
+    const values = Array.from(scopeSelect.options).map((option) => option.value);
+    // "C:" labeled the system-drive anchor scope in matching, mapping to
+    // EVERY full job regardless of drive — it must not be offered.
+    expect(values).not.toContain('C:');
+    expect(values).toEqual(['full', 'developer-caches', 'configured-locations', '*']);
+  });
+
   it('adds a new rule row for a principal, category, and scope', async () => {
     const user = userEvent.setup();
     const updateTrustPolicy = vi.fn<SweeperClient['updateTrustPolicy']>(

@@ -21,8 +21,7 @@ use crate::jobs::{
     execute_plan, job_json, minimized_item_json, plan_execution_json, production_clean_runner,
     profile_by_name, trust_rule_json, CancelJobRequest, CategorySummary, CleanRunner,
     CreateJobParams, ExecutePlanParams, FinishJobParams, ItemDecisionInput, JobError, JobOutcome,
-    JobProgress, JobStore, PlanExecution, ReportPageQuery, StoredFileIdentity, StoredJob,
-    StoredReportItem,
+    JobProgress, JobStore, PlanExecution, ReportPageQuery, StoredFileIdentity, StoredReportItem,
 };
 use crate::pairing::{AuthenticatedPrincipal, PairingError, PairingStore};
 
@@ -488,12 +487,7 @@ impl<C: Clock> DaemonService<C> {
         if !principal.scopes.iter().any(|scope| scope == "execute") {
             return Err(DecisionServiceError::InsufficientScope);
         }
-        let job = self.jobs.get_with_deadline(
-            request.job_id,
-            Some(&principal.pairing_id),
-            Some(request.lock_deadline),
-        )?;
-        let settings = self.effective_execution_settings(&job);
+        let settings = self.effective_execution_settings();
         let execution: PlanExecution = execute_plan(
             &self.jobs,
             ExecutePlanParams {
@@ -506,23 +500,18 @@ impl<C: Clock> DaemonService<C> {
                 settings,
                 runner: &self.clean_runner,
                 journal_base_dir: None,
+                before_run_hook: None,
             },
         )?;
         Ok(plan_execution_json(&execution))
     }
 
-    /// Profile-effective settings for execution, sampled fresh: Minimum
-    /// Age and tier toggles are re-read at execution time.
-    fn effective_execution_settings(&self, job: &StoredJob) -> SweeperSettings {
-        let raw = (self.settings_provider)();
-        match profile_by_name(&job.profile) {
-            Some(profile) => effective_settings_with_system_anchor(
-                profile,
-                &raw,
-                (self.system_anchor_provider)(),
-            ),
-            None => raw,
-        }
+    /// RAW settings for execution, sampled fresh: Minimum Age and tier
+    /// toggles are re-read at execution time. Profile forcing applies to
+    /// SCAN only — applying it here would resurrect tiers the user has
+    /// disabled on `full` plans and defeat the execution tier check.
+    fn effective_execution_settings(&self) -> SweeperSettings {
+        (self.settings_provider)()
     }
 
     fn signal_cancel(&self, job_id: &str) {
@@ -1854,6 +1843,153 @@ mod tests {
             stale,
             DecisionServiceError::Job(JobError::StalePlan { current_version: 2 })
         );
+    }
+
+    #[test]
+    fn decisions_then_execute_end_to_end_raw_settings_gate_tier() {
+        // End-to-end at the service level (the dispatch the MCP tools call):
+        // submit decisions, then execute. The job is a `full` plan whose
+        // item is Tier3/Caution; the RAW settings have Tier3 disabled, so
+        // execution must skip target_disabled even though the scan-time
+        // profile forcing would enable every tier.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path().join("cache-root");
+        std::fs::create_dir_all(&root).expect("root");
+        let file = root.join("junk.tmp");
+        std::fs::write(&file, b"junk").expect("write");
+        let identity = sweeper_core::remover::capture_file_identity(&file).map(|identity| {
+            crate::jobs::StoredFileIdentity {
+                volume_serial: identity.volume_serial,
+                file_index: identity.file_index,
+            }
+        });
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let (job, _) = jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        jobs.mark_running(&job.job_id, 1000).expect("running");
+        jobs.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: JobOutcome::Completed {
+                categories: Vec::new(),
+                items: vec![StoredReportItem {
+                    item_id: "item-1".to_string(),
+                    category: "windows-temp".to_string(),
+                    label: "Windows Temp".to_string(),
+                    risk: sweeper_core::Risk::Caution,
+                    size_bytes: 10,
+                    reason_codes: vec!["eligible".to_string()],
+                    eligible: true,
+                    local_path: file.to_string_lossy().into_owned(),
+                    target_root: root.to_string_lossy().into_owned(),
+                    mtime_unix_secs: None,
+                    file_identity: identity,
+                }],
+            },
+            progress: JobProgress::default(),
+            now_unix_secs: 1001,
+        })
+        .expect("finish");
+        jobs.replace_trust_rules(
+            vec![crate::jobs::TrustRule {
+                pairing_id: "pairing-1".to_string(),
+                category: "windows-temp".to_string(),
+                risk: "Caution".to_string(),
+                scope: "*".to_string(),
+                agent_approval_sufficient: true,
+            }],
+            1500,
+        )
+        .expect("rules");
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let runner_calls = Arc::clone(&calls);
+        let clean_runner: CleanRunner = Arc::new(move |items, _opts| {
+            runner_calls.fetch_add(items.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(sweeper_core::remover::CleanReport {
+                items: items
+                    .into_iter()
+                    .map(|item| sweeper_core::remover::ItemCleanResult {
+                        id: item.id().to_string(),
+                        path: item.path().to_string(),
+                        status: "deleted".to_string(),
+                        reason: String::new(),
+                        bytes_deleted: item.size_bytes(),
+                    })
+                    .collect(),
+                bytes_freed: 0,
+                skipped_count: 0,
+                aborted: false,
+                abort_reason: None,
+                journal_errors: Vec::new(),
+            })
+        });
+        let make_service = |tier3: bool, jobs: Arc<JobStore>, runner: CleanRunner| {
+            DaemonService::<crate::clock::FixedClock>::with_job_components(
+                Arc::new(PairingStore::new_in_memory()),
+                crate::clock::FixedClock::new(2000),
+                JobComponents {
+                    jobs,
+                    runner: production_scan_runner(),
+                    settings_provider: Arc::new(move || SweeperSettings {
+                        enable_tier3: tier3,
+                        ..Default::default()
+                    }),
+                    spawner: production_thread_spawner(),
+                    system_anchor_provider: Arc::new(|| None),
+                },
+            )
+            .with_clean_runner(runner)
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let service = make_service(false, Arc::clone(&jobs), Arc::clone(&clean_runner));
+        let submitter = decision_principal(&["decisions"]);
+        let submitted = service
+            .submit_decisions(
+                &submitter,
+                submit_request(&job.job_id, 1, "weeks-1", deadline),
+            )
+            .expect("submit decisions");
+        assert_eq!(submitted["plan_version"], 2);
+        let executor = decision_principal(&["execute"]);
+        let execute_request = |version: u64, key: &'static str| ExecutePlanRequest {
+            job_id: &job.job_id,
+            expected_plan_version: version,
+            idempotency_key: key,
+            lock_deadline: deadline,
+        };
+        let executed = service
+            .execute_plan(&executor, execute_request(2, "exec-tier-off"))
+            .expect("execute tier off");
+        assert_eq!(executed["results"][0]["status"], "skipped");
+        assert_eq!(executed["results"][0]["reason"], "target_disabled");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(
+            file.exists(),
+            "file intact when Tier3 disabled at execution"
+        );
+
+        // Replay of the completed execution ignores the presented version.
+        let replayed = service
+            .execute_plan(&executor, execute_request(999, "exec-tier-off"))
+            .expect("replay");
+        assert_eq!(replayed["replayed"], true);
+        assert_eq!(replayed["plan_version"], 2);
+
+        // With Tier3 enabled in the RAW settings the same plan proceeds.
+        let service_on = make_service(true, Arc::clone(&jobs), Arc::clone(&clean_runner));
+        let current = jobs.plan_version(&job.job_id).expect("version");
+        let executed_on = service_on
+            .execute_plan(&executor, execute_request(current, "exec-tier-on"))
+            .expect("execute tier on");
+        assert_eq!(executed_on["results"][0]["status"], "deleted");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[test]

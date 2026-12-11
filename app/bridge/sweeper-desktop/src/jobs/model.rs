@@ -272,6 +272,10 @@ pub enum JobError {
     /// An execution is already in progress for this plan.
     #[error("execution in progress")]
     ExecutionInProgress,
+    /// Execution failed after claiming (runner panic or unrecordable
+    /// results); the claim was abandoned so a fresh-key retry is safe.
+    #[error("execution failed; the claim was released, retry with a fresh idempotency key")]
+    ExecutionFailed,
     /// Decisions/execution require a completed job (plan).
     #[error("job not completed")]
     JobNotCompleted,

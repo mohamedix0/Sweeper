@@ -183,6 +183,9 @@ pub struct TrustApprovalQuery<'a> {
     pub item: &'a StoredReportItem,
     /// The job (plan) the item belongs to.
     pub job: &'a StoredJob,
+    /// Whether the current settings allow deleting `Unknown` items
+    /// (mirrors the GUI preview gate; `Protected` is never sufficient).
+    pub allow_delete_unknown: bool,
 }
 
 /// The per-rule matching inputs of a [`TrustApprovalQuery`] (everything
@@ -275,11 +278,15 @@ impl BestTrustMatch {
 
 /// Whether the trust policy deems this principal's approval sufficient for
 /// this item of this job. Default deny: no matching allow rule means the
-/// item is sensitive and waits for local confirmation. `Protected` and
-/// `Unknown` are never agent-sufficient. Among matching rules the most
-/// specific wins; a tie resolves to deny.
+/// item is sensitive and waits for local confirmation. `Protected` is
+/// never agent-sufficient; `Unknown` is sufficient only when the current
+/// settings allow deleting unknown items (the GUI preview gate). Among
+/// matching rules the most specific wins; a tie resolves to deny.
 pub fn agent_approval_sufficient(query: TrustApprovalQuery<'_>) -> bool {
-    if matches!(query.item.risk, Risk::Protected | Risk::Unknown) {
+    if query.item.risk == Risk::Protected {
+        return false;
+    }
+    if query.item.risk == Risk::Unknown && !query.allow_delete_unknown {
         return false;
     }
     let input = TrustMatchInput {
@@ -389,6 +396,11 @@ pub enum ExecutionState {
     InProgress,
     /// Results recorded; replays return them without re-running.
     Completed,
+    /// Terminal: the claim was released without recorded results (handled
+    /// error, runner panic, exhausted completion retries, or the startup
+    /// sweep reclaiming a crashed process's claim). A fresh-key (or
+    /// same-key, same-version) execution may claim again.
+    Abandoned,
 }
 
 /// One execution idempotency record.
@@ -421,6 +433,11 @@ pub struct DecisionSubmissionRecord {
     pub idempotency_key: String,
     /// Plan version submitted against.
     pub plan_version: u64,
+    /// Resulting plan version after this submission (the recorded replay
+    /// result). `0` only on pre-upgrade records, where it derives as
+    /// `plan_version + 1`.
+    #[serde(default)]
+    pub resulting_plan_version: u64,
     /// Decisions as submitted.
     pub decisions: Vec<ItemDecisionInput>,
     /// Recorded per-item outcomes (effective decisions at the time).
@@ -718,9 +735,17 @@ fn replayed_submission(
     if existing.decisions != params.decisions {
         return Err(JobError::IdempotencyConflict);
     }
+    // Replay returns the RECORDED resulting version, never whatever the
+    // plan has since moved on to.
+    let recorded_version = if existing.resulting_plan_version == 0 {
+        existing.plan_version + 1
+    } else {
+        existing.resulting_plan_version
+    };
+    let _ = job;
     Ok(Some(DecisionSubmissionResult {
         job_id: params.job_id.to_string(),
-        plan_version: current_version_in_state(state, job),
+        plan_version: recorded_version,
         idempotency_key: params.idempotency_key.to_string(),
         replayed: true,
         outcomes: existing.outcomes.clone(),
@@ -810,11 +835,16 @@ fn push_pending_for_insufficient_approval(
     else {
         return Ok(());
     };
+    // Submission-time pending creation samples no settings; fail closed
+    // for Unknown here (execution re-checks the raw setting). An approval
+    // that later proves sufficient at execution never needed the pending
+    // notification to be correct, only to exist when insufficient.
     let sufficient = agent_approval_sufficient(TrustApprovalQuery {
         rules: &state.trust_rules,
         pairing_id: params.pairing_id,
         item,
         job: check.job,
+        allow_delete_unknown: false,
     });
     if !sufficient {
         push_pending_if_needed(state, check.job, item, params.now_unix_secs)?;
@@ -895,24 +925,23 @@ fn find_execution_record<'a>(
     })
 }
 
-/// A previously recorded execution claim for this key, when one exists:
-/// a completed recording replays, an in-progress one fails closed, and
-/// the same key at a different plan version conflicts.
+/// A previously recorded COMPLETED execution for this key replays (key +
+/// job is the replay identity, regardless of the presented plan version);
+/// an in-progress one fails closed. An abandoned record is not a prior
+/// claim result: the claim path reactivates it after the usual checks.
 fn prior_execution_claim(
     state: &JobsState,
     params: &ClaimExecutionParams<'_>,
     owner: &str,
 ) -> Option<Result<ExecutionClaim, JobError>> {
     let existing = find_execution_record(state, params, owner)?;
-    if existing.plan_version != params.expected_plan_version {
-        return Some(Err(JobError::IdempotencyConflict));
-    }
     Some(match existing.state {
         ExecutionState::Completed => Ok(ExecutionClaim::Replay {
             plan_version: existing.plan_version,
             results: existing.results.clone(),
         }),
         ExecutionState::InProgress => Err(JobError::ExecutionInProgress),
+        ExecutionState::Abandoned => return None,
     })
 }
 
@@ -922,6 +951,25 @@ fn execution_in_progress(state: &JobsState, job_id: &str) -> bool {
         .executions
         .iter()
         .any(|record| record.job_id == job_id && record.state == ExecutionState::InProgress)
+}
+
+/// Whether ANY execution in the store is currently claimed in progress.
+/// While one is, decision/trust/pending mutations are blocked so the
+/// claims snapshot can never be invalidated mid-run underneath it
+/// (execution additionally re-checks its context before invoking the
+/// remover, as defense in depth for writers that slip past this gate).
+fn any_execution_in_progress(state: &JobsState) -> bool {
+    state
+        .executions
+        .iter()
+        .any(|record| record.state == ExecutionState::InProgress)
+}
+
+fn ensure_no_execution_in_progress(state: &JobsState) -> Result<(), JobError> {
+    if any_execution_in_progress(state) {
+        return Err(JobError::ExecutionInProgress);
+    }
+    Ok(())
 }
 
 impl JobStore {
@@ -985,6 +1033,9 @@ impl JobStore {
         if let Some(replayed) = replayed_submission(state, params, &job)? {
             return Ok(replayed);
         }
+        // Mid-run mutation block: a fresh submission must not land while
+        // an execution is in flight (replays above mutate nothing).
+        ensure_no_execution_in_progress(state)?;
         require_completed_current_version(state, &job, params.expected_plan_version)?;
         let items = self.load_all_items_from_state(state, params.job_id)?;
         let outcomes = apply_submission(state, params, &job, &items)?;
@@ -994,6 +1045,7 @@ impl JobStore {
             pairing_id: params.pairing_id.to_string(),
             idempotency_key: params.idempotency_key.to_string(),
             plan_version: params.expected_plan_version,
+            resulting_plan_version: new_version,
             decisions: params.decisions.clone(),
             outcomes: outcomes.clone(),
             submitted_at_unix_secs: params.now_unix_secs,
@@ -1047,6 +1099,24 @@ impl JobStore {
         if execution_in_progress(state, params.job_id) {
             return Err(JobError::ExecutionInProgress);
         }
+        // An abandoned record for this key reactivates in place (same-key
+        // retry after recovery); its recorded version is refreshed to the
+        // version actually being claimed.
+        if let Some(record) = state.executions.iter_mut().find(|record| {
+            record.job_id == params.job_id
+                && record.pairing_id == owner
+                && record.idempotency_key == params.idempotency_key
+                && record.state == ExecutionState::Abandoned
+        }) {
+            record.state = ExecutionState::InProgress;
+            record.plan_version = params.expected_plan_version;
+            record.results.clear();
+            record.created_at_unix_secs = params.now_unix_secs;
+            return Ok(ExecutionClaim::Claimed {
+                plan_version: params.expected_plan_version,
+                pairing_id: owner,
+            });
+        }
         state.executions.push(ExecutionRecord {
             job_id: params.job_id.to_string(),
             pairing_id: owner.clone(),
@@ -1064,6 +1134,9 @@ impl JobStore {
 
     /// Record the results of a claimed execution and bump the plan version.
     pub fn complete_execution(&self, params: CompleteExecutionParams) -> Result<(), JobError> {
+        if self.consume_injected_complete_failure() {
+            return Err(JobError::PersistFailed);
+        }
         let CompleteExecutionParams {
             job_id,
             pairing_id,
@@ -1125,8 +1198,10 @@ impl JobStore {
         Ok(())
     }
 
-    /// Drop an in-progress claim whose execution failed before recording
-    /// results, so a later retry with a fresh key is not blocked forever.
+    /// Move an in-progress claim to the terminal `Abandoned` state whose
+    /// execution failed before recording results, so a later retry (fresh
+    /// key, or the same key at the current version) is not blocked forever
+    /// and the abandoned attempt stays auditable in the record.
     pub fn abandon_execution(&self, params: AbandonExecutionParams<'_>) -> Result<(), JobError> {
         let AbandonExecutionParams {
             job_id,
@@ -1139,14 +1214,19 @@ impl JobStore {
                 lock_deadline: None,
             },
             |state| {
-                let before = state.executions.len();
-                state.executions.retain(|record| {
-                    !(record.job_id == job_id
+                let mut changed = false;
+                for record in &mut state.executions {
+                    if record.job_id == job_id
                         && record.pairing_id == pairing_id
                         && record.idempotency_key == idempotency_key
-                        && record.state == ExecutionState::InProgress)
-                });
-                (Ok(()), state.executions.len() != before)
+                        && record.state == ExecutionState::InProgress
+                    {
+                        record.state = ExecutionState::Abandoned;
+                        record.results.clear();
+                        changed = true;
+                    }
+                }
+                (Ok(()), changed)
             },
         )?;
         Ok(())
@@ -1255,6 +1335,11 @@ impl JobStore {
                 lock_deadline: None,
             },
             |state| {
+                // Mid-run mutation block: the trust policy must not change
+                // underneath a claimed execution.
+                if let Err(error) = ensure_no_execution_in_progress(state) {
+                    return (Err(error), false);
+                }
                 state.trust_rules = rules.clone();
                 record_event(
                     state,
@@ -1288,77 +1373,122 @@ impl JobStore {
     /// Resolve one pending notification locally. Approving records a
     /// local-user approval; rejecting records a local hold that wins over
     /// any agent approval. Already-resolved notifications return unchanged
-    /// (idempotent). Pending items are never deleted by timeout.
+    /// for the SAME decision (idempotent); the opposite decision conflicts.
+    /// Pending items are never deleted by timeout.
     pub fn resolve_pending_notification(
         &self,
         params: ResolvePendingParams<'_>,
     ) -> Result<StoredPendingNotification, JobError> {
-        let ResolvePendingParams {
-            notification_id,
-            approve,
-            now_unix_secs: now,
-        } = params;
-        let notification_id = notification_id.to_string();
-        let result = self.with_locked_state(
+        let notification_id = params.notification_id.to_string();
+        let mut params = params;
+        params.notification_id = &notification_id;
+        self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
                 lock_deadline: None,
             },
-            |state| {
-                let Some(index) = state
-                    .pending_notifications
-                    .iter()
-                    .position(|pending| pending.notification_id == notification_id)
-                else {
-                    return (Err(JobError::NotFound), false);
-                };
-                if state.pending_notifications[index].status != PendingStatus::Pending {
-                    return (Ok(state.pending_notifications[index].clone()), false);
-                }
-                let pending = &mut state.pending_notifications[index];
-                pending.status = if approve {
-                    PendingStatus::ApprovedLocally
-                } else {
-                    PendingStatus::RejectedLocally
-                };
-                let snapshot = pending.clone();
-                let Some(job) = find_owned(state, &snapshot.job_id, None).cloned() else {
-                    return (Err(JobError::NotFound), false);
-                };
-                state.item_decisions.push(StoredItemDecision {
-                    job_id: snapshot.job_id.clone(),
-                    item_id: snapshot.item_id.clone(),
-                    pairing_id: LOCAL_USER_PAIRING_ID.to_string(),
-                    source: DecisionSource::LocalUser,
-                    decision: if approve {
-                        DecisionKind::Approve
-                    } else {
-                        DecisionKind::Reject
-                    },
-                    idempotency_key: format!("local:{}", snapshot.notification_id),
-                    submitted_at_unix_secs: now,
-                });
-                bump_version_in_state(state, &job);
-                record_event(
-                    state,
-                    AuditEventInput {
-                        now,
-                        event: if approve {
-                            "pending_approved_locally"
-                        } else {
-                            "pending_rejected_locally"
-                        },
-                        job_id: &snapshot.job_id,
-                        pairing_id: LOCAL_USER_PAIRING_ID,
-                        item_id: Some(&snapshot.item_id),
-                        outcome: Some(if approve { "approve" } else { "reject" }),
-                    },
-                );
-                (Ok(snapshot), true)
-            },
-        )?;
-        Ok(result)
+            |state| resolve_pending_locked(state, &params),
+        )
     }
+}
+
+/// The already-resolved outcome for a repeat resolution: `Ok(Some(_))` for
+/// the same decision (unchanged), a conflict for the opposite decision,
+/// `Ok(None)` when the notification is still pending.
+fn already_resolved_outcome(
+    pending: &StoredPendingNotification,
+    approve: bool,
+) -> Result<Option<StoredPendingNotification>, JobError> {
+    if pending.status == PendingStatus::Pending {
+        return Ok(None);
+    }
+    let same = matches!(
+        (pending.status, approve),
+        (PendingStatus::ApprovedLocally, true) | (PendingStatus::RejectedLocally, false)
+    );
+    if same {
+        Ok(Some(pending.clone()))
+    } else {
+        Err(JobError::IdempotencyConflict)
+    }
+}
+
+/// Apply a fresh local resolution to a still-pending notification: flip
+/// its status, record the local decision, bump the plan version, audit.
+fn apply_pending_resolution(
+    state: &mut JobsState,
+    index: usize,
+    approve: bool,
+    now: u64,
+) -> Result<StoredPendingNotification, JobError> {
+    let mut snapshot = state.pending_notifications[index].clone();
+    let Some(job) = find_owned(state, &snapshot.job_id, None).cloned() else {
+        return Err(JobError::NotFound);
+    };
+    snapshot.status = if approve {
+        PendingStatus::ApprovedLocally
+    } else {
+        PendingStatus::RejectedLocally
+    };
+    state.pending_notifications[index].status = snapshot.status;
+    state.item_decisions.push(StoredItemDecision {
+        job_id: snapshot.job_id.clone(),
+        item_id: snapshot.item_id.clone(),
+        pairing_id: LOCAL_USER_PAIRING_ID.to_string(),
+        source: DecisionSource::LocalUser,
+        decision: if approve {
+            DecisionKind::Approve
+        } else {
+            DecisionKind::Reject
+        },
+        idempotency_key: format!("local:{}", snapshot.notification_id),
+        submitted_at_unix_secs: now,
+    });
+    bump_version_in_state(state, &job);
+    record_event(
+        state,
+        AuditEventInput {
+            now,
+            event: if approve {
+                "pending_approved_locally"
+            } else {
+                "pending_rejected_locally"
+            },
+            job_id: &snapshot.job_id,
+            pairing_id: LOCAL_USER_PAIRING_ID,
+            item_id: Some(&snapshot.item_id),
+            outcome: Some(if approve { "approve" } else { "reject" }),
+        },
+    );
+    Ok(snapshot)
+}
+
+/// Locked body of [`JobStore::resolve_pending_notification`]: repeat
+/// resolutions short-circuit (same decision unchanged, opposite decision
+/// a conflict); a fresh resolution is blocked while any execution is in
+/// progress (mid-run mutation block — repeats mutate nothing).
+fn resolve_pending_locked(
+    state: &mut JobsState,
+    params: &ResolvePendingParams<'_>,
+) -> (Result<StoredPendingNotification, JobError>, bool) {
+    let Some(index) = state
+        .pending_notifications
+        .iter()
+        .position(|pending| pending.notification_id == params.notification_id)
+    else {
+        return (Err(JobError::NotFound), false);
+    };
+    match already_resolved_outcome(&state.pending_notifications[index], params.approve) {
+        Ok(Some(resolved)) => return (Ok(resolved), false),
+        Ok(None) => {}
+        Err(error) => return (Err(error), false),
+    }
+    if let Err(error) = ensure_no_execution_in_progress(state) {
+        return (Err(error), false);
+    }
+    let applied = apply_pending_resolution(state, index, params.approve, params.now_unix_secs);
+    let dirty = applied.is_ok();
+    (applied, dirty)
 }
 
 /// Whether a trust rule's pairing, category, and scope fields are all
@@ -1487,6 +1617,246 @@ mod tests {
             item_id: id.to_string(),
             decision: DecisionKind::Approve,
         }
+    }
+
+    fn reject_input(id: &str) -> ItemDecisionInput {
+        ItemDecisionInput {
+            item_id: id.to_string(),
+            decision: DecisionKind::Reject,
+        }
+    }
+
+    fn safe_job(store: &JobStore) -> String {
+        completed_job(
+            store,
+            "pairing-1",
+            vec![item(ItemSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: "a.tmp",
+                root: "root",
+            })],
+        )
+    }
+
+    #[test]
+    fn decision_replay_returns_recorded_version_not_current() {
+        let store = JobStore::new_in_memory();
+        let job_id = safe_job(&store);
+        let first = submit(SubmitSpec {
+            store: &store,
+            job_id: &job_id,
+            pairing_id: "pairing-1",
+            version: 1,
+            key: "key-1",
+            decisions: vec![approve("item-1")],
+        })
+        .expect("first");
+        assert_eq!(first.plan_version, 2);
+        // A later submission bumps the current version to 3.
+        let second = submit(SubmitSpec {
+            store: &store,
+            job_id: &job_id,
+            pairing_id: "pairing-1",
+            version: 2,
+            key: "key-2",
+            decisions: vec![reject_input("item-1")],
+        })
+        .expect("second");
+        assert_eq!(second.plan_version, 3);
+        // Replay of the first submission returns its RECORDED version (2),
+        // not the current version (3).
+        let replay = submit(SubmitSpec {
+            store: &store,
+            job_id: &job_id,
+            pairing_id: "pairing-1",
+            version: 1,
+            key: "key-1",
+            decisions: vec![approve("item-1")],
+        })
+        .expect("replay");
+        assert!(replay.replayed);
+        assert_eq!(replay.plan_version, 2, "replay returns recorded version");
+        assert_eq!(store.plan_version(&job_id).expect("version"), 3);
+    }
+
+    #[test]
+    fn resolve_pending_opposite_decision_conflicts_same_decision_idempotent() {
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item(ItemSpec {
+                id: "item-1",
+                category: "gradle-cache",
+                risk: Risk::Caution,
+                path: "a.tmp",
+                root: "root",
+            })],
+        );
+        submit(SubmitSpec {
+            store: &store,
+            job_id: &job_id,
+            pairing_id: "pairing-1",
+            version: 1,
+            key: "k1",
+            decisions: vec![approve("item-1")],
+        })
+        .expect("submit");
+        let pending = store.list_pending_notifications().expect("pending");
+        let nid = pending[0].notification_id.clone();
+        let resolved = store
+            .resolve_pending_notification(ResolvePendingParams {
+                notification_id: &nid,
+                approve: true,
+                now_unix_secs: 3000,
+            })
+            .expect("approve resolve");
+        assert_eq!(resolved.status.label(), "approved_locally");
+        // Same decision again: idempotent Ok, unchanged.
+        let again = store
+            .resolve_pending_notification(ResolvePendingParams {
+                notification_id: &nid,
+                approve: true,
+                now_unix_secs: 3001,
+            })
+            .expect("same resolve");
+        assert_eq!(again.status.label(), "approved_locally");
+        // Opposite decision: conflict, record unchanged.
+        let opposite = store.resolve_pending_notification(ResolvePendingParams {
+            notification_id: &nid,
+            approve: false,
+            now_unix_secs: 3002,
+        });
+        assert_eq!(
+            opposite.err(),
+            Some(DecisionError::IdempotencyConflict),
+            "opposite resolve must conflict"
+        );
+        let listed = store.list_pending_notifications().expect("listed");
+        assert_eq!(listed[0].status.label(), "approved_locally");
+    }
+
+    #[test]
+    fn mutations_blocked_while_execution_in_progress() {
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item(ItemSpec {
+                id: "item-1",
+                category: "gradle-cache",
+                risk: Risk::Caution,
+                path: "a.tmp",
+                root: "root",
+            })],
+        );
+        submit(SubmitSpec {
+            store: &store,
+            job_id: &job_id,
+            pairing_id: "pairing-1",
+            version: 1,
+            key: "k1",
+            decisions: vec![approve("item-1")],
+        })
+        .expect("submit");
+        let pending = store.list_pending_notifications().expect("pending");
+        let nid = pending[0].notification_id.clone();
+        let version = store.plan_version(&job_id).expect("version");
+        store
+            .claim_execution(super::ClaimExecutionParams {
+                job_id: &job_id,
+                pairing_id: Some("pairing-1"),
+                expected_plan_version: version,
+                idempotency_key: "exec-1",
+                now_unix_secs: 2500,
+                lock_deadline: None,
+            })
+            .expect("claim");
+
+        let submit_err = submit(SubmitSpec {
+            store: &store,
+            job_id: &job_id,
+            pairing_id: "pairing-1",
+            version,
+            key: "k2",
+            decisions: vec![reject_input("item-1")],
+        });
+        assert_eq!(
+            submit_err.err(),
+            Some(DecisionError::ExecutionInProgress),
+            "submit during execution must be blocked"
+        );
+
+        let replace_err = store.replace_trust_rules(
+            vec![TrustRule {
+                pairing_id: "pairing-1".to_string(),
+                category: "*".to_string(),
+                risk: "*".to_string(),
+                scope: "*".to_string(),
+                agent_approval_sufficient: true,
+            }],
+            2600,
+        );
+        assert_eq!(
+            replace_err.err(),
+            Some(DecisionError::ExecutionInProgress),
+            "trust replace during execution must be blocked"
+        );
+
+        let resolve_err = store.resolve_pending_notification(ResolvePendingParams {
+            notification_id: &nid,
+            approve: true,
+            now_unix_secs: 2600,
+        });
+        assert_eq!(
+            resolve_err.err(),
+            Some(DecisionError::ExecutionInProgress),
+            "resolve during execution must be blocked"
+        );
+    }
+
+    #[test]
+    fn concurrent_duplicate_submit_records_once() {
+        let store = std::sync::Arc::new(JobStore::new_in_memory());
+        let job_id = safe_job(&store);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let store = std::sync::Arc::clone(&store);
+            let barrier = std::sync::Arc::clone(&barrier);
+            let job_id = job_id.clone();
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                store.submit_decisions(SubmitDecisionsParams {
+                    job_id: &job_id,
+                    pairing_id: "pairing-1",
+                    principal_name: "Host",
+                    expected_plan_version: 1,
+                    idempotency_key: "race-key",
+                    decisions: vec![approve("item-1")],
+                    now_unix_secs: 2000,
+                    lock_deadline: None,
+                })
+            }));
+        }
+        let results: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().expect("join"))
+            .collect();
+        let ok: Vec<_> = results.iter().filter(|r| r.is_ok()).collect();
+        assert_eq!(
+            ok.len(),
+            2,
+            "duplicate submit replays, never errors: {results:?}"
+        );
+        let fresh = ok
+            .iter()
+            .filter(|r| !r.as_ref().expect("ok").replayed)
+            .count();
+        assert_eq!(fresh, 1, "exactly one fresh recording: {results:?}");
+        assert_eq!(store.plan_version(&job_id).expect("version"), 2);
     }
 
     #[test]
@@ -1779,6 +2149,7 @@ mod tests {
                 pairing_id: "pairing-1",
                 item: &caution,
                 job: &job,
+                allow_delete_unknown: false,
             })
         };
         assert!(sufficient(std::slice::from_ref(&wildcard_allow)));
@@ -1789,7 +2160,7 @@ mod tests {
             agent_approval_sufficient: false,
             ..wildcard_allow.clone()
         };
-        assert!(!sufficient(&[wildcard_allow, exact_deny]));
+        assert!(!sufficient(&[wildcard_allow.clone(), exact_deny]));
         // Foreign principal never matches.
         assert!(!sufficient(&[TrustRule {
             pairing_id: "pairing-2".to_string(),
@@ -1798,5 +2169,75 @@ mod tests {
             scope: "*".to_string(),
             agent_approval_sufficient: true,
         }]));
+        // Tie at equal specificity (allow + deny): deny wins.
+        let tie_allow = TrustRule {
+            category: "gradle-cache".to_string(),
+            risk: "Caution".to_string(),
+            scope: "full".to_string(),
+            agent_approval_sufficient: true,
+            ..wildcard_allow.clone()
+        };
+        let tie_deny = TrustRule {
+            agent_approval_sufficient: false,
+            ..tie_allow.clone()
+        };
+        assert!(
+            !sufficient(&[tie_allow, tie_deny]),
+            "equally specific allow+deny must tie to deny"
+        );
+    }
+
+    #[test]
+    fn unknown_requires_allow_setting_protected_never_sufficient() {
+        let job = crate::jobs::StoredJob {
+            job_id: "job".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            principal_name: "Host".to_string(),
+            profile: "full".to_string(),
+            status: crate::jobs::JobStatus::Completed,
+            created_at_unix_secs: 1,
+            updated_at_unix_secs: 1,
+            progress: Default::default(),
+            cancel_requested: false,
+            includes_c_scan: true,
+            scope_labels: vec!["configured-locations".to_string()],
+            config_fingerprint: "fp".to_string(),
+            failure_reason: None,
+            categories: Vec::new(),
+            total_item_count: 1,
+            total_skipped_count: 0,
+            total_size_bytes: 0,
+        };
+        let allow_all = [TrustRule {
+            pairing_id: "pairing-1".to_string(),
+            category: "*".to_string(),
+            risk: "*".to_string(),
+            scope: "*".to_string(),
+            agent_approval_sufficient: true,
+        }];
+        let query = |risk: Risk, allow_delete_unknown: bool| {
+            let item = item(ItemSpec {
+                id: "i",
+                category: "anything",
+                risk,
+                path: "a",
+                root: "root",
+            });
+            agent_approval_sufficient(TrustApprovalQuery {
+                rules: &allow_all,
+                pairing_id: "pairing-1",
+                item: &item,
+                job: &job,
+                allow_delete_unknown,
+            })
+        };
+        assert!(
+            !query(Risk::Unknown, false),
+            "Unknown gated without setting"
+        );
+        assert!(query(Risk::Unknown, true), "Unknown allowed with setting");
+        assert!(!query(Risk::Protected, false), "Protected never sufficient");
+        assert!(!query(Risk::Protected, true), "Protected never sufficient");
+        assert!(query(Risk::Safe, false), "Safe unaffected");
     }
 }

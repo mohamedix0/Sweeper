@@ -10,9 +10,16 @@ function clonePending(pending: PendingNotification): PendingNotification {
   return { ...pending };
 }
 
+function bumpPlanVersion(ctx: MockCtx, jobId: string): void {
+  const job = ctx.jobs.find((candidate) => candidate.jobId === jobId);
+  if (job) job.planVersion = String(Number(job.planVersion ?? 0) + 1);
+}
+
 /** Mock #194 decision/trust/execution surface. Mirrors the desktop store:
  * default-deny trust rules, pending items that never expire by timeout,
- * idempotent execution replays, and stale-plan rejection. */
+ * idempotent execution replays (key + job is the replay identity and the
+ * recorded version is returned), stale-plan rejection for fresh keys, and
+ * plan-version bumps on execution and local resolution. */
 export function buildDecisionApi(ctx: MockCtx) {
   return {
     async getTrustPolicy() {
@@ -38,9 +45,20 @@ export function buildDecisionApi(ctx: MockCtx) {
         (candidate) => candidate.notificationId === notificationId,
       );
       if (!pending) err({ code: 'notFound', reason: 'scan job not found' });
-      if (pending.status === 'pending') {
-        pending.status = approve ? 'approved_locally' : 'rejected_locally';
+      if (pending.status !== 'pending') {
+        const same =
+          (pending.status === 'approved_locally' && approve) ||
+          (pending.status === 'rejected_locally' && !approve);
+        if (!same) {
+          err({
+            code: 'invalidInput',
+            reason: 'idempotency key already used with a different request',
+          });
+        }
+        return clonePending(pending);
       }
+      pending.status = approve ? 'approved_locally' : 'rejected_locally';
+      bumpPlanVersion(ctx, pending.jobId);
       return clonePending(pending);
     },
     async executeScanJobPlan(
@@ -53,13 +71,18 @@ export function buildDecisionApi(ctx: MockCtx) {
       const recordKey = `${jobId}:${idempotencyKey}`;
       const recorded = ctx.planExecutions.get(recordKey);
       if (recorded) {
-        if (recorded.planVersion !== planVersion) {
-          err({
-            code: 'invalidInput',
-            reason: 'idempotency key already used with a different request',
-          });
-        }
+        // Completed-record replay: key + job is the identity; the recorded
+        // version/results return regardless of the presented version.
         return { ...recorded, replayed: true, results: recorded.results.map((r) => ({ ...r })) };
+      }
+      if (job.status !== 'Completed') {
+        err({ code: 'invalidInput', reason: 'scan job is not completed' });
+      }
+      if (job.planVersion !== undefined && job.planVersion !== planVersion) {
+        err({
+          code: 'invalidInput',
+          reason: `stale plan: current plan version is ${job.planVersion}; re-read the report and resubmit`,
+        });
       }
       const items = job.status === 'Completed' ? job.reportItems : [];
       const results = items.map((item) => {
@@ -83,6 +106,7 @@ export function buildDecisionApi(ctx: MockCtx) {
         results,
       };
       ctx.planExecutions.set(recordKey, { ...result, results: results.map((r) => ({ ...r })) });
+      bumpPlanVersion(ctx, jobId);
       return result;
     },
   };

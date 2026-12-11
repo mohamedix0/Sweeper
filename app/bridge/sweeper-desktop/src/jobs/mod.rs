@@ -26,6 +26,8 @@
 //!
 //! Layout: `model` (data shapes), `profile` (profile contracts +
 //! fingerprint), `store` (backend state + locked persistence),
+//! `lifecycle` (creation/reads/startup sweep), `progress` (worker
+//! progress + cancel requests), `terminal` (terminal-finish writes),
 //! `lifecycle` (job lifecycle operations), `audit` (audit-event
 //! appends), `pending` (retained terminal outcomes), `items` (per-job
 //! items + paged reads), `singleton` (daemon exclusivity guard), and
@@ -40,9 +42,11 @@ mod lifecycle;
 mod model;
 mod pending;
 mod profile;
+mod progress;
 mod projection;
 mod singleton;
 mod store;
+mod terminal;
 
 pub use decisions::{
     agent_approval_sufficient, effective_decision, AbandonExecutionParams, ClaimExecutionParams,
@@ -54,8 +58,8 @@ pub use decisions::{
     TrustRule, LOCAL_USER_PAIRING_ID,
 };
 pub use execution::{
-    execute_plan, production_clean_runner, production_clean_runner_with_journal, CleanRunner,
-    ExecutePlanParams, PlanExecution,
+    execute_plan, production_clean_runner, production_clean_runner_with_journal, BeforeRunHook,
+    CleanRunner, ExecutePlanParams, PlanExecution,
 };
 pub(crate) use model::next_report_cursor;
 pub use model::{

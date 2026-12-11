@@ -1,9 +1,10 @@
 //! Durable job store core: backend state and the locked
 //! load-modify-save transactions every store operation runs inside.
-//! Job lifecycle operations (create/read/list, progress, cancel request,
-//! terminal finish, startup sweep) live in `lifecycle`, audit-event
-//! appends in `audit`, pending terminal retention in `pending`, per-job
-//! items reads in `items`, and the daemon singleton guard in `singleton`.
+//! Creation/reads/startup sweep live in `lifecycle`, worker progress
+//! and cancel requests in `progress`, terminal-finish persistence in
+//! `terminal`, audit-event appends in `audit`, pending terminal
+//! retention in `pending`, per-job items reads in `items`, and the
+//! daemon singleton guard in `singleton`.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -86,6 +87,10 @@ pub struct JobStore {
     /// (`PersistFailed`) before the real write is attempted. Always zero in
     /// production wiring.
     pub(crate) injected_finish_failures: AtomicU32,
+    /// Test seam: the next N `complete_execution` attempts fail transiently
+    /// (`PersistFailed`) before the real write is attempted. Always zero in
+    /// production wiring.
+    pub(crate) injected_complete_failures: AtomicU32,
 }
 
 impl JobStore {
@@ -94,6 +99,7 @@ impl JobStore {
             backend,
             pending_terminals: Mutex::new(HashMap::new()),
             injected_finish_failures: AtomicU32::new(0),
+            injected_complete_failures: AtomicU32::new(0),
         }
     }
 
@@ -117,6 +123,30 @@ impl JobStore {
     /// failing-then-recovering store.
     pub fn inject_finish_failures(&self, count: u32) {
         self.injected_finish_failures.store(count, Ordering::SeqCst);
+    }
+
+    /// Test seam: make the next `count` `complete_execution` attempts fail
+    /// transiently so claim-recovery can be exercised against a
+    /// failing-then-recovering store.
+    pub fn inject_complete_failures(&self, count: u32) {
+        self.injected_complete_failures
+            .store(count, Ordering::SeqCst);
+    }
+
+    pub(crate) fn consume_injected_complete_failure(&self) -> bool {
+        loop {
+            let remaining = self.injected_complete_failures.load(Ordering::SeqCst);
+            if remaining == 0 {
+                return false;
+            }
+            if self
+                .injected_complete_failures
+                .compare_exchange(remaining, remaining - 1, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return true;
+            }
+        }
     }
 
     pub(crate) fn consume_injected_finish_failure(&self) -> bool {
@@ -214,11 +244,20 @@ impl JobStore {
     }
 }
 
-/// Whether `job` matches the mutable lookup by handle and, when a
-/// principal is named, by owning pairing. `None` names the local GUI user,
-/// who may reach every job.
+/// Whether `job` matches the lookup by handle and, when a principal is
+/// named, by owning pairing. `None` names the local GUI user, who may
+/// reach every job.
 fn job_matches(job: &StoredJob, job_id: &str, pairing_id: Option<&str>) -> bool {
     job.job_id == job_id && pairing_id.is_none_or(|owner| job.pairing_id == owner)
+}
+
+/// Index of the job matching the lookup, shared by the immutable and
+/// mutable finders so both agree on visibility by construction.
+fn find_job_index(state: &JobsState, job_id: &str, pairing_id: Option<&str>) -> Option<usize> {
+    state
+        .jobs
+        .iter()
+        .position(|job| job_matches(job, job_id, pairing_id))
 }
 
 pub(crate) fn find_owned<'a>(
@@ -226,10 +265,7 @@ pub(crate) fn find_owned<'a>(
     job_id: &str,
     pairing_id: Option<&str>,
 ) -> Option<&'a StoredJob> {
-    state
-        .jobs
-        .iter()
-        .find(|job| job_matches(job, job_id, pairing_id))
+    state.jobs.get(find_job_index(state, job_id, pairing_id)?)
 }
 
 pub(crate) fn find_mut<'a>(state: &'a mut JobsState, job_id: &str) -> Option<&'a mut StoredJob> {
@@ -241,10 +277,8 @@ pub(crate) fn find_mut_owned<'a>(
     job_id: &str,
     pairing_id: Option<&str>,
 ) -> Option<&'a mut StoredJob> {
-    state
-        .jobs
-        .iter_mut()
-        .find(|job| job_matches(job, job_id, pairing_id))
+    let index = find_job_index(state, job_id, pairing_id)?;
+    state.jobs.get_mut(index)
 }
 
 #[cfg(test)]

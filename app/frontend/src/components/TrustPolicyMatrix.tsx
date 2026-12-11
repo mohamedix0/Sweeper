@@ -2,7 +2,11 @@ import { useCallback, useEffect, useState } from 'react';
 import { formatContractError, type Pairing, type SweeperClient, type TrustRule } from '../api/client';
 
 const RISK_OPTIONS = ['Safe', 'Caution', 'Unknown', 'Protected', '*'] as const;
-const SCOPE_OPTIONS = ['full', 'developer-caches', 'configured-locations', 'C:', '*'] as const;
+// Scope values are the backend matching labels (job profile names and the
+// configured-locations label). The bare drive label "C:" is deliberately
+// NOT offered: in matching it names the system-drive anchor label and
+// therefore applies to every `full` job regardless of drive (ADR 0007).
+const SCOPE_OPTIONS = ['full', 'developer-caches', 'configured-locations', '*'] as const;
 
 function RuleRow(props: {
   rule: TrustRule;

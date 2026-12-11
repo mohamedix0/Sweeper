@@ -14,8 +14,7 @@ use sweeper_contract::{
 
 use crate::clock::Clock;
 use crate::jobs::{
-    effective_settings_with_system_anchor, execute_plan, production_clean_runner, profile_by_name,
-    ExecutePlanParams, ResolvePendingParams, TrustRule,
+    execute_plan, production_clean_runner, ExecutePlanParams, ResolvePendingParams, TrustRule,
 };
 use crate::AppState;
 
@@ -176,18 +175,12 @@ pub fn execute_scan_job_plan<C: Clock>(
         .map_err(|_| ContractError::InvalidInput {
             reason: "invalid plan version".into(),
         })?;
-    let job = state.jobs.get(&job_id, None).map_err(map_error)?;
-    let raw_settings = {
+    // RAW settings at execution: profile forcing is a SCAN contract only
+    // and must never resurrect a disabled tier here (see the daemon
+    // service execution path, which does the same).
+    let settings = {
         let settings = state.settings.lock().map_err(|_| lock_state_error())?;
         settings.core()
-    };
-    let settings = match profile_by_name(&job.profile) {
-        Some(profile) => effective_settings_with_system_anchor(
-            profile,
-            &raw_settings,
-            crate::jobs::configured_system_drive_anchor_path(),
-        ),
-        None => raw_settings,
     };
     let runner = production_clean_runner();
     let execution = execute_plan(
@@ -202,6 +195,7 @@ pub fn execute_scan_job_plan<C: Clock>(
             settings,
             runner: &runner,
             journal_base_dir: None,
+            before_run_hook: None,
         },
     )
     .map_err(map_error)?;
