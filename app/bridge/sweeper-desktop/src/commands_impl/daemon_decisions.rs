@@ -169,10 +169,14 @@ pub fn execute_scan_job_plan<C: Clock>(
         })?;
     // RAW settings at execution: profile forcing is a SCAN contract only
     // and must never resurrect a disabled tier here (see the daemon
-    // service execution path, which does the same).
-    let settings = {
+    // service execution path, which does the same). A settings load that
+    // reported a failure/invalid fallback (retained warnings) refuses
+    // fresh execution instead of running on fallback defaults; recorded
+    // replay stays exempt inside `execute_plan`.
+    let (settings, settings_read_failed) = {
         let settings = state.settings.lock().map_err(|_| lock_state_error())?;
-        settings.core()
+        let read_failed = !settings.warnings().is_empty();
+        (settings.core(), read_failed)
     };
     let runner = production_clean_runner();
     let execution = execute_plan(
@@ -185,6 +189,7 @@ pub fn execute_scan_job_plan<C: Clock>(
             now_unix_secs: state.clock.now_unix_secs(),
             lock_deadline: None,
             settings,
+            settings_read_failed,
             runner: &runner,
             journal_base_dir: None,
             before_run_hook: None,

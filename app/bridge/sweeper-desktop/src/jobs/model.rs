@@ -2,6 +2,7 @@
 //! parameter/result shapes crossing the store boundary. No logic beyond
 //! the status predicates/labels lives here.
 
+use std::fmt;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -249,6 +250,38 @@ pub fn next_report_cursor(
     (next_offset < total).then(|| next_offset.to_string())
 }
 
+/// Which surface claimed an execution: the local GUI (`gui`, local user)
+/// or the daemon serving a paired host (`daemon`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimOwnerKind {
+    /// Claimed by a local GUI execution.
+    Gui,
+    /// Claimed by a daemon (paired-host) execution.
+    Daemon,
+}
+
+impl ClaimOwnerKind {
+    /// Owner-aware recovery instruction appended to `AbandonFailed`:
+    /// only restarting the CLAIMING application releases a held claim
+    /// (the startup sweep reclaims a dead owner's claim), and the retry
+    /// must use the ORIGINAL idempotency key so recorded outcomes replay
+    /// instead of removal re-running. A fresh key cannot release a held
+    /// claim and, after abandonment, would re-execute.
+    pub fn recovery_hint(self) -> &'static str {
+        match self {
+            Self::Gui => "close and reopen the GUI, then retry with the original idempotency key",
+            Self::Daemon => "restart the daemon, then retry with the original idempotency key",
+        }
+    }
+}
+
+impl fmt::Display for ClaimOwnerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.recovery_hint())
+    }
+}
+
 /// Job-store errors. Messages are fixed categories only: no paths, secrets,
 /// or OS detail ever cross this boundary.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -277,12 +310,23 @@ pub enum JobError {
     #[error("execution failed; the claim was released, retry with a fresh idempotency key")]
     ExecutionFailed,
     /// Execution failed and abandoning its claim ALSO failed: the claim
-    /// may still be held, so no release/fresh-key claim is made.
-    #[error("execution failed; the claim may still be held, retry or restart the daemon")]
-    AbandonFailed,
+    /// may still be held, so no release/fresh-key claim is made. The
+    /// recovery names the claiming application (restart it via its
+    /// startup sweep) and requires the original idempotency key.
+    #[error("execution failed; the claim may still be held: {owner_kind}")]
+    AbandonFailed {
+        /// Surface that claimed the held execution.
+        owner_kind: ClaimOwnerKind,
+    },
     /// Decisions/execution require a completed job (plan).
     #[error("job not completed")]
     JobNotCompleted,
+    /// Execution settings could not be read faithfully (the loader
+    /// reported a failure or an invalid-field fallback): fresh execution
+    /// refuses rather than silently running on default tier/min-age/
+    /// custom-path policy. Recorded-result replay is exempt.
+    #[error("settings could not be read; execution refused until settings can be read")]
+    SettingsUnavailable,
     /// Persistence failed (sanitized).
     #[error("failed to persist scan job state")]
     PersistFailed,

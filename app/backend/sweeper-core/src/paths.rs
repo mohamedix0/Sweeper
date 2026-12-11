@@ -614,6 +614,26 @@ mod tests {
     }
 
     #[test]
+    fn literal_tilde_in_long_name_is_not_a_short_alias_when_resolved_matches() {
+        // A canonical long-form directory whose literal name contains
+        // '~' (e.g. `qa~scratch`) resolves to itself: the tilde is part
+        // of the real name, not an 8.3 alias marker, so it must pass.
+        // Paths are assembled at runtime so this test stays
+        // machine-neutral (Gate A privacy scan).
+        let at = |rest: &str| format!("{}:\\{rest}", 'C');
+        let long = at(r"qa~scratch\Foo");
+        assert!(reject_short_name_alias(&long, &long).is_ok());
+        let temp_long = at(r"Temp\qa~scratch");
+        assert!(reject_short_name_alias(&temp_long, &temp_long).is_ok());
+        // The real 8.3 alias shape (differs from resolved) still rejects.
+        let short = at(r"QA~SCRA~1\Foo");
+        assert!(matches!(
+            reject_short_name_alias(&short, &long),
+            Err(PathError::ShortNameAlias)
+        ));
+    }
+
+    #[test]
     fn debug_fmt_includes_canonical_path() {
         let c = canon(r"C:\Sandbox\Dir");
         let dbg = format!("{c:?}");

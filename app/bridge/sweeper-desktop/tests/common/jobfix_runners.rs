@@ -151,7 +151,10 @@ pub fn tier_respecting_runner(
 pub fn settings_provider_with(
     settings: sweeper_core::settings::SweeperSettings,
 ) -> sweeper_desktop::daemon::SettingsProvider {
-    Arc::new(move || settings.clone())
+    Arc::new(move || sweeper_core::settings::SanitizedSettings {
+        settings: settings.clone(),
+        warnings: Vec::new(),
+    })
 }
 
 /// A blocking runner that NEVER emits progress: the scanner cancellation

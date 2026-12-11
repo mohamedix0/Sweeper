@@ -537,19 +537,29 @@ fn job_error_response(id: &Value, error: JobError) -> (u16, Value) {
         JobError::IdempotencyConflict => {
             jsonrpc_error(id, -32011, "idempotency key already used with a different request")
         }
-        JobError::ExecutionInProgress => {
-            jsonrpc_error(id, -32012, "execution already in progress for this plan")
-        }
+        JobError::ExecutionInProgress => jsonrpc_error(
+            id,
+            -32012,
+            "execution already in progress for this plan; if no execution is running, restart the daemon and retry with the original idempotency key",
+        ),
         JobError::JobNotCompleted => jsonrpc_error(id, -32013, "scan job is not completed"),
         JobError::ExecutionFailed => jsonrpc_error(
             id,
             -32014,
             "execution failed; the claim was released, retry with a fresh idempotency key",
         ),
-        JobError::AbandonFailed => jsonrpc_error(
+        JobError::AbandonFailed { owner_kind } => jsonrpc_error(
             id,
             -32015,
-            "execution failed; the claim may still be held, retry or restart the daemon",
+            &format!(
+                "execution failed; the claim may still be held: {}",
+                owner_kind.recovery_hint()
+            ),
+        ),
+        JobError::SettingsUnavailable => jsonrpc_error(
+            id,
+            -32016,
+            "settings could not be read; execution refused until settings can be read",
         ),
         JobError::PersistFailed | JobError::RandomUnavailable => internal_error_body(id.clone()),
     }
@@ -830,6 +840,32 @@ mod tests {
             &json!({ "job_id": "j" }),
             &["job_id"]
         ));
+    }
+
+    #[test]
+    fn abandon_failed_message_orders_restart_before_original_key_retry() {
+        use crate::jobs::ClaimOwnerKind;
+        let (_status, body) = job_error_response(
+            &json!("req-1"),
+            crate::jobs::JobError::AbandonFailed {
+                owner_kind: ClaimOwnerKind::Daemon,
+            },
+        );
+        assert_eq!(body["error"]["code"], -32015);
+        assert_eq!(
+            body["error"]["message"],
+            "execution failed; the claim may still be held: restart the daemon, then retry with the original idempotency key"
+        );
+        let (_status, body) = job_error_response(
+            &json!("req-1"),
+            crate::jobs::JobError::AbandonFailed {
+                owner_kind: ClaimOwnerKind::Gui,
+            },
+        );
+        assert_eq!(
+            body["error"]["message"],
+            "execution failed; the claim may still be held: close and reopen the GUI, then retry with the original idempotency key"
+        );
     }
 
     #[test]

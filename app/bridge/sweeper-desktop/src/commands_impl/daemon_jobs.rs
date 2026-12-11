@@ -39,14 +39,20 @@ pub(crate) fn map_error(err: JobError) -> ContractError {
             reason: "idempotency key already used with a different request".into(),
         },
         JobError::ExecutionInProgress => ContractError::InvalidInput {
-            reason: "execution already in progress for this plan".into(),
+            reason: "execution already in progress for this plan; retry after the running execution finishes, or close and reopen the GUI if a GUI-owned execution is stuck (restarting the daemon does not release a GUI-owned claim)".into(),
         },
         JobError::ExecutionFailed => ContractError::Internal {
             reason: "execution failed; the claim was released, retry with a fresh idempotency key"
                 .into(),
         },
-        JobError::AbandonFailed => ContractError::Internal {
-            reason: "execution failed; the claim may still be held, retry or restart the daemon"
+        JobError::AbandonFailed { owner_kind } => ContractError::Internal {
+            reason: format!(
+                "execution failed; the claim may still be held: {}",
+                owner_kind.recovery_hint()
+            ),
+        },
+        JobError::SettingsUnavailable => ContractError::Internal {
+            reason: "settings could not be read; execution refused until settings can be read"
                 .into(),
         },
         JobError::JobNotCompleted => ContractError::InvalidInput {
@@ -226,6 +232,49 @@ pub fn cancel_scan_job<C: Clock>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn abandon_failed_maps_owner_aware_recovery_per_kind() {
+        use crate::jobs::ClaimOwnerKind;
+        let gui = map_error(JobError::AbandonFailed {
+            owner_kind: ClaimOwnerKind::Gui,
+        });
+        assert_eq!(
+            gui,
+            ContractError::Internal {
+                reason: "execution failed; the claim may still be held: close and reopen the GUI, then retry with the original idempotency key".into()
+            }
+        );
+        let daemon = map_error(JobError::AbandonFailed {
+            owner_kind: ClaimOwnerKind::Daemon,
+        });
+        assert_eq!(
+            daemon,
+            ContractError::Internal {
+                reason: "execution failed; the claim may still be held: restart the daemon, then retry with the original idempotency key".into()
+            }
+        );
+        assert!(
+            !format!("{daemon:?}").contains("close and reopen"),
+            "daemon-owned recovery must not tell the user to restart the GUI"
+        );
+    }
+
+    #[test]
+    fn execution_in_progress_gui_text_says_retry_after_finish() {
+        let mapped = map_error(JobError::ExecutionInProgress);
+        let ContractError::InvalidInput { reason } = mapped else {
+            panic!("expected InvalidInput, got {mapped:?}");
+        };
+        assert!(
+            reason.contains("retry after the running execution finishes"),
+            "GUI in-progress text must be actionable: {reason}"
+        );
+        assert!(
+            reason.contains("does not release a GUI-owned claim"),
+            "GUI in-progress text must not imply a daemon restart releases it: {reason}"
+        );
+    }
 
     #[test]
     fn pagination_zero_limit_selects_default_and_bounds_are_inclusive() {

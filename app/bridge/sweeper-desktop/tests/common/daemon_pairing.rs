@@ -295,7 +295,10 @@ pub struct JobFixture {
 pub fn make_job_fixture(runner: ScanRunner) -> JobFixture {
     make_job_fixture_with_provider(
         runner,
-        Arc::new(sweeper_core::settings::SweeperSettings::default),
+        Arc::new(|| sweeper_core::settings::SanitizedSettings {
+            settings: sweeper_core::settings::SweeperSettings::default(),
+            warnings: Vec::new(),
+        }),
     )
 }
 

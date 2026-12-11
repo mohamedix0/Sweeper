@@ -30,7 +30,7 @@ use super::decisions::{
     EnsurePendingParams, ExecutionClaim, ItemExecutionResult, ItemOutcomeStatus,
     RecordExecutionOutcomesParams, TrustApprovalQuery,
 };
-use super::model::{JobError, StoredReportItem};
+use super::model::{ClaimOwnerKind, JobError, StoredReportItem};
 use super::store::JobStore;
 
 /// Injected removal seam: production runs the handle-based remover; tests
@@ -81,6 +81,13 @@ pub struct ExecutePlanParams<'a> {
     /// a tier the user disabled must stay disabled at execution even on
     /// a `full` plan.
     pub settings: SweeperSettings,
+    /// Whether the settings loader reported a read failure or an
+    /// invalid-field fallback for `settings` (any sanitization warning).
+    /// Fresh execution fails closed with `SettingsUnavailable` BEFORE
+    /// the remover runs — defaults must never silently govern tier,
+    /// Minimum Age, or Custom Path membership. Recorded-result replay
+    /// is exempt (it re-runs no removal and reads no fresh policy).
+    pub settings_read_failed: bool,
     /// Removal seam.
     pub runner: &'a CleanRunner,
     /// Journal base directory override (production: `None` = default).
@@ -132,7 +139,17 @@ pub fn execute_plan(
         ExecutionClaim::Replay {
             plan_version,
             results,
+            pairing_id,
+            finalized,
         } => {
+            // A preserved (abandoned-with-outcomes) replay must complete
+            // its bookkeeping BEFORE success is returned, so the plan
+            // version and audit trail reflect the returned results. A
+            // failed finalize errors instead of presenting success; the
+            // outcomes stay preserved for the next retry.
+            if !finalized {
+                finalize_preserved_bounded(store, &params, pairing_id, results.clone())?;
+            }
             return Ok(PlanExecution {
                 job_id: params.job_id.to_string(),
                 plan_version: *plan_version,
@@ -143,6 +160,15 @@ pub fn execute_plan(
         }
         ExecutionClaim::Claimed { pairing_id, .. } => pairing_id.clone(),
     };
+    // Fail closed on an unfaithful settings read: release the claim and
+    // refuse before any evaluation or remover invocation. (Replay above
+    // already returned, so recorded results stay readable.)
+    if params.settings_read_failed {
+        if abandon_claimed(store, &params, &owner_pairing).is_err() {
+            return Err(abandon_failed_error(&params));
+        }
+        return Err(JobError::SettingsUnavailable);
+    }
     let results = match run_claimed_execution(store, &params) {
         Ok(results) => results,
         Err(error) => {
@@ -151,7 +177,7 @@ pub fn execute_plan(
             // release write itself fails, say so honestly instead of
             // claiming the claim was released.
             if abandon_claimed(store, &params, &owner_pairing).is_err() {
-                return Err(JobError::AbandonFailed);
+                return Err(abandon_failed_error(&params));
             }
             return Err(error);
         }
@@ -166,18 +192,40 @@ pub fn execute_plan(
     })
 }
 
+/// The fixed `AbandonFailed` error for one execution: its owner kind is
+/// the claiming surface (`pairing_id: None` is the local GUI execution).
+fn abandon_failed_error(params: &ExecutePlanParams<'_>) -> JobError {
+    JobError::AbandonFailed {
+        owner_kind: if params.pairing_id.is_none() {
+            ClaimOwnerKind::Gui
+        } else {
+            ClaimOwnerKind::Daemon
+        },
+    }
+}
+
 /// Abandon one claimed execution (the release write shared by every
-/// failure path of `execute_plan`).
+/// failure path of `execute_plan`). Bounded in-process retry (3 attempts,
+/// like completion): a transient abandon-write failure recovers without
+/// a restart; only persistent failure surfaces as `AbandonFailed`.
 fn abandon_claimed(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
     owner_pairing: &str,
 ) -> Result<(), JobError> {
-    store.abandon_execution(AbandonExecutionParams {
+    let attempt = AbandonExecutionParams {
         job_id: params.job_id,
         pairing_id: owner_pairing,
         idempotency_key: params.idempotency_key.trim(),
-    })
+    };
+    let mut last_error = JobError::PersistFailed;
+    for _ in 0..3 {
+        match store.abandon_execution(attempt) {
+            Ok(()) => return Ok(()),
+            Err(error) => last_error = error,
+        }
+    }
+    Err(last_error)
 }
 
 /// Record a claimed execution's results with bounded retry; on exhaustion
@@ -215,7 +263,32 @@ fn complete_execution_bounded(
     }
     let _ = last_error;
     if abandon_claimed(store, params, owner_pairing).is_err() {
-        return Err(JobError::AbandonFailed);
+        return Err(abandon_failed_error(params));
+    }
+    Err(JobError::ExecutionFailed)
+}
+
+/// Finalize a preserved-outcomes replay with bounded retry (3 attempts).
+/// Exhaustion returns the fixed `ExecutionFailed`: results are NOT
+/// presented as a completed success, and the record stays `Abandoned`
+/// with its outcomes preserved for a later same-key retry.
+fn finalize_preserved_bounded(
+    store: &JobStore,
+    params: &ExecutePlanParams<'_>,
+    owner_pairing: &str,
+    results: Vec<ItemExecutionResult>,
+) -> Result<(), JobError> {
+    let attempt = CompleteExecutionParams {
+        job_id: params.job_id.to_string(),
+        pairing_id: owner_pairing.to_string(),
+        idempotency_key: params.idempotency_key.trim().to_string(),
+        results,
+        now_unix_secs: params.now_unix_secs,
+    };
+    for _ in 0..3 {
+        if store.finalize_preserved_execution(attempt.clone()).is_ok() {
+            return Ok(());
+        }
     }
     Err(JobError::ExecutionFailed)
 }
@@ -406,6 +479,16 @@ fn approval_sufficient(
         })
 }
 
+/// Whether an item has an unresolved pending notification in the
+/// snapshot. Such an item is sticky-pending: a later allowing trust rule
+/// must not execute it until the notification itself is locally resolved
+/// (approval then arrives as a local decision; rejection as a hold).
+fn has_unresolved_pending(context: &DecisionContext, item_id: &str) -> bool {
+    context.pending_notifications.iter().any(|pending| {
+        pending.item_id == item_id && pending.status == super::decisions::PendingStatus::Pending
+    })
+}
+
 /// Record the pending-local-confirmation outcome for an approved item
 /// whose approval is not sufficient.
 fn record_pending_outcome(evaluation: &mut ItemEvaluation<'_>, item: &StoredReportItem) {
@@ -435,7 +518,9 @@ fn evaluate_approval(mut evaluation: ItemEvaluation<'_>, item: &StoredReportItem
             return;
         }
     };
-    if approval_sufficient(&evaluation, item, &approval_item) {
+    if has_unresolved_pending(evaluation.context, &item.item_id) {
+        record_pending_outcome(&mut evaluation, item);
+    } else if approval_sufficient(&evaluation, item, &approval_item) {
         record_sufficient_outcome(&mut evaluation, item);
     } else {
         record_pending_outcome(&mut evaluation, item);
@@ -959,6 +1044,7 @@ mod tests {
                 now_unix_secs,
                 lock_deadline: None,
                 settings: spec.settings,
+                settings_read_failed: false,
                 runner: spec.runner,
                 journal_base_dir: None,
                 before_run_hook: spec.before_run_hook,
@@ -1047,11 +1133,32 @@ mod tests {
                 "fixture path must already be canonical: {}",
                 path.display()
             );
-            assert!(
-                !path
-                    .components()
-                    .any(|c| c.as_os_str().to_string_lossy().contains('~')),
-                "fixture path must not contain a short-name segment: {}",
+            // No blanket '~' rejection: a canonical long-form name may
+            // literally contain '~' (e.g. `qa~scratch`). The equality
+            // assertion above is the real guard — it proves the stored
+            // spelling IS the resolved long form, so an 8.3 alias
+            // spelling (`QA~SCRA~1` for a different long name) still
+            // fails, while a literal tilde in the long name passes
+            // (see `canonical_tilde_directory_name_is_accepted` below
+            // and the production validator in `sweeper-core::paths`).
+        }
+    }
+
+    #[test]
+    fn canonical_tilde_directory_name_is_accepted_as_long_form() {
+        // Regression: a real directory literally named `qa~scratch`
+        // canonicalizes to itself. The fixture-path contract is
+        // canonical equality (already long form), NOT "no '~' anywhere".
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tilde_root = canonical_stripped(dir.path()).join("qa~scratch");
+        std::fs::create_dir_all(&tilde_root).expect("tilde root");
+        let file = tilde_root.join("junk.tmp");
+        std::fs::write(&file, b"junk-bytes").expect("write junk");
+        for path in [&tilde_root, &file] {
+            assert_eq!(
+                canonical_stripped(path),
+                *path,
+                "literal-tilde canonical path must be accepted: {}",
                 path.display()
             );
         }
@@ -1533,33 +1640,44 @@ mod tests {
     }
 
     struct CustomFixture {
+        // RAII cleanup guard: dropping the fixture removes its whole
+        // temp tree (the `tempfile` library's own cleanup; no recursive
+        // removal call lives in this codebase, per Gate A).
+        _dir: tempfile::TempDir,
         root: std::path::PathBuf,
         file: std::path::PathBuf,
     }
 
-    // No Drop cleanup: recursive removal is Gate-A-restricted to the
-    // handle-based remover. The fixture stays under the gitignored
-    // `target-fallback/` tree, like the daemon-settings fixture.
-
     /// Custom Path roots under `%TEMP%` are protected for selection, so
     /// (like the daemon-settings fixture) this lives under the gitignored
-    /// `target-fallback/` tree, built dynamically.
+    /// `target-fallback/` tree, built dynamically inside an isolated
+    /// `tempdir_in` whose guard cleans up on drop.
     fn custom_fixture() -> CustomFixture {
-        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target-fallback")
-            .join(format!(
-                "exec-custom-fixture-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .expect("time")
-                    .as_nanos()
-            ));
-        let root = base.join("CacheRoot");
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target-fallback");
+        std::fs::create_dir_all(&base).expect("target-fallback base");
+        let dir = tempfile::tempdir_in(&base).expect("custom fixture tempdir");
+        let root = canonical_stripped(dir.path()).join("CacheRoot");
         std::fs::create_dir_all(&root).expect("root");
         let file = root.join("junk.tmp");
         std::fs::write(&file, b"junk-bytes").expect("write junk");
-        CustomFixture { root, file }
+        CustomFixture {
+            _dir: dir,
+            root,
+            file,
+        }
+    }
+
+    #[test]
+    fn custom_fixture_guard_cleans_up_tree_on_drop() {
+        let (root, file) = {
+            let fixture = custom_fixture();
+            (fixture.root.clone(), fixture.file.clone())
+        };
+        assert!(
+            !root.exists() && !file.exists(),
+            "custom fixture tree must be cleaned up on drop: {}",
+            root.display()
+        );
     }
 
     #[test]
@@ -1945,7 +2063,9 @@ mod tests {
         let runner = fake_runner(Arc::clone(&calls));
         let version = store.plan_version(&job_id).expect("version");
         store.inject_complete_failures(u32::MAX);
-        store.inject_abandon_failures(1);
+        // Persistent abandon failure: every bounded retry fails, so the
+        // honesty contract (claim may still be held) must survive.
+        store.inject_abandon_failures(u32::MAX);
         let err = execute(ExecuteSpec {
             store: &store,
             job_id: &job_id,
@@ -1957,7 +2077,9 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             err,
-            crate::jobs::DecisionError::AbandonFailed,
+            crate::jobs::DecisionError::AbandonFailed {
+                owner_kind: crate::jobs::ClaimOwnerKind::Daemon,
+            },
             "failed abandon must not masquerade as a confirmed release"
         );
         // The claim is still held (abandon never landed): a competing
@@ -2284,6 +2406,530 @@ mod tests {
         assert_eq!(outcome(&result, "item-1").status.label(), "deleted");
     }
 
+    /// Mutate every execution record's owner pid/token inside the store
+    /// (a stand-in for a crashed owner / a reused pid).
+    fn mutate_owner_token(store: &JobStore, pid: Option<u32>, token: Option<u64>) {
+        store
+            .with_locked_state(
+                crate::jobs::store::LockedStateContext {
+                    exclusive: true,
+                    lock_deadline: None,
+                },
+                |state| {
+                    for record in &mut state.executions {
+                        if let Some(pid) = pid {
+                            record.owner_pid = pid;
+                        }
+                        if let Some(token) = token {
+                            record.owner_creation_token = token;
+                        }
+                    }
+                    (Ok(()), true)
+                },
+            )
+            .expect("mutate owner identity");
+    }
+
+    fn claim_one_execution(store: &JobStore, job_id: &str, version: u64, key: &str) {
+        let claim = store.claim_execution(crate::jobs::ClaimExecutionParams {
+            job_id,
+            pairing_id: Some("pairing-1"),
+            expected_plan_version: version,
+            idempotency_key: key,
+            now_unix_secs: 2000,
+            lock_deadline: None,
+        });
+        assert!(
+            matches!(claim, Ok(crate::jobs::ExecutionClaim::Claimed { .. })),
+            "claim must succeed: {claim:?}"
+        );
+    }
+
+    #[test]
+    fn claim_records_current_process_creation_token() {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        let version = store.plan_version(&job_id).expect("version");
+        claim_one_execution(&store, &job_id, version, "exec-token");
+        let expected = sweeper_core::elevation::current_process_creation_token()
+            .expect("current token available in tests");
+        store
+            .with_locked_state(
+                crate::jobs::store::LockedStateContext {
+                    exclusive: true,
+                    lock_deadline: None,
+                },
+                |state| {
+                    assert_eq!(state.executions.len(), 1);
+                    assert_eq!(state.executions[0].owner_pid, std::process::id());
+                    assert_eq!(state.executions[0].owner_creation_token, expected);
+                    (Ok(()), false)
+                },
+            )
+            .expect("read claim");
+    }
+
+    #[test]
+    fn startup_sweep_abandons_claim_when_owner_pid_was_reused() {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        let version = store.plan_version(&job_id).expect("version");
+        claim_one_execution(&store, &job_id, version, "exec-stuck");
+        // Same pid, different instance: the owner died and Windows reused
+        // the pid for an unrelated process before the daemon started.
+        let live_token =
+            sweeper_core::elevation::current_process_creation_token().expect("current token");
+        mutate_owner_token(&store, None, Some(live_token.wrapping_add(1).max(1)));
+        store.mark_interrupted_on_startup(3000).expect("sweep");
+        let competing = store.claim_execution(crate::jobs::ClaimExecutionParams {
+            job_id: &job_id,
+            pairing_id: Some("pairing-1"),
+            expected_plan_version: version,
+            idempotency_key: "exec-other",
+            now_unix_secs: 3001,
+            lock_deadline: None,
+        });
+        assert!(
+            matches!(competing, Ok(crate::jobs::ExecutionClaim::Claimed { .. })),
+            "reused-pid claim must be abandonable: {competing:?}"
+        );
+    }
+
+    #[test]
+    fn startup_sweep_keeps_claim_for_same_owner_instance() {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        let version = store.plan_version(&job_id).expect("version");
+        claim_one_execution(&store, &job_id, version, "exec-live");
+        let live_token =
+            sweeper_core::elevation::current_process_creation_token().expect("current token");
+        mutate_owner_token(&store, Some(std::process::id()), Some(live_token));
+        store.mark_interrupted_on_startup(3000).expect("sweep");
+        let competing = store.claim_execution(crate::jobs::ClaimExecutionParams {
+            job_id: &job_id,
+            pairing_id: Some("pairing-1"),
+            expected_plan_version: version,
+            idempotency_key: "exec-other",
+            now_unix_secs: 3001,
+            lock_deadline: None,
+        });
+        assert_eq!(
+            competing.err(),
+            Some(crate::jobs::DecisionError::ExecutionInProgress),
+            "same-instance owner's claim survives the sweep"
+        );
+    }
+
+    fn audit_event_count(store: &JobStore, event: &str) -> usize {
+        let mut count = 0;
+        store
+            .with_locked_state(
+                crate::jobs::store::LockedStateContext {
+                    exclusive: true,
+                    lock_deadline: None,
+                },
+                |state| {
+                    count = state.audit.iter().filter(|e| e.event == event).count();
+                    (Ok(()), false)
+                },
+            )
+            .expect("read audit");
+        count
+    }
+
+    /// Arrange one approved item whose completion writes keep failing,
+    /// then run the first execution: it errors and abandons the claim
+    /// with outcomes preserved. Returns the live arrange state.
+    fn abandoned_preserved_job() -> (SandboxFixture, JobStore, String, Arc<AtomicUsize>) {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
+        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = fake_runner(Arc::clone(&calls));
+        let version = store.plan_version(&job_id).expect("version");
+        store.inject_complete_failures(u32::MAX);
+        let err = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .unwrap_err();
+        assert_eq!(err, crate::jobs::DecisionError::ExecutionFailed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
+        (fixture, store, job_id, calls)
+    }
+
+    fn execute_key(
+        store: &JobStore,
+        job_id: &str,
+        key: &str,
+        calls: &Arc<AtomicUsize>,
+    ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
+        let runner = fake_runner(Arc::clone(calls));
+        let version = store.plan_version(job_id).expect("version");
+        execute(ExecuteSpec {
+            store,
+            job_id,
+            version,
+            key,
+            runner: &runner,
+            min_age_hours: 0,
+        })
+    }
+
+    #[test]
+    fn transient_abandon_failure_recovers_without_restart() {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
+        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = fake_runner(Arc::clone(&calls));
+        let version = store.plan_version(&job_id).expect("version");
+        store.inject_complete_failures(u32::MAX);
+        store.inject_abandon_failures(1);
+        let err = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            crate::jobs::DecisionError::ExecutionFailed,
+            "one transient abandon failure must recover in-process"
+        );
+        store.inject_complete_failures(0);
+        let replay = execute_key(&store, &job_id, "exec-1", &calls).expect("replay");
+        assert!(replay.replayed);
+        assert_eq!(outcome(&replay, "item-1").status.label(), "deleted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
+    }
+
+    #[test]
+    fn preserved_replay_finalizes_bookkeeping_before_returning_success() {
+        let (_fixture, store, job_id, calls) = abandoned_preserved_job();
+        let version_before = store.plan_version(&job_id).expect("version before replay");
+        assert_eq!(audit_event_count(&store, "plan_executed"), 0);
+        store.inject_complete_failures(0);
+        let replay = execute_key(&store, &job_id, "exec-1", &calls).expect("preserved replay");
+        assert!(replay.replayed);
+        assert_eq!(
+            store.plan_version(&job_id).expect("version after replay"),
+            version_before + 1,
+            "finalizing the preserved replay bumps the plan version"
+        );
+        assert_eq!(audit_event_count(&store, "plan_executed"), 1);
+        assert!(audit_event_count(&store, "execution_item_outcome") >= 1);
+        // A second replay is an already-completed replay: no repeat
+        // bookkeeping, no version bump, removal still ran once.
+        let again = execute_key(&store, &job_id, "exec-1", &calls).expect("completed replay");
+        assert!(again.replayed);
+        assert_eq!(
+            store
+                .plan_version(&job_id)
+                .expect("version after second replay"),
+            version_before + 1
+        );
+        assert_eq!(audit_event_count(&store, "plan_executed"), 1);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
+    }
+
+    #[test]
+    fn preserved_replay_finalize_failure_errors_and_preserves_outcomes() {
+        let (_fixture, store, job_id, calls) = abandoned_preserved_job();
+        let version_before = store.plan_version(&job_id).expect("version before replay");
+        // Completion writes still fail: the replay must NOT present the
+        // preserved results as a completed success.
+        let err = execute_key(&store, &job_id, "exec-1", &calls).unwrap_err();
+        assert_eq!(err, crate::jobs::DecisionError::ExecutionFailed);
+        assert_eq!(
+            store
+                .plan_version(&job_id)
+                .expect("version after failed replay"),
+            version_before,
+            "failed finalize must not bump the version"
+        );
+        assert_eq!(audit_event_count(&store, "plan_executed"), 0);
+        // Outcomes survive for the next retry, which finalizes exactly once.
+        store.inject_complete_failures(0);
+        let replay = execute_key(&store, &job_id, "exec-1", &calls).expect("retry replay");
+        assert!(replay.replayed);
+        assert_eq!(outcome(&replay, "item-1").status.label(), "deleted");
+        assert_eq!(
+            store.plan_version(&job_id).expect("version after retry"),
+            version_before + 1
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
+    }
+
+    #[test]
+    fn pending_item_stays_pending_after_trust_rule_added_until_local_resolution() {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        // No trust rule yet: default deny creates the pending notification.
+        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let first = execute_key(&store, &job_id, "exec-1", &calls).expect("first execute");
+        assert_eq!(
+            outcome(&first, "item-1").reason.as_deref(),
+            Some("pending_local_confirmation")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        let pending = store
+            .list_pending_notifications()
+            .expect("pending list")
+            .into_iter()
+            .find(|p| p.job_id == job_id && p.status.label() == "pending")
+            .expect("pending notification created");
+        // Trust later allows this category/risk: still not executable
+        // while the notification is unresolved (pending is sticky).
+        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1600);
+        let second = execute_key(&store, &job_id, "exec-2", &calls).expect("second execute");
+        assert_eq!(
+            outcome(&second, "item-1").reason.as_deref(),
+            Some("pending_local_confirmation"),
+            "unresolved pending must survive a later allowing trust rule"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
+        // Local approve resolves the stickiness.
+        store
+            .resolve_pending_notification(crate::jobs::ResolvePendingParams {
+                notification_id: &pending.notification_id,
+                approve: true,
+                now_unix_secs: 1700,
+            })
+            .expect("local approve");
+        let third = execute_key(&store, &job_id, "exec-3", &calls).expect("third execute");
+        assert_eq!(outcome(&third, "item-1").status.label(), "deleted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn pending_item_rejected_locally_stays_held_after_trust_rule_added() {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let _first = execute_key(&store, &job_id, "exec-1", &calls).expect("first execute");
+        let pending = store
+            .list_pending_notifications()
+            .expect("pending list")
+            .into_iter()
+            .find(|p| p.job_id == job_id && p.status.label() == "pending")
+            .expect("pending notification created");
+        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1600);
+        store
+            .resolve_pending_notification(crate::jobs::ResolvePendingParams {
+                notification_id: &pending.notification_id,
+                approve: false,
+                now_unix_secs: 1700,
+            })
+            .expect("local reject");
+        let held = execute_key(&store, &job_id, "exec-2", &calls).expect("execute held");
+        assert_eq!(outcome(&held, "item-1").status.label(), "skipped");
+        assert_eq!(outcome(&held, "item-1").reason.as_deref(), Some("rejected"));
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
+    }
+
+    #[test]
+    fn same_key_replay_after_restart_sweep_preserves_recorded_outcomes() {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
+        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = fake_runner(Arc::clone(&calls));
+        let version = store.plan_version(&job_id).expect("version");
+        store.inject_complete_failures(u32::MAX);
+        store.inject_abandon_failures(u32::MAX);
+        let err = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, crate::jobs::DecisionError::AbandonFailed { .. }),
+            "persistent abandon failure must surface AbandonFailed, got {err:?}"
+        );
+        // While the claim is held, retrying with either key is refused.
+        assert_eq!(
+            execute_key(&store, &job_id, "exec-1", &calls).unwrap_err(),
+            crate::jobs::DecisionError::ExecutionInProgress
+        );
+        assert_eq!(
+            execute_key(&store, &job_id, "exec-fresh", &calls).unwrap_err(),
+            crate::jobs::DecisionError::ExecutionInProgress
+        );
+        // Restart: the claiming process is gone (legacy dead owner), the
+        // startup sweep abandons the claim preserving recorded outcomes,
+        // and the ORIGINAL key replays (and finalizes) them.
+        store.inject_complete_failures(0);
+        store.inject_abandon_failures(0);
+        mutate_owner_token(&store, Some(0), Some(0));
+        store.mark_interrupted_on_startup(3000).expect("sweep");
+        let replay = execute_key(&store, &job_id, "exec-1", &calls).expect("same-key replay");
+        assert!(replay.replayed);
+        assert_eq!(outcome(&replay, "item-1").status.label(), "deleted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
+    }
+
+    #[test]
+    fn settings_read_failure_refuses_fresh_execution_but_not_replay() {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
+        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = fake_runner(Arc::clone(&calls));
+        let version = store.plan_version(&job_id).expect("version");
+        let execute_flagged = |store: &JobStore, key: &str, failed: bool| {
+            super::execute_plan(
+                store,
+                ExecutePlanParams {
+                    job_id: &job_id,
+                    pairing_id: Some("pairing-1"),
+                    expected_plan_version: store.plan_version(&job_id).expect("version"),
+                    idempotency_key: key,
+                    now_unix_secs: derived_fixture_now_secs(),
+                    lock_deadline: None,
+                    settings: SweeperSettings {
+                        min_age_hours: 0,
+                        ..Default::default()
+                    },
+                    settings_read_failed: failed,
+                    runner: &runner,
+                    journal_base_dir: None,
+                    before_run_hook: None,
+                },
+            )
+        };
+        // Fresh execution under a failed settings read: refused before
+        // the runner, claim released (same key retries cleanly below).
+        let err = execute_flagged(&store, "exec-1", true).unwrap_err();
+        assert_eq!(err, crate::jobs::DecisionError::SettingsUnavailable);
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
+        let _ = version;
+        let done = execute_flagged(&store, "exec-1", false).expect("retry with readable settings");
+        assert_eq!(outcome(&done, "item-1").status.label(), "deleted");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // Replay of the recorded result stays independent of a settings
+        // read failure.
+        let replay = execute_flagged(&store, "exec-1", true).expect("replay despite settings");
+        assert!(replay.replayed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "removal ran once");
+    }
+
     #[test]
     fn concurrent_duplicate_execute_runs_removal_once() {
         let fixture = sandbox_fixture();
@@ -2320,6 +2966,7 @@ mod tests {
                         now_unix_secs: derived_fixture_now_secs(),
                         lock_deadline: None,
                         settings: SweeperSettings::default(),
+                        settings_read_failed: false,
                         runner: &runner,
                         journal_base_dir: None,
                         before_run_hook: None,

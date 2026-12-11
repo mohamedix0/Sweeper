@@ -51,23 +51,77 @@ fn interrupt_active_jobs(state: &mut JobsState, now: u64) -> bool {
     dirty
 }
 
-/// Whether a claim's recorded owner process is still running. Legacy
-/// records (`owner_pid == 0`) cannot prove liveness and count as dead,
-/// preserving crash recovery for claims that predate owner tracking.
-fn claim_owner_alive(record: &super::decisions::ExecutionRecord) -> bool {
-    record.owner_pid != 0 && sweeper_core::elevation::process_is_alive(record.owner_pid)
+/// Startup-sweep probe of a claim's owner instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OwnerCheck {
+    /// Same live instance as recorded (or, for legacy token-less records,
+    /// a live pid): never reclaim.
+    SameInstance,
+    /// Live pid whose creation time differs: the owner died and its pid
+    /// was reused. Reclaim.
+    DifferentInstance,
+    /// Confirmed dead owner. Reclaim.
+    Dead,
+    /// Liveness could not be proven either way. Never reclaim.
+    Indeterminate,
+}
+
+/// Probe a claim's owner: instance-aware when a creation token was
+/// recorded; legacy token-less records keep the pre-instance
+/// crash-recovery semantics (dead pid reclaims, live pid is left, and an
+/// indeterminate probe is left too).
+fn owner_check(record: &super::decisions::ExecutionRecord) -> OwnerCheck {
+    use sweeper_core::elevation::{ProcessInstanceLiveness, ProcessLiveness};
+    if record.owner_pid == 0 {
+        // Legacy records predating owner tracking cannot prove liveness
+        // and count as dead, preserving crash recovery for them.
+        return OwnerCheck::Dead;
+    }
+    if record.owner_creation_token != 0 {
+        return match sweeper_core::elevation::process_instance_liveness(
+            record.owner_pid,
+            record.owner_creation_token,
+        ) {
+            ProcessInstanceLiveness::SameInstance => OwnerCheck::SameInstance,
+            ProcessInstanceLiveness::DifferentInstance => OwnerCheck::DifferentInstance,
+            ProcessInstanceLiveness::Dead => OwnerCheck::Dead,
+            ProcessInstanceLiveness::Indeterminate => OwnerCheck::Indeterminate,
+        };
+    }
+    match sweeper_core::elevation::process_liveness(record.owner_pid) {
+        ProcessLiveness::Alive => OwnerCheck::SameInstance,
+        ProcessLiveness::Dead => OwnerCheck::Dead,
+        ProcessLiveness::Indeterminate => OwnerCheck::Indeterminate,
+    }
+}
+
+/// Whether the sweep may reclaim a claim: only a confirmed-dead owner or
+/// a confirmed pid reuse. Legacy `owner_pid == 0` records count as dead
+/// (see [`owner_check`]); anything indeterminate is left in progress.
+fn claim_abandonable(record: &super::decisions::ExecutionRecord, check: OwnerCheck) -> bool {
+    if record.owner_pid == 0 {
+        return true;
+    }
+    matches!(check, OwnerCheck::DifferentInstance | OwnerCheck::Dead)
 }
 
 /// Move still-claimed executions whose owner process is gone to
 /// `Abandoned` (recorded outcomes preserved for replay); `true` when any
 /// changed. A live owner's claim (e.g. a GUI execution in flight when the
-/// daemon starts) is left running — never reclaimed underneath it.
+/// daemon starts) is left running — never reclaimed underneath it. An
+/// indeterminate probe likewise leaves the claim in progress (fixed
+/// stderr note; no paths or pids cross this surface).
 fn abandon_in_progress_executions(state: &mut JobsState) -> bool {
     let mut dirty = false;
     for record in &mut state.executions {
-        if record.state == super::decisions::ExecutionState::InProgress
-            && !claim_owner_alive(record)
-        {
+        if record.state != super::decisions::ExecutionState::InProgress {
+            continue;
+        }
+        let check = owner_check(record);
+        if check == OwnerCheck::Indeterminate {
+            eprintln!("execution claim owner liveness indeterminate; leaving claim in progress");
+        }
+        if claim_abandonable(record, check) {
             record.state = super::decisions::ExecutionState::Abandoned;
             dirty = true;
         }
@@ -303,5 +357,49 @@ impl JobStore {
                 (Ok(()), interrupted || abandoned)
             },
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::decisions::{ExecutionRecord, ExecutionState};
+    use super::{claim_abandonable, OwnerCheck};
+
+    fn record(owner_pid: u32) -> ExecutionRecord {
+        ExecutionRecord {
+            job_id: "job-1".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            idempotency_key: "exec-1".to_string(),
+            plan_version: 1,
+            state: ExecutionState::InProgress,
+            results: Vec::new(),
+            created_at_unix_secs: 1000,
+            owner_pid,
+            owner_creation_token: 42,
+            owner_kind: "daemon".to_string(),
+        }
+    }
+
+    #[test]
+    fn sweep_reclaims_only_confirmed_dead_or_reused_owner() {
+        let live = record(1234);
+        assert!(!claim_abandonable(&live, OwnerCheck::SameInstance));
+        assert!(claim_abandonable(&live, OwnerCheck::DifferentInstance));
+        assert!(claim_abandonable(&live, OwnerCheck::Dead));
+        // Indeterminate liveness must NEVER abandon a live-pid claim.
+        assert!(!claim_abandonable(&live, OwnerCheck::Indeterminate));
+    }
+
+    #[test]
+    fn sweep_legacy_zero_pid_records_count_as_dead() {
+        let legacy = record(0);
+        for check in [
+            OwnerCheck::SameInstance,
+            OwnerCheck::DifferentInstance,
+            OwnerCheck::Dead,
+            OwnerCheck::Indeterminate,
+        ] {
+            assert!(claim_abandonable(&legacy, check), "{check:?}");
+        }
     }
 }

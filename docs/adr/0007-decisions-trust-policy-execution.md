@@ -36,7 +36,14 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   (e.g. `full` forcing every tier on) applies to scans only and must never
   resurrect a tier the user disabled at execution time. A Custom Path item
   executes only if its target root is still a member (canonical
-  comparison) of the current settings' Custom Paths.
+  comparison) of the current settings' Custom Paths. If the settings
+  read cannot be trusted — the loader reported a read failure or an
+  invalid-field fallback (any sanitization warning) — fresh execution
+  REFUSES with a fixed error before the remover runs, on both entry
+  paths: fallback defaults must never silently govern tier, Minimum
+  Age, or Custom Path membership. Scan starts keep the loader's
+  safe-defaults behavior, and recorded-result replay is exempt (it
+  re-runs no removal).
 - **No mid-run mutation.** While any execution is in progress, fresh
   decision submissions, trust-policy replacement, and pending resolutions
   are blocked (replays and repeat resolutions mutate nothing and are not
@@ -49,8 +56,29 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   unwinds), or that is left `InProgress` by a crashed process (reclaimed
   by the startup sweep, which deletes nothing) moves to the terminal
   `Abandoned` state and the caller gets a fixed actionable error naming
-  the recovery (retry with a fresh idempotency key). `Abandoned` records
-  reactivate on a same-key retry at the current version.
+  the recovery (retry with a fresh idempotency key). The abandon write
+  itself is retried boundedly in-process (3 attempts) before the fixed
+  `AbandonFailed` error, so a transient write failure recovers without a
+  restart. `Abandoned` records reactivate on a same-key retry at the
+  current version. An `Abandoned` record that preserved its outcomes
+  (removal ran, completion failed) replays them on same-key retry WITHOUT
+  re-running removal, and finalizes its bookkeeping (plan-version bump +
+  audit) atomically BEFORE success is returned; if finalization fails the
+  caller gets the fixed failure error instead of a presented success, and
+  the outcomes stay preserved for the next retry. Owner identity is the
+  process INSTANCE: claims record pid + creation-time token, and the
+  sweep reclaims only a confirmed-dead owner or a confirmed pid reuse
+  (live pid, different creation time). Liveness is tri-state — a probe
+  that cannot prove death (access denied, unexpected wait/open failure)
+  is indeterminate and NEVER reclaims; termination is a zero-time wait
+  on a synchronized handle, independent of the exit code (`259` is both
+  a live code and a possible terminated code). Legacy token-less claims
+  keep the pre-instance crash-recovery semantics (dead pid reclaims,
+  live pid is left). If abandoning still fails, recovery is owner-aware
+  and ordered: restart the CLAIMING application (daemon restart does not
+  release a GUI claim; close/reopen the GUI for a GUI claim), whose
+  startup sweep reclaims the dead owner, THEN retry with the ORIGINAL
+  idempotency key so preserved outcomes replay.
 - **Trust policy is user-only.** The GUI trust-policy matrix is keyed by
   principal (pairing), category, risk, and scope (job profile or scope
   label). The matrix does not offer the bare `C:` scope label: in matching
@@ -72,8 +100,13 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
 - **Sensitive items wait locally, forever.** An approval the policy does not
   deem sufficient becomes a pending notification in the GUI notification
   center. Pending items are never deleted by timeout; only an explicit local
-  approve/reject changes them. A local reject is a hold that wins over any
-  agent approval; agent reject/defer likewise win over agent approval.
+  approve/reject changes them. Pending is STICKY: an item with an unresolved
+  notification stays skipped at execution even if a trust rule added later
+  would allow a fresh approval — only resolving the notification itself
+  (approve → executable, reject → held) releases it. Items that never
+  entered confirmation keep following current trust policy. A local reject
+  is a hold that wins over any agent approval; agent reject/defer likewise
+  win over agent approval.
 - **Execution revalidates everything.** Before removal, execution rechecks
   principal scope and plan ownership, current classification (embedded
   target risk/tier against fresh settings, or Custom Path validation), the

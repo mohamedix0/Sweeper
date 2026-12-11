@@ -6,14 +6,14 @@
 //! independent; the HTTP layer in [`super::http`] is a thin loopback
 //! front end over this seam.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use serde_json::{json, Value};
 use sweeper_core::scanner::{ScanError, ScanProgressCallback, ScanReport, ScanRunControl};
-use sweeper_core::settings::SweeperSettings;
+use sweeper_core::settings::{SanitizedSettings, SweeperSettings};
 
 use crate::clock::Clock;
 use crate::jobs::{
@@ -43,7 +43,19 @@ pub type ScanRunner = Arc<
 
 /// Injected settings source: each job start samples the user's current
 /// settings (the daemon reloads the GUI `settings.json` on every start).
-pub type SettingsProvider = Arc<dyn Fn() -> SweeperSettings + Send + Sync>;
+/// The full sanitized load (settings + warnings) is returned so the
+/// execution path can fail closed when the read reported a failure or
+/// an invalid-field fallback, instead of silently using defaults.
+pub type SettingsProvider = Arc<dyn Fn() -> SanitizedSettings + Send + Sync>;
+
+/// A clean sanitized load of `settings` (no warnings): the test/default
+/// provider value.
+fn clean_sanitized(settings: SweeperSettings) -> SanitizedSettings {
+    SanitizedSettings {
+        settings,
+        warnings: Vec::new(),
+    }
+}
 
 /// Injected system-drive anchor source (#193): each job start samples the
 /// guaranteed Full-profile anchor path from the bridge's system-drive
@@ -75,9 +87,11 @@ pub fn production_thread_spawner() -> ThreadSpawner {
 }
 
 /// Settings provider reading one explicit settings file through the existing
-/// validated loader (missing/invalid file yields safe defaults).
+/// validated loader. Warnings are preserved (missing/invalid file yields
+/// safe defaults PLUS a warning): scan starts keep the defaults, fresh
+/// execution refuses on any warning.
 pub fn settings_provider_for_path(path: std::path::PathBuf) -> SettingsProvider {
-    Arc::new(move || SweeperSettings::load_untrusted(&path).settings)
+    Arc::new(move || SweeperSettings::load_untrusted(&path))
 }
 
 /// The daemon binary's settings provider: resolves `settings.json` through
@@ -85,11 +99,15 @@ pub fn settings_provider_for_path(path: std::path::PathBuf) -> SettingsProvider 
 /// ([`crate::settings_store::configured_settings_path`]), never beside the
 /// daemon state file — a `SWEEPER_DAEMON_STATE` override relocates state,
 /// not settings, so GUI Custom Paths always reach profile scans. When no
-/// settings path can be derived the provider yields safe defaults.
+/// settings path can be derived the provider yields safe defaults with a
+/// warning (scan starts proceed on defaults; fresh execution refuses).
 pub fn configured_settings_provider() -> SettingsProvider {
     match crate::settings_store::configured_settings_path() {
         Some(path) => settings_provider_for_path(path),
-        None => Arc::new(SweeperSettings::default),
+        None => Arc::new(|| SanitizedSettings {
+            settings: SweeperSettings::default(),
+            warnings: vec!["settings path unavailable; using safe defaults".to_string()],
+        }),
     }
 }
 
@@ -217,7 +235,7 @@ impl<C: Clock> DaemonService<C> {
             JobComponents {
                 jobs: Arc::new(JobStore::new_in_memory()),
                 runner: production_scan_runner(),
-                settings_provider: Arc::new(SweeperSettings::default),
+                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
                 spawner: production_thread_spawner(),
                 system_anchor_provider: production_system_anchor_provider(),
             },
@@ -335,9 +353,12 @@ impl<C: Clock> DaemonService<C> {
         {
             return Err(JobStartError::InsufficientScope);
         }
+        // Scan starts keep the loader's safe-defaults behavior on a
+        // failed read (unchanged); only fresh EXECUTION refuses.
+        let sampled = (self.settings_provider)();
         let settings = effective_settings_with_system_anchor(
             profile,
-            &(self.settings_provider)(),
+            &sampled.settings,
             (self.system_anchor_provider)(),
         );
         let fingerprint = config_fingerprint(profile.name, &settings);
@@ -487,7 +508,7 @@ impl<C: Clock> DaemonService<C> {
         if !principal.scopes.iter().any(|scope| scope == "execute") {
             return Err(DecisionServiceError::InsufficientScope);
         }
-        let settings = self.effective_execution_settings();
+        let (settings, settings_read_failed) = self.effective_execution_settings();
         let execution: PlanExecution = execute_plan(
             &self.jobs,
             ExecutePlanParams {
@@ -498,6 +519,7 @@ impl<C: Clock> DaemonService<C> {
                 now_unix_secs: self.clock.now_unix_secs(),
                 lock_deadline: Some(request.lock_deadline),
                 settings,
+                settings_read_failed,
                 runner: &self.clean_runner,
                 journal_base_dir: None,
                 before_run_hook: None,
@@ -510,8 +532,14 @@ impl<C: Clock> DaemonService<C> {
     /// toggles are re-read at execution time. Profile forcing applies to
     /// SCAN only — applying it here would resurrect tiers the user has
     /// disabled on `full` plans and defeat the execution tier check.
-    fn effective_execution_settings(&self) -> SweeperSettings {
-        (self.settings_provider)()
+    /// Returns the settings plus whether the load was unfaithful (any
+    /// loader warning: a read failure or an invalid-field fallback), in
+    /// which case fresh execution must refuse rather than run on the
+    /// fallback defaults.
+    fn effective_execution_settings(&self) -> (SweeperSettings, bool) {
+        let sampled = (self.settings_provider)();
+        let read_failed = !sampled.warnings.is_empty();
+        (sampled.settings, read_failed)
     }
 
     fn signal_cancel(&self, job_id: &str) {
@@ -817,6 +845,10 @@ fn completed_report(report: &ScanReport) -> CompletedReport {
             skipped_count: target.skipped_count,
             skip_reason_codes: skip_codes,
         });
+        // Index the target's resolved roots ONCE (distinct roots parsed
+        // a single time): stale-project scans emit one root per item, so
+        // re-parsing every root for every item is quadratic.
+        let root_index = TargetRootIndex::build(target);
         for item in &target.items {
             items.push(StoredReportItem {
                 item_id: opaque_item_id(target, item),
@@ -827,7 +859,7 @@ fn completed_report(report: &ScanReport) -> CompletedReport {
                 reason_codes: item_reason_codes(item.age_eligible),
                 eligible: item.age_eligible,
                 local_path: item.path.clone(),
-                target_root: containing_target_root(target, &item.path),
+                target_root: root_index.containing_root(&item.path),
                 mtime_unix_secs: Some(item.mtime_unix_secs),
                 file_identity: item.file_identity.map(|identity| StoredFileIdentity {
                     volume_serial: identity.volume_serial,
@@ -839,29 +871,70 @@ fn completed_report(report: &ScanReport) -> CompletedReport {
     CompletedReport { categories, items }
 }
 
-/// Deepest resolved target root containing `item_path` (segment-aware,
-/// case-insensitive via `CanonicalPath`); empty when none contains it, in
-/// which case execution later skips the item fail-closed.
-fn containing_target_root(
-    target: &sweeper_core::scanner::TargetScanResult,
-    item_path: &str,
-) -> String {
-    let Ok(item) = sweeper_core::paths::CanonicalPath::parse_lexical(item_path) else {
-        return String::new();
-    };
-    let mut best: Option<(usize, &str)> = None;
-    for root_str in &target.resolved_paths {
-        let Ok(root) = sweeper_core::paths::CanonicalPath::parse_lexical(root_str) else {
-            continue;
-        };
-        if root.is_self_or_ancestor_of(&item) {
-            let depth = root.segment_count();
-            if best.is_none_or(|(best_depth, _)| depth > best_depth) {
-                best = Some((depth, root_str));
+/// Per-target index over the scanner's resolved roots: each DISTINCT
+/// root is parsed once at build time (duplicates deduped), exact
+/// root==item matches resolve through a hash index, and items below a
+/// root fall back to deepest-ancestor selection over the parsed roots.
+/// Outcomes are identical to the former per-item re-parse.
+struct TargetRootIndex {
+    /// Exact root string -> itself (the root==item fast path).
+    exact: HashMap<String, String>,
+    /// (depth, parsed root, original root string) per distinct root.
+    parsed: Vec<(usize, sweeper_core::paths::CanonicalPath, String)>,
+}
+
+impl TargetRootIndex {
+    fn build(target: &sweeper_core::scanner::TargetScanResult) -> Self {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut exact = HashMap::new();
+        let mut parsed = Vec::new();
+        for root_str in &target.resolved_paths {
+            if !seen.insert(root_str.as_str()) {
+                continue;
+            }
+            exact.insert(root_str.clone(), root_str.clone());
+            if let Ok(root) = sweeper_core::paths::CanonicalPath::parse_lexical(root_str) {
+                let depth = root.segment_count();
+                parsed.push((depth, root, root_str.clone()));
             }
         }
+        Self { exact, parsed }
     }
-    best.map(|(_, root)| root.to_string()).unwrap_or_default()
+
+    /// Distinct parsed roots (test observability for the once-per-target
+    /// build).
+    #[cfg(test)]
+    fn parsed_roots(&self) -> &[(usize, sweeper_core::paths::CanonicalPath, String)] {
+        &self.parsed
+    }
+
+    /// Distinct exact-index entries.
+    #[cfg(test)]
+    fn exact_roots(&self) -> usize {
+        self.exact.len()
+    }
+
+    /// Deepest resolved target root containing `item_path` (segment-aware,
+    /// case-insensitive via `CanonicalPath`); empty when none contains it, in
+    /// which case execution later skips the item fail-closed.
+    fn containing_root(&self, item_path: &str) -> String {
+        if let Some(root) = self.exact.get(item_path) {
+            return root.clone();
+        }
+        let Ok(item) = sweeper_core::paths::CanonicalPath::parse_lexical(item_path) else {
+            return String::new();
+        };
+        let mut best: Option<&(usize, sweeper_core::paths::CanonicalPath, String)> = None;
+        for candidate in &self.parsed {
+            let (depth, root, _) = candidate;
+            if root.is_self_or_ancestor_of(&item)
+                && best.is_none_or(|(best_depth, _, _)| *depth > *best_depth)
+            {
+                best = Some(candidate);
+            }
+        }
+        best.map(|(_, _, root)| root.clone()).unwrap_or_default()
+    }
 }
 
 fn opaque_item_id(
@@ -951,6 +1024,12 @@ mod tests {
 
         let provider = settings_provider_for_path(resolved);
         let sampled = provider();
+        assert!(
+            sampled.warnings.is_empty(),
+            "clean load: {:?}",
+            sampled.warnings
+        );
+        let sampled = sampled.settings;
         assert_eq!(sampled.custom_paths.len(), 1, "sampled: {sampled:?}");
         assert!(
             sampled.custom_paths[0].ends_with("CustomFixture"),
@@ -967,6 +1046,243 @@ mod tests {
         // No cleanup removal here: Gate A forbids fs removal outside the
         // handle-based remover. The empty fixture dir stays under the
         // gitignored target-fallback tree, like the sandbox fixtures.
+    }
+
+    /// Arrange one daemon service whose settings provider reads `content`
+    /// (or a missing file when `None`) from a temp settings file, plus one
+    /// completed/decided plan. Returns the service, the clean-runner call
+    /// counter, the job id, its plan version, and the tempdir guard.
+    fn settings_failure_service(
+        content: Option<&str>,
+    ) -> (
+        DaemonService<crate::clock::FixedClock>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        String,
+        u64,
+        tempfile::TempDir,
+    ) {
+        use std::sync::atomic::AtomicUsize;
+        let dir = tempfile::tempdir().expect("settings tempdir");
+        let path = dir.path().join("settings.json");
+        if let Some(text) = content {
+            std::fs::write(&path, text).expect("write settings");
+        }
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner_calls = Arc::clone(&calls);
+        let clean_runner: crate::jobs::CleanRunner = Arc::new(move |_items, _opts| {
+            runner_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(sweeper_core::remover::CleanReport {
+                items: Vec::new(),
+                bytes_freed: 0,
+                skipped_count: 0,
+                aborted: false,
+                abort_reason: None,
+                journal_errors: Vec::new(),
+            })
+        });
+        let service = DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(2000),
+            JobComponents {
+                jobs: Arc::new(JobStore::new_in_memory()),
+                runner: production_scan_runner(),
+                settings_provider: settings_provider_for_path(path),
+                spawner: production_thread_spawner(),
+                system_anchor_provider: Arc::new(|| None),
+            },
+        )
+        .with_clean_runner(clean_runner);
+        let jobs = Arc::clone(service.job_store());
+        let (job, _) = jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        jobs.mark_running(&job.job_id, 1000).expect("mark running");
+        jobs.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: JobOutcome::Completed {
+                categories: Vec::new(),
+                items: vec![StoredReportItem {
+                    item_id: "item-1".to_string(),
+                    category: "user-temp".to_string(),
+                    label: "Temp".to_string(),
+                    risk: sweeper_core::Risk::Safe,
+                    size_bytes: 10,
+                    reason_codes: vec!["eligible".to_string()],
+                    eligible: true,
+                    local_path: "fixture.tmp".to_string(),
+                    target_root: String::new(),
+                    mtime_unix_secs: None,
+                    file_identity: None,
+                }],
+            },
+            progress: JobProgress::default(),
+            now_unix_secs: 1001,
+        })
+        .expect("finish job");
+        let _ = jobs.replace_trust_rules(
+            vec![crate::jobs::TrustRule {
+                pairing_id: "pairing-1".to_string(),
+                category: "user-temp".to_string(),
+                risk: "Safe".to_string(),
+                scope: "*".to_string(),
+                agent_approval_sufficient: true,
+            }],
+            1500,
+        );
+        let version_after_decide = jobs.plan_version(&job.job_id).expect("version");
+        jobs.submit_decisions(crate::jobs::SubmitDecisionsParams {
+            job_id: &job.job_id,
+            pairing_id: "pairing-1",
+            principal_name: "Host",
+            expected_plan_version: version_after_decide,
+            idempotency_key: "decide-1",
+            decisions: vec![crate::jobs::ItemDecisionInput {
+                item_id: "item-1".to_string(),
+                decision: crate::jobs::DecisionKind::Approve,
+            }],
+            now_unix_secs: 1600,
+            lock_deadline: None,
+        })
+        .expect("submit decisions");
+        let version = jobs.plan_version(&job.job_id).expect("version");
+        (service, calls, job.job_id.clone(), version, dir)
+    }
+
+    #[test]
+    fn execute_refuses_when_settings_cannot_be_read_faithfully() {
+        let principal = AuthenticatedPrincipal {
+            principal_name: "Host".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            scopes: vec!["execute".to_string()],
+        };
+        // Hard failure (missing file) and warning-invalid (bad field
+        // type fell back to a default): both refuse before the runner.
+        for content in [None, Some("{\"min_age_hours\": \"oops\"}")] {
+            let (service, calls, job_id, version, _dir) = settings_failure_service(content);
+            let err = service
+                .execute_plan(
+                    &principal,
+                    ExecutePlanRequest {
+                        job_id: &job_id,
+                        expected_plan_version: version,
+                        idempotency_key: "exec-1",
+                        lock_deadline: Instant::now() + std::time::Duration::from_secs(10),
+                    },
+                )
+                .unwrap_err();
+            assert_eq!(
+                err,
+                DecisionServiceError::Job(JobError::SettingsUnavailable),
+                "content {content:?} must refuse execution"
+            );
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "clean runner must not run on fallback settings"
+            );
+        }
+        // Clean load (valid object): execution proceeds (the dummy item
+        // skips fail-closed on its empty root, but no refusal occurs).
+        let (service, _calls, job_id, version, _dir) = settings_failure_service(Some("{}"));
+        service
+            .execute_plan(
+                &principal,
+                ExecutePlanRequest {
+                    job_id: &job_id,
+                    expected_plan_version: version,
+                    idempotency_key: "exec-1",
+                    lock_deadline: Instant::now() + std::time::Duration::from_secs(10),
+                },
+            )
+            .expect("clean settings load executes");
+    }
+
+    #[test]
+    fn completed_report_indexes_distinct_roots_once_per_target() {
+        // Stale-project shape: one resolved root per item (root == item
+        // path), with duplicates. The index parses each DISTINCT root
+        // once per target instead of re-parsing every root per item.
+        // Paths assembled at runtime (Gate A machine-neutrality).
+        let at_root = |rest: &str| format!("{}:\\{rest}", 'C');
+        let mut resolved_paths = vec![at_root("Roots"), at_root("Roots")];
+        let mut items = Vec::new();
+        for i in 0..200 {
+            let root = at_root(&format!("Roots\\Root{i}"));
+            resolved_paths.push(root.clone());
+            resolved_paths.push(root.clone());
+            items.push(sweeper_core::scanner::ScanItem {
+                id: format!("item-{i}"),
+                target_id: "stale".to_string(),
+                path: root,
+                file_identity: None,
+                size: 1,
+                mtime_unix_secs: 1000,
+                age_eligible: true,
+            });
+        }
+        items.push(sweeper_core::scanner::ScanItem {
+            id: "child".to_string(),
+            target_id: "stale".to_string(),
+            path: at_root(r"Roots\Root3\junk.tmp"),
+            file_identity: None,
+            size: 1,
+            mtime_unix_secs: 1000,
+            age_eligible: true,
+        });
+        items.push(sweeper_core::scanner::ScanItem {
+            id: "outside".to_string(),
+            target_id: "stale".to_string(),
+            path: format!("{}:\\Elsewhere\\junk.tmp", 'D'),
+            file_identity: None,
+            size: 1,
+            mtime_unix_secs: 1000,
+            age_eligible: true,
+        });
+        let target = sweeper_core::scanner::TargetScanResult {
+            target_id: "stale".to_string(),
+            target_name: "Stale".to_string(),
+            tier: sweeper_core::Tier::Tier3,
+            risk: sweeper_core::Risk::Caution,
+            resolved_paths,
+            scanned: true,
+            status_reason: None,
+            total_bytes: 0,
+            eligible_bytes: 0,
+            file_count: 0,
+            eligible_count: 0,
+            skipped_count: 0,
+            skipped_reasons: std::collections::BTreeMap::new(),
+            skipped_diagnostics: Vec::new(),
+            items,
+        };
+        let index = TargetRootIndex::build(&target);
+        assert_eq!(
+            index.parsed_roots().len(),
+            201,
+            "one parse per distinct root"
+        );
+        assert_eq!(index.exact_roots(), 201);
+        let report = completed_report(&ScanReport {
+            started_unix_secs: 1,
+            min_age_hours: 24,
+            targets: vec![target],
+        });
+        assert_eq!(report.items.len(), 202);
+        for (i, item) in report.items.iter().enumerate().take(200) {
+            assert_eq!(
+                item.target_root,
+                at_root(&format!("Roots\\Root{i}")),
+                "item {i}"
+            );
+        }
+        assert_eq!(report.items[200].target_root, at_root(r"Roots\Root3"));
+        assert_eq!(report.items[201].target_root, "");
     }
 
     /// The spawn-failure outcome is retained in memory on the request
@@ -1033,12 +1349,14 @@ mod tests {
             JobComponents {
                 jobs: Arc::new(JobStore::new_in_memory()),
                 runner,
-                settings_provider: Arc::new(|| SweeperSettings {
-                    enable_tier1: false,
-                    enable_tier2: false,
-                    enable_tier3: false,
-                    custom_paths: vec!["configured-marker".to_string()],
-                    ..Default::default()
+                settings_provider: Arc::new(|| {
+                    clean_sanitized(SweeperSettings {
+                        enable_tier1: false,
+                        enable_tier2: false,
+                        enable_tier3: false,
+                        custom_paths: vec!["configured-marker".to_string()],
+                        ..Default::default()
+                    })
                 }),
                 spawner: production_thread_spawner(),
                 system_anchor_provider: anchor_provider,
@@ -1119,7 +1437,7 @@ mod tests {
             JobComponents {
                 jobs: Arc::clone(jobs),
                 runner: production_scan_runner(),
-                settings_provider: Arc::new(SweeperSettings::default),
+                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
                 spawner: failing_spawner,
                 system_anchor_provider: Arc::new(|| None),
             },
@@ -1295,7 +1613,7 @@ mod tests {
             JobComponents {
                 jobs: Arc::new(JobStore::new_in_memory()),
                 runner,
-                settings_provider: Arc::new(SweeperSettings::default),
+                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
                 spawner: production_thread_spawner(),
                 system_anchor_provider: Arc::new(|| None),
             },
@@ -1713,7 +2031,7 @@ mod tests {
             JobComponents {
                 jobs: Arc::clone(jobs),
                 runner: production_scan_runner(),
-                settings_provider: Arc::new(SweeperSettings::default),
+                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
                 spawner: production_thread_spawner(),
                 system_anchor_provider: Arc::new(|| None),
             },
@@ -1952,9 +2270,11 @@ mod tests {
             JobComponents {
                 jobs,
                 runner: production_scan_runner(),
-                settings_provider: Arc::new(move || SweeperSettings {
-                    enable_tier3: tier3,
-                    ..Default::default()
+                settings_provider: Arc::new(move || {
+                    clean_sanitized(SweeperSettings {
+                        enable_tier3: tier3,
+                        ..Default::default()
+                    })
                 }),
                 spawner: production_thread_spawner(),
                 system_anchor_provider: Arc::new(|| None),

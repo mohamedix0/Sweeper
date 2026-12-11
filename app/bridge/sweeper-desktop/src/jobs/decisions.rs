@@ -452,6 +452,13 @@ pub struct ExecutionRecord {
     /// GUI execution is never reclaimed underneath its remover.
     #[serde(default)]
     pub owner_pid: u32,
+    /// Creation-time token (FILETIME as u64) of the claiming process
+    /// instance, recorded alongside `owner_pid` (`0` on legacy records
+    /// predating instance tracking). The sweep reclaims a claim only for
+    /// a confirmed-dead owner or a confirmed pid reuse (live pid whose
+    /// creation time differs); an indeterminate probe never reclaims.
+    #[serde(default)]
+    pub owner_creation_token: u64,
     /// Host kind that claimed: `gui` (local GUI execution) or `daemon`
     /// (paired-host execution); empty on legacy records.
     #[serde(default)]
@@ -558,12 +565,18 @@ pub struct ClaimExecutionParams<'a> {
 /// Outcome of an execution claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecutionClaim {
-    /// A recorded completed execution to replay.
+    /// A recorded execution to replay (no removal re-runs).
     Replay {
         /// Plan version the recorded execution claimed.
         plan_version: u64,
         /// Recorded per-item results.
         results: Vec<ItemExecutionResult>,
+        /// Owning pairing of the recorded execution.
+        pairing_id: String,
+        /// Whether completion bookkeeping (plan-version bump + audit)
+        /// already landed. `false` only for the preserved-outcomes
+        /// `Abandoned` replay, which must finalize before success.
+        finalized: bool,
     },
     /// Claim recorded; the caller may run removal for this execution.
     Claimed {
@@ -658,6 +671,11 @@ pub struct DecisionContext {
     pub decisions: Vec<StoredItemDecision>,
     /// Every trust-policy rule.
     pub trust_rules: Vec<TrustRule>,
+    /// Pending notifications for the plan (all statuses). An item with an
+    /// unresolved `Pending` notification stays pending at execution even
+    /// if a later trust rule would allow it: pending is sticky until an
+    /// explicit local resolution.
+    pub pending_notifications: Vec<StoredPendingNotification>,
 }
 
 fn current_version_in_state(state: &JobsState, job: &StoredJob) -> u64 {
@@ -690,6 +708,85 @@ fn bump_version_in_state(state: &mut JobsState, job: &StoredJob) -> u64 {
         }),
     }
     next
+}
+
+/// Completion bookkeeping shared by `complete_execution` and preserved
+/// replay finalization: bump the plan version and audit every item
+/// outcome plus `plan_executed`, exactly once per completed execution.
+fn apply_completion_bookkeeping(
+    state: &mut JobsState,
+    job: &StoredJob,
+    pairing_id: &str,
+    results: &[ItemExecutionResult],
+    now: u64,
+) {
+    bump_version_in_state(state, job);
+    for outcome in results {
+        let label = match &outcome.reason {
+            Some(reason) => format!("{}:{reason}", outcome.status.label()),
+            None => outcome.status.label().to_string(),
+        };
+        record_event(
+            state,
+            AuditEventInput {
+                now,
+                event: "execution_item_outcome",
+                job_id: &job.job_id,
+                pairing_id,
+                item_id: Some(&outcome.item_id),
+                outcome: Some(&label),
+            },
+        );
+    }
+    record_event(
+        state,
+        AuditEventInput {
+            now,
+            event: "plan_executed",
+            job_id: &job.job_id,
+            pairing_id,
+            item_id: None,
+            outcome: None,
+        },
+    );
+}
+
+/// Locked body of [`JobStore::finalize_preserved_execution`]: an
+/// `Abandoned` record with preserved outcomes transitions to `Completed`
+/// with full bookkeeping; a `Completed` record is a no-op success.
+fn finalize_preserved_locked(
+    state: &mut JobsState,
+    job_id: &str,
+    pairing_id: &str,
+    idempotency_key: &str,
+    now: u64,
+) -> (Result<(), JobError>, bool) {
+    let Some(existing) = state
+        .executions
+        .iter()
+        .find(|record| execution_record_matches_claim(record, job_id, pairing_id, idempotency_key))
+    else {
+        return (Err(JobError::NotFound), false);
+    };
+    if existing.state == ExecutionState::Completed {
+        return (Ok(()), false);
+    }
+    if existing.state != ExecutionState::Abandoned || existing.results.is_empty() {
+        return (Err(JobError::NotFound), false);
+    }
+    let Some(job) = find_owned(state, job_id, None).cloned() else {
+        return (Err(JobError::NotFound), false);
+    };
+    let preserved = existing.results.clone();
+    if let Some(record) = state
+        .executions
+        .iter_mut()
+        .find(|record| execution_record_matches_claim(record, job_id, pairing_id, idempotency_key))
+    {
+        record.state = ExecutionState::Completed;
+    }
+    apply_completion_bookkeeping(state, &job, pairing_id, &preserved, now);
+    (Ok(()), true)
 }
 
 /// Job + item identity for per-item decision lookups.
@@ -964,6 +1061,13 @@ fn apply_submission(
     submission_outcomes(state, params, job, items)
 }
 
+/// Creation-time token of this process (`0` when unreadable: the legacy
+/// no-token sentinel, for which the sweep keeps its pre-instance
+/// dead-pid/alive-pid crash-recovery semantics).
+fn current_owner_creation_token() -> u64 {
+    sweeper_core::elevation::current_process_creation_token().unwrap_or(0)
+}
+
 /// Whether a record is the execution claim for one job/owner/key (the
 /// replay/claim identity shared by every claim lookup).
 fn execution_record_matches_claim(
@@ -1004,14 +1108,20 @@ fn prior_execution_claim(
         ExecutionState::Completed => Ok(ExecutionClaim::Replay {
             plan_version: existing.plan_version,
             results: existing.results.clone(),
+            pairing_id: owner.to_string(),
+            finalized: true,
         }),
         ExecutionState::InProgress => Err(JobError::ExecutionInProgress),
         // An abandoned record that already durably recorded its outcomes
         // (removal ran, then completion failed) replays them: the retry
         // must never re-run removal or report the deleted file missing.
+        // It is NOT finalized: the caller completes the bookkeeping
+        // (version bump + audit) before returning success.
         ExecutionState::Abandoned if !existing.results.is_empty() => Ok(ExecutionClaim::Replay {
             plan_version: existing.plan_version,
             results: existing.results.clone(),
+            pairing_id: owner.to_string(),
+            finalized: false,
         }),
         ExecutionState::Abandoned => return None,
     })
@@ -1188,6 +1298,7 @@ impl JobStore {
             record.results.clear();
             record.created_at_unix_secs = params.now_unix_secs;
             record.owner_pid = std::process::id();
+            record.owner_creation_token = current_owner_creation_token();
             record.owner_kind = owner_kind;
             return Ok(ExecutionClaim::Claimed {
                 plan_version: params.expected_plan_version,
@@ -1203,6 +1314,7 @@ impl JobStore {
             results: Vec::new(),
             created_at_unix_secs: params.now_unix_secs,
             owner_pid: std::process::id(),
+            owner_creation_token: current_owner_creation_token(),
             owner_kind,
         });
         Ok(ExecutionClaim::Claimed {
@@ -1273,37 +1385,40 @@ impl JobStore {
                 let Some(job) = find_owned(state, &job_id, None).cloned() else {
                     return (Err(JobError::NotFound), false);
                 };
-                bump_version_in_state(state, &job);
-                for outcome in &results {
-                    let label = match &outcome.reason {
-                        Some(reason) => format!("{}:{reason}", outcome.status.label()),
-                        None => outcome.status.label().to_string(),
-                    };
-                    record_event(
-                        state,
-                        AuditEventInput {
-                            now,
-                            event: "execution_item_outcome",
-                            job_id: &job_id,
-                            pairing_id: &pairing_id,
-                            item_id: Some(&outcome.item_id),
-                            outcome: Some(&label),
-                        },
-                    );
-                }
-                record_event(
-                    state,
-                    AuditEventInput {
-                        now,
-                        event: "plan_executed",
-                        job_id: &job_id,
-                        pairing_id: &pairing_id,
-                        item_id: None,
-                        outcome: None,
-                    },
-                );
+                apply_completion_bookkeeping(state, &job, &pairing_id, &results, now);
                 (Ok(()), true)
             },
+        )?;
+        Ok(())
+    }
+
+    /// Finalize an abandoned execution that preserved its outcomes
+    /// (removal ran, completion failed): atomically transition it to
+    /// `Completed` with the same bookkeeping `complete_execution`
+    /// performs, WITHOUT re-running removal. Already-`Completed`
+    /// records are an idempotent no-op (no repeated bookkeeping).
+    /// A failed finalize (injected or persist failure) changes nothing:
+    /// the record stays `Abandoned` with its outcomes for the next retry.
+    pub fn finalize_preserved_execution(
+        &self,
+        params: CompleteExecutionParams,
+    ) -> Result<(), JobError> {
+        if self.consume_injected_complete_failure() {
+            return Err(JobError::PersistFailed);
+        }
+        let CompleteExecutionParams {
+            job_id,
+            pairing_id,
+            idempotency_key,
+            now_unix_secs: now,
+            ..
+        } = params;
+        self.with_locked_state(
+            LockedStateContext {
+                exclusive: true,
+                lock_deadline: None,
+            },
+            |state| finalize_preserved_locked(state, &job_id, &pairing_id, &idempotency_key, now),
         )?;
         Ok(())
     }
@@ -1374,6 +1489,12 @@ impl JobStore {
                         .cloned()
                         .collect(),
                     trust_rules: state.trust_rules.clone(),
+                    pending_notifications: state
+                        .pending_notifications
+                        .iter()
+                        .filter(|pending| pending.job_id == job_id)
+                        .cloned()
+                        .collect(),
                 };
                 (Ok(context), false)
             },

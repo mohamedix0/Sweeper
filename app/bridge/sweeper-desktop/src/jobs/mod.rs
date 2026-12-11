@@ -65,8 +65,8 @@ pub use execution::{
 };
 pub(crate) use model::next_report_cursor;
 pub use model::{
-    CancelJobRequest, CategorySummary, CreateJobParams, FinishJobParams, JobError, JobOutcome,
-    JobProgress, JobStatus, ReportPage, ReportPageQuery, StoredFileIdentity, StoredJob,
+    CancelJobRequest, CategorySummary, ClaimOwnerKind, CreateJobParams, FinishJobParams, JobError,
+    JobOutcome, JobProgress, JobStatus, ReportPage, ReportPageQuery, StoredFileIdentity, StoredJob,
     StoredReportItem, DEFAULT_REPORT_LIMIT, MAX_REPORT_LIMIT,
 };
 pub use profile::{
