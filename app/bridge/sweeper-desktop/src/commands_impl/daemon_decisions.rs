@@ -56,7 +56,8 @@ pub fn get_trust_policy<C: Clock>(state: &AppState<C>) -> Result<Vec<TrustRuleDt
 
 /// `update_trust_policy` implementation: GUI-only write of the whole
 /// matrix. Every rule must name an existing pairing; duplicate
-/// (principal, category, risk, scope) rows keep the last entry.
+/// (principal, category, risk, scope) rows combine with logical AND so a
+/// deny anywhere governs (ties deny) regardless of row order.
 pub fn update_trust_policy<C: Clock>(
     state: &AppState<C>,
     rules: Vec<TrustRuleDto>,
@@ -72,31 +73,22 @@ pub fn update_trust_policy<C: Clock>(
         .iter()
         .map(|pairing| pairing.pairing_id.as_str())
         .collect();
-    let mut deduped: Vec<TrustRule> = Vec::with_capacity(rules.len());
+    let mut collected: Vec<TrustRule> = Vec::with_capacity(rules.len());
     for dto in rules {
         if !known.contains(dto.pairing_id.as_str()) {
             return Err(ContractError::InvalidInput {
                 reason: "trust rule names an unknown pairing".into(),
             });
         }
-        let rule = TrustRule {
+        collected.push(TrustRule {
             pairing_id: dto.pairing_id,
             category: dto.category,
             risk: dto.risk,
             scope: dto.scope,
             agent_approval_sufficient: dto.agent_approval_sufficient,
-        };
-        if let Some(existing) = deduped.iter_mut().find(|existing| {
-            existing.pairing_id == rule.pairing_id
-                && existing.category == rule.category
-                && existing.risk == rule.risk
-                && existing.scope == rule.scope
-        }) {
-            existing.agent_approval_sufficient = rule.agent_approval_sufficient;
-        } else {
-            deduped.push(rule);
-        }
+        });
     }
+    let deduped = crate::jobs::dedupe_trust_rules(collected);
     let saved = state
         .jobs
         .replace_trust_rules(deduped, now)
@@ -220,6 +212,58 @@ pub fn execute_scan_job_plan<C: Clock>(
 mod tests {
     use super::*;
     use crate::jobs::JobError;
+
+    fn trust_rule_dto(pairing_id: &str, sufficient: bool) -> TrustRuleDto {
+        TrustRuleDto {
+            pairing_id: pairing_id.to_string(),
+            principal_name: String::new(),
+            category: "user-temp".to_string(),
+            risk: "Safe".to_string(),
+            scope: "*".to_string(),
+            agent_approval_sufficient: sufficient,
+        }
+    }
+
+    #[test]
+    fn duplicate_trust_rules_keep_deny_in_both_orders_and_allow_only_allows() {
+        let state = AppState::with_clock(crate::clock::FixedClock::new(2000));
+        let (pairing, _code) = state
+            .pairings
+            .create("Host", || 2000)
+            .expect("create pairing");
+        let deny_then_allow = update_trust_policy(
+            &state,
+            vec![
+                trust_rule_dto(&pairing.pairing_id, false),
+                trust_rule_dto(&pairing.pairing_id, true),
+            ],
+        )
+        .expect("deny then allow");
+        assert_eq!(deny_then_allow.len(), 1);
+        assert!(!deny_then_allow[0].agent_approval_sufficient);
+
+        let allow_then_deny = update_trust_policy(
+            &state,
+            vec![
+                trust_rule_dto(&pairing.pairing_id, true),
+                trust_rule_dto(&pairing.pairing_id, false),
+            ],
+        )
+        .expect("allow then deny");
+        assert_eq!(allow_then_deny.len(), 1);
+        assert!(!allow_then_deny[0].agent_approval_sufficient);
+
+        let allow_only = update_trust_policy(
+            &state,
+            vec![
+                trust_rule_dto(&pairing.pairing_id, true),
+                trust_rule_dto(&pairing.pairing_id, true),
+            ],
+        )
+        .expect("allow only");
+        assert_eq!(allow_only.len(), 1);
+        assert!(allow_only[0].agent_approval_sufficient);
+    }
 
     #[test]
     fn stale_plan_maps_to_actionable_invalid_input() {

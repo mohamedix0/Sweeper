@@ -760,6 +760,63 @@ describe('AgentScanJobs', () => {
     expect(await screen.findByText(/stale plan: current plan version is 9/i)).toBeTruthy();
   });
 
+  it('summarizes per-item execution results including failed reasons', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', planVersion: '7' });
+    const executeScanJobPlan = vi.fn<SweeperClient['executeScanJobPlan']>(async () => ({
+      jobId: JOB_ID,
+      planVersion: '8',
+      idempotencyKey: 'exec-key',
+      replayed: false,
+      results: [
+        { itemId: 'item-1', status: 'deleted', reason: null },
+        { itemId: 'item-2', status: 'failed', reason: 'clean_failed' },
+        { itemId: 'item-3', status: 'skipped', reason: 'pending_local_confirmation' },
+      ],
+    }));
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/1 deleted/)).toBeTruthy();
+    expect(screen.getByText(/1 skipped/)).toBeTruthy();
+    expect(screen.getByText(/1 failed/)).toBeTruthy();
+    expect(screen.getByText(/clean_failed/)).toBeTruthy();
+  });
+
+  it('shows a deleted summary when every item was deleted', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', planVersion: '7' });
+    const executeScanJobPlan = vi.fn<SweeperClient['executeScanJobPlan']>(async () => ({
+      jobId: JOB_ID,
+      planVersion: '8',
+      idempotencyKey: 'exec-key',
+      replayed: false,
+      results: [
+        { itemId: 'item-1', status: 'deleted', reason: null },
+        { itemId: 'item-2', status: 'deleted', reason: null },
+      ],
+    }));
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          executeScanJobPlan,
+        })}
+      />,
+    );
+    expect(await screen.findByText(/Jobs Host/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /execute plan/i }));
+    expect(await screen.findByText(/2 deleted/)).toBeTruthy();
+    expect(screen.queryByText(/clean_failed/)).toBeNull();
+  });
+
   it('hides the execute action without a plan version or before completion', async () => {
     const noVersion = makeJob({ status: 'Completed', planVersion: undefined });
     render(

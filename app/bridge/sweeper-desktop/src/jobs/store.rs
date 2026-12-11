@@ -91,6 +91,10 @@ pub struct JobStore {
     /// (`PersistFailed`) before the real write is attempted. Always zero in
     /// production wiring.
     pub(crate) injected_complete_failures: AtomicU32,
+    /// Test seam: the next N `abandon_execution` attempts fail transiently
+    /// (`PersistFailed`) before the real write is attempted. Always zero in
+    /// production wiring.
+    pub(crate) injected_abandon_failures: AtomicU32,
 }
 
 impl JobStore {
@@ -100,6 +104,7 @@ impl JobStore {
             pending_terminals: Mutex::new(HashMap::new()),
             injected_finish_failures: AtomicU32::new(0),
             injected_complete_failures: AtomicU32::new(0),
+            injected_abandon_failures: AtomicU32::new(0),
         }
     }
 
@@ -150,8 +155,19 @@ impl JobStore {
         }
     }
 
+    /// Test seam: make the next `count` `abandon_execution` attempts fail
+    /// transiently so claim-release honesty can be exercised.
+    pub fn inject_abandon_failures(&self, count: u32) {
+        self.injected_abandon_failures
+            .store(count, Ordering::SeqCst);
+    }
+
     pub(crate) fn consume_injected_complete_failure(&self) -> bool {
         Self::consume_injected_failure(&self.injected_complete_failures)
+    }
+
+    pub(crate) fn consume_injected_abandon_failure(&self) -> bool {
+        Self::consume_injected_failure(&self.injected_abandon_failures)
     }
 
     pub(crate) fn consume_injected_finish_failure(&self) -> bool {

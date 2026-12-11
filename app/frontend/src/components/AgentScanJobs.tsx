@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { formatContractError, type ScanJob, type ScanReportPage, type SweeperClient } from '../api/client';
+import {
+  formatContractError,
+  type PlanExecutionResult,
+  type ScanJob,
+  type ScanReportPage,
+  type SweeperClient,
+} from '../api/client';
 import { formatBytes } from '../utils/format';
 
 function isActiveStatus(status: ScanJob['status']): boolean {
@@ -60,12 +66,31 @@ function JobReport(props: {
 }
 
 function canExecuteJob(job: ScanJob, canExecute: boolean): boolean {
+  // No durable plan-version token, no execution: an absent/`null`/empty
+  // version — and the legacy `0` placeholder — must never be presented
+  // as an executable version.
   return (
     canExecute &&
     job.status === 'Completed' &&
     job.planVersion !== undefined &&
-    job.planVersion !== ''
+    job.planVersion !== null &&
+    job.planVersion !== '' &&
+    job.planVersion !== '0'
   );
+}
+
+/// One-line summary of a successful execution response: per-status
+/// counts plus the fixed reason codes of any failed items. A thrown
+/// error never reaches this — it surfaces via the action-error notice.
+function summarizeExecution(results: PlanExecutionResult['results']): string {
+  const countStatus = (status: string) => results.filter((r) => r.status === status).length;
+  const deleted = countStatus('deleted');
+  const skipped = countStatus('skipped');
+  const failed = countStatus('failed');
+  const summary = `Execution: ${deleted} deleted, ${skipped} skipped, ${failed} failed`;
+  if (failed === 0) return summary;
+  const reasons = [...new Set(results.filter((r) => r.status === 'failed').map((r) => r.reason ?? 'clean_failed'))];
+  return `${summary} (${reasons.join(', ')})`;
 }
 
 function JobCancelControl(props: {
@@ -236,6 +261,7 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
   // clears on retry (see runAction) or explicit dismissal.
   const [listError, setListError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [executionNotice, setExecutionNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [reports, setReports] = useState<Record<string, ScanReportPage>>({});
   const reloadGeneration = useRef(0);
@@ -399,12 +425,17 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
   // replays by key, so reusing one would silently return the old result
   // instead of executing the current plan version. A stale-plan error
   // surfaces inline via runAction's action-error notice.
-  const onExecute = async (jobId: string, planVersion: string) =>
-    runAction(async () => {
+  const onExecute = async (jobId: string, planVersion: string) => {
+    setExecutionNotice(null);
+    await runAction(async () => {
       if (typeof client.executeScanJobPlan !== 'function') return;
-      await client.executeScanJobPlan(jobId, planVersion, crypto.randomUUID());
+      const result = await client.executeScanJobPlan(jobId, planVersion, crypto.randomUUID());
+      // A successful response can still carry per-item failures: show the
+      // outcome summary instead of discarding the results.
+      setExecutionNotice(summarizeExecution(result.results));
       await reload();
     });
+  };
 
   const onViewReport = async (jobId: string) =>
     runAction(async () => {
@@ -451,6 +482,14 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
       </p>
       <JobsErrorNotice error={listError} />
       <JobsErrorNotice error={actionError} onDismiss={() => setActionError(null)} />
+      {executionNotice ? (
+        <div role="status" className="notice">
+          {executionNotice}{' '}
+          <button type="button" aria-label="Dismiss execution result" onClick={() => setExecutionNotice(null)}>
+            Dismiss
+          </button>
+        </div>
+      ) : null}
       <button type="button" disabled={busy} onClick={() => void reload()}>
         Reload jobs
       </button>

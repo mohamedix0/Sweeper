@@ -654,8 +654,11 @@ pub struct ScanJobDto {
     /// Current plan version (decimal string): decision submission and
     /// execution must present this version; it bumps on every recorded
     /// decision submission, local resolution, and completed execution.
+    /// Absent when no durable version can be handed out (a retained
+    /// terminal outcome whose durable write has not landed, or a failed
+    /// version lookup): absence is never a usable execution token.
     #[serde(default)]
-    pub plan_version: U64String,
+    pub plan_version: Option<U64String>,
 }
 
 /// One minimized report item (#193): stable opaque id, category, Risk,

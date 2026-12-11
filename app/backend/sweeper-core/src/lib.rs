@@ -27,8 +27,8 @@ pub struct ScanElevationContext {
 /// Process elevation, elevated relaunch, and single-instance primitives (safe wrappers over `sweeper-winfs`).
 pub mod elevation {
     pub use sweeper_winfs::{
-        acquire_single_instance, is_process_elevated, relaunch_current_exe_elevated,
-        RelaunchOutcome, SingleInstanceGuard,
+        acquire_single_instance, is_process_elevated, process_is_alive,
+        relaunch_current_exe_elevated, RelaunchOutcome, SingleInstanceGuard,
     };
 }
 

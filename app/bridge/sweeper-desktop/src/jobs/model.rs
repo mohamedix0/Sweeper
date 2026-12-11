@@ -276,6 +276,10 @@ pub enum JobError {
     /// results); the claim was abandoned so a fresh-key retry is safe.
     #[error("execution failed; the claim was released, retry with a fresh idempotency key")]
     ExecutionFailed,
+    /// Execution failed and abandoning its claim ALSO failed: the claim
+    /// may still be held, so no release/fresh-key claim is made.
+    #[error("execution failed; the claim may still be held, retry or restart the daemon")]
+    AbandonFailed,
     /// Decisions/execution require a completed job (plan).
     #[error("job not completed")]
     JobNotCompleted,

@@ -51,14 +51,24 @@ fn interrupt_active_jobs(state: &mut JobsState, now: u64) -> bool {
     dirty
 }
 
-/// Move every still-claimed execution to `Abandoned` (results cleared);
-/// `true` when any changed.
+/// Whether a claim's recorded owner process is still running. Legacy
+/// records (`owner_pid == 0`) cannot prove liveness and count as dead,
+/// preserving crash recovery for claims that predate owner tracking.
+fn claim_owner_alive(record: &super::decisions::ExecutionRecord) -> bool {
+    record.owner_pid != 0 && sweeper_core::elevation::process_is_alive(record.owner_pid)
+}
+
+/// Move still-claimed executions whose owner process is gone to
+/// `Abandoned` (recorded outcomes preserved for replay); `true` when any
+/// changed. A live owner's claim (e.g. a GUI execution in flight when the
+/// daemon starts) is left running — never reclaimed underneath it.
 fn abandon_in_progress_executions(state: &mut JobsState) -> bool {
     let mut dirty = false;
     for record in &mut state.executions {
-        if record.state == super::decisions::ExecutionState::InProgress {
+        if record.state == super::decisions::ExecutionState::InProgress
+            && !claim_owner_alive(record)
+        {
             record.state = super::decisions::ExecutionState::Abandoned;
-            record.results.clear();
             dirty = true;
         }
     }

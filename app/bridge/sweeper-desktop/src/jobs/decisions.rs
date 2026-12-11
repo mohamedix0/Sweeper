@@ -171,6 +171,32 @@ pub struct TrustRule {
     pub agent_approval_sufficient: bool,
 }
 
+/// Whether two rules share one (pairing, category, risk, scope) key.
+fn same_trust_key(left: &TrustRule, right: &TrustRule) -> bool {
+    left.pairing_id == right.pairing_id
+        && left.category == right.category
+        && left.risk == right.risk
+        && left.scope == right.scope
+}
+
+/// Collapse duplicate-key rules with logical AND: a deny anywhere among
+/// duplicates governs, so GUI row duplication can never turn a deny into
+/// an allow by ordering. Allow-only duplicates still allow.
+pub(crate) fn dedupe_trust_rules(rules: Vec<TrustRule>) -> Vec<TrustRule> {
+    let mut deduped: Vec<TrustRule> = Vec::with_capacity(rules.len());
+    for rule in rules {
+        if let Some(existing) = deduped
+            .iter_mut()
+            .find(|existing| same_trust_key(existing, &rule))
+        {
+            existing.agent_approval_sufficient &= rule.agent_approval_sufficient;
+        } else {
+            deduped.push(rule);
+        }
+    }
+    deduped
+}
+
 /// Parameters for one trust-policy sufficiency check: the owner's
 /// rules, the approving principal, and the item/job under evaluation.
 #[derive(Debug, Clone, Copy)]
@@ -420,6 +446,16 @@ pub struct ExecutionRecord {
     pub results: Vec<ItemExecutionResult>,
     /// Claim time (unix seconds).
     pub created_at_unix_secs: u64,
+    /// Process id that claimed this execution (`0` on legacy records predating
+    /// owner tracking, where liveness cannot be proven). The startup sweep
+    /// abandons an `InProgress` claim only when this pid is dead, so a live
+    /// GUI execution is never reclaimed underneath its remover.
+    #[serde(default)]
+    pub owner_pid: u32,
+    /// Host kind that claimed: `gui` (local GUI execution) or `daemon`
+    /// (paired-host execution); empty on legacy records.
+    #[serde(default)]
+    pub owner_kind: String,
 }
 
 /// One recorded decision submission (idempotency record + result).
@@ -551,6 +587,22 @@ pub struct CompleteExecutionParams {
     pub results: Vec<ItemExecutionResult>,
     /// Completion time (unix seconds).
     pub now_unix_secs: u64,
+}
+
+/// Parameters for durably recording one claimed execution's per-item
+/// outcomes BEFORE the claim transitions to `Completed`: removal has
+/// already happened by then, so outcomes must survive even if recording
+/// completion (or abandoning afterwards) fails.
+#[derive(Debug, Clone)]
+pub struct RecordExecutionOutcomesParams {
+    /// Job (plan) handle.
+    pub job_id: String,
+    /// Owning pairing (the plan's principal).
+    pub pairing_id: String,
+    /// Idempotency key of the claim.
+    pub idempotency_key: String,
+    /// Per-item results to preserve on the claim record.
+    pub results: Vec<ItemExecutionResult>,
 }
 
 /// Parameters for abandoning one in-progress execution claim.
@@ -954,6 +1006,13 @@ fn prior_execution_claim(
             results: existing.results.clone(),
         }),
         ExecutionState::InProgress => Err(JobError::ExecutionInProgress),
+        // An abandoned record that already durably recorded its outcomes
+        // (removal ran, then completion failed) replays them: the retry
+        // must never re-run removal or report the deleted file missing.
+        ExecutionState::Abandoned if !existing.results.is_empty() => Ok(ExecutionClaim::Replay {
+            plan_version: existing.plan_version,
+            results: existing.results.clone(),
+        }),
         ExecutionState::Abandoned => return None,
     })
 }
@@ -1115,6 +1174,11 @@ impl JobStore {
         // An abandoned record for this key reactivates in place (same-key
         // retry after recovery); its recorded version is refreshed to the
         // version actually being claimed.
+        let owner_kind = if params.pairing_id.is_none() {
+            "gui".to_string()
+        } else {
+            "daemon".to_string()
+        };
         if let Some(record) = state.executions.iter_mut().find(|record| {
             execution_record_matches_claim(record, params.job_id, &owner, params.idempotency_key)
                 && record.state == ExecutionState::Abandoned
@@ -1123,6 +1187,8 @@ impl JobStore {
             record.plan_version = params.expected_plan_version;
             record.results.clear();
             record.created_at_unix_secs = params.now_unix_secs;
+            record.owner_pid = std::process::id();
+            record.owner_kind = owner_kind;
             return Ok(ExecutionClaim::Claimed {
                 plan_version: params.expected_plan_version,
                 pairing_id: owner,
@@ -1136,11 +1202,46 @@ impl JobStore {
             state: ExecutionState::InProgress,
             results: Vec::new(),
             created_at_unix_secs: params.now_unix_secs,
+            owner_pid: std::process::id(),
+            owner_kind,
         });
         Ok(ExecutionClaim::Claimed {
             plan_version: params.expected_plan_version,
             pairing_id: owner,
         })
+    }
+
+    /// Durably record a claimed execution's outcomes on its (still
+    /// `InProgress`) record, before any completion transition. A later
+    /// abandon preserves them and a same-key claim replays them, so a
+    /// removal that already happened is never lost or re-run.
+    pub fn record_execution_outcomes(
+        &self,
+        params: RecordExecutionOutcomesParams,
+    ) -> Result<(), JobError> {
+        let RecordExecutionOutcomesParams {
+            job_id,
+            pairing_id,
+            idempotency_key,
+            results,
+        } = params;
+        self.with_locked_state(
+            LockedStateContext {
+                exclusive: true,
+                lock_deadline: None,
+            },
+            |state| {
+                let Some(record) = state.executions.iter_mut().find(|record| {
+                    execution_record_matches_claim(record, &job_id, &pairing_id, &idempotency_key)
+                        && record.state == ExecutionState::InProgress
+                }) else {
+                    return (Err(JobError::NotFound), false);
+                };
+                record.results = results;
+                (Ok(()), true)
+            },
+        )?;
+        Ok(())
     }
 
     /// Record the results of a claimed execution and bump the plan version.
@@ -1212,6 +1313,9 @@ impl JobStore {
     /// key, or the same key at the current version) is not blocked forever
     /// and the abandoned attempt stays auditable in the record.
     pub fn abandon_execution(&self, params: AbandonExecutionParams<'_>) -> Result<(), JobError> {
+        if self.consume_injected_abandon_failure() {
+            return Err(JobError::PersistFailed);
+        }
         let AbandonExecutionParams {
             job_id,
             pairing_id,
@@ -1228,8 +1332,9 @@ impl JobStore {
                     if execution_record_matches_claim(record, job_id, pairing_id, idempotency_key)
                         && record.state == ExecutionState::InProgress
                     {
+                        // Recorded outcomes (when removal already ran) are
+                        // preserved for replay/readback, never cleared here.
                         record.state = ExecutionState::Abandoned;
-                        record.results.clear();
                         changed = true;
                     }
                 }
@@ -1336,6 +1441,10 @@ impl JobStore {
         for rule in &rules {
             validate_trust_rule(rule)?;
         }
+        // Storage-level deny-wins collapse (see `dedupe_trust_rules`): the
+        // GUI path dedupes too, but no caller can store a later allow over
+        // an earlier deny for the same key.
+        let rules = dedupe_trust_rules(rules);
         let result = self.with_locked_state(
             LockedStateContext {
                 exclusive: true,

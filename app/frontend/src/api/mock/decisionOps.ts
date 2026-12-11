@@ -10,8 +10,10 @@ function clonePending(pending: PendingNotification): PendingNotification {
   return { ...pending };
 }
 
-function bumpPlanVersion(ctx: MockCtx, jobId: string): void {
-  const job = ctx.jobs.find((candidate) => candidate.jobId === jobId);
+type BumpVersionQuery = { ctx: MockCtx; jobId: string };
+
+function bumpPlanVersion(query: BumpVersionQuery): void {
+  const job = query.ctx.jobs.find((candidate) => candidate.jobId === query.jobId);
   if (job) job.planVersion = String(Number(job.planVersion ?? 0) + 1);
 }
 
@@ -21,13 +23,18 @@ function cloneResults(
   return results.map((r) => ({ ...r }));
 }
 
-function findMockJob(ctx: MockCtx, jobId: string): MockJob {
-  const job = ctx.jobs.find((candidate) => candidate.jobId === jobId);
+type FindJobQuery = { ctx: MockCtx; jobId: string };
+
+function findMockJob(query: FindJobQuery): MockJob {
+  const job = query.ctx.jobs.find((candidate) => candidate.jobId === query.jobId);
   if (!job) err({ code: 'notFound', reason: 'scan job not found' });
   return job;
 }
 
-function assertJobExecutable(job: MockJob, planVersion: string): void {
+type AssertExecutableQuery = { job: MockJob; planVersion: string };
+
+function assertJobExecutable(query: AssertExecutableQuery): void {
+  const { job, planVersion } = query;
   if (job.status !== 'Completed') {
     err({ code: 'invalidInput', reason: 'scan job is not completed' });
   }
@@ -39,15 +46,19 @@ function assertJobExecutable(job: MockJob, planVersion: string): void {
   }
 }
 
+type ExecutionResultsQuery = {
+  ctx: MockCtx;
+  jobId: string;
+  items: MockJob['reportItems'];
+};
+
 function mockExecutionResults(
-  ctx: MockCtx,
-  jobId: string,
-  items: MockJob['reportItems'],
+  query: ExecutionResultsQuery,
 ): PlanExecutionResult['results'] {
-  return items.map((item) => {
-    const pending = ctx.pendingNotifications.some(
+  return query.items.map((item) => {
+    const pending = query.ctx.pendingNotifications.some(
       (candidate) =>
-        candidate.jobId === jobId &&
+        candidate.jobId === query.jobId &&
         candidate.itemId === item.itemId &&
         candidate.status === 'pending',
     );
@@ -102,7 +113,7 @@ export function buildDecisionApi(ctx: MockCtx) {
         return clonePending(pending);
       }
       pending.status = approve ? 'approved_locally' : 'rejected_locally';
-      bumpPlanVersion(ctx, pending.jobId);
+      bumpPlanVersion({ ctx, jobId: pending.jobId });
       return clonePending(pending);
     },
     async executeScanJobPlan(
@@ -110,7 +121,7 @@ export function buildDecisionApi(ctx: MockCtx) {
       planVersion: string,
       idempotencyKey: string,
     ): Promise<PlanExecutionResult> {
-      const job = findMockJob(ctx, jobId);
+      const job = findMockJob({ ctx, jobId });
       const recordKey = `${jobId}:${idempotencyKey}`;
       const recorded = ctx.planExecutions.get(recordKey);
       if (recorded) {
@@ -118,9 +129,9 @@ export function buildDecisionApi(ctx: MockCtx) {
         // version/results return regardless of the presented version.
         return { ...recorded, replayed: true, results: cloneResults(recorded.results) };
       }
-      assertJobExecutable(job, planVersion);
+      assertJobExecutable({ job, planVersion });
       const items = job.status === 'Completed' ? job.reportItems : [];
-      const results = mockExecutionResults(ctx, jobId, items);
+      const results = mockExecutionResults({ ctx, jobId, items });
       const result: PlanExecutionResult = {
         jobId,
         planVersion,
@@ -129,7 +140,7 @@ export function buildDecisionApi(ctx: MockCtx) {
         results,
       };
       ctx.planExecutions.set(recordKey, { ...result, results: cloneResults(results) });
-      bumpPlanVersion(ctx, jobId);
+      bumpPlanVersion({ ctx, jobId });
       return result;
     },
   };

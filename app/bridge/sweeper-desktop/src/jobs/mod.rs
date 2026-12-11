@@ -48,14 +48,16 @@ mod singleton;
 mod store;
 mod terminal;
 
+pub(crate) use decisions::dedupe_trust_rules;
 pub use decisions::{
     agent_approval_sufficient, effective_decision, AbandonExecutionParams, ClaimExecutionParams,
     CompleteExecutionParams, DecisionContext, DecisionContextQuery, DecisionError, DecisionKind,
     DecisionSource, DecisionSubmissionResult, EffectiveDecision, EnsurePendingParams,
     ExecutionClaim, ExecutionRecord, ExecutionState, ItemDecisionInput, ItemDecisionOutcome,
-    ItemExecutionResult, ItemOutcomeStatus, PendingStatus, PlanVersionRecord, ResolvePendingParams,
-    StoredItemDecision, StoredPendingNotification, SubmitDecisionsParams, TrustApprovalQuery,
-    TrustRule, LOCAL_USER_PAIRING_ID,
+    ItemExecutionResult, ItemOutcomeStatus, PendingStatus, PlanVersionRecord,
+    RecordExecutionOutcomesParams, ResolvePendingParams, StoredItemDecision,
+    StoredPendingNotification, SubmitDecisionsParams, TrustApprovalQuery, TrustRule,
+    LOCAL_USER_PAIRING_ID,
 };
 pub use execution::{
     execute_plan, production_clean_runner, production_clean_runner_with_journal, BeforeRunHook,

@@ -546,6 +546,11 @@ fn job_error_response(id: &Value, error: JobError) -> (u16, Value) {
             -32014,
             "execution failed; the claim was released, retry with a fresh idempotency key",
         ),
+        JobError::AbandonFailed => jsonrpc_error(
+            id,
+            -32015,
+            "execution failed; the claim may still be held, retry or restart the daemon",
+        ),
         JobError::PersistFailed | JobError::RandomUnavailable => internal_error_body(id.clone()),
     }
 }

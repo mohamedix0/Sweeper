@@ -11,13 +11,57 @@ use std::ffi::c_void;
 use std::mem;
 
 #[cfg(windows)]
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_PARAMETER};
 #[cfg(windows)]
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 #[cfg(windows)]
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetExitCodeProcess, OpenProcess, OpenProcessToken,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+/// `STILL_ACTIVE` (259): `GetExitCodeProcess` result for a running process
+/// (not exposed by the enabled windows-sys features).
+#[cfg(windows)]
+const STILL_ACTIVE: u32 = 259;
+
+/// Whether `pid` names a currently running process.
+///
+/// Fail-closed towards "alive": an access-denied open proves the pid
+/// exists but cannot be queried, so callers must not reclaim its work.
+/// `0` and nonexistent pids are dead.
+pub fn process_is_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        if pid == 0 {
+            return false;
+        }
+        // SAFETY: `OpenProcess` with query-limited access on a numeric pid;
+        // a nonzero handle is closed exactly once below.
+        let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if handle.is_null() {
+            // SAFETY: reads thread-local last-error state.
+            let code = unsafe { GetLastError() };
+            return code == ERROR_ACCESS_DENIED;
+        }
+        let mut exit_code: u32 = 0;
+        // SAFETY: `handle` is a valid open process handle and `exit_code`
+        // points to writable u32 storage.
+        let ok = unsafe { GetExitCodeProcess(handle, &mut exit_code) };
+        // SAFETY: `handle` came from `OpenProcess` above and is closed once.
+        unsafe { CloseHandle(handle) };
+        ok != 0 && exit_code == STILL_ACTIVE
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pid;
+        false
+    }
+}
 
 /// Returns `true` if the current process token is elevated.
 ///

@@ -10,7 +10,7 @@ pub mod elevation;
 pub mod elevation_relaunch;
 
 pub use drives::fixed_drive_letters;
-pub use elevation::is_process_elevated;
+pub use elevation::{is_process_elevated, process_is_alive};
 pub use elevation_relaunch::{
     acquire_single_instance, relaunch_current_exe_elevated, RelaunchOutcome, SingleInstanceGuard,
 };

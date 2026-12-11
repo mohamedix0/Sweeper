@@ -45,6 +45,10 @@ pub(crate) fn map_error(err: JobError) -> ContractError {
             reason: "execution failed; the claim was released, retry with a fresh idempotency key"
                 .into(),
         },
+        JobError::AbandonFailed => ContractError::Internal {
+            reason: "execution failed; the claim may still be held, retry or restart the daemon"
+                .into(),
+        },
         JobError::JobNotCompleted => ContractError::InvalidInput {
             reason: "scan job is not completed".into(),
         },
@@ -68,8 +72,23 @@ fn status_dto(status: JobStatus) -> ScanJobStatusDto {
     }
 }
 
+/// The plan-version token the GUI may act on for `job`, derived from the
+/// DURABLE store only: a version is handed out when the persisted record
+/// yields one (a durably completed job always reports >= 1). A retained
+/// terminal overlaying `Completed` while the persisted job is still
+/// active reads version 0 there — that is NOT a durable token, so the
+/// projection is absent until the write lands. A failed lookup is absent
+/// too, never fabricated as version 0.
+fn durable_plan_version_token(store: &crate::jobs::JobStore, job: &StoredJob) -> Option<U64String> {
+    match store.plan_version(&job.job_id) {
+        Ok(version) if version > 0 => Some(U64String(version)),
+        Ok(0) if job.status != JobStatus::Completed => Some(U64String(0)),
+        _ => None,
+    }
+}
+
 /// Job DTO with the job's current plan version (#194).
-fn job_dto_with_version(job: &StoredJob, plan_version: u64) -> ScanJobDto {
+fn job_dto_with_version(job: &StoredJob, plan_version: Option<U64String>) -> ScanJobDto {
     ScanJobDto {
         job_id: job.job_id.clone(),
         principal_name: job.principal_name.clone(),
@@ -88,7 +107,7 @@ fn job_dto_with_version(job: &StoredJob, plan_version: u64) -> ScanJobDto {
         total_item_count: U64String(job.total_item_count),
         total_skipped_count: U64String(job.total_skipped_count),
         total_size_bytes: U64String(job.total_size_bytes),
-        plan_version: U64String(plan_version),
+        plan_version,
         categories: job
             .categories
             .iter()
@@ -113,7 +132,7 @@ pub fn list_scan_jobs<C: Clock>(state: &AppState<C>) -> Result<Vec<ScanJobDto>, 
         .map(|jobs| {
             jobs.iter()
                 .map(|job| {
-                    let version = state.jobs.plan_version(&job.job_id).unwrap_or(0);
+                    let version = durable_plan_version_token(&state.jobs, job);
                     job_dto_with_version(job, version)
                 })
                 .collect()
@@ -200,7 +219,7 @@ pub fn cancel_scan_job<C: Clock>(
         .jobs
         .request_cancel(&job_id, None, now)
         .map_err(map_error)?;
-    let version = state.jobs.plan_version(&job.job_id).unwrap_or(0);
+    let version = durable_plan_version_token(&state.jobs, &job);
     Ok(job_dto_with_version(&job, version))
 }
 
@@ -349,7 +368,7 @@ mod tests {
     fn every_risk_variant_maps_identically_on_gui_and_mcp_paths() {
         let cases = risk_cases();
         let job = job_with_all_risk_categories(&cases);
-        let gui = job_dto_with_version(&job, 0);
+        let gui = job_dto_with_version(&job, Some(U64String(0)));
         let mcp = crate::jobs::job_json(&job, false);
         for (index, case) in cases.iter().enumerate() {
             let ctx = RiskAssertions {
@@ -377,6 +396,71 @@ mod tests {
         );
         assert_eq!(crate::jobs::next_report_cursor(50, 1, 50, 51), None);
         assert_eq!(crate::jobs::next_report_cursor(0, 50, 50, 50), None);
+    }
+
+    /// Arrange one job in `state`'s store, finishing it durably unless
+    /// `retain` leaves its terminal write failing (the retained shape:
+    /// list renders `Completed` from the overlay while the persisted
+    /// record is still active).
+    fn job_in_state(state: &AppState<crate::clock::FixedClock>, retain: bool) -> String {
+        use crate::jobs::{
+            config_fingerprint, profile_by_name, CreateJobParams, FinishJobParams, JobOutcome,
+            JobProgress,
+        };
+        let (job, _) = state
+            .jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint(
+                    "full",
+                    &sweeper_core::settings::SweeperSettings::default(),
+                ),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        state.jobs.mark_running(&job.job_id, 1000).expect("running");
+        if retain {
+            state.jobs.inject_finish_failures(1);
+        }
+        let finished = state.jobs.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: JobOutcome::Completed {
+                categories: Vec::new(),
+                items: Vec::new(),
+            },
+            progress: JobProgress::default(),
+            now_unix_secs: 1001,
+        });
+        if retain {
+            assert_eq!(finished.err(), Some(JobError::PersistFailed));
+            // Keep every flush failing so the outcome stays retained-only.
+            state.jobs.inject_finish_failures(100);
+        } else {
+            finished.expect("finish durably");
+        }
+        job.job_id
+    }
+
+    #[test]
+    fn retained_completed_job_gets_no_plan_version_token_until_durable() {
+        let state = AppState::with_clock(crate::clock::FixedClock::new(2000));
+        let job_id = job_in_state(&state, true);
+        let jobs = list_scan_jobs(&state).expect("list retained");
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].status, ScanJobStatusDto::Completed);
+        assert_eq!(jobs[0].plan_version, None, "retained != durable token");
+        let cancelled = cancel_scan_job(&state, job_id).expect("cancel projection");
+        assert_eq!(cancelled.plan_version, None);
+    }
+
+    #[test]
+    fn durable_completed_job_gets_its_plan_version_token() {
+        let state = AppState::with_clock(crate::clock::FixedClock::new(2000));
+        job_in_state(&state, false);
+        let jobs = list_scan_jobs(&state).expect("list durable");
+        assert_eq!(jobs[0].plan_version, Some(U64String(1)));
     }
 
     #[test]

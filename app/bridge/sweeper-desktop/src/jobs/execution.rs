@@ -27,7 +27,7 @@ use super::decisions::{
     agent_approval_sufficient, effective_decision, AbandonExecutionParams, ClaimExecutionParams,
     CompleteExecutionParams, DecisionContext, DecisionContextQuery, EffectiveDecision,
     EnsurePendingParams, ExecutionClaim, ItemExecutionResult, ItemOutcomeStatus,
-    TrustApprovalQuery,
+    RecordExecutionOutcomesParams, TrustApprovalQuery,
 };
 use super::model::{JobError, StoredReportItem};
 use super::store::JobStore;
@@ -146,12 +146,12 @@ pub fn execute_plan(
         Ok(results) => results,
         Err(error) => {
             // Release the claim so a retry is not blocked forever; the
-            // plan version is unchanged and nothing was recorded.
-            let _ = store.abandon_execution(AbandonExecutionParams {
-                job_id: params.job_id,
-                pairing_id: &owner_pairing,
-                idempotency_key: params.idempotency_key.trim(),
-            });
+            // plan version is unchanged and nothing was recorded. If the
+            // release write itself fails, say so honestly instead of
+            // claiming the claim was released.
+            if abandon_claimed(store, &params, &owner_pairing).is_err() {
+                return Err(JobError::AbandonFailed);
+            }
             return Err(error);
         }
     };
@@ -165,15 +165,39 @@ pub fn execute_plan(
     })
 }
 
+/// Abandon one claimed execution (the release write shared by every
+/// failure path of `execute_plan`).
+fn abandon_claimed(
+    store: &JobStore,
+    params: &ExecutePlanParams<'_>,
+    owner_pairing: &str,
+) -> Result<(), JobError> {
+    store.abandon_execution(AbandonExecutionParams {
+        job_id: params.job_id,
+        pairing_id: owner_pairing,
+        idempotency_key: params.idempotency_key.trim(),
+    })
+}
+
 /// Record a claimed execution's results with bounded retry; on exhaustion
 /// abandon the claim to its terminal state (so a fresh-key execution can
-/// proceed) and return the fixed recovery error.
+/// proceed) and return the fixed recovery error. Outcomes are first
+/// recorded on the claim record itself: removal has already happened, so
+/// they must survive any completion/abandon failure and replay on retry.
+/// A failed abandon write surfaces as `AbandonFailed` (claim may still be
+/// held), never as a confirmed release.
 fn complete_execution_bounded(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
     owner_pairing: &str,
     results: Vec<ItemExecutionResult>,
 ) -> Result<(), JobError> {
+    let _ = store.record_execution_outcomes(RecordExecutionOutcomesParams {
+        job_id: params.job_id.to_string(),
+        pairing_id: owner_pairing.to_string(),
+        idempotency_key: params.idempotency_key.trim().to_string(),
+        results: results.clone(),
+    });
     let attempt = CompleteExecutionParams {
         job_id: params.job_id.to_string(),
         pairing_id: owner_pairing.to_string(),
@@ -189,11 +213,9 @@ fn complete_execution_bounded(
         }
     }
     let _ = last_error;
-    let _ = store.abandon_execution(AbandonExecutionParams {
-        job_id: params.job_id,
-        pairing_id: owner_pairing,
-        idempotency_key: params.idempotency_key.trim(),
-    });
+    if abandon_claimed(store, params, owner_pairing).is_err() {
+        return Err(JobError::AbandonFailed);
+    }
     Err(JobError::ExecutionFailed)
 }
 
@@ -335,11 +357,38 @@ fn evaluate_approval(mut evaluation: ItemEvaluation<'_>, item: &StoredReportItem
         insert_skipped(&mut evaluation, item, "unknown_not_allowed");
         return;
     }
+    // Custom Path categories are positional (`custom-path-N`): derive the
+    // category the item's root holds in the CURRENT settings list. A stored
+    // category that no longer names this root (an earlier root was removed
+    // and later roots shifted) must not execute under a grant made for a
+    // different root — skip fail-closed as `category_changed`, the same
+    // classification-skip family as `classification_changed`, whatever the
+    // approval source. The trust lookup below judges the DERIVED category.
+    let derived_category = if item.category.starts_with("custom-path-") {
+        current_custom_category(item, evaluation.settings)
+    } else {
+        None
+    };
+    if let Some(derived) = &derived_category {
+        if derived != &item.category {
+            insert_skipped(&mut evaluation, item, "category_changed");
+            return;
+        }
+    }
+    let mut derived_item;
+    let approval_item = match &derived_category {
+        Some(category) => {
+            derived_item = item.clone();
+            derived_item.category = category.clone();
+            &derived_item
+        }
+        None => item,
+    };
     let sufficient = has_local_approval(evaluation.context, &item.item_id)
         || agent_approval_sufficient(TrustApprovalQuery {
             rules: &evaluation.context.trust_rules,
             pairing_id: &evaluation.context.job.pairing_id,
-            item,
+            item: approval_item,
             job: &evaluation.context.job,
             allow_delete_unknown: evaluation.settings.allow_delete_unknown,
         });
@@ -507,7 +556,40 @@ fn check_classification(
     if item.category.starts_with("custom-path-") {
         return check_custom_path_classification(item, settings);
     }
+    if matches!(
+        item.category.as_str(),
+        "stale-rust-target" | "stale-node-modules"
+    ) {
+        return check_stale_project_classification(item, settings);
+    }
     Err("unknown_category")
+}
+
+/// Scanner-emitted stale project categories: Tier 3, Caution (the same
+/// definitions `stale_projects.rs` emits). Tier must be enabled NOW and
+/// the stored risk must still match; anything else skips fail-closed.
+fn check_stale_project_classification(
+    item: &StoredReportItem,
+    settings: &SweeperSettings,
+) -> Result<(), &'static str> {
+    if item.risk != Risk::Caution {
+        return Err("classification_changed");
+    }
+    if !settings.enable_tier3 {
+        return Err("target_disabled");
+    }
+    Ok(())
+}
+
+/// The `custom-path-N` category `item`'s root holds in the CURRENT
+/// settings list (canonical membership), or `None` when the root is no
+/// longer configured.
+fn current_custom_category(item: &StoredReportItem, settings: &SweeperSettings) -> Option<String> {
+    settings
+        .custom_paths
+        .iter()
+        .position(|configured| same_path(configured, &item.target_root))
+        .map(|index| format!("custom-path-{}", index + 1))
 }
 
 /// An embedded target must still exist with the same risk and an
@@ -796,6 +878,18 @@ mod tests {
         now_unix_secs: u64,
     }
 
+    /// Execution "now" derived from the wall clock at call time (fixture
+    /// files are written immediately before each execute call, so their
+    /// mtimes sit at/just-before this instant) plus one hour of slack:
+    /// never a fixed future date a later fixture mtime could overtake.
+    fn derived_fixture_now_secs() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_secs()
+            + 3600
+    }
+
     fn execute(
         spec: ExecuteSpec<'_>,
     ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
@@ -806,7 +900,7 @@ mod tests {
             key: spec.key,
             runner: spec.runner,
             min_age_hours: spec.min_age_hours,
-            now_unix_secs: 1_800_000_000,
+            now_unix_secs: derived_fixture_now_secs(),
         })
     }
 
@@ -867,7 +961,7 @@ mod tests {
     fn execute_full(
         spec: ExecuteFullSpec<'_>,
     ) -> Result<crate::jobs::PlanExecution, crate::jobs::DecisionError> {
-        run_execute(spec, 1_800_000_000)
+        run_execute(spec, derived_fixture_now_secs())
     }
 
     fn outcome<'a>(
@@ -1727,6 +1821,8 @@ mod tests {
         );
         store.inject_complete_failures(0);
         // Claim abandonable/re-runnable with the SAME key and version.
+        // Outcomes were recorded before completion was attempted, so the
+        // re-run replays them instead of re-running removal.
         let result = execute(ExecuteSpec {
             store: &store,
             job_id: &job_id,
@@ -1736,8 +1832,312 @@ mod tests {
             min_age_hours: 0,
         })
         .expect("same-key re-run after abandon");
-        assert!(!result.replayed);
+        assert!(result.replayed, "recorded outcomes replay, not re-run");
         assert_eq!(outcome(&result, "item-1").status.label(), "deleted");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "removal ran once across both attempts"
+        );
+    }
+
+    #[test]
+    fn failing_abandon_reports_claim_may_still_be_held() {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
+        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = fake_runner(Arc::clone(&calls));
+        let version = store.plan_version(&job_id).expect("version");
+        store.inject_complete_failures(u32::MAX);
+        store.inject_abandon_failures(1);
+        let err = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            crate::jobs::DecisionError::AbandonFailed,
+            "failed abandon must not masquerade as a confirmed release"
+        );
+        // The claim is still held (abandon never landed): a competing
+        // claim at the same version is rejected as in progress.
+        let competing = store.claim_execution(crate::jobs::ClaimExecutionParams {
+            job_id: &job_id,
+            pairing_id: Some("pairing-1"),
+            expected_plan_version: version,
+            idempotency_key: "exec-other",
+            now_unix_secs: 2000,
+            lock_deadline: None,
+        });
+        assert_eq!(
+            competing.err(),
+            Some(crate::jobs::DecisionError::ExecutionInProgress)
+        );
+    }
+
+    #[test]
+    fn complete_failure_after_real_deletion_replays_recorded_deleted_outcome() {
+        let fixture = sandbox_fixture();
+        let journal_dir = fixture.root.parent().expect("parent").join("journal");
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
+        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
+        let runner = production_clean_runner_with_journal(Some(journal_dir));
+        let version = store.plan_version(&job_id).expect("version");
+        store.inject_complete_failures(u32::MAX);
+        let err = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .unwrap_err();
+        assert_eq!(err, crate::jobs::DecisionError::ExecutionFailed);
+        assert!(!fixture.file.exists(), "removal already happened");
+        store.inject_complete_failures(0);
+        let replay = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("replay after abandon preserves outcome");
+        assert!(replay.replayed);
+        assert_eq!(outcome(&replay, "item-1").status.label(), "deleted");
+    }
+
+    #[test]
+    fn custom_path_shifted_by_removed_earlier_root_skips_under_old_rule() {
+        let fixture = custom_fixture();
+        let store = JobStore::new_in_memory();
+        // Item was scanned as custom-path-2 = the SECOND root (B). A trust
+        // rule allows custom-path-2.
+        let ApprovedDiskJob {
+            job_id,
+            calls,
+            version,
+        } = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.file,
+            root: &fixture.root,
+            category: "custom-path-2",
+            risk: Risk::Caution,
+            rule_risk: "Caution",
+        });
+        let runner = fake_runner(Arc::clone(&calls));
+        let root_b = fixture.root.to_string_lossy().into_owned();
+        let root_a = fixture
+            .root
+            .parent()
+            .expect("parent")
+            .join("RemovedRootA")
+            .to_string_lossy()
+            .into_owned();
+
+        // Earlier root A removed: B is now custom-path-1, so the stored
+        // custom-path-2 grant names a DIFFERENT root and must not execute.
+        let shifted = SweeperSettings {
+            custom_paths: vec![root_b.clone()],
+            ..Default::default()
+        };
+        let result = execute_full(ExecuteFullSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            settings: shifted,
+            before_run_hook: None,
+        })
+        .expect("execute shifted");
+        assert_eq!(outcome(&result, "item-1").status.label(), "skipped");
+        assert_eq!(
+            outcome(&result, "item-1").reason.as_deref(),
+            Some("category_changed")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "runner must not run");
+        assert!(fixture.file.exists(), "file intact under shifted category");
+
+        // Unchanged list [A, B]: B is still custom-path-2 and proceeds.
+        let version = store.plan_version(&job_id).expect("version");
+        let unchanged = SweeperSettings {
+            custom_paths: vec![root_a, root_b],
+            ..Default::default()
+        };
+        let result = execute_full(ExecuteFullSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-2",
+            runner: &runner,
+            settings: unchanged,
+            before_run_hook: None,
+        })
+        .expect("execute unchanged");
+        assert_eq!(
+            outcome(&result, "item-1").status.label(),
+            "deleted",
+            "reason: {:?}",
+            outcome(&result, "item-1").reason
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn stale_project_item_executes_when_approved_and_tier3_enabled() {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        // Root-style item: the directory itself (path == root) is the item.
+        let ApprovedDiskJob {
+            job_id,
+            calls,
+            version,
+        } = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.root,
+            root: &fixture.root,
+            category: "stale-rust-target",
+            risk: Risk::Caution,
+            rule_risk: "Caution",
+        });
+        let runner = fake_runner(Arc::clone(&calls));
+        let settings = SweeperSettings {
+            enable_tier3: true,
+            min_age_hours: 0,
+            ..Default::default()
+        };
+        let result = execute_full(ExecuteFullSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            settings,
+            before_run_hook: None,
+        })
+        .expect("execute stale project");
+        assert_eq!(
+            outcome(&result, "item-1").status.label(),
+            "deleted",
+            "reason: {:?}",
+            outcome(&result, "item-1").reason
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn bogus_category_still_skips_unknown_category() {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let ApprovedDiskJob {
+            job_id,
+            calls,
+            version,
+        } = approved_disk_job(ApprovedDiskJobSpec {
+            store: &store,
+            file: &fixture.file,
+            root: &fixture.root,
+            category: "bogus-category",
+            risk: Risk::Safe,
+            rule_risk: "Safe",
+        });
+        let runner = fake_runner(Arc::clone(&calls));
+        let result = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("execute bogus");
+        assert_eq!(
+            outcome(&result, "item-1").reason.as_deref(),
+            Some("unknown_category")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(fixture.file.exists());
+    }
+
+    #[test]
+    fn startup_sweep_leaves_live_owner_claim_in_progress() {
+        let fixture = sandbox_fixture();
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
+        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
+        let version = store.plan_version(&job_id).expect("version");
+        // Claimed by THIS (live) process, as a GUI execution would be.
+        store
+            .claim_execution(crate::jobs::ClaimExecutionParams {
+                job_id: &job_id,
+                pairing_id: Some("pairing-1"),
+                expected_plan_version: version,
+                idempotency_key: "exec-live",
+                now_unix_secs: 2000,
+                lock_deadline: None,
+            })
+            .expect("claim");
+        store.mark_interrupted_on_startup(3000).expect("sweep");
+        // The sweep must not abandon a live owner's claim: a competing
+        // claim still sees it in progress.
+        let competing = store.claim_execution(crate::jobs::ClaimExecutionParams {
+            job_id: &job_id,
+            pairing_id: Some("pairing-1"),
+            expected_plan_version: version,
+            idempotency_key: "exec-other",
+            now_unix_secs: 3001,
+            lock_deadline: None,
+        });
+        assert_eq!(
+            competing.err(),
+            Some(crate::jobs::DecisionError::ExecutionInProgress),
+            "live owner's claim survives the startup sweep"
+        );
+        assert!(fixture.file.exists(), "sweep deletes nothing");
     }
 
     #[test]
@@ -1768,6 +2168,22 @@ mod tests {
                 lock_deadline: None,
             })
             .expect("claim");
+        // Simulate a crashed owner (legacy/dead pid): claims from a live
+        // process are left running by the sweep (see the live-owner test).
+        store
+            .with_locked_state(
+                crate::jobs::store::LockedStateContext {
+                    exclusive: true,
+                    lock_deadline: None,
+                },
+                |state| {
+                    for record in &mut state.executions {
+                        record.owner_pid = 0;
+                    }
+                    (Ok(()), true)
+                },
+            )
+            .expect("simulate dead owner");
         store.mark_interrupted_on_startup(3000).expect("sweep");
         assert!(fixture.file.exists(), "sweep deletes nothing");
         // The stale claim is now Abandoned: fresh-key execution proceeds.
@@ -1818,7 +2234,7 @@ mod tests {
                         pairing_id: Some("pairing-1"),
                         expected_plan_version: version,
                         idempotency_key: "race-exec",
-                        now_unix_secs: 1_800_000_000,
+                        now_unix_secs: derived_fixture_now_secs(),
                         lock_deadline: None,
                         settings: SweeperSettings::default(),
                         runner: &runner,
@@ -1846,8 +2262,7 @@ mod tests {
     /// reparse "(cloud/unknown)" string maps to generic link_point:
     /// the same string covers non-cloud reparse tags, and true cloud
     /// placeholders are assigned before the runner ever sees them.
-    fn clean_reason_cases() -> &'static [(&'static str, &'static str)] {
-        &[
+    const CLEAN_REASON_CASES_A: &[(&str, &str)] = &[
             ("Skipped: protected path", "protected_path"),
             ("Skipped: protected container root", "protected_path"),
             ("Skipped: file changed since preview", "identity_changed"),
@@ -1870,6 +2285,8 @@ mod tests {
                 "link_point",
             ),
             ("Skipped: ancestor reparse check failed: detail", "link_point"),
+    ];
+    const CLEAN_REASON_CASES_B: &[(&str, &str)] = &[
             ("aborted: handle escaped target root", "escape_detected"),
             ("aborted: target root escaped or changed", "escape_detected"),
             (
@@ -1901,40 +2318,51 @@ mod tests {
             ("Skipped: target root ancestor check failed: detail", "target_root"),
             ("Skipped: missing target root (zero deletions; parent untouched)", "target_root"),
             ("Skipped: target root item", "target_root"),
-            ("Skipped: requested path invalid: detail", "skipped"),
-            ("Skipped: requested-path ancestor check failed: detail", "skipped"),
-            ("Skipped: cannot inspect root identity: detail", "skipped"),
-            ("Skipped: root identity inspection failed: detail", "skipped"),
-            ("Skipped: missing path", "skipped"),
-            ("Skipped: locked", "skipped"),
-            ("Skipped: cannot open for delete (os error 32)", "skipped"),
-            ("Skipped: cannot open for delete: detail", "skipped"),
-            ("Skipped: handle inspection failed: detail", "skipped"),
-            ("Skipped: delete failed: detail", "skipped"),
-            ("aborted: 120% circuit breaker exceeded", "skipped"),
-            (
-                "Skipped: whole-cache not fully cleaned (entries remain in cache root)",
-                "skipped",
-            ),
-            (
-                "Skipped: cannot inspect queued directory during contents clean: detail",
-                "skipped",
-            ),
-            (
-                "Skipped: queued directory inspection failed during contents clean: detail",
-                "skipped",
-            ),
-            (
-                "Skipped: unreadable directory during contents clean: detail",
-                "skipped",
-            ),
-            ("", "skipped"),
-        ]
-    }
+    ];
+    const CLEAN_REASON_CASES_C: &[(&str, &str)] = &[
+        ("Skipped: requested path invalid: detail", "skipped"),
+        (
+            "Skipped: requested-path ancestor check failed: detail",
+            "skipped",
+        ),
+        ("Skipped: cannot inspect root identity: detail", "skipped"),
+        (
+            "Skipped: root identity inspection failed: detail",
+            "skipped",
+        ),
+        ("Skipped: missing path", "skipped"),
+        ("Skipped: locked", "skipped"),
+        ("Skipped: cannot open for delete (os error 32)", "skipped"),
+        ("Skipped: cannot open for delete: detail", "skipped"),
+        ("Skipped: handle inspection failed: detail", "skipped"),
+        ("Skipped: delete failed: detail", "skipped"),
+        ("aborted: 120% circuit breaker exceeded", "skipped"),
+        (
+            "Skipped: whole-cache not fully cleaned (entries remain in cache root)",
+            "skipped",
+        ),
+        (
+            "Skipped: cannot inspect queued directory during contents clean: detail",
+            "skipped",
+        ),
+        (
+            "Skipped: queued directory inspection failed during contents clean: detail",
+            "skipped",
+        ),
+        (
+            "Skipped: unreadable directory during contents clean: detail",
+            "skipped",
+        ),
+        ("", "skipped"),
+    ];
 
     #[test]
     fn clean_reason_mapping_covers_every_remover_reason_string() {
-        for (reason, expected) in clean_reason_cases() {
+        let cases = CLEAN_REASON_CASES_A
+            .iter()
+            .chain(CLEAN_REASON_CASES_B)
+            .chain(CLEAN_REASON_CASES_C);
+        for (reason, expected) in cases {
             let mapped = super::map_clean_reason(reason);
             assert_eq!(mapped, *expected, "reason: {reason}");
             assert!(

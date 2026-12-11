@@ -336,11 +336,14 @@ fn build_stale_project_target_result(
         result.eligible_bytes = result.eligible_bytes.saturating_add(eligible);
         result.file_count = result.file_count.saturating_add(count);
         result.eligible_count = result.eligible_count.saturating_add(eligible_count);
+        // Capture the directory identity at scan time so execution binds
+        // moment-of-deletion revalidation (a `None` still fails closed).
+        let file_identity = crate::scanner::file_identity_for_path(Path::new(&path));
         result.items.push(ScanItem {
             id: format!("{}::{}", spec.target_id, idx + 1),
             target_id: spec.target_id.to_string(),
             path,
-            file_identity: None,
+            file_identity,
             size: total,
             mtime_unix_secs: mtime,
             age_eligible: true,
