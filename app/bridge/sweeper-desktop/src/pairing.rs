@@ -543,8 +543,24 @@ fn acquire_file_lock_until(
         .open(&lock_path)
         .map_err(|_| PairingError::PersistFailed)?;
     loop {
+        // Deadline check before each retry: a lock freed during the final
+        // sleep must not be taken by an attempt that starts at/after the
+        // deadline (the pre-loop check in `acquire_file_lock` covers only
+        // the first attempt).
+        if Instant::now() >= deadline {
+            return Err(PairingError::PersistFailed);
+        }
         match try_acquire_once(&file, exclusive) {
-            Some(Ok(())) => return Ok(file),
+            Some(Ok(())) => {
+                // Acquired during the final sleep but past the deadline:
+                // release immediately and fail closed instead of running
+                // the caller's transaction after its budget expired.
+                if Instant::now() >= deadline {
+                    let _ = fs2::FileExt::unlock(&file);
+                    return Err(PairingError::PersistFailed);
+                }
+                return Ok(file);
+            }
             Some(Err(error)) => return Err(error),
             None => wait_before_retry(deadline)?,
         }
@@ -610,10 +626,15 @@ where
 /// A crash mid-save leaves either the old state or the complete new state
 /// (plus at worst an orphaned temp file).
 ///
-/// The temp name carries a CSPRNG suffix and is opened `create_new` under
-/// the caller's exclusive lock (retrying on the vanishingly unlikely
-/// collision), so a pre-planted symlink or hard link at a guessed temp path
-/// is never followed or truncated.
+/// The temp name is deterministic per target ([`TEMP_SUFFIX`]), so a failed
+/// save's temp is truncated and reused by the next attempt instead of
+/// accumulating one leaked copy per retry. Deterministic naming is safe
+/// because every `persist_*` caller holds the per-path interprocess file
+/// lock (or the in-memory store mutex in tests), serializing writers for a
+/// given target; reuse re-verifies the existing file carries our
+/// truncate-on-failure ownership marker (and is no symlink), so a
+/// pre-planted symlink or hard link at the temp path is never followed
+/// or truncated through (fail-closed instead).
 pub(crate) fn persist_json<T>(path: &Path, state: &T) -> Result<(), PairingError>
 where
     T: Serialize,
@@ -627,10 +648,52 @@ where
 /// content that is not a single JSON value, e.g. NDJSON lines).
 pub(crate) fn persist_text(path: &Path, text: &str) -> Result<(), PairingError> {
     ensure_parent_dir(path)?;
-    let (temp_path, mut temp) = create_secure_temp(path)?;
-    write_and_sync_temp(&mut temp, text.as_bytes())?;
+    let (temp_path, mut temp) = create_target_temp(path)?;
+    if let Err(error) = write_and_sync_temp(&mut temp, text.as_bytes()) {
+        // Truncate-on-failure: the deterministic temp stays behind marked
+        // as truncated (see `TEMP_TRUNCATED_MARKER`) for the next attempt
+        // to verify and reuse — never a complete copy.
+        mark_temp_truncated(&mut temp);
+        return Err(error);
+    }
     drop(temp);
-    rename_into_place(&temp_path, path)
+    if let Err(error) = rename_into_place(&temp_path, path) {
+        truncate_temp_at(&temp_path);
+        Err(error)
+    } else {
+        Ok(())
+    }
+}
+
+/// Deterministic temp suffix per target: retries of a failed save reuse
+/// (and truncate) the same temp file instead of accumulating copies.
+const TEMP_SUFFIX: &str = ".tmp-sweeper";
+
+/// Ownership marker written into a temp after truncate-on-failure: the
+/// next attempt's verified reuse requires the existing temp to contain
+/// exactly this marker, proving a previous attempt of this software
+/// truncated it (a pre-planted file with any other content — symlink,
+/// hard link to a victim, unrelated data — fails closed, never truncated
+/// through).
+const TEMP_TRUNCATED_MARKER: &[u8] = b"SWPTRUNC1";
+
+/// Truncate `temp` to zero and leave [`TEMP_TRUNCATED_MARKER`] as its
+/// entire content (best-effort: the caller is already failing).
+fn mark_temp_truncated(temp: &mut std::fs::File) {
+    use std::io::{Seek, SeekFrom, Write};
+    if temp.set_len(0).is_ok() && temp.seek(SeekFrom::Start(0)).is_ok() {
+        let _ = temp.write_all(TEMP_TRUNCATED_MARKER);
+        let _ = temp.flush();
+    }
+}
+
+/// Best-effort truncate-and-mark of the temp file we just failed to rename
+/// into place (reopened by its deterministic path), so no complete copy
+/// lingers and the next attempt can verify ownership before reuse.
+fn truncate_temp_at(temp_path: &Path) {
+    if let Ok(mut file) = OpenOptions::new().write(true).open(temp_path) {
+        mark_temp_truncated(&mut file);
+    }
 }
 
 /// Create `path`'s parent directory when a non-empty parent is present.
@@ -644,32 +707,57 @@ fn ensure_parent_dir(path: &Path) -> Result<(), PairingError> {
     }
 }
 
-/// Open a fresh temp file beside `path` with an unpredictable CSPRNG suffix
-/// under `create_new`, retrying on collision (16 attempts).
-fn create_secure_temp(path: &Path) -> Result<(PathBuf, std::fs::File), PairingError> {
-    for _ in 0..16 {
-        if let Some(created) = try_create_secure_temp(path)? {
-            return Ok(created);
-        }
-    }
-    Err(PairingError::PersistFailed)
-}
-
-/// One `create_new` attempt for [`create_secure_temp`]: `Ok(None)` when the
-/// generated temp name already exists (caller retries), a hard
-/// [`PairingError::PersistFailed`] for any other open failure, and
-/// [`PairingError::RandomUnavailable`] when no CSPRNG suffix can be drawn.
-fn try_create_secure_temp(path: &Path) -> Result<Option<(PathBuf, std::fs::File)>, PairingError> {
-    let temp_path = suffixed_path(path, &format!(".tmp-{}", random_hex(16)?));
+/// Open the deterministic per-target temp file beside `path`: `create_new`
+/// when absent; when a previous failed attempt left it behind, verified
+/// reuse — the existing file must be a regular file (never a symlink)
+/// containing exactly our truncate-on-failure ownership marker, and is
+/// truncated to zero before reuse so no stale tail can survive into the
+/// next rename. Anything else fails closed.
+fn create_target_temp(path: &Path) -> Result<(PathBuf, std::fs::File), PairingError> {
+    let temp_path = suffixed_path(path, TEMP_SUFFIX);
     match OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&temp_path)
     {
-        Ok(temp) => Ok(Some((temp_path, temp))),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Ok(temp) => Ok((temp_path, temp)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => reuse_verified_temp(&temp_path),
         Err(_) => Err(PairingError::PersistFailed),
     }
+}
+
+/// Verified reuse of a leftover deterministic temp (see
+/// [`create_target_temp`]): the path must not be a symlink, must be a
+/// regular file, and its entire content must be the truncate-on-failure
+/// ownership marker a previous attempt of this software left — only then
+/// is it truncated to zero and handed out for reuse. Anything else (a
+/// pre-planted symlink/hard link, foreign content) fails closed.
+fn reuse_verified_temp(temp_path: &Path) -> Result<(PathBuf, std::fs::File), PairingError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let link_meta =
+        std::fs::symlink_metadata(temp_path).map_err(|_| PairingError::PersistFailed)?;
+    if link_meta.file_type().is_symlink() || !link_meta.file_type().is_file() {
+        return Err(PairingError::PersistFailed);
+    }
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(temp_path)
+        .map_err(|_| PairingError::PersistFailed)?;
+    let meta = file.metadata().map_err(|_| PairingError::PersistFailed)?;
+    if !meta.file_type().is_file() || meta.len() != TEMP_TRUNCATED_MARKER.len() as u64 {
+        return Err(PairingError::PersistFailed);
+    }
+    let mut content = vec![0u8; TEMP_TRUNCATED_MARKER.len()];
+    file.read_exact(&mut content)
+        .map_err(|_| PairingError::PersistFailed)?;
+    if content.as_slice() != TEMP_TRUNCATED_MARKER {
+        return Err(PairingError::PersistFailed);
+    }
+    file.set_len(0).map_err(|_| PairingError::PersistFailed)?;
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| PairingError::PersistFailed)?;
+    Ok((temp_path.to_path_buf(), file))
 }
 
 /// Write `bytes` to `temp`, flush, and sync it to disk.
@@ -826,6 +914,73 @@ mod tests {
         assert!(saved.pairings.is_empty());
     }
 
+    /// Failed saves must not accumulate temp files (#193 CR): the temp name
+    /// is deterministic per target, so retries reuse (and truncate) the
+    /// same temp instead of leaving one complete copy per failed attempt.
+    /// The rename is induced to fail by making the destination a directory;
+    /// a later successful save to the freed destination leaves no temp.
+    #[test]
+    fn failed_persist_retries_reuse_one_truncated_temp_per_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("state.json");
+        std::fs::create_dir(&target).expect("destination is a directory");
+
+        for _ in 0..3 {
+            assert_eq!(
+                persist_text(&target, "complete new state").err(),
+                Some(PairingError::PersistFailed),
+                "rename over a directory must fail"
+            );
+        }
+        let temps: Vec<std::path::PathBuf> = std::fs::read_dir(dir.path())
+            .expect("dir readable")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("state.json.tmp"))
+            })
+            .collect();
+        assert!(
+            temps.len() <= 1,
+            "retries must reuse a single per-target temp, found {temps:?}"
+        );
+        if let Some(temp) = temps.first() {
+            // Truncate-on-failure leaves only the ownership marker: no
+            // complete copy of the failed state survives to accumulate.
+            let content = std::fs::read(temp).expect("temp readable");
+            assert_eq!(
+                content.as_slice(),
+                TEMP_TRUNCATED_MARKER,
+                "failed attempt must truncate its temp to the marker: {temp:?}"
+            );
+        }
+
+        // Free the destination (rename the directory aside — Gate A bans
+        // removal calls in this crate): the next save succeeds atomically
+        // and leaves no temp behind.
+        let stash = dir.path().join("state-dir-stash");
+        std::fs::rename(&target, &stash).expect("rename destination dir aside");
+        persist_text(&target, "complete new state").expect("persist succeeds once freed");
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("target readable"),
+            "complete new state"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("dir readable")
+            .map(|entry| entry.expect("entry").path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with("state.json.tmp"))
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "successful save leaves no temp: {leftovers:?}"
+        );
+    }
+
     #[test]
     fn unconfigured_store_fails_closed_on_every_operation() {
         let store = PairingStore::unconfigured();
@@ -959,6 +1114,60 @@ mod tests {
             .err(),
             Some(PairingError::PersistFailed),
             "exclusive lock must be blocked by a shared holder"
+        );
+    }
+
+    /// A lock that becomes available during the waiter's final sleep (just
+    /// before its deadline) must NOT be handed out after the deadline: the
+    /// retry loop checks the deadline before each attempt and immediately
+    /// after acquisition, releasing a too-late lock. The holder frees the
+    /// lock at ~185 ms against a 200 ms deadline, so the waiter's post-sleep
+    /// attempt lands at/after the deadline; the lock stays usable afterwards.
+    #[test]
+    fn lock_freed_inside_final_sleep_is_not_acquired_past_deadline() {
+        use fs2::FileExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("daemon-state.json");
+        let lock_path = suffixed_path(&state_path, ".lock");
+        let holder = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open lock file");
+        holder
+            .lock_exclusive()
+            .expect("holder takes exclusive lock");
+
+        let waiter_path = state_path.clone();
+        let waiter = std::thread::spawn(move || {
+            acquire_file_lock_until(
+                &waiter_path,
+                true,
+                Instant::now() + Duration::from_millis(200),
+            )
+            .map(|_file| ())
+        });
+        // Free the lock after the waiter's last in-time retry (~175 ms on
+        // its 25 ms cadence) but before its 200 ms deadline, so the first
+        // attempt that could succeed is the post-sleep retry at/after the
+        // deadline — never legitimately within it.
+        std::thread::sleep(Duration::from_millis(185));
+        drop(holder);
+
+        let result = waiter.join().expect("waiter thread joins");
+        assert_eq!(
+            result.err(),
+            Some(PairingError::PersistFailed),
+            "lock acquired at/after the deadline must be rejected and released"
+        );
+        // The rejected acquisition released the lock: it is usable again.
+        assert!(
+            acquire_file_lock_until(&state_path, true, Instant::now() + Duration::from_secs(2))
+                .is_ok(),
+            "lock must be acquirable after the too-late acquisition was released"
         );
     }
 

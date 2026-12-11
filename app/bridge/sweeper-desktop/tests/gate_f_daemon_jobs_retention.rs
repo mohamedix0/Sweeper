@@ -4,8 +4,9 @@
 //! validation, and page-only reads past a corrupt items tail. The
 //! pagination/boundary/minimization theme lives in
 //! `tests/gate_f_daemon_jobs_reports.rs`; the lifecycle theme lives in
-//! `tests/gate_f_daemon_jobs.rs`; shared helpers live in
-//! `common::job_fixtures`.
+//! `tests/gate_f_daemon_jobs.rs`; shared helpers live in the themed
+//! `common::jobfix_*` modules (paths, runners, daemon calls, reports,
+//! retention, canary), re-exported through `common`.
 
 mod common;
 
@@ -33,12 +34,14 @@ fn completed_job_survives_service_restart_over_same_files() {
     assert_restarted_report_minimized(&body);
 }
 
-/// A short page (fewer items than the requested limit) against metadata
-/// claiming more items must end pagination with a null cursor on BOTH the
-/// GUI and MCP paths — re-emitting `offset + len` would loop a client
-/// forever (the follow-up page is empty at the same offset).
+/// Metadata claiming more items than the items file holds (inflated
+/// total) is a truncated/corrupt store (#193 CR): an in-range page must
+/// fail closed on BOTH the GUI and MCP paths instead of presenting the
+/// short read as a legitimate final page. (The null-cursor rule for a
+/// genuinely short page — file consistent with metadata — stays covered
+/// by `next_report_cursor_is_null_for_short_or_empty_pages`.)
 #[test]
-fn short_page_against_inflated_total_has_null_next_cursor_on_gui_and_mcp() {
+fn short_page_against_inflated_total_fails_closed_on_gui_and_mcp() {
     let mut fx = make_job_fixture(canned_runner());
     fx.state.jobs = Arc::new(sweeper_desktop::jobs::JobStore::with_path(
         fx.job_path.clone(),
@@ -53,26 +56,25 @@ fn short_page_against_inflated_total_has_null_next_cursor_on_gui_and_mcp() {
 
     inflate_metadata_total(&fx);
 
-    let gui_page = commands_impl::get_scan_job_report(&fx.state, job_id.clone(), 50, None)
-        .expect("gui short page");
-    assert_eq!(gui_page.items.len(), 3);
-    assert_eq!(gui_page.total_item_count.0, 10);
+    let gui_result = commands_impl::get_scan_job_report(&fx.state, job_id.clone(), 50, None);
     assert_eq!(
-        gui_page.next_cursor, None,
-        "GUI short page must not emit a cursor"
+        gui_result.err(),
+        Some(sweeper_contract::ContractError::Internal {
+            reason: "failed to persist scan jobs".into()
+        }),
+        "GUI must fail closed on the truncated store"
     );
 
-    let mcp_page = fetch_report_page(
-        &fx,
-        &credential,
+    let (status, mcp_body) = call_tool_args(
+        fx.addr,
+        Some(&credential),
+        GET_REPORT_TOOL,
         serde_json::json!({ "job_id": job_id, "limit": 50 }),
     );
-    assert_eq!(mcp_page["items"].as_array().expect("mcp items").len(), 3);
-    assert_eq!(mcp_page["total_item_count"], "10");
+    assert_eq!(status, 500, "mcp body: {mcp_body}");
     assert_eq!(
-        mcp_page["next_cursor"],
-        serde_json::Value::Null,
-        "MCP short page must not emit a cursor: {mcp_page}"
+        mcp_body["error"]["code"], -32603,
+        "MCP must fail closed on the truncated store: {mcp_body}"
     );
 }
 

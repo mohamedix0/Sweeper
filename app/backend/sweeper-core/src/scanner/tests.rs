@@ -414,3 +414,95 @@ fn summarize_directory_for_scan_honors_cancellation() {
     .unwrap_err();
     assert!(matches!(err, ScanError::Cancelled));
 }
+
+/// The guaranteed system-drive anchor (#193): with every tier off and only a
+/// configured Custom Path present, the anchor target is still scanned in
+/// the same run (configured locations kept), proving the Full profile's C:
+/// guarantee does not depend on Known Folders, Windows location, or config.
+#[test]
+fn system_drive_anchor_is_scanned_in_sandbox_run() {
+    let sb = sweeper_testkit::Sandbox::new();
+    let anchor = sb
+        .create_dir("Windows/SoftwareDistribution/Download")
+        .unwrap();
+    std::fs::write(anchor.join("seed.bin"), vec![b'x'; 64]).unwrap();
+    let custom = sb.create_dir("configured-custom").unwrap();
+    std::fs::write(custom.join("keep.bin"), vec![b'y'; 32]).unwrap();
+
+    let settings = crate::settings::SweeperSettings {
+        enable_tier1: false,
+        enable_tier2: false,
+        enable_tier3: false,
+        custom_paths: vec![custom.to_string_lossy().into_owned()],
+        system_drive_anchor_path: Some(anchor.to_string_lossy().into_owned()),
+        ..crate::settings::SweeperSettings::default()
+    };
+    let report = scan_with_settings_options_and_elevation_with_progress(
+        &settings,
+        ScanSettingsOptions::default(),
+        crate::ScanElevationContext::default(),
+        ScanRunControl::default(),
+    )
+    .expect("sandbox scan");
+
+    let anchor_target = report
+        .targets
+        .iter()
+        .find(|target| target.target_id == "system-drive-anchor")
+        .expect("anchor target present");
+    assert!(
+        anchor_target.scanned,
+        "anchor must be scanned: {anchor_target:?}"
+    );
+    assert_eq!(anchor_target.resolved_paths.len(), 1);
+    assert!(
+        anchor_target.file_count >= 1,
+        "anchor contents observed: {anchor_target:?}"
+    );
+    let custom_target = report
+        .targets
+        .iter()
+        .find(|target| target.target_id == "custom-path-1")
+        .expect("configured custom path kept in the same run");
+    assert!(
+        custom_target.scanned,
+        "custom target scanned: {custom_target:?}"
+    );
+}
+
+/// A system-drive anchor pointing at a protected location is excluded by
+/// the same validation every target root passes: present in the report as
+/// unscanned, with no items — never scanned through.
+#[test]
+fn system_drive_anchor_at_protected_location_is_excluded() {
+    let sb = sweeper_testkit::Sandbox::new();
+    let protected_anchor = sb.create_dir(".ssh").unwrap();
+    std::fs::write(protected_anchor.join("id_ed25519"), b"must-not-scan").unwrap();
+
+    let settings = crate::settings::SweeperSettings {
+        enable_tier1: false,
+        enable_tier2: false,
+        enable_tier3: false,
+        system_drive_anchor_path: Some(protected_anchor.to_string_lossy().into_owned()),
+        ..crate::settings::SweeperSettings::default()
+    };
+    let report = scan_with_settings_options_and_elevation_with_progress(
+        &settings,
+        ScanSettingsOptions::default(),
+        crate::ScanElevationContext::default(),
+        ScanRunControl::default(),
+    )
+    .expect("sandbox scan");
+
+    let anchor_target = report
+        .targets
+        .iter()
+        .find(|target| target.target_id == "system-drive-anchor")
+        .expect("anchor target present");
+    assert!(
+        !anchor_target.scanned,
+        "protected anchor must not scan: {anchor_target:?}"
+    );
+    assert!(anchor_target.items.is_empty());
+    assert_eq!(anchor_target.file_count, 0);
+}

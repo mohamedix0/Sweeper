@@ -9,7 +9,11 @@ use crate::pairing::hash_hex;
 
 /// A Sweeper-owned named cleanup profile (#193). Hosts name a profile; they
 /// can never name paths. `Full` always includes the C: scan plus the
-/// configured locations (the user's settings, including Custom Paths).
+/// configured locations (the user's settings, including Custom Paths): the
+/// C: guarantee is the validated system-drive anchor target the bridge
+/// resolves per job ([`effective_settings_with_system_anchor`]), present
+/// even when Windows, the Known Folders, and every configured location sit
+/// on another drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScanProfile {
     /// Wire name a host passes (`full`, `developer-caches`).
@@ -82,6 +86,68 @@ pub fn effective_settings(profile: ScanProfile, settings: &SweeperSettings) -> S
     }
 }
 
+/// [`effective_settings`] plus the guaranteed system-drive anchor (#193):
+/// `full` records the bridge-resolved anchor path so the scanner always
+/// includes a validated system-drive target in the run — independent of
+/// the Windows/Known Folders locations and of the configured locations
+/// (which are kept unchanged). Every other profile is untouched (the
+/// anchor is dropped), leaving `developer-caches` exactly as before. The
+/// anchor is a machine constant, so it stays out of the dedupe
+/// fingerprint ([`config_fingerprint`]).
+pub fn effective_settings_with_system_anchor(
+    profile: ScanProfile,
+    settings: &SweeperSettings,
+    system_anchor: Option<String>,
+) -> SweeperSettings {
+    let mut effective = effective_settings(profile, settings);
+    if profile.name == "full" {
+        effective.system_drive_anchor_path = system_anchor;
+    }
+    effective
+}
+
+/// Fixed anchor subpath segments under the system-drive root: the Windows
+/// Update download cache — present on a normal Windows install, deep
+/// enough for target-root validation, outside every Protected Path.
+const SYSTEM_ANCHOR_SEGMENTS: [&str; 3] = ["Windows", "SoftwareDistribution", "Download"];
+
+/// Resolve the guaranteed system-drive anchor path from an already-read
+/// `SystemDrive` value (the settings-store resolver pattern): the first
+/// alphabetic character, uppercased, names the drive; absent, empty, or
+/// non-letter values fall back to the C: letter (built from the char, so
+/// tracked source carries no drive-path literal). The anchor subpath is
+/// appended segment-by-segment and the result is a plain path string —
+/// the scanner still validates it like any other target root.
+pub fn resolve_system_drive_anchor_path(
+    system_drive: Option<std::ffi::OsString>,
+) -> Option<String> {
+    let letter = system_drive
+        .and_then(|value| {
+            let text = value.to_string_lossy();
+            let mut chars = text.chars();
+            let first = chars.next().filter(|c| c.is_ascii_alphabetic())?;
+            // Drive-prefix shape only (`C`, `C:`, `C:\`): a bare word's
+            // first letter is not a drive and falls back below.
+            match chars.next() {
+                None | Some(':') => Some(first),
+                _ => None,
+            }
+        })
+        .map(|c| c.to_ascii_uppercase())
+        .unwrap_or('C');
+    let mut root = std::path::PathBuf::from(format!("{letter}:"));
+    for segment in SYSTEM_ANCHOR_SEGMENTS {
+        root.push(segment);
+    }
+    Some(root.to_string_lossy().into_owned())
+}
+
+/// The system-drive anchor from the current process environment
+/// (`SystemDrive`, set by Windows on every normal boot).
+pub fn configured_system_drive_anchor_path() -> Option<String> {
+    resolve_system_drive_anchor_path(std::env::var_os("SystemDrive"))
+}
+
 /// Configuration fingerprint for dedupe: a SHA-256 over the profile name and
 /// the effective settings shape. Custom Paths enter only as hashes, so the
 /// fingerprint itself never reveals a local path.
@@ -141,6 +207,76 @@ mod tests {
         let settings = settings_with_tiers_off_and_paths(&["alpha", "beta"]);
         let effective = effective_settings(unknown, &settings);
         assert_eq!(effective, settings);
+    }
+
+    /// The system-drive resolver seam: the anchor is built segment-by-segment
+    /// from the injected `SystemDrive` value (no drive-path literal in
+    /// source), with the C: letter as fallback for absent/empty/non-letter
+    /// values — mirroring the recycle-bin discovery fallback.
+    #[test]
+    fn system_drive_anchor_resolves_from_injected_drive_value() {
+        let from_c = resolve_system_drive_anchor_path(Some(std::ffi::OsString::from("C:")))
+            .expect("C: resolves an anchor");
+        let c_path = std::path::Path::new(&from_c);
+        assert!(from_c.starts_with("C:"), "anchor on C: {from_c}");
+        assert_eq!(
+            c_path.file_name().and_then(|n| n.to_str()),
+            Some("Download"),
+            "anchor names the WU download cache: {from_c}"
+        );
+        assert!(from_c.contains("SoftwareDistribution"), "{from_c}");
+
+        let from_d = resolve_system_drive_anchor_path(Some(std::ffi::OsString::from("d:\\")))
+            .expect("lowercase drive with separator resolves");
+        assert!(from_d.starts_with("D:"), "letter uppercased: {from_d}");
+        assert!(from_d.ends_with("Download"), "{from_d}");
+
+        for fallback in [
+            None,
+            Some(std::ffi::OsString::new()),
+            Some(std::ffi::OsString::from("9:")),
+            Some(std::ffi::OsString::from("relative")),
+        ] {
+            let resolved = resolve_system_drive_anchor_path(fallback)
+                .expect("fallback still resolves the C: anchor");
+            assert!(resolved.starts_with("C:"), "fallback is C:: {resolved}");
+            assert!(resolved.ends_with("Download"), "{resolved}");
+        }
+    }
+
+    /// Full carries the bridge-resolved anchor into effective settings
+    /// (configured Custom Paths preserved); developer-caches never does.
+    #[test]
+    fn full_effective_settings_carry_system_anchor_developer_caches_do_not() {
+        let settings = settings_with_tiers_off_and_paths(&["alpha", "beta"]);
+        let anchor = "anchor-root".to_string();
+
+        let full = effective_settings_with_system_anchor(
+            profile_by_name("full").expect("full profile"),
+            &settings,
+            Some(anchor.clone()),
+        );
+        assert_eq!(full.system_drive_anchor_path, Some(anchor.clone()));
+        assert!(full.enable_tier1 && full.enable_tier2 && full.enable_tier3);
+        assert_eq!(full.custom_paths, settings.custom_paths);
+
+        let full_none = effective_settings_with_system_anchor(
+            profile_by_name("full").expect("full profile"),
+            &settings,
+            None,
+        );
+        assert_eq!(full_none.system_drive_anchor_path, None);
+
+        let dev = effective_settings_with_system_anchor(
+            profile_by_name("developer-caches").expect("developer-caches profile"),
+            &settings,
+            Some(anchor),
+        );
+        assert_eq!(
+            dev.system_drive_anchor_path, None,
+            "developer-caches unchanged: no anchor"
+        );
+        assert!(dev.custom_paths.is_empty());
     }
 
     #[test]

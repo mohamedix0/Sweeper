@@ -26,9 +26,10 @@ mod service;
 
 pub use server::{serve, spawn_loopback};
 pub use service::{
-    configured_settings_provider, production_scan_runner, production_thread_spawner,
-    settings_provider_for_path, DaemonService, JobComponents, JobStartError, ScanReportPageRequest,
-    ScanRunner, SettingsProvider, ThreadSpawner,
+    configured_settings_provider, production_scan_runner, production_system_anchor_provider,
+    production_thread_spawner, settings_provider_for_path, DaemonService, JobComponents,
+    JobStartError, ScanReportPageRequest, ScanRunner, SettingsProvider, SystemAnchorProvider,
+    ThreadSpawner,
 };
 
 /// The single MCP protocol revision the tracer negotiates.

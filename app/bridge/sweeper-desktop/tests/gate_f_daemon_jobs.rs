@@ -4,7 +4,7 @@
 //! profile steering, and terminal-write retention. The report theme
 //! (pagination/minimization/boundaries) lives in
 //! `tests/gate_f_daemon_jobs_reports.rs`; shared helpers live in
-//! `common::job_fixtures`. The scan runner is injected by the fixture,
+//! the themed `common::jobfix_*` modules. The scan runner is injected by the fixture,
 //! so no real path is ever scanned.
 
 mod common;
@@ -550,4 +550,82 @@ fn terminal_write_failure_is_retained_and_does_not_resurrect_dead_handle() {
         third_stored.status,
         sweeper_desktop::jobs::JobStatus::Completed
     );
+}
+
+/// MCP request-id validation (#193 CR): a `tools/call` envelope whose id is
+/// missing, null, or a non-string/non-integer value is rejected with
+/// JSON-RPC `-32600` BEFORE any job handler runs — no durable job is created
+/// and no cancellation is applied. Valid string and integer ids keep working.
+#[test]
+fn tool_call_with_invalid_request_id_is_rejected_before_any_job_work() {
+    let fx = make_job_fixture(canned_runner());
+    let credential = redeem_paired_host(&fx);
+    let auth = format!("Bearer {credential}");
+    let headers: Vec<(&str, &str)> = vec![("Authorization", &auth)];
+    let post_raw = |body: &str| http_post(fx.addr, "/mcp", body, &headers);
+
+    let start_params = r#"{"name":"sweeper_start_profile_scan","arguments":{"profile":"full"}}"#;
+    for (label, id_fragment) in [
+        ("null id", r#""id":null,"#),
+        ("missing id", ""),
+        ("boolean id", r#""id":true,"#),
+        ("array id", r#""id":[1],"#),
+    ] {
+        let body = format!(
+            r#"{{"jsonrpc":"2.0",{id_fragment}"method":"tools/call","params":{start_params}}}"#
+        );
+        let (status, response) = post_raw(&body);
+        assert_eq!(status, 200, "{label} start body: {response}");
+        assert_eq!(
+            response["error"]["code"], -32600,
+            "{label} start must be invalid_request: {response}"
+        );
+        assert_eq!(
+            response["id"],
+            serde_json::Value::Null,
+            "{label}: {response}"
+        );
+        assert!(
+            fx.jobs.list().expect("list jobs").is_empty(),
+            "{label} start must not create a durable job: {response}"
+        );
+    }
+
+    // Valid string id starts a job; integer id echoes back unchanged.
+    let body = format!(
+        r#"{{"jsonrpc":"2.0","id":"req-string","method":"tools/call","params":{start_params}}}"#
+    );
+    let (status, response) = post_raw(&body);
+    assert_eq!(status, 200, "string-id start body: {response}");
+    assert_eq!(response["id"], "req-string");
+    let job_id = structured(&response)["job_id"]
+        .as_str()
+        .expect("job_id")
+        .to_string();
+    assert_eq!(
+        poll_until_terminal(fx.addr, &credential, &job_id)["status"],
+        "completed"
+    );
+
+    // Cancel with a missing id is rejected before the handler: job unchanged.
+    let cancel_params =
+        format!(r#"{{"name":"sweeper_cancel_scan_job","arguments":{{"job_id":"{job_id}"}}}}"#);
+    let body = format!(r#"{{"jsonrpc":"2.0","method":"tools/call","params":{cancel_params}}}"#);
+    let (status, response) = post_raw(&body);
+    assert_eq!(status, 200, "missing-id cancel body: {response}");
+    assert_eq!(
+        response["error"]["code"], -32600,
+        "missing-id cancel must be invalid_request: {response}"
+    );
+    let polled = poll_until_terminal(fx.addr, &credential, &job_id);
+    assert_eq!(polled["status"], "completed");
+    assert_eq!(polled["cancel_requested"], false);
+
+    // Integer id cancel works and echoes the integer back.
+    let body =
+        format!(r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{cancel_params}}}"#);
+    let (status, response) = post_raw(&body);
+    assert_eq!(status, 200, "int-id cancel body: {response}");
+    assert_eq!(response["id"], 7);
+    assert_eq!(structured(&response)["job_id"], job_id.as_str());
 }

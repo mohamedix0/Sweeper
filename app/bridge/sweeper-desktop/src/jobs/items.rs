@@ -35,6 +35,11 @@ struct ItemsPageQuery<'a> {
     metadata_path: &'a Path,
     job_id: &'a str,
     window: PageWindow,
+    /// Rows an intact file must yield for this window:
+    /// `min(limit, total - offset)` from the committed metadata total. A
+    /// file ending early is truncated/corrupt and fails closed instead of
+    /// masquerading as a legitimate short final page.
+    expected_rows: usize,
     lock_deadline: Option<Instant>,
 }
 
@@ -46,7 +51,7 @@ struct ItemsPageQuery<'a> {
 struct LockedSnapshotQuery<'a> {
     state: &'a JobsState,
     job: StoredJob,
-    pending: Option<PendingTerminal>,
+    pending: Option<std::sync::Arc<PendingTerminal>>,
     window: PageWindow,
     lock_deadline: Option<Instant>,
 }
@@ -81,7 +86,7 @@ enum ReportPageSource {
 /// source, and the total (from metadata or the retained outcome).
 struct LockedReportSnapshot {
     job: StoredJob,
-    pending: Option<PendingTerminal>,
+    pending: Option<std::sync::Arc<PendingTerminal>>,
     window: PageWindow,
     /// The operation deadline, carried out of the locked section so the
     /// unlocked NDJSON stream honors the same deadline the lock and
@@ -95,7 +100,7 @@ struct LockedReportSnapshot {
 /// the job metadata.
 struct LockedReportPage {
     job: StoredJob,
-    pending: Option<PendingTerminal>,
+    pending: Option<std::sync::Arc<PendingTerminal>>,
     items: Vec<StoredReportItem>,
     total_item_count: u64,
 }
@@ -177,6 +182,7 @@ impl JobStore {
             metadata_path,
             job_id,
             window,
+            expected_rows,
             lock_deadline,
         } = query;
         let Some(items_path) = Self::items_path_for(metadata_path, job_id) else {
@@ -198,11 +204,17 @@ impl JobStore {
             if index < window.offset {
                 continue;
             }
-            if page.len() >= window.limit {
+            if page.len() >= window.limit || page.len() >= expected_rows {
                 break;
             }
             let line = line.map_err(|_| JobError::PersistFailed)?;
             page.push(serde_json::from_str(&line).map_err(|_| JobError::PersistFailed)?);
+        }
+        // An in-range window must yield exactly the metadata-committed row
+        // count; fewer means the file ended early (truncated/corrupt) and
+        // the short read must not be presented as the last page.
+        if page.len() != expected_rows {
+            return Err(JobError::PersistFailed);
         }
         Ok(page)
     }
@@ -296,16 +308,31 @@ impl JobStore {
                 metadata_path,
                 job_id,
             } => {
+                // In-range by construction (past-end offsets are Empty):
+                // exactly `min(limit, total - offset)` rows must come back.
+                let expected_rows = (total_item_count.saturating_sub(window.offset as u64)
+                    as usize)
+                    .min(window.limit);
                 let items = self.read_items_page(ItemsPageQuery {
                     metadata_path: &metadata_path,
                     job_id: &job_id,
                     window,
+                    expected_rows,
                     lock_deadline,
                 })?;
                 (items, total_item_count)
             }
             ReportPageSource::Empty => (Vec::new(), total_item_count),
         };
+        // Return-boundary deadline check: expiry during the final item,
+        // metadata loading, or an empty/retained/memory page must not
+        // return success past the caller's deadline. Every source arm
+        // funnels through here, so one check covers disk, empty, retained,
+        // and memory alike (the periodic stream checks still bound long
+        // reads inside the disk arm).
+        if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(JobError::PersistFailed);
+        }
         Ok(LockedReportPage {
             job,
             pending,
@@ -350,7 +377,10 @@ impl JobStore {
             lock_deadline,
             ..
         } = query;
-        let total_item_count = pending.as_ref().map(pending_total_count).unwrap_or(0);
+        let total_item_count = pending
+            .as_ref()
+            .map(|pending| pending_total_count(pending))
+            .unwrap_or(0);
         LockedReportSnapshot {
             source: ReportPageSource::Pending,
             job,
@@ -712,6 +742,7 @@ mod tests {
                 offset: 2500,
                 limit: 10,
             },
+            expected_rows: 10,
             lock_deadline: Some(expired),
         });
         assert_eq!(result.err(), Some(crate::jobs::JobError::PersistFailed));
@@ -847,6 +878,138 @@ mod tests {
             .expect("expired deadline constructible");
         let result = store.resolve_report_snapshot(snapshot(Some(expired)));
         assert_eq!(result.err(), Some(crate::jobs::JobError::PersistFailed));
+    }
+
+    /// Truncated items file (#193 CR): when the NDJSON file ends before the
+    /// requested in-range window, the read must fail closed instead of
+    /// returning a short page that looks like an intact final page. Both
+    /// deadline shapes (GUI deadline-less and MCP deadline-carrying) fail;
+    /// an intact file (including a legitimate short final page) is unchanged.
+    #[test]
+    fn truncated_items_file_fails_closed_instead_of_short_page() {
+        let (_dir, store, path, job_id) = completed_job_with_malformed_items_file();
+        let items_path = JobStore::items_path_for(&path, &job_id).expect("items path");
+        std::fs::write(
+            &items_path,
+            serde_json::to_string(&stored_item(1)).expect("serialize item"),
+        )
+        .expect("write truncated items file");
+
+        for lock_deadline in [None, Some(Instant::now() + Duration::from_secs(10))] {
+            for (offset, limit) in [(0usize, 2usize), (0, 50), (1, 1)] {
+                let result = store.report_page_query(ReportPageQuery {
+                    job_id: &job_id,
+                    pairing_id: None,
+                    offset,
+                    limit,
+                    lock_deadline,
+                });
+                assert_eq!(
+                    result.err(),
+                    Some(crate::jobs::JobError::PersistFailed),
+                    "truncated file must fail closed (offset={offset}, limit={limit})"
+                );
+            }
+        }
+
+        // Intact file: the same windows serve normally, including the short
+        // final page (1 remaining row of 3).
+        let valid: Vec<String> = (1..=3)
+            .map(|n| serde_json::to_string(&stored_item(n)).expect("serialize item"))
+            .collect();
+        std::fs::write(&items_path, valid.join("\n")).expect("restore items file");
+        let final_page = store
+            .report_page_query(ReportPageQuery {
+                job_id: &job_id,
+                pairing_id: None,
+                offset: 2,
+                limit: 50,
+                lock_deadline: None,
+            })
+            .expect("short final page is legitimate");
+        assert_eq!(final_page.items, vec![stored_item(3)]);
+        assert_eq!(final_page.total_item_count, 3);
+        let first_page = report_page(&store, &job_id, 0, 2);
+        assert_eq!(first_page.items, vec![stored_item(1), stored_item(2)]);
+    }
+
+    /// Deadline at the return boundary (#193 CR): a snapshot whose deadline
+    /// expired after the locked section must fail `resolve_report_snapshot`
+    /// on the non-streaming arms (empty / retained / memory) too — those arms
+    /// had no periodic check to catch expiry during metadata loading, so an
+    /// expired deadline previously returned success. Deadline-less controls
+    /// resolve normally, pinning expiry as the only failure cause.
+    #[test]
+    fn expired_deadline_fails_resolve_on_empty_retained_and_memory_arms() {
+        let (_dir, store, _path, job_id) = completed_job_with_malformed_items_file();
+        let job = store.get(&job_id, None).expect("completed job");
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("expired deadline constructible");
+        let window = PageWindow {
+            offset: 0,
+            limit: 2,
+        };
+
+        let empty = |lock_deadline| LockedReportSnapshot {
+            job: job.clone(),
+            pending: None,
+            window,
+            lock_deadline,
+            source: ReportPageSource::Empty,
+            total_item_count: 3,
+        };
+        assert_eq!(
+            store.resolve_report_snapshot(empty(Some(expired))).err(),
+            Some(crate::jobs::JobError::PersistFailed),
+            "empty arm must honor the deadline at the return boundary"
+        );
+        let control = store
+            .resolve_report_snapshot(empty(None))
+            .expect("deadline-less empty snapshot resolves");
+        assert!(control.items.is_empty());
+        assert_eq!(control.total_item_count, 3);
+
+        let memory = |lock_deadline| LockedReportSnapshot {
+            job: job.clone(),
+            pending: None,
+            window,
+            lock_deadline,
+            source: ReportPageSource::Memory(vec![stored_item(1), stored_item(2)]),
+            total_item_count: 3,
+        };
+        assert_eq!(
+            store.resolve_report_snapshot(memory(Some(expired))).err(),
+            Some(crate::jobs::JobError::PersistFailed),
+            "memory arm must honor the deadline at the return boundary"
+        );
+        let control = store
+            .resolve_report_snapshot(memory(None))
+            .expect("deadline-less memory snapshot resolves");
+        assert_eq!(control.items.len(), 2);
+
+        // Retained arm: real retained outcome from the failing-store arrange.
+        let (_rdir, rstore, rjob_id, _outcomes) = retained_multi_item_job();
+        let rjob = rstore.get(&rjob_id, None).expect("retained job record");
+        let retained = |lock_deadline| LockedReportSnapshot {
+            job: rjob.clone(),
+            pending: rstore.pending_terminal(&rjob_id),
+            window,
+            lock_deadline,
+            source: ReportPageSource::Pending,
+            total_item_count: 3,
+        };
+        assert_eq!(
+            rstore
+                .resolve_report_snapshot(retained(Some(expired)))
+                .err(),
+            Some(crate::jobs::JobError::PersistFailed),
+            "retained arm must honor the deadline at the return boundary"
+        );
+        let control = rstore
+            .resolve_report_snapshot(retained(None))
+            .expect("deadline-less retained snapshot resolves");
+        assert_eq!(control.items, vec![stored_item(1), stored_item(2)]);
     }
 
     /// Only Sweeper-generated handles pass: `random_hex(16)` in the create

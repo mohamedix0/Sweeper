@@ -368,6 +368,10 @@ pub fn scan_with_settings_options_and_elevation_with_progress(
         1 /* recycle-bin */ + 2 /* stale rust target + stale node_modules */
     } else {
         0
+    } + if settings.system_drive_anchor_path.is_some() {
+        1 /* guaranteed system-drive anchor */
+    } else {
+        0
     };
     let total_targets =
         (allowlisted_targets.len() + settings.custom_paths.len() + tier3_append_count) as u32;
@@ -403,6 +407,10 @@ pub fn scan_with_settings_options_and_elevation_with_progress(
     };
     custom_tier3::append_custom_path_targets(&mut report, &mut tier3_ctx)?;
     custom_tier3::append_tier3_targets(&mut report, &mut tier3_ctx)?;
+    // Guaranteed system-drive anchor (#193 Full profile): appended last so
+    // the bridge-set anchor is present whatever the tiers/configured
+    // locations resolved to (validated like any other target root inside).
+    custom_tier3::append_system_drive_anchor_target(&mut report, &mut tier3_ctx)?;
 
     Ok(report)
 }

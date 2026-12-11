@@ -2,6 +2,7 @@
 //! outcome is kept in memory here — polling/report reads overlay it and
 //! dedupe ignores the dead handle until a flush reconciles it to disk.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use super::model::{
@@ -33,7 +34,11 @@ impl JobStore {
             .len()
     }
 
-    pub(crate) fn pending_terminal(&self, job_id: &str) -> Option<PendingTerminal> {
+    /// Snapshot one retained outcome as a shared reference: the expensive
+    /// outcome (report items incl. local paths) is never deep-copied on
+    /// reads — callers borrow through the `Arc` and clone only the window
+    /// or fields they actually return.
+    pub(crate) fn pending_terminal(&self, job_id: &str) -> Option<Arc<PendingTerminal>> {
         self.pending_terminals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -41,11 +46,11 @@ impl JobStore {
             .cloned()
     }
 
-    pub(crate) fn retain_pending(&self, job_id: &str, pending: &PendingTerminal) {
+    pub(crate) fn retain_pending(&self, job_id: &str, pending: Arc<PendingTerminal>) {
         self.pending_terminals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(job_id.to_string(), pending.clone());
+            .insert(job_id.to_string(), pending);
     }
 
     /// Retain the spawn-failure outcome in memory WITHOUT any durable
@@ -58,11 +63,11 @@ impl JobStore {
     pub(crate) fn retain_spawn_failure(&self, job_id: &str, now_unix_secs: u64) {
         self.retain_pending(
             job_id,
-            &PendingTerminal {
+            Arc::new(PendingTerminal {
                 outcome: JobOutcome::Failed("worker_unavailable"),
                 progress: JobProgress::default(),
                 now_unix_secs,
-            },
+            }),
         );
     }
 
@@ -90,12 +95,12 @@ impl JobStore {
         if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return 0;
         }
-        let retained: Vec<(String, PendingTerminal)> = self
+        let retained: Vec<(String, Arc<PendingTerminal>)> = self
             .pending_terminals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .map(|(job_id, pending)| (job_id.clone(), pending.clone()))
+            .map(|(job_id, pending)| (job_id.clone(), Arc::clone(pending)))
             .collect();
         let mut flushed = 0;
         for (job_id, pending) in &retained {

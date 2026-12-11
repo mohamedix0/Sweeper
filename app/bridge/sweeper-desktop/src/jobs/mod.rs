@@ -45,7 +45,9 @@ pub use model::{
     DEFAULT_REPORT_LIMIT, MAX_REPORT_LIMIT,
 };
 pub use profile::{
-    config_fingerprint, effective_settings, profile_by_name, ScanProfile, SCAN_PROFILES,
+    config_fingerprint, configured_system_drive_anchor_path, effective_settings,
+    effective_settings_with_system_anchor, profile_by_name, resolve_system_drive_anchor_path,
+    ScanProfile, SCAN_PROFILES,
 };
 pub use projection::{job_json, minimized_item_json};
 pub use singleton::DaemonSingletonGuard;

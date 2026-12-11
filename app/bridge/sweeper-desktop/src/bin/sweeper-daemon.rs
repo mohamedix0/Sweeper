@@ -99,6 +99,7 @@ fn main() {
             // `SWEEPER_DAEMON_STATE` override relocates state, not settings.
             settings_provider: configured_settings_provider(),
             spawner: sweeper_desktop::daemon::production_thread_spawner(),
+            system_anchor_provider: sweeper_desktop::daemon::production_system_anchor_provider(),
         },
     );
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind loopback daemon port");

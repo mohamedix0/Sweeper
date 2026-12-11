@@ -17,9 +17,9 @@ use sweeper_core::settings::SweeperSettings;
 
 use crate::clock::Clock;
 use crate::jobs::{
-    config_fingerprint, effective_settings, job_json, minimized_item_json, profile_by_name,
-    CancelJobRequest, CategorySummary, CreateJobParams, FinishJobParams, JobError, JobOutcome,
-    JobProgress, JobStore, ReportPageQuery, StoredReportItem,
+    config_fingerprint, effective_settings_with_system_anchor, job_json, minimized_item_json,
+    profile_by_name, CancelJobRequest, CategorySummary, CreateJobParams, FinishJobParams, JobError,
+    JobOutcome, JobProgress, JobStore, ReportPageQuery, StoredReportItem,
 };
 use crate::pairing::{AuthenticatedPrincipal, PairingError, PairingStore};
 
@@ -42,6 +42,18 @@ pub type ScanRunner = Arc<
 /// Injected settings source: each job start samples the user's current
 /// settings (the daemon reloads the GUI `settings.json` on every start).
 pub type SettingsProvider = Arc<dyn Fn() -> SweeperSettings + Send + Sync>;
+
+/// Injected system-drive anchor source (#193): each job start samples the
+/// guaranteed Full-profile anchor path from the bridge's system-drive
+/// resolver seam (production reads `SystemDrive` via
+/// `crate::jobs::resolve_system_drive_anchor_path`; tests fake it).
+pub type SystemAnchorProvider = Arc<dyn Fn() -> Option<String> + Send + Sync>;
+
+/// The production anchor provider: resolves the anchor from the current
+/// process `SystemDrive` environment value.
+pub fn production_system_anchor_provider() -> SystemAnchorProvider {
+    Arc::new(crate::jobs::configured_system_drive_anchor_path)
+}
 
 /// Injected worker-thread spawner seam: production uses the real
 /// `std::thread::Builder`; tests inject a failing spawner to drive the
@@ -115,6 +127,9 @@ pub struct JobComponents {
     /// Worker-thread spawner seam (real threads in production; a failing
     /// spawner in the spawn-failure test).
     pub spawner: ThreadSpawner,
+    /// System-drive anchor source for the guaranteed Full-profile target
+    /// (production resolver in the daemon binary; faked in tests).
+    pub system_anchor_provider: SystemAnchorProvider,
 }
 
 /// Request for one minimized, paginated report page of an owned job.
@@ -142,6 +157,7 @@ pub struct DaemonService<C: Clock> {
     runner: ScanRunner,
     settings_provider: SettingsProvider,
     spawner: ThreadSpawner,
+    system_anchor_provider: SystemAnchorProvider,
     cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
@@ -159,6 +175,7 @@ impl<C: Clock> DaemonService<C> {
                 runner: production_scan_runner(),
                 settings_provider: Arc::new(SweeperSettings::default),
                 spawner: production_thread_spawner(),
+                system_anchor_provider: production_system_anchor_provider(),
             },
         )
     }
@@ -175,6 +192,7 @@ impl<C: Clock> DaemonService<C> {
             runner,
             settings_provider,
             spawner,
+            system_anchor_provider,
         } = components;
         Self {
             store,
@@ -183,6 +201,7 @@ impl<C: Clock> DaemonService<C> {
             runner,
             settings_provider,
             spawner,
+            system_anchor_provider,
             cancels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -264,7 +283,11 @@ impl<C: Clock> DaemonService<C> {
         {
             return Err(JobStartError::InsufficientScope);
         }
-        let settings = effective_settings(profile, &(self.settings_provider)());
+        let settings = effective_settings_with_system_anchor(
+            profile,
+            &(self.settings_provider)(),
+            (self.system_anchor_provider)(),
+        );
         let fingerprint = config_fingerprint(profile.name, &settings);
         let now = self.clock.now_unix_secs();
         let (job, deduped) = self
@@ -634,6 +657,14 @@ fn completed_report(report: &ScanReport) -> CompletedReport {
     let mut items = Vec::new();
     for target in &report.targets {
         let mut skip_codes: Vec<String> = target.skipped_reasons.keys().cloned().collect();
+        // An unscanned target (e.g. a Custom Path that vanished after
+        // settings loaded) carries a diagnostic but no skip code; project
+        // the fixed `target_not_scanned` reason so report consumers can
+        // distinguish it from a successful empty scan. The scanner
+        // diagnostic itself is never propagated — it can contain the path.
+        if !target.scanned && skip_codes.is_empty() {
+            skip_codes.push("target_not_scanned".to_string());
+        }
         skip_codes.sort();
         categories.push(CategorySummary {
             category: target.target_id.clone(),
@@ -804,6 +835,94 @@ mod tests {
         assert_eq!(persisted.status, crate::jobs::JobStatus::Failed);
     }
 
+    /// Full jobs carry the resolver-provided system-drive anchor into the
+    /// settings the runner receives (configured Custom Paths kept);
+    /// developer-caches never does. The anchor provider is the injectable
+    /// seam — tests fake it with sandbox-shaped values.
+    #[test]
+    fn full_start_injects_system_anchor_developer_caches_does_not() {
+        let seen: Arc<Mutex<Vec<SweeperSettings>>> = Arc::new(Mutex::new(Vec::new()));
+        let runner_seen = Arc::clone(&seen);
+        let runner: ScanRunner = Arc::new(move |settings, _cancel, _progress| {
+            runner_seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(settings.clone());
+            Ok(ScanReport {
+                started_unix_secs: 1_800_000_000,
+                min_age_hours: 24,
+                targets: Vec::new(),
+            })
+        });
+        let fake_anchor = "anchor-from-resolver".to_string();
+        let anchor_provider: SystemAnchorProvider = {
+            let fake_anchor = fake_anchor.clone();
+            Arc::new(move || Some(fake_anchor.clone()))
+        };
+        let service = DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(1000),
+            JobComponents {
+                jobs: Arc::new(JobStore::new_in_memory()),
+                runner,
+                settings_provider: Arc::new(|| SweeperSettings {
+                    enable_tier1: false,
+                    enable_tier2: false,
+                    enable_tier3: false,
+                    custom_paths: vec!["configured-marker".to_string()],
+                    ..Default::default()
+                }),
+                spawner: production_thread_spawner(),
+                system_anchor_provider: anchor_provider,
+            },
+        );
+        let principal = AuthenticatedPrincipal {
+            principal_name: "Host".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            scopes: vec!["scan:full".to_string(), "scan:developer-caches".to_string()],
+        };
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+
+        let wait_captured = |count: usize| {
+            let until = Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                if seen.lock().unwrap_or_else(|e| e.into_inner()).len() >= count {
+                    break;
+                }
+                assert!(Instant::now() < until, "runner never captured settings");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+
+        service
+            .start_profile_scan(&principal, "full", deadline)
+            .expect("start full");
+        wait_captured(1);
+        let captured = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            captured[0].system_drive_anchor_path,
+            Some(fake_anchor),
+            "Full must inject the system-drive anchor"
+        );
+        assert_eq!(
+            captured[0].custom_paths,
+            vec!["configured-marker".to_string()],
+            "configured locations kept in the same run"
+        );
+        assert!(captured[0].enable_tier1 && captured[0].enable_tier3);
+
+        service
+            .start_profile_scan(&principal, "developer-caches", deadline)
+            .expect("start developer-caches");
+        wait_captured(2);
+        let captured = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(
+            captured[1].system_drive_anchor_path, None,
+            "developer-caches unchanged: no anchor"
+        );
+        assert!(!captured[1].enable_tier1 && captured[1].enable_tier2);
+    }
+
     fn spawn_failure_service(jobs: &Arc<JobStore>) -> DaemonService<crate::clock::FixedClock> {
         let failing_spawner: ThreadSpawner =
             Arc::new(|_job| Err(std::io::Error::other("test spawn failure")));
@@ -815,6 +934,7 @@ mod tests {
                 runner: production_scan_runner(),
                 settings_provider: Arc::new(SweeperSettings::default),
                 spawner: failing_spawner,
+                system_anchor_provider: Arc::new(|| None),
             },
         )
     }
@@ -990,6 +1110,7 @@ mod tests {
                 runner,
                 settings_provider: Arc::new(SweeperSettings::default),
                 spawner: production_thread_spawner(),
+                system_anchor_provider: Arc::new(|| None),
             },
         )
     }
@@ -1100,6 +1221,87 @@ mod tests {
         };
         assert_panicked_job_failed_terminal(&ctx);
         assert_fresh_start_completes(&ctx);
+    }
+
+    /// An unscanned target (e.g. a Custom Path that vanished after settings
+    /// loaded) must be distinguishable from a successfully scanned empty
+    /// target in the report projection: it carries the fixed
+    /// `target_not_scanned` reason code, and the scanner diagnostic (which
+    /// can contain the path) never crosses into the category codes.
+    #[test]
+    fn unscanned_target_projects_target_not_scanned_without_path_leak() {
+        let vanished = sandbox_vanished_custom_path();
+        let report = ScanReport {
+            started_unix_secs: 1_800_000_000,
+            min_age_hours: 24,
+            targets: vec![
+                sweeper_core::scanner::TargetScanResult {
+                    target_id: "custom-path-1".to_string(),
+                    target_name: "Custom Path".to_string(),
+                    tier: sweeper_core::Tier::Tier2,
+                    risk: sweeper_core::Risk::Caution,
+                    resolved_paths: Vec::new(),
+                    scanned: false,
+                    status_reason: Some(format!("custom path missing: {vanished}")),
+                    total_bytes: 0,
+                    eligible_bytes: 0,
+                    file_count: 0,
+                    eligible_count: 0,
+                    skipped_count: 0,
+                    skipped_reasons: std::collections::BTreeMap::new(),
+                    skipped_diagnostics: vec![format!("custom path unresolved: {vanished}")],
+                    items: Vec::new(),
+                },
+                sweeper_core::scanner::TargetScanResult {
+                    target_id: "user-temp".to_string(),
+                    target_name: "User Temp".to_string(),
+                    tier: sweeper_core::Tier::Tier1,
+                    risk: sweeper_core::Risk::Safe,
+                    resolved_paths: vec!["Temp".to_string()],
+                    scanned: true,
+                    status_reason: None,
+                    total_bytes: 0,
+                    eligible_bytes: 0,
+                    file_count: 0,
+                    eligible_count: 0,
+                    skipped_count: 0,
+                    skipped_reasons: std::collections::BTreeMap::new(),
+                    skipped_diagnostics: Vec::new(),
+                    items: Vec::new(),
+                },
+            ],
+        };
+        let completed = completed_report(&report);
+        assert_eq!(completed.categories.len(), 2);
+        let unscanned = &completed.categories[0];
+        assert_eq!(
+            unscanned.skip_reason_codes,
+            vec!["target_not_scanned".to_string()],
+            "unscanned target must carry the fixed reason: {unscanned:?}"
+        );
+        assert!(
+            !unscanned
+                .skip_reason_codes
+                .iter()
+                .any(|code| code.contains(&vanished)),
+            "scanner diagnostic path must never leak into report codes"
+        );
+        assert!(
+            completed.categories[1].skip_reason_codes.is_empty(),
+            "scanned-empty target stays distinguishable (no codes): {:?}",
+            completed.categories[1]
+        );
+        assert!(completed.items.is_empty());
+    }
+
+    /// A vanished Custom Path fixture string, built segment-by-segment so
+    /// tracked source carries no drive-letter path literal.
+    fn sandbox_vanished_custom_path() -> String {
+        std::path::PathBuf::from("C:")
+            .join("SandboxFixture")
+            .join("VanishedCustomPath")
+            .to_string_lossy()
+            .into_owned()
     }
 
     #[test]

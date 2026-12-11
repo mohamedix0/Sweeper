@@ -64,6 +64,16 @@ impl<C: Clock> DaemonService<C> {
     }
 
     fn dispatch_tool_call(&self, call: StatusToolCall<'_>) -> (u16, Value) {
+        // JSON-RPC/MCP request ids are strings or integers; null, missing, or
+        // any other type cannot correlate a response, so the call is rejected
+        // as invalid_request BEFORE any tool handler runs — an id-less start
+        // must never mint a durable job whose success echoes `id: null`.
+        // Applied uniformly to every tool (status included): each tool call
+        // produces a correlated response, and the id-less `notifications/*`
+        // path in `handle_mcp` is unaffected (it never reaches dispatch).
+        if !valid_request_id(call.request) {
+            return jsonrpc_error(&Value::Null, -32600, "invalid request");
+        }
         let tool = call
             .request
             .pointer("/params/name")
@@ -362,6 +372,17 @@ fn tool_result(structured: Value) -> Value {
     })
 }
 
+/// Whether the request envelope carries a correlatable JSON-RPC id: present
+/// and either a string or an integer (negative integers included; unsigned
+/// values beyond `i64` still count as integers).
+fn valid_request_id(request: &Value) -> bool {
+    match request.get("id") {
+        Some(Value::String(_)) => true,
+        Some(id) => id.as_i64().is_some() || id.as_u64().is_some(),
+        None => false,
+    }
+}
+
 fn jsonrpc_ok(id: &Value, result: Value) -> (u16, Value) {
     (200, json!({ "jsonrpc": "2.0", "id": id, "result": result }))
 }
@@ -384,6 +405,30 @@ fn unauthorized_body(id: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_id_must_be_present_string_or_integer() {
+        for valid in [
+            json!({ "id": "req-1" }),
+            json!({ "id": "" }),
+            json!({ "id": 0 }),
+            json!({ "id": -3 }),
+            json!({ "id": 42 }),
+            json!({ "id": u64::MAX }),
+        ] {
+            assert!(valid_request_id(&valid), "{valid} must be a valid id");
+        }
+        for invalid in [
+            json!({}),
+            json!({ "id": null }),
+            json!({ "id": true }),
+            json!({ "id": 1.5 }),
+            json!({ "id": [1] }),
+            json!({ "id": { "x": 1 } }),
+        ] {
+            assert!(!valid_request_id(&invalid), "{invalid} must be rejected");
+        }
+    }
 
     #[test]
     fn pagination_defaults_absent_limit_and_cursor() {

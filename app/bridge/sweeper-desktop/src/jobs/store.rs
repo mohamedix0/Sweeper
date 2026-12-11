@@ -131,8 +131,10 @@ pub(crate) enum Backend {
 #[derive(Debug)]
 pub struct JobStore {
     pub(crate) backend: Backend,
-    /// Terminal outcomes retained after a failed durable write, by job id.
-    pub(crate) pending_terminals: Mutex<HashMap<String, PendingTerminal>>,
+    /// Terminal outcomes retained after a failed durable write, by job id,
+    /// behind shared references so metadata reads snapshot outcomes without
+    /// deep-copying their report items under the lock.
+    pub(crate) pending_terminals: Mutex<HashMap<String, std::sync::Arc<PendingTerminal>>>,
     /// Test seam: the next N `finish` attempts fail transiently
     /// (`PersistFailed`) before the real write is attempted. Always zero in
     /// production wiring.
@@ -457,7 +459,7 @@ impl JobStore {
             },
             |state| {
                 // Snapshot retained outcomes INSIDE the locked section.
-                let pending: HashMap<String, PendingTerminal> = self
+                let pending: HashMap<String, std::sync::Arc<PendingTerminal>> = self
                     .pending_terminals
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -736,7 +738,7 @@ impl JobStore {
             self.clear_pending(settlement.job_id);
             return Ok(());
         }
-        self.retain_pending(settlement.job_id, &settlement.retained);
+        self.retain_pending(settlement.job_id, std::sync::Arc::new(settlement.retained));
         Err(JobError::PersistFailed)
     }
 
@@ -904,7 +906,7 @@ impl JobStore {
 /// override for settlement to retain on failure.
 fn select_lock_outcome(
     outcome: JobOutcome,
-    retained_at_lock: Option<PendingTerminal>,
+    retained_at_lock: Option<std::sync::Arc<PendingTerminal>>,
     cancel_requested: bool,
     had_pre_existing: bool,
 ) -> (JobOutcome, bool, Option<JobOutcome>) {

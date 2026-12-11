@@ -4,7 +4,7 @@
 //! retention/durability theme lives in
 //! `tests/gate_f_daemon_jobs_retention.rs`; the lifecycle theme lives in
 //! `tests/gate_f_daemon_jobs.rs`; shared helpers live in
-//! `common::job_fixtures`.
+//! the themed `common::jobfix_*` modules.
 
 mod common;
 

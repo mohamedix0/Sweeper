@@ -88,6 +88,10 @@ starts an agent session, and runs without administrator rights.
   `scan:developer-caches`), granted by default to pairings created since #193; older pairings
   keep exactly their stored scopes. `full` always includes the C: scan plus the user's configured
   locations (the settings sampled at start time); `developer-caches` scans Tier 2 targets only.
+  The C: guarantee is structural: each `full` start also injects a bridge-resolved system-drive
+  anchor target (from the `SystemDrive` resolver seam) that the scanner validates like any other
+  target root before scanning, so a `full` run includes a system-drive target even when Windows,
+  the Known Folders, and every configured location sit on another drive.
 - **Jobs are durable and principal-bound.** A job runs on a daemon worker thread independent of
   any client connection, under a high-entropy handle bound to the owning pairing; another
   principal cannot read, report, or cancel it (the handle is indistinguishable from unknown).
