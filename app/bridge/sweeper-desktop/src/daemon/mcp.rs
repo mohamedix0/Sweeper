@@ -1,9 +1,12 @@
 //! MCP JSON-RPC surface of the daemon service: method dispatch for
-//! `initialize`, notifications, `ping`, `tools/list`, and the five tool
+//! `initialize`, notifications, `ping`, `tools/list`, and the eight tool
 //! calls (`sweeper_status`, `sweeper_start_profile_scan`,
 //! `sweeper_get_scan_job`, `sweeper_get_scan_report`,
-//! `sweeper_cancel_scan_job`) — the status operation plus the durable
-//! profile-scan job operations over the shared job store. Authorization
+//! `sweeper_cancel_scan_job`, `sweeper_submit_decisions`,
+//! `sweeper_execute_plan`, `sweeper_get_effective_permissions`) — the
+//! status operation plus the durable profile-scan job operations and the
+//! #194 decision/execution operations over the shared job store. There is
+//! intentionally no MCP write operation for the trust policy. Authorization
 //! is delegated to [`super::service::DaemonService::authenticate`];
 //! client self-descriptions (`clientInfo`) are never consulted.
 
@@ -15,10 +18,13 @@ use crate::clock::Clock;
 use crate::jobs::{job_json, JobError};
 use crate::pairing::AuthenticatedPrincipal;
 
-use super::service::{DaemonService, JobStartError, ScanReportPageRequest};
+use super::service::{
+    DaemonService, DecisionServiceError, ExecutePlanRequest, JobStartError, ScanReportPageRequest,
+    SubmitDecisionsRequest,
+};
 use super::{
-    CANCEL_JOB_TOOL, GET_JOB_TOOL, GET_REPORT_TOOL, KNOWN_TOOLS, START_SCAN_TOOL, STATUS_TOOL,
-    SUPPORTED_PROTOCOL_VERSION,
+    CANCEL_JOB_TOOL, EFFECTIVE_PERMISSIONS_TOOL, EXECUTE_PLAN_TOOL, GET_JOB_TOOL, GET_REPORT_TOOL,
+    KNOWN_TOOLS, START_SCAN_TOOL, STATUS_TOOL, SUBMIT_DECISIONS_TOOL, SUPPORTED_PROTOCOL_VERSION,
 };
 
 struct StatusToolCall<'a> {
@@ -88,6 +94,9 @@ impl<C: Clock> DaemonService<C> {
             GET_JOB_TOOL => self.call_get_job_tool(call),
             GET_REPORT_TOOL => self.call_get_report_tool(call),
             CANCEL_JOB_TOOL => self.call_cancel_job_tool(call),
+            SUBMIT_DECISIONS_TOOL => self.call_submit_decisions_tool(call),
+            EXECUTE_PLAN_TOOL => self.call_execute_plan_tool(call),
+            EFFECTIVE_PERMISSIONS_TOOL => self.call_permissions_tool(call),
             // Unreachable behind the KNOWN_TOOLS guard above; fail closed
             // with an internal error rather than ever routing an unknown
             // tool name to the cancel handler.
@@ -199,6 +208,90 @@ impl<C: Clock> DaemonService<C> {
         }
     }
 
+    fn call_permissions_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
+        match self.authenticate_tool(&call) {
+            Ok(principal) => match Self::require_scope(&principal, "status", call.id) {
+                Ok(()) => match self.effective_permissions(&principal) {
+                    Ok(payload) => jsonrpc_ok(call.id, tool_result(payload)),
+                    Err(_) => internal_error_body(call.id.clone()),
+                },
+                Err(error) => error,
+            },
+            Err(error) => error,
+        }
+    }
+
+    fn call_submit_decisions_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
+        let principal = match self.authenticate_tool(&call) {
+            Ok(principal) => principal,
+            Err(error) => return error,
+        };
+        let arguments = tool_arguments(call.request);
+        if has_unsupported_keys(
+            &arguments,
+            &["job_id", "plan_version", "idempotency_key", "decisions"],
+        ) {
+            return jsonrpc_error(call.id, -32602, "invalid decision request");
+        }
+        let Some(job_id) = job_id_argument(&arguments) else {
+            return jsonrpc_error(call.id, -32602, "invalid job_id");
+        };
+        let Some(plan_version) = plan_version_argument(&arguments) else {
+            return jsonrpc_error(call.id, -32602, "invalid plan_version");
+        };
+        let Some(idempotency_key) = idempotency_key_argument(&arguments) else {
+            return jsonrpc_error(call.id, -32602, "invalid idempotency_key");
+        };
+        let Some(decisions) = decisions_argument(&arguments) else {
+            return jsonrpc_error(call.id, -32602, "invalid decisions");
+        };
+        match self.submit_decisions(
+            &principal,
+            SubmitDecisionsRequest {
+                job_id,
+                expected_plan_version: plan_version,
+                idempotency_key,
+                decisions,
+                lock_deadline: call.lock_deadline,
+            },
+        ) {
+            Ok(payload) => jsonrpc_ok(call.id, tool_result(payload)),
+            Err(error) => decision_error_response(call.id, error),
+        }
+    }
+
+    fn call_execute_plan_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
+        let principal = match self.authenticate_tool(&call) {
+            Ok(principal) => principal,
+            Err(error) => return error,
+        };
+        let arguments = tool_arguments(call.request);
+        if has_unsupported_keys(&arguments, &["job_id", "plan_version", "idempotency_key"]) {
+            return jsonrpc_error(call.id, -32602, "invalid execution request");
+        }
+        let Some(job_id) = job_id_argument(&arguments) else {
+            return jsonrpc_error(call.id, -32602, "invalid job_id");
+        };
+        let Some(plan_version) = plan_version_argument(&arguments) else {
+            return jsonrpc_error(call.id, -32602, "invalid plan_version");
+        };
+        let Some(idempotency_key) = idempotency_key_argument(&arguments) else {
+            return jsonrpc_error(call.id, -32602, "invalid idempotency_key");
+        };
+        match self.execute_plan(
+            &principal,
+            ExecutePlanRequest {
+                job_id,
+                expected_plan_version: plan_version,
+                idempotency_key,
+                lock_deadline: call.lock_deadline,
+            },
+        ) {
+            Ok(payload) => jsonrpc_ok(call.id, tool_result(payload)),
+            Err(error) => decision_error_response(call.id, error),
+        }
+    }
+
     /// Shared shape for the job_id-addressed tools: authenticate, require a
     /// well-formed job_id, then run the ownership-checked operation.
     fn with_owned_job_argument<F>(&self, call: StatusToolCall<'_>, operation: F) -> (u16, Value)
@@ -280,6 +373,48 @@ fn tools_list_result() -> Value {
                     "required": ["job_id"],
                 },
             },
+            {
+                "name": SUBMIT_DECISIONS_TOOL,
+                "description": "Submit per-item approve/reject/defer decisions for a completed scan plan. Requires the current plan version and an idempotency key.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string" },
+                        "plan_version": { "type": ["integer", "string"] },
+                        "idempotency_key": { "type": "string" },
+                        "decisions": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "item_id": { "type": "string" },
+                                    "decision": { "type": "string", "enum": ["approve", "reject", "defer"] },
+                                },
+                                "required": ["item_id", "decision"],
+                            },
+                        },
+                    },
+                    "required": ["job_id", "plan_version", "idempotency_key", "decisions"],
+                },
+            },
+            {
+                "name": EXECUTE_PLAN_TOOL,
+                "description": "Execute the approved items of a plan. Sweeper revalidates scope, classification, filesystem identity, protected paths, link points, cloud placeholders, and minimum age before any removal, and reports per-item outcomes.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "job_id": { "type": "string" },
+                        "plan_version": { "type": ["integer", "string"] },
+                        "idempotency_key": { "type": "string" },
+                    },
+                    "required": ["job_id", "plan_version", "idempotency_key"],
+                },
+            },
+            {
+                "name": EFFECTIVE_PERMISSIONS_TOOL,
+                "description": "Read your effective scopes and trust-policy permissions. Read-only: the trust policy itself is user-only and can never be modified over MCP.",
+                "inputSchema": { "type": "object", "properties": {} },
+            },
         ]
     })
 }
@@ -303,6 +438,15 @@ fn has_unsupported_start_argument(arguments: &Value) -> bool {
         Some(object) => object
             .keys()
             .any(|key| !SUPPORTED_START_KEYS.contains(&key.as_str())),
+        None => false,
+    }
+}
+
+/// Whether the argument object carries any key outside the allowed set
+/// (path-shaped or unknown keys are rejected, never interpreted as scope).
+fn has_unsupported_keys(arguments: &Value, allowed: &[&str]) -> bool {
+    match arguments.as_object() {
+        Some(object) => object.keys().any(|key| !allowed.contains(&key.as_str())),
         None => false,
     }
 }
@@ -338,8 +482,82 @@ fn job_error_response(id: &Value, error: JobError) -> (u16, Value) {
     match error {
         JobError::NotFound => jsonrpc_error(id, -32004, "scan job not found"),
         JobError::InvalidInput => jsonrpc_error(id, -32602, "invalid limit"),
+        JobError::StalePlan { current_version } => jsonrpc_error(
+            id,
+            -32010,
+            &format!(
+                "stale plan: current plan version is {current_version}; re-read the report and resubmit"
+            ),
+        ),
+        JobError::IdempotencyConflict => {
+            jsonrpc_error(id, -32011, "idempotency key already used with a different request")
+        }
+        JobError::ExecutionInProgress => {
+            jsonrpc_error(id, -32012, "execution already in progress for this plan")
+        }
+        JobError::JobNotCompleted => jsonrpc_error(id, -32013, "scan job is not completed"),
         JobError::PersistFailed | JobError::RandomUnavailable => internal_error_body(id.clone()),
     }
+}
+
+/// Map a decision/execution service failure to its JSON-RPC shape. The
+/// stale-plan message is actionable: it names the current version.
+fn decision_error_response(id: &Value, error: DecisionServiceError) -> (u16, Value) {
+    match error {
+        DecisionServiceError::InsufficientScope => insufficient_scope_body(id.clone()),
+        DecisionServiceError::Job(job_error) => job_error_response(id, job_error),
+    }
+}
+
+/// Parse `plan_version`: a JSON integer or a decimal string (both shapes
+/// are accepted; anything else is invalid).
+fn plan_version_argument(arguments: &Value) -> Option<u64> {
+    match arguments.get("plan_version")? {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => text.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+}
+
+fn idempotency_key_argument(arguments: &Value) -> Option<&str> {
+    let key = arguments.get("idempotency_key")?.as_str()?;
+    let trimmed = key.trim();
+    (!trimmed.is_empty() && trimmed.chars().count() <= 128).then_some(key)
+}
+
+/// Parse the `decisions` array: non-empty, each entry an object with ONLY
+/// `item_id` (non-empty string) and `decision` (`approve`/`reject`/`defer`).
+fn decisions_argument(arguments: &Value) -> Option<Vec<crate::jobs::ItemDecisionInput>> {
+    use crate::jobs::{DecisionKind, ItemDecisionInput};
+    let entries = arguments.get("decisions")?.as_array()?;
+    if entries.is_empty() || entries.len() > 1000 {
+        return None;
+    }
+    let mut decisions = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let object = entry.as_object()?;
+        if object
+            .keys()
+            .any(|key| key != "item_id" && key != "decision")
+        {
+            return None;
+        }
+        let item_id = object.get("item_id")?.as_str()?;
+        if item_id.trim().is_empty() {
+            return None;
+        }
+        let decision = match object.get("decision")?.as_str()? {
+            "approve" => DecisionKind::Approve,
+            "reject" => DecisionKind::Reject,
+            "defer" => DecisionKind::Defer,
+            _ => return None,
+        };
+        decisions.push(ItemDecisionInput {
+            item_id: item_id.to_string(),
+            decision,
+        });
+    }
+    Some(decisions)
 }
 
 fn insufficient_scope_body(id: Value) -> (u16, Value) {
@@ -473,6 +691,106 @@ mod tests {
         assert_eq!(
             pagination_arguments(&json!({ "limit": 10, "cursor": "50" })),
             Ok((10, 50))
+        );
+    }
+
+    #[test]
+    fn tools_list_has_no_trust_policy_write_operation() {
+        let listed = tools_list_result();
+        let names: Vec<&str> = listed["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        for expected in [
+            super::super::SUBMIT_DECISIONS_TOOL,
+            super::super::EXECUTE_PLAN_TOOL,
+            super::super::EFFECTIVE_PERMISSIONS_TOOL,
+        ] {
+            assert!(names.contains(&expected), "{expected} must be listed");
+        }
+        // The trust policy is user-only: no MCP tool may write it. The only
+        // permissions-shaped tool is the read-only effective-permissions one.
+        for name in &names {
+            assert!(
+                !name.contains("trust"),
+                "no trust-policy tool may be exposed over MCP: {name}"
+            );
+        }
+        let permissions = listed["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .find(|tool| tool["name"] == super::super::EFFECTIVE_PERMISSIONS_TOOL)
+            .expect("permissions tool listed");
+        assert_eq!(
+            permissions["inputSchema"]["properties"]
+                .as_object()
+                .expect("props")
+                .len(),
+            0,
+            "effective-permissions is a pure read"
+        );
+    }
+
+    #[test]
+    fn decision_argument_parsing_accepts_only_typed_decisions() {
+        let ok = json!({
+            "job_id": "j1",
+            "plan_version": 3,
+            "idempotency_key": "k1",
+            "decisions": [
+                { "item_id": "item-1", "decision": "approve" },
+                { "item_id": "item-2", "decision": "defer" },
+            ],
+        });
+        assert_eq!(plan_version_argument(&ok), Some(3));
+        let parsed = decisions_argument(&ok).expect("valid decisions");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[1].decision.label(), "defer");
+
+        // String plan versions parse; path-shaped extra keys are rejected by
+        // the caller's unsupported-key check, and malformed decisions never
+        // parse into a submission.
+        assert_eq!(
+            plan_version_argument(&json!({ "plan_version": "7" })),
+            Some(7)
+        );
+        assert_eq!(plan_version_argument(&json!({ "plan_version": 1.5 })), None);
+        assert_eq!(plan_version_argument(&json!({})), None);
+        for bad in [
+            json!({ "decisions": [] }),
+            json!({ "decisions": [{ "item_id": "x", "decision": "delete_everything" }] }),
+            json!({ "decisions": [{ "item_id": "x", "path": "y", "decision": "approve" }] }),
+            json!({ "decisions": [{ "item_id": "", "decision": "approve" }] }),
+            json!({ "decisions": "approve" }),
+        ] {
+            assert!(decisions_argument(&bad).is_none(), "{bad} must be rejected");
+        }
+        assert!(has_unsupported_keys(
+            &json!({ "job_id": "j", "path": "x" }),
+            &["job_id"]
+        ));
+        assert!(!has_unsupported_keys(
+            &json!({ "job_id": "j" }),
+            &["job_id"]
+        ));
+    }
+
+    #[test]
+    fn stale_plan_error_names_current_version() {
+        let (_status, body) = job_error_response(
+            &json!("req-1"),
+            crate::jobs::JobError::StalePlan { current_version: 5 },
+        );
+        assert_eq!(body["error"]["code"], -32010);
+        assert!(
+            body["error"]["message"]
+                .as_str()
+                .expect("message")
+                .contains("current plan version is 5"),
+            "stale error must be actionable: {body}"
         );
     }
 }

@@ -31,6 +31,11 @@ const ALLOWED_COMMANDS = new Set([
   'list_scan_jobs',
   'get_scan_job_report',
   'cancel_scan_job',
+  'get_trust_policy',
+  'update_trust_policy',
+  'list_pending_notifications',
+  'resolve_pending_notification',
+  'execute_scan_job_plan',
 ]);
 
 // Tauri's event-plugin messages carry progress events emitted by the backend.
@@ -102,6 +107,17 @@ const ARGUMENT_SHAPES = {
     cursor: (v) => isOptional(v, isString),
   },
   cancel_scan_job: { jobId: isString },
+  get_trust_policy: {},
+  update_trust_policy: {
+    rules: (v) => Array.isArray(v) && v.every(isRecord),
+  },
+  list_pending_notifications: {},
+  resolve_pending_notification: { notificationId: isString, approve: isBoolean },
+  execute_scan_job_plan: {
+    jobId: isString,
+    planVersion: isString,
+    idempotencyKey: isString,
+  },
 };
 
 function hasValidArguments(cmd, payload) {

@@ -44,6 +44,11 @@ function makeClient(overrides: Partial<SweeperClient> = {}): SweeperClient {
     listScanJobs: async () => [],
     getScanJobReport: async (jobId) => ({ jobId, status: 'Queued', items: [], nextCursor: null, totalItemCount: '0' }),
     cancelScanJob: async () => { throw new Error('no scan jobs in this fixture'); },
+    getTrustPolicy: async () => [],
+    updateTrustPolicy: async (rules) => rules,
+    listPendingNotifications: async () => [],
+    resolvePendingNotification: async (notificationId) => { throw new Error(`unknown notification ${notificationId}`); },
+    executeScanJobPlan: async () => { throw new Error('no plan execution in this fixture'); },
   };
   return { ...base, ...overrides };
 }

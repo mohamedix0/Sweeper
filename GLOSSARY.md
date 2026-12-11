@@ -108,6 +108,10 @@ _Avoid_: Scan preset, path scope
 A durable background scan started from a Cleanup Profile, identified by a high-entropy principal-bound handle. Its status and progress stay queryable after the requesting client disconnects, equivalent concurrent scans coalesce onto the active job — except that an equivalent start never coalesces onto a job whose terminal outcome is retained in memory after a failed terminal write; that start creates a fresh job instead (see ADR 0005) — and cancellation is honored at safe boundaries.
 _Avoid_: Scan session (the GUI's in-memory Scan), task
 
-**Trust Policy** (planned — no trust-policy surface exists in the #192 daemon-pairing tracer):
-The user-only policy deciding whether an agent's approval is sufficient for a category of item. Agent principals may read their effective permissions but can never modify the Trust Policy.
+**Trust Policy**:
+The user-only policy (ADR 0007) deciding whether an agent's approval is sufficient for a category of item, keyed by principal, category, risk, and scope. Default deny; sensitive approvals become pending notifications in the GUI and are never deleted by timeout. Agent principals may read their effective permissions but can never modify the Trust Policy — there is no MCP write operation for it.
 _Avoid_: Agent settings, permissions file
+
+**Plan**:
+The versioned, decided-upon report of a completed scan job (ADR 0007). Decision submission and execution require the current plan version plus an idempotency key; a stale plan deletes nothing.
+_Avoid_: Report (the read-only minimized view of a plan)

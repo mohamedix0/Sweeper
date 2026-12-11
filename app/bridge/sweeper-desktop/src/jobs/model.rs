@@ -102,6 +102,37 @@ pub struct StoredReportItem {
     pub eligible: bool,
     /// Local path — local store only, never sent to an agent host.
     pub local_path: String,
+    /// Resolved target root containing this item (or the item itself for
+    /// root-style items) — local store only. Empty for legacy/handcrafted
+    /// records, which execution then skips fail-closed.
+    #[serde(default)]
+    pub target_root: String,
+    /// Scan-time last-write time (unix seconds), when observed.
+    #[serde(default)]
+    pub mtime_unix_secs: Option<u64>,
+    /// Scan-time filesystem identity (volume serial + file index) bound at
+    /// scan completion; execution revalidates it on the opened handle.
+    /// `None` skips execution fail-closed rather than deleting unverified.
+    #[serde(default)]
+    pub file_identity: Option<StoredFileIdentity>,
+}
+
+/// Serializable scan-time filesystem identity stored beside a report item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredFileIdentity {
+    /// Volume serial number.
+    pub volume_serial: u32,
+    /// 64-bit file index.
+    pub file_index: u64,
+}
+
+impl From<StoredFileIdentity> for sweeper_core::remover::FileIdentity {
+    fn from(stored: StoredFileIdentity) -> Self {
+        Self {
+            volume_serial: stored.volume_serial,
+            file_index: stored.file_index,
+        }
+    }
 }
 
 /// One durable profile-scan job.
@@ -226,8 +257,24 @@ pub enum JobError {
     #[error("scan job not found")]
     NotFound,
     /// Caller-supplied input failed validation (fixed category only).
-    #[error("invalid limit")]
+    #[error("invalid input")]
     InvalidInput,
+    /// The submitted plan version is stale; nothing was executed. Carries
+    /// the current version so callers can re-read and resubmit (#194).
+    #[error("stale plan")]
+    StalePlan {
+        /// Current plan version.
+        current_version: u64,
+    },
+    /// An idempotency key was reused with a different payload.
+    #[error("idempotency conflict")]
+    IdempotencyConflict,
+    /// An execution is already in progress for this plan.
+    #[error("execution in progress")]
+    ExecutionInProgress,
+    /// Decisions/execution require a completed job (plan).
+    #[error("job not completed")]
+    JobNotCompleted,
     /// Persistence failed (sanitized).
     #[error("failed to persist scan job state")]
     PersistFailed,

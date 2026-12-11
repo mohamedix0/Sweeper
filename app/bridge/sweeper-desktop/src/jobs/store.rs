@@ -28,6 +28,13 @@ pub(crate) struct JobAuditEvent {
     pub(crate) event: String,
     pub(crate) job_id: String,
     pub(crate) pairing_id: String,
+    /// Item the event concerns (#194 decision/execution outcomes).
+    #[serde(default)]
+    pub(crate) item_id: Option<String>,
+    /// Per-item outcome label when the event records one (`deleted`,
+    /// `skipped:<reason>`, `failed:<reason>`).
+    #[serde(default)]
+    pub(crate) outcome: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -43,6 +50,29 @@ pub(crate) struct JobsState {
     /// instead, and page reads stream only the requested lines from disk.
     #[serde(default, skip)]
     pub(crate) items_by_job: HashMap<String, Vec<StoredReportItem>>,
+    /// Per-item agent/local decisions (#194). Append-only; effective
+    /// decisions are derived fail-closed (reject/hold wins).
+    #[serde(default)]
+    pub(crate) item_decisions: Vec<super::decisions::StoredItemDecision>,
+    /// Decision-submission idempotency records (#194).
+    #[serde(default)]
+    pub(crate) decision_submissions: Vec<super::decisions::DecisionSubmissionRecord>,
+    /// Execution claims/results for idempotent replay (#194).
+    #[serde(default)]
+    pub(crate) executions: Vec<super::decisions::ExecutionRecord>,
+    /// Sensitive items awaiting local confirmation (#194). No timeout ever
+    /// deletes these; only an explicit local resolution changes them.
+    #[serde(default)]
+    pub(crate) pending_notifications: Vec<super::decisions::StoredPendingNotification>,
+    /// User-only trust policy rules (#194). Written only by GUI commands;
+    /// the MCP surface exposes no write operation for this setting.
+    #[serde(default)]
+    pub(crate) trust_rules: Vec<super::decisions::TrustRule>,
+    /// Current plan version per job (#194): starts at 1 on completion and
+    /// bumps on every recorded decision submission, local resolution, and
+    /// completed execution.
+    #[serde(default)]
+    pub(crate) plan_versions: Vec<super::decisions::PlanVersionRecord>,
 }
 
 /// Bounded terminal-write attempts by a worker before it releases
@@ -123,7 +153,7 @@ fn bounded_lock_deadline(lock_deadline: Option<Instant>) -> Instant {
 #[derive(Debug)]
 pub(crate) enum Backend {
     File(PathBuf),
-    Memory(Mutex<JobsState>),
+    Memory(Box<Mutex<JobsState>>),
     Unconfigured,
 }
 
@@ -157,7 +187,7 @@ impl JobStore {
 
     /// Create an in-memory store (unit tests only; not durable).
     pub fn new_in_memory() -> Self {
-        Self::fresh(Backend::Memory(Mutex::new(JobsState::default())))
+        Self::fresh(Backend::Memory(Box::new(Mutex::new(JobsState::default()))))
     }
 
     /// Create a store with no durable backing: operations fail closed.
@@ -272,6 +302,28 @@ impl JobStore {
             event: event.to_string(),
             job_id: job.job_id.clone(),
             pairing_id: job.pairing_id.clone(),
+            item_id: None,
+            outcome: None,
+        });
+    }
+
+    /// Append one audit event (decision/execution paths, #194).
+    pub(crate) fn record_event(
+        state: &mut JobsState,
+        now: u64,
+        event: &str,
+        job_id: &str,
+        pairing_id: &str,
+        item_id: Option<&str>,
+        outcome: Option<String>,
+    ) {
+        state.audit.push(JobAuditEvent {
+            ts_unix_secs: now,
+            event: event.to_string(),
+            job_id: job_id.to_string(),
+            pairing_id: pairing_id.to_string(),
+            item_id: item_id.map(str::to_string),
+            outcome,
         });
     }
 
@@ -1089,6 +1141,9 @@ mod tests {
                 reason_codes: vec!["eligible".to_string()],
                 eligible: true,
                 local_path: "fixture.tmp".to_string(),
+                target_root: String::new(),
+                mtime_unix_secs: None,
+                file_identity: None,
             }],
         }
     }

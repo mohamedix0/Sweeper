@@ -76,7 +76,8 @@ function JobEntry(props: {
       <span>
         {job.completedTargets}/{job.totalTargets} targets
       </span>{' '}
-      <span>{job.scannedItems} items scanned</span>
+      <span>{job.scannedItems} items scanned</span>{' '}
+      <span>plan v{job.planVersion}</span>
       {job.failureReason ? <span> ({job.failureReason})</span> : null}
       {isActive(job) ? (
         <>

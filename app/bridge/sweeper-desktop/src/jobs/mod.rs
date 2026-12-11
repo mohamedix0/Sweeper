@@ -30,6 +30,8 @@
 //! `singleton` (daemon exclusivity guard), and `projection` (minimized
 //! wire shapes). The public surface below is re-exported unchanged.
 
+mod decisions;
+mod execution;
 mod items;
 mod model;
 mod pending;
@@ -38,17 +40,32 @@ mod projection;
 mod singleton;
 mod store;
 
+pub use decisions::{
+    agent_approval_sufficient, effective_decision, ClaimExecutionParams, CompleteExecutionParams,
+    DecisionContext, DecisionError, DecisionKind, DecisionSource, DecisionSubmissionResult,
+    EffectiveDecision, ExecutionClaim, ExecutionRecord, ExecutionState, ItemDecisionInput,
+    ItemDecisionOutcome, ItemExecutionResult, ItemOutcomeStatus, PendingStatus, PlanVersionRecord,
+    StoredItemDecision, StoredPendingNotification, SubmitDecisionsParams, TrustRule,
+    LOCAL_USER_PAIRING_ID,
+};
+pub use execution::{
+    execute_plan, production_clean_runner, production_clean_runner_with_journal, CleanRunner,
+    ExecutePlanParams, PlanExecution,
+};
 pub(crate) use model::next_report_cursor;
 pub use model::{
     CancelJobRequest, CategorySummary, CreateJobParams, FinishJobParams, JobError, JobOutcome,
-    JobProgress, JobStatus, ReportPage, ReportPageQuery, StoredJob, StoredReportItem,
-    DEFAULT_REPORT_LIMIT, MAX_REPORT_LIMIT,
+    JobProgress, JobStatus, ReportPage, ReportPageQuery, StoredFileIdentity, StoredJob,
+    StoredReportItem, DEFAULT_REPORT_LIMIT, MAX_REPORT_LIMIT,
 };
 pub use profile::{
     config_fingerprint, configured_system_drive_anchor_path, effective_settings,
     effective_settings_with_system_anchor, profile_by_name, resolve_system_drive_anchor_path,
     ScanProfile, SCAN_PROFILES,
 };
-pub use projection::{job_json, minimized_item_json};
+pub use projection::{
+    decision_submission_json, item_execution_json, job_json, minimized_item_json,
+    plan_execution_json, plan_version_json, trust_rule_json,
+};
 pub use singleton::DaemonSingletonGuard;
 pub use store::JobStore;

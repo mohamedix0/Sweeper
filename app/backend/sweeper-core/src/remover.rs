@@ -13,7 +13,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use sweeper_knowledge::Risk;
-use sweeper_winfs::{self, FileIdentity, WinfsError};
+use sweeper_winfs::{self, WinfsError};
+
+/// Filesystem identity (volume serial + file index) reconstructed by bridge
+/// layers from scan-time records for moment-of-deletion binding. Re-exported
+/// here so the bridge never depends on `sweeper-winfs` directly (ADR 0002).
+pub use sweeper_winfs::FileIdentity;
 
 use crate::journal::{self, JournalError, JournalWriter};
 use crate::paths::CanonicalPath;

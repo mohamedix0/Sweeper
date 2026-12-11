@@ -292,6 +292,46 @@ impl JobStore {
         collect_items_page(reader.lines(), window, expected_rows, lock_deadline)
     }
 
+    /// Load EVERY item of one completed job for decision/execution
+    /// validation (#194). Callers invoke this inside the locked state
+    /// transaction after proving ownership from metadata, so the items
+    /// file (immutable once completion commits) is read under the same
+    /// lock that guards the metadata mutation. A retained (unflushed)
+    /// completion serves its in-memory items; a memory backend clones its
+    /// staged items; a file backend streams the whole NDJSON file. Any
+    /// unreadable/malformed line fails closed as `PersistFailed`.
+    pub(crate) fn load_all_items_from_state(
+        &self,
+        state: &JobsState,
+        job_id: &str,
+    ) -> Result<Vec<StoredReportItem>, JobError> {
+        if let Some(pending) = self.pending_terminal(job_id) {
+            if let crate::jobs::JobOutcome::Completed { items, .. } = &pending.outcome {
+                return Ok(items.clone());
+            }
+            return Ok(Vec::new());
+        }
+        match &self.backend {
+            Backend::File(path) => {
+                let Some(items_path) = Self::items_path_for(path, job_id) else {
+                    return Err(JobError::PersistFailed);
+                };
+                let text =
+                    std::fs::read_to_string(&items_path).map_err(|_| JobError::PersistFailed)?;
+                let mut items = Vec::new();
+                for line in text.lines() {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    items.push(serde_json::from_str(line).map_err(|_| JobError::PersistFailed)?);
+                }
+                Ok(items)
+            }
+            Backend::Memory(_) => Ok(state.items_by_job.get(job_id).cloned().unwrap_or_default()),
+            Backend::Unconfigured => Err(JobError::PersistFailed),
+        }
+    }
+
     /// One bounded report page for a job: metadata plus only the requested
     /// slice `[offset, offset + limit)` of its per-job items (streamed
     /// from that job's NDJSON items file alone, or from a retained
@@ -568,6 +608,9 @@ mod tests {
             reason_codes: vec!["eligible".to_string()],
             eligible: true,
             local_path: "fixture.tmp".to_string(),
+            target_root: String::new(),
+            mtime_unix_secs: None,
+            file_identity: None,
         }
     }
 

@@ -22,13 +22,27 @@ pub const MAX_REPORT_LIMIT: u32 = crate::jobs::MAX_REPORT_LIMIT as u32;
 /// the jobs model).
 pub const DEFAULT_REPORT_LIMIT: u32 = crate::jobs::DEFAULT_REPORT_LIMIT as u32;
 
-fn map_error(err: JobError) -> ContractError {
+pub(crate) fn map_error(err: JobError) -> ContractError {
     match err {
         JobError::NotFound => ContractError::NotFound {
             reason: "scan job not found".into(),
         },
         JobError::InvalidInput => ContractError::InvalidInput {
-            reason: "invalid limit".into(),
+            reason: "invalid input".into(),
+        },
+        JobError::StalePlan { current_version } => ContractError::InvalidInput {
+            reason: format!(
+                "stale plan: current plan version is {current_version}; re-read the report and resubmit"
+            ),
+        },
+        JobError::IdempotencyConflict => ContractError::InvalidInput {
+            reason: "idempotency key already used with a different request".into(),
+        },
+        JobError::ExecutionInProgress => ContractError::InvalidInput {
+            reason: "execution already in progress for this plan".into(),
+        },
+        JobError::JobNotCompleted => ContractError::InvalidInput {
+            reason: "scan job is not completed".into(),
         },
         JobError::PersistFailed => ContractError::Internal {
             reason: "failed to persist scan jobs".into(),
@@ -50,7 +64,8 @@ fn status_dto(status: JobStatus) -> ScanJobStatusDto {
     }
 }
 
-fn job_dto(job: &StoredJob) -> ScanJobDto {
+/// Job DTO with the job's current plan version (#194).
+fn job_dto_with_version(job: &StoredJob, plan_version: u64) -> ScanJobDto {
     ScanJobDto {
         job_id: job.job_id.clone(),
         principal_name: job.principal_name.clone(),
@@ -69,6 +84,7 @@ fn job_dto(job: &StoredJob) -> ScanJobDto {
         total_item_count: U64String(job.total_item_count),
         total_skipped_count: U64String(job.total_skipped_count),
         total_size_bytes: U64String(job.total_size_bytes),
+        plan_version: U64String(plan_version),
         categories: job
             .categories
             .iter()
@@ -90,7 +106,14 @@ pub fn list_scan_jobs<C: Clock>(state: &AppState<C>) -> Result<Vec<ScanJobDto>, 
     state
         .jobs
         .list()
-        .map(|jobs| jobs.iter().map(job_dto).collect())
+        .map(|jobs| {
+            jobs.iter()
+                .map(|job| {
+                    let version = state.jobs.plan_version(&job.job_id).unwrap_or(0);
+                    job_dto_with_version(job, version)
+                })
+                .collect()
+        })
         .map_err(map_error)
 }
 
@@ -173,7 +196,8 @@ pub fn cancel_scan_job<C: Clock>(
         .jobs
         .request_cancel(&job_id, None, now)
         .map_err(map_error)?;
-    Ok(job_dto(&job))
+    let version = state.jobs.plan_version(&job.job_id).unwrap_or(0);
+    Ok(job_dto_with_version(&job, version))
 }
 
 #[cfg(test)]
@@ -305,6 +329,9 @@ mod tests {
             reason_codes: Vec::new(),
             eligible: true,
             local_path: "fixture.tmp".to_string(),
+            target_root: String::new(),
+            mtime_unix_secs: None,
+            file_identity: None,
         };
         assert_eq!(
             crate::jobs::minimized_item_json(&item)["risk"],
@@ -318,7 +345,7 @@ mod tests {
     fn every_risk_variant_maps_identically_on_gui_and_mcp_paths() {
         let cases = risk_cases();
         let job = job_with_all_risk_categories(&cases);
-        let gui = job_dto(&job);
+        let gui = job_dto_with_version(&job, 0);
         let mcp = crate::jobs::job_json(&job, false);
         for (index, case) in cases.iter().enumerate() {
             let ctx = RiskAssertions {

@@ -25,6 +25,7 @@ function makeJob(overrides: Partial<ScanJob> = {}): ScanJob {
     totalItemCount: '0',
     totalSkippedCount: '0',
     totalSizeBytes: '0',
+    planVersion: '1',
     categories: [],
     ...overrides,
   };

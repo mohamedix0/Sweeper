@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { formatContractError, type CreatePairingResult, type Pairing, type SweeperClient } from '../api/client';
 import { AgentScanJobs } from './AgentScanJobs';
+import { NotificationCenter } from './NotificationCenter';
+import { TrustPolicyMatrix } from './TrustPolicyMatrix';
 
 // Mirrors the backend cap (pairing.rs MAX_PAIRING_NAME_CHARS): the name is
 // trimmed, then counted in Unicode code points — not UTF-16 code units — so
@@ -217,6 +219,8 @@ export function PairingView(props: { client: SweeperClient }) {
       )}
 
       <AgentScanJobs client={client} />
+      <TrustPolicyMatrix client={client} />
+      <NotificationCenter client={client} />
     </section>
   );
 }

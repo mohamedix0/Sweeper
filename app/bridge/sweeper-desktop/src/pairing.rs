@@ -31,11 +31,18 @@ use sweeper_contract::{PairingDto, PairingStatusDto, U64String};
 /// lifetime convention in the implementation plan).
 pub const PAIRING_CODE_TTL_SECS: u64 = 600;
 
-/// Scopes granted to a newly created pairing: `status` (#192) plus the
-/// profile-scan scopes (#193). Scopes are stored server-side per pairing,
-/// so pairings created before #193 keep exactly their stored scopes and
-/// stay unauthorized for profile scans until re-paired.
-pub const TRACER_SCOPES: [&str; 3] = ["status", "scan:full", "scan:developer-caches"];
+/// Scopes granted to a newly created pairing: `status` (#192), the
+/// profile-scan scopes (#193), and the decision/execution scopes (#194).
+/// Scopes are stored server-side per pairing, so pairings created before
+/// #193/#194 keep exactly their stored scopes and stay unauthorized for
+/// the newer operations until re-paired.
+pub const TRACER_SCOPES: [&str; 5] = [
+    "status",
+    "scan:full",
+    "scan:developer-caches",
+    "decisions",
+    "execute",
+];
 
 /// Maximum pairing-name length in characters (after trimming).
 pub const MAX_PAIRING_NAME_CHARS: usize = 128;

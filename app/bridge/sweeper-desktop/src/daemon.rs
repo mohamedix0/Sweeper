@@ -7,7 +7,9 @@
 //! foreign `Origin` header is rejected (DNS-rebinding defence), and every
 //! tool call requires a bearer credential minted at redemption. Client
 //! self-descriptions (`clientInfo`) are never consulted for authorization.
-//! This tracer adds no deletion capability of any kind.
+//! #194 adds decision submission and plan execution: agent approval is
+//! input to the user-only trust policy, never a bypass of the safety
+//! kernel, and there is no MCP write operation for the trust policy.
 //!
 //! Organization (one responsibility per submodule): `service` holds the
 //! transport-independent pairing/authentication logic, `mcp` the JSON-RPC
@@ -27,9 +29,9 @@ mod service;
 pub use server::{serve, spawn_loopback};
 pub use service::{
     configured_settings_provider, production_scan_runner, production_system_anchor_provider,
-    production_thread_spawner, settings_provider_for_path, DaemonService, JobComponents,
-    JobStartError, ScanReportPageRequest, ScanRunner, SettingsProvider, SystemAnchorProvider,
-    ThreadSpawner,
+    production_thread_spawner, settings_provider_for_path, DaemonService, DecisionServiceError,
+    ExecutePlanRequest, JobComponents, JobStartError, ScanReportPageRequest, ScanRunner,
+    SettingsProvider, SubmitDecisionsRequest, SystemAnchorProvider, ThreadSpawner,
 };
 
 /// The single MCP protocol revision the tracer negotiates.
@@ -44,14 +46,24 @@ pub const GET_JOB_TOOL: &str = "sweeper_get_scan_job";
 pub const GET_REPORT_TOOL: &str = "sweeper_get_scan_report";
 /// MCP tool name to cancel a running scan job (#193).
 pub const CANCEL_JOB_TOOL: &str = "sweeper_cancel_scan_job";
+/// MCP tool name to submit per-item decisions for a plan (#194).
+pub const SUBMIT_DECISIONS_TOOL: &str = "sweeper_submit_decisions";
+/// MCP tool name to execute an approved plan (#194).
+pub const EXECUTE_PLAN_TOOL: &str = "sweeper_execute_plan";
+/// MCP tool name to read the caller's effective permissions (#194). Read-only:
+/// there is intentionally NO MCP write operation for the trust policy.
+pub const EFFECTIVE_PERMISSIONS_TOOL: &str = "sweeper_get_effective_permissions";
 
 /// Every MCP tool name the daemon dispatches (discovery + auth routing).
-pub const KNOWN_TOOLS: [&str; 5] = [
+pub const KNOWN_TOOLS: [&str; 8] = [
     STATUS_TOOL,
     START_SCAN_TOOL,
     GET_JOB_TOOL,
     GET_REPORT_TOOL,
     CANCEL_JOB_TOOL,
+    SUBMIT_DECISIONS_TOOL,
+    EXECUTE_PLAN_TOOL,
+    EFFECTIVE_PERMISSIONS_TOOL,
 ];
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;

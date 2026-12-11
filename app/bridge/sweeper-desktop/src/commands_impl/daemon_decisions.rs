@@ -1,0 +1,237 @@
+//! GUI decision/trust/execution commands (#194): the user-only trust
+//! policy matrix, the notification center for sensitive approvals, and
+//! local plan execution. All state goes through the shared
+//! [`crate::jobs::JobStore`] the daemon writes. No command accepts a
+//! path; handles, plan versions, and idempotency keys only. The trust
+//! policy is writable HERE (local GUI user) and nowhere over MCP.
+
+use std::collections::HashMap;
+
+use sweeper_contract::{
+    ContractError, PendingNotificationDto, PlanExecutionDto, PlanExecutionItemDto, TrustRuleDto,
+    U64String,
+};
+
+use crate::clock::Clock;
+use crate::jobs::{
+    effective_settings_with_system_anchor, execute_plan, production_clean_runner, profile_by_name,
+    ExecutePlanParams, TrustRule,
+};
+use crate::AppState;
+
+use super::daemon_jobs::map_error;
+use super::shared::lock_state_error;
+
+fn pairing_names<C: Clock>(state: &AppState<C>) -> HashMap<String, String> {
+    match state.pairings.list(state.clock.now_unix_secs()) {
+        Ok(pairings) => pairings
+            .into_iter()
+            .map(|pairing| (pairing.pairing_id, pairing.name))
+            .collect(),
+        Err(_) => HashMap::new(),
+    }
+}
+
+fn rule_dto(rule: &TrustRule, names: &HashMap<String, String>) -> TrustRuleDto {
+    TrustRuleDto {
+        pairing_id: rule.pairing_id.clone(),
+        principal_name: names.get(&rule.pairing_id).cloned().unwrap_or_default(),
+        category: rule.category.clone(),
+        risk: rule.risk.clone(),
+        scope: rule.scope.clone(),
+        agent_approval_sufficient: rule.agent_approval_sufficient,
+    }
+}
+
+fn rules_with_names<C: Clock>(state: &AppState<C>, rules: &[TrustRule]) -> Vec<TrustRuleDto> {
+    let names = pairing_names(state);
+    rules.iter().map(|rule| rule_dto(rule, &names)).collect()
+}
+
+/// `get_trust_policy` implementation: every rule (GUI matrix). Names are
+/// display joins only; authorization reads ids server-side.
+pub fn get_trust_policy<C: Clock>(state: &AppState<C>) -> Result<Vec<TrustRuleDto>, ContractError> {
+    let rules = state.jobs.trust_rules().map_err(map_error)?;
+    Ok(rules_with_names(state, &rules))
+}
+
+/// `update_trust_policy` implementation: GUI-only write of the whole
+/// matrix. Every rule must name an existing pairing; duplicate
+/// (principal, category, risk, scope) rows keep the last entry.
+pub fn update_trust_policy<C: Clock>(
+    state: &AppState<C>,
+    rules: Vec<TrustRuleDto>,
+) -> Result<Vec<TrustRuleDto>, ContractError> {
+    let now = state.clock.now_unix_secs();
+    let pairings = state
+        .pairings
+        .list(now)
+        .map_err(|_| ContractError::Internal {
+            reason: "failed to read pairings".into(),
+        })?;
+    let known: std::collections::HashSet<&str> = pairings
+        .iter()
+        .map(|pairing| pairing.pairing_id.as_str())
+        .collect();
+    let mut deduped: Vec<TrustRule> = Vec::with_capacity(rules.len());
+    for dto in rules {
+        if !known.contains(dto.pairing_id.as_str()) {
+            return Err(ContractError::InvalidInput {
+                reason: "trust rule names an unknown pairing".into(),
+            });
+        }
+        let rule = TrustRule {
+            pairing_id: dto.pairing_id,
+            category: dto.category,
+            risk: dto.risk,
+            scope: dto.scope,
+            agent_approval_sufficient: dto.agent_approval_sufficient,
+        };
+        if let Some(existing) = deduped.iter_mut().find(|existing| {
+            existing.pairing_id == rule.pairing_id
+                && existing.category == rule.category
+                && existing.risk == rule.risk
+                && existing.scope == rule.scope
+        }) {
+            existing.agent_approval_sufficient = rule.agent_approval_sufficient;
+        } else {
+            deduped.push(rule);
+        }
+    }
+    let saved = state
+        .jobs
+        .replace_trust_rules(deduped, now)
+        .map_err(map_error)?;
+    Ok(rules_with_names(state, &saved))
+}
+
+fn pending_dto(pending: &crate::jobs::StoredPendingNotification) -> PendingNotificationDto {
+    PendingNotificationDto {
+        notification_id: pending.notification_id.clone(),
+        job_id: pending.job_id.clone(),
+        item_id: pending.item_id.clone(),
+        pairing_id: pending.pairing_id.clone(),
+        principal_name: pending.principal_name.clone(),
+        category: pending.category.clone(),
+        label: pending.label.clone(),
+        risk: crate::session::risk_to_dto(pending.risk),
+        reason: pending.reason.clone(),
+        status: pending.status.label().to_string(),
+        created_at_unix_secs: U64String(pending.created_at_unix_secs),
+    }
+}
+
+/// `list_pending_notifications` implementation: the notification center.
+/// Pending items are never deleted by timeout; this list only changes on
+/// explicit local resolution.
+pub fn list_pending_notifications<C: Clock>(
+    state: &AppState<C>,
+) -> Result<Vec<PendingNotificationDto>, ContractError> {
+    let pending = state.jobs.list_pending_notifications().map_err(map_error)?;
+    Ok(pending.iter().map(pending_dto).collect())
+}
+
+/// `resolve_pending_notification` implementation: local approve (then
+/// sufficient for execution) or local reject (a hold that wins).
+pub fn resolve_pending_notification<C: Clock>(
+    state: &AppState<C>,
+    notification_id: String,
+    approve: bool,
+) -> Result<PendingNotificationDto, ContractError> {
+    let resolved = state
+        .jobs
+        .resolve_pending_notification(&notification_id, approve, state.clock.now_unix_secs())
+        .map_err(map_error)?;
+    Ok(pending_dto(&resolved))
+}
+
+/// `execute_scan_job_plan` implementation: execute a plan locally (the
+/// local GUI user is the confirmation authority). Honors the same clean
+/// gate and e2e read-only kill-switch as `execute_clean`, revalidates
+/// everything at execution time, and records per-item outcomes.
+pub fn execute_scan_job_plan<C: Clock>(
+    state: &AppState<C>,
+    job_id: String,
+    plan_version: String,
+    idempotency_key: String,
+) -> Result<PlanExecutionDto, ContractError> {
+    if std::env::var_os("SWEEPER_E2E_READ_ONLY").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        return Err(ContractError::Internal {
+            reason: "Clean is disabled while SWEEPER_E2E_READ_ONLY=1 is active".into(),
+        });
+    }
+    let _clean_guard = state
+        .clean_gate
+        .enter()
+        .ok_or_else(|| ContractError::Internal {
+            reason: "Clean is unavailable while an elevation restart is in progress".into(),
+        })?;
+    let expected: u64 = plan_version
+        .trim()
+        .parse()
+        .map_err(|_| ContractError::InvalidInput {
+            reason: "invalid plan version".into(),
+        })?;
+    let job = state.jobs.get(&job_id, None).map_err(map_error)?;
+    let raw_settings = {
+        let settings = state.settings.lock().map_err(|_| lock_state_error())?;
+        settings.core()
+    };
+    let settings = match profile_by_name(&job.profile) {
+        Some(profile) => effective_settings_with_system_anchor(
+            profile,
+            &raw_settings,
+            crate::jobs::configured_system_drive_anchor_path(),
+        ),
+        None => raw_settings,
+    };
+    let runner = production_clean_runner();
+    let execution = execute_plan(
+        &state.jobs,
+        ExecutePlanParams {
+            job_id: &job_id,
+            pairing_id: None,
+            expected_plan_version: expected,
+            idempotency_key: &idempotency_key,
+            now_unix_secs: state.clock.now_unix_secs(),
+            lock_deadline: None,
+            settings,
+            runner: &runner,
+            journal_base_dir: None,
+        },
+    )
+    .map_err(map_error)?;
+    Ok(PlanExecutionDto {
+        job_id: execution.job_id.clone(),
+        plan_version: U64String(execution.plan_version),
+        idempotency_key: execution.idempotency_key.clone(),
+        replayed: execution.replayed,
+        results: execution
+            .results
+            .iter()
+            .map(|result| PlanExecutionItemDto {
+                item_id: result.item_id.clone(),
+                status: result.status.label().to_string(),
+                reason: result.reason.clone(),
+            })
+            .collect(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::jobs::JobError;
+
+    #[test]
+    fn stale_plan_maps_to_actionable_invalid_input() {
+        let mapped = map_error(JobError::StalePlan { current_version: 7 });
+        assert_eq!(
+            mapped,
+            ContractError::InvalidInput {
+                reason: "stale plan: current plan version is 7; re-read the report and resubmit"
+                    .into()
+            }
+        );
+    }
+}

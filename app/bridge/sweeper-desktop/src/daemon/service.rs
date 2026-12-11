@@ -17,9 +17,12 @@ use sweeper_core::settings::SweeperSettings;
 
 use crate::clock::Clock;
 use crate::jobs::{
-    config_fingerprint, effective_settings_with_system_anchor, job_json, minimized_item_json,
-    profile_by_name, CancelJobRequest, CategorySummary, CreateJobParams, FinishJobParams, JobError,
-    JobOutcome, JobProgress, JobStore, ReportPageQuery, StoredReportItem,
+    config_fingerprint, decision_submission_json, effective_settings_with_system_anchor,
+    execute_plan, job_json, minimized_item_json, plan_execution_json, production_clean_runner,
+    profile_by_name, trust_rule_json, CancelJobRequest, CategorySummary, CleanRunner,
+    CreateJobParams, ExecutePlanParams, FinishJobParams, ItemDecisionInput, JobError, JobOutcome,
+    JobProgress, JobStore, PlanExecution, ReportPageQuery, StoredFileIdentity, StoredJob,
+    StoredReportItem,
 };
 use crate::pairing::{AuthenticatedPrincipal, PairingError, PairingStore};
 
@@ -132,6 +135,47 @@ pub struct JobComponents {
     pub system_anchor_provider: SystemAnchorProvider,
 }
 
+/// Request to submit per-item decisions for one owned completed plan (#194).
+pub struct SubmitDecisionsRequest<'a> {
+    /// Durable job (plan) handle.
+    pub job_id: &'a str,
+    /// Plan version the caller observed.
+    pub expected_plan_version: u64,
+    /// Client idempotency key.
+    pub idempotency_key: &'a str,
+    /// Per-item decisions (approve/reject/defer by opaque item id).
+    pub decisions: Vec<ItemDecisionInput>,
+    /// Original MCP connection deadline bounding store lock waits.
+    pub lock_deadline: Instant,
+}
+
+/// Request to execute one owned, decided plan (#194).
+pub struct ExecutePlanRequest<'a> {
+    /// Durable job (plan) handle.
+    pub job_id: &'a str,
+    /// Plan version the caller observed.
+    pub expected_plan_version: u64,
+    /// Client idempotency key for the execution.
+    pub idempotency_key: &'a str,
+    /// Original MCP connection deadline bounding store lock waits.
+    pub lock_deadline: Instant,
+}
+
+/// Why a decision/execution service operation failed (fixed categories).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecisionServiceError {
+    /// The principal lacks the required scope (`decisions`/`execute`).
+    InsufficientScope,
+    /// Store-level failure (stale plan, conflict, not found, ...).
+    Job(JobError),
+}
+
+impl From<JobError> for DecisionServiceError {
+    fn from(error: JobError) -> Self {
+        Self::Job(error)
+    }
+}
+
 /// Request for one minimized, paginated report page of an owned job.
 pub struct ScanReportPageRequest<'a> {
     /// Authenticated principal owning the job.
@@ -158,6 +202,7 @@ pub struct DaemonService<C: Clock> {
     settings_provider: SettingsProvider,
     spawner: ThreadSpawner,
     system_anchor_provider: SystemAnchorProvider,
+    clean_runner: CleanRunner,
     cancels: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
 }
 
@@ -202,8 +247,16 @@ impl<C: Clock> DaemonService<C> {
             settings_provider,
             spawner,
             system_anchor_provider,
+            clean_runner: production_clean_runner(),
             cancels: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Override the plan-execution removal seam (tests inject a fake
+    /// runner; production uses the handle-based remover). Consuming builder.
+    pub fn with_clean_runner(mut self, runner: CleanRunner) -> Self {
+        self.clean_runner = runner;
+        self
     }
 
     /// The durable job store behind this service.
@@ -321,7 +374,9 @@ impl<C: Clock> DaemonService<C> {
             Some(&principal.pairing_id),
             Some(lock_deadline),
         )?;
-        Ok(job_json(&job, false))
+        let mut value = job_json(&job, false);
+        value["plan_version"] = json!(self.jobs.plan_version(&job.job_id).unwrap_or(0));
+        Ok(value)
     }
 
     /// One minimized, paginated report page for an owned job.
@@ -348,6 +403,7 @@ impl<C: Clock> DaemonService<C> {
         Ok(json!({
             "job_id": page.job.job_id,
             "status": page.job.status.label(),
+            "plan_version": self.jobs.plan_version(&page.job.job_id).unwrap_or(0),
             "items": items,
             "next_cursor": next_cursor,
             "total_item_count": page.total_item_count.to_string(),
@@ -371,6 +427,102 @@ impl<C: Clock> DaemonService<C> {
         })?;
         self.signal_cancel(job_id);
         Ok(job_json(&job, false))
+    }
+
+    /// The caller's effective permissions (#194): scopes plus the trust
+    /// rules applying to this principal. Read-only — there is intentionally
+    /// no MCP write operation for the user-only trust policy.
+    pub fn effective_permissions(
+        &self,
+        principal: &AuthenticatedPrincipal,
+    ) -> Result<Value, JobError> {
+        let rules = self.jobs.trust_rules()?;
+        let mine: Vec<Value> = rules
+            .iter()
+            .filter(|rule| rule.pairing_id == principal.pairing_id)
+            .map(trust_rule_json)
+            .collect();
+        Ok(json!({
+            "principal_name": principal.principal_name,
+            "pairing_id": principal.pairing_id,
+            "scopes": principal.scopes,
+            "trust_rules": mine,
+        }))
+    }
+
+    /// Submit per-item approve/reject/defer decisions for an owned plan.
+    /// Requires the `decisions` scope, the current plan version, and an
+    /// idempotency key; replays return the recorded result.
+    pub fn submit_decisions(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        request: SubmitDecisionsRequest<'_>,
+    ) -> Result<Value, DecisionServiceError> {
+        if !principal.scopes.iter().any(|scope| scope == "decisions") {
+            return Err(DecisionServiceError::InsufficientScope);
+        }
+        let result = self
+            .jobs
+            .submit_decisions(crate::jobs::SubmitDecisionsParams {
+                job_id: request.job_id,
+                pairing_id: &principal.pairing_id,
+                principal_name: &principal.principal_name,
+                expected_plan_version: request.expected_plan_version,
+                idempotency_key: request.idempotency_key,
+                decisions: request.decisions,
+                now_unix_secs: self.clock.now_unix_secs(),
+                lock_deadline: Some(request.lock_deadline),
+            })?;
+        Ok(decision_submission_json(&result))
+    }
+
+    /// Execute an owned, decided plan through the handle-based remover.
+    /// Requires the `execute` scope; execution revalidates scope,
+    /// classification, filesystem identity, Protected Paths, Link Points,
+    /// cloud placeholders, and Minimum Age before any removal.
+    pub fn execute_plan(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        request: ExecutePlanRequest<'_>,
+    ) -> Result<Value, DecisionServiceError> {
+        if !principal.scopes.iter().any(|scope| scope == "execute") {
+            return Err(DecisionServiceError::InsufficientScope);
+        }
+        let job = self.jobs.get_with_deadline(
+            request.job_id,
+            Some(&principal.pairing_id),
+            Some(request.lock_deadline),
+        )?;
+        let settings = self.effective_execution_settings(&job);
+        let execution: PlanExecution = execute_plan(
+            &self.jobs,
+            ExecutePlanParams {
+                job_id: request.job_id,
+                pairing_id: Some(&principal.pairing_id),
+                expected_plan_version: request.expected_plan_version,
+                idempotency_key: request.idempotency_key,
+                now_unix_secs: self.clock.now_unix_secs(),
+                lock_deadline: Some(request.lock_deadline),
+                settings,
+                runner: &self.clean_runner,
+                journal_base_dir: None,
+            },
+        )?;
+        Ok(plan_execution_json(&execution))
+    }
+
+    /// Profile-effective settings for execution, sampled fresh: Minimum
+    /// Age and tier toggles are re-read at execution time.
+    fn effective_execution_settings(&self, job: &StoredJob) -> SweeperSettings {
+        let raw = (self.settings_provider)();
+        match profile_by_name(&job.profile) {
+            Some(profile) => effective_settings_with_system_anchor(
+                profile,
+                &raw,
+                (self.system_anchor_provider)(),
+            ),
+            None => raw,
+        }
     }
 
     fn signal_cancel(&self, job_id: &str) {
@@ -686,10 +838,41 @@ fn completed_report(report: &ScanReport) -> CompletedReport {
                 reason_codes: item_reason_codes(item.age_eligible),
                 eligible: item.age_eligible,
                 local_path: item.path.clone(),
+                target_root: containing_target_root(target, &item.path),
+                mtime_unix_secs: Some(item.mtime_unix_secs),
+                file_identity: item.file_identity.map(|identity| StoredFileIdentity {
+                    volume_serial: identity.volume_serial,
+                    file_index: identity.file_index,
+                }),
             });
         }
     }
     CompletedReport { categories, items }
+}
+
+/// Deepest resolved target root containing `item_path` (segment-aware,
+/// case-insensitive via `CanonicalPath`); empty when none contains it, in
+/// which case execution later skips the item fail-closed.
+fn containing_target_root(
+    target: &sweeper_core::scanner::TargetScanResult,
+    item_path: &str,
+) -> String {
+    let Ok(item) = sweeper_core::paths::CanonicalPath::parse_lexical(item_path) else {
+        return String::new();
+    };
+    let mut best: Option<(usize, &str)> = None;
+    for root_str in &target.resolved_paths {
+        let Ok(root) = sweeper_core::paths::CanonicalPath::parse_lexical(root_str) else {
+            continue;
+        };
+        if root.is_self_or_ancestor_of(&item) {
+            let depth = root.segment_count();
+            if best.is_none_or(|(best_depth, _)| depth > best_depth) {
+                best = Some((depth, root_str));
+            }
+        }
+    }
+    best.map(|(_, root)| root.to_string()).unwrap_or_default()
 }
 
 fn opaque_item_id(
@@ -1530,5 +1713,178 @@ mod tests {
             crate::jobs::JobStatus::Cancelled,
             "job must land Cancelled"
         );
+    }
+
+    // ---- #194 decisions/trust/execution service tests ----
+
+    fn decision_service(jobs: &Arc<JobStore>) -> DaemonService<crate::clock::FixedClock> {
+        DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(2000),
+            JobComponents {
+                jobs: Arc::clone(jobs),
+                runner: production_scan_runner(),
+                settings_provider: Arc::new(SweeperSettings::default),
+                spawner: production_thread_spawner(),
+                system_anchor_provider: Arc::new(|| None),
+            },
+        )
+    }
+
+    fn decision_principal(scopes: &[&str]) -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            principal_name: "Host".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            scopes: scopes.iter().map(|scope| scope.to_string()).collect(),
+        }
+    }
+
+    fn completed_plan_job(jobs: &JobStore) -> String {
+        let (job, _) = jobs
+            .create_or_existing(CreateJobParams {
+                pairing_id: "pairing-1".to_string(),
+                principal_name: "Host".to_string(),
+                profile: profile_by_name("full").expect("full profile"),
+                fingerprint: config_fingerprint("full", &SweeperSettings::default()),
+                now_unix_secs: 1000,
+            })
+            .expect("create job");
+        jobs.mark_running(&job.job_id, 1000).expect("running");
+        jobs.finish(FinishJobParams {
+            job_id: &job.job_id,
+            outcome: JobOutcome::Completed {
+                categories: Vec::new(),
+                items: vec![StoredReportItem {
+                    item_id: "item-1".to_string(),
+                    category: "user-temp".to_string(),
+                    label: "Temp".to_string(),
+                    risk: sweeper_core::Risk::Safe,
+                    size_bytes: 10,
+                    reason_codes: vec!["eligible".to_string()],
+                    eligible: true,
+                    local_path: "fixture.tmp".to_string(),
+                    target_root: "root".to_string(),
+                    mtime_unix_secs: None,
+                    file_identity: None,
+                }],
+            },
+            progress: JobProgress::default(),
+            now_unix_secs: 1001,
+        })
+        .expect("finish");
+        job.job_id
+    }
+
+    fn submit_request<'a>(
+        job_id: &'a str,
+        version: u64,
+        key: &'a str,
+        deadline: Instant,
+    ) -> SubmitDecisionsRequest<'a> {
+        SubmitDecisionsRequest {
+            job_id,
+            expected_plan_version: version,
+            idempotency_key: key,
+            decisions: vec![ItemDecisionInput {
+                item_id: "item-1".to_string(),
+                decision: crate::jobs::DecisionKind::Approve,
+            }],
+            lock_deadline: deadline,
+        }
+    }
+
+    #[test]
+    fn submit_decisions_requires_decisions_scope() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let service = decision_service(&jobs);
+        let job_id = completed_plan_job(&jobs);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let lacking = decision_principal(&["status", "execute"]);
+        let err = service
+            .submit_decisions(&lacking, submit_request(&job_id, 1, "k1", deadline))
+            .unwrap_err();
+        assert_eq!(err, DecisionServiceError::InsufficientScope);
+
+        let allowed = decision_principal(&["decisions"]);
+        let ok = service
+            .submit_decisions(&allowed, submit_request(&job_id, 1, "k1", deadline))
+            .expect("submit with scope");
+        assert_eq!(ok["plan_version"], 2);
+        assert_eq!(ok["replayed"], false);
+    }
+
+    #[test]
+    fn execute_plan_requires_execute_scope_and_stale_plan_is_actionable() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let service = decision_service(&jobs);
+        let job_id = completed_plan_job(&jobs);
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let submitter = decision_principal(&["decisions"]);
+        service
+            .submit_decisions(&submitter, submit_request(&job_id, 1, "k1", deadline))
+            .expect("submit");
+
+        let lacking = decision_principal(&["decisions"]);
+        let err = service
+            .execute_plan(
+                &lacking,
+                ExecutePlanRequest {
+                    job_id: &job_id,
+                    expected_plan_version: 2,
+                    idempotency_key: "exec-1",
+                    lock_deadline: deadline,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err, DecisionServiceError::InsufficientScope);
+
+        let executor = decision_principal(&["execute"]);
+        let stale = service
+            .execute_plan(
+                &executor,
+                ExecutePlanRequest {
+                    job_id: &job_id,
+                    expected_plan_version: 1,
+                    idempotency_key: "exec-1",
+                    lock_deadline: deadline,
+                },
+            )
+            .unwrap_err();
+        assert_eq!(
+            stale,
+            DecisionServiceError::Job(JobError::StalePlan { current_version: 2 })
+        );
+    }
+
+    #[test]
+    fn effective_permissions_are_read_only_and_principal_scoped() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let service = decision_service(&jobs);
+        jobs.replace_trust_rules(
+            vec![
+                crate::jobs::TrustRule {
+                    pairing_id: "pairing-1".to_string(),
+                    category: "user-temp".to_string(),
+                    risk: "Safe".to_string(),
+                    scope: "full".to_string(),
+                    agent_approval_sufficient: true,
+                },
+                crate::jobs::TrustRule {
+                    pairing_id: "pairing-2".to_string(),
+                    category: "user-temp".to_string(),
+                    risk: "Safe".to_string(),
+                    scope: "full".to_string(),
+                    agent_approval_sufficient: true,
+                },
+            ],
+            1500,
+        )
+        .expect("rules");
+        let principal = decision_principal(&["status"]);
+        let payload = service
+            .effective_permissions(&principal)
+            .expect("permissions");
+        assert_eq!(payload["trust_rules"].as_array().expect("rules").len(), 1);
+        assert_eq!(payload["trust_rules"][0]["category"], "user-temp");
     }
 }

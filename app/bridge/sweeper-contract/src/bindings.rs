@@ -90,6 +90,10 @@ fn register_types(type_map: &mut TypeCollection) {
     let _ = <ScanJobDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanReportItemDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanReportPageDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <TrustRuleDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <PendingNotificationDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <PlanExecutionItemDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <PlanExecutionDto as NamedType>::definition_named_data_type(type_map);
 }
 
 fn strip_specta_typescript_headers(s: &str) -> String {
@@ -124,6 +128,7 @@ fn render_commands(
     commands.extend(host_lifecycle_commands(cfg, type_map)?);
     commands.extend(daemon_pairing_commands(cfg, type_map)?);
     commands.extend(daemon_job_commands(cfg, type_map)?);
+    commands.extend(daemon_decision_commands(cfg, type_map)?);
     Ok(format!(
         "export const commands = {{\n{}\n}}",
         commands.join(",\n")
@@ -332,6 +337,71 @@ fn daemon_job_commands(
             ),
         )?,
     ])
+}
+
+// Decisions, trust policy, and safe execution (#194): the GUI reads/writes
+// the user-only trust policy, lists/resolves pending notifications, and can
+// execute a plan locally. No command accepts a path; handles, versions, and
+// idempotency keys only. MCP exposes no trust-policy write operation.
+fn daemon_decision_commands(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(vec![
+        cmd_noarg::<Vec<TrustRuleDto>>(cfg, type_map, "getTrustPolicy", "get_trust_policy")?,
+        cmd_one::<Vec<TrustRuleDto>, Vec<TrustRuleDto>>(
+            cfg,
+            type_map,
+            CmdOneSpec::new("updateTrustPolicy", "update_trust_policy", ("rules", None)),
+        )?,
+        cmd_noarg::<Vec<PendingNotificationDto>>(
+            cfg,
+            type_map,
+            "listPendingNotifications",
+            "list_pending_notifications",
+        )?,
+        cmd_resolve_pending_notification(cfg, type_map)?,
+        cmd_execute_scan_job_plan(cfg, type_map)?,
+    ])
+}
+
+fn cmd_resolve_pending_notification(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<String, Box<dyn Error>> {
+    let err = contract_error_ty(cfg, type_map)?;
+    let ok = ty::<PendingNotificationDto>(cfg, type_map)?;
+    Ok(cmd_fn(
+        CmdSpec {
+            name: "resolvePendingNotification",
+            invoke: "resolve_pending_notification",
+        },
+        &[
+            ("notification_id", "string".to_string()),
+            ("approve", "boolean".to_string()),
+        ],
+        &format!("Result<{ok}, {err}>"),
+    ))
+}
+
+fn cmd_execute_scan_job_plan(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<String, Box<dyn Error>> {
+    let err = contract_error_ty(cfg, type_map)?;
+    let ok = ty::<PlanExecutionDto>(cfg, type_map)?;
+    Ok(cmd_fn(
+        CmdSpec {
+            name: "executeScanJobPlan",
+            invoke: "execute_scan_job_plan",
+        },
+        &[
+            ("job_id", "string".to_string()),
+            ("plan_version", "string".to_string()),
+            ("idempotency_key", "string".to_string()),
+        ],
+        &format!("Result<{ok}, {err}>"),
+    ))
 }
 
 fn cmd_get_scan_job_report(
