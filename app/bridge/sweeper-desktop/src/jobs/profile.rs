@@ -135,7 +135,11 @@ pub fn resolve_system_drive_anchor_path(
         })
         .map(|c| c.to_ascii_uppercase())
         .unwrap_or('C');
-    let mut root = std::path::PathBuf::from(format!("{letter}:"));
+    // Rooted from the start: a bare `{letter}:` prefix pushed with segments
+    // stays drive-relative on Windows (no separator after the colon —
+    // rejected by the scanner's lexical validation), so the separator
+    // segment comes first.
+    let mut root = std::path::PathBuf::from(format!("{letter}:{}", std::path::MAIN_SEPARATOR));
     for segment in SYSTEM_ANCHOR_SEGMENTS {
         root.push(segment);
     }
@@ -241,6 +245,28 @@ mod tests {
                 .expect("fallback still resolves the C: anchor");
             assert!(resolved.starts_with("C:"), "fallback is C:: {resolved}");
             assert!(resolved.ends_with("Download"), "{resolved}");
+        }
+    }
+
+    /// The production resolver must yield a ROOTED anchor: a bare drive
+    /// prefix pushed with segments stays drive-relative on Windows (no
+    /// separator after the colon) and the scanner's lexical validation
+    /// rejects it, so the anchor would never actually be scanned. The
+    /// drive letter is built from a char, keeping tracked source free of
+    /// drive literals.
+    #[cfg(windows)]
+    #[test]
+    fn system_drive_anchor_is_rooted_and_passes_lexical_validation() {
+        let drive = format!("{}:", 'C');
+        for resolved in [
+            resolve_system_drive_anchor_path(Some(std::ffi::OsString::from(drive)))
+                .expect("injected drive resolves an anchor"),
+            resolve_system_drive_anchor_path(None).expect("fallback resolves an anchor"),
+        ] {
+            let path = std::path::Path::new(&resolved);
+            assert!(path.is_absolute(), "anchor must be rooted: {resolved}");
+            sweeper_core::paths::CanonicalPath::parse_lexical(&resolved)
+                .expect("anchor must pass the scanner's lexical validation");
         }
     }
 
