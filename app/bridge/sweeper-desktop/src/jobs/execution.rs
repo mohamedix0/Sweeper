@@ -213,8 +213,8 @@ fn execute_claimed(
         release_claim(store, params, owner_pairing)?;
         return Err(JobError::SettingsUnavailable);
     }
-    let results = match run_claimed_execution(store, params) {
-        Ok(results) => results,
+    let (results, removal_started) = match run_claimed_execution(store, params) {
+        Ok(claimed) => claimed,
         Err(error) => {
             // Release the claim so a retry is not blocked forever; the
             // plan version is unchanged and nothing was recorded. If the
@@ -224,7 +224,13 @@ fn execute_claimed(
             return Err(error);
         }
     };
-    complete_execution_bounded(store, params, owner_pairing, results.clone())?;
+    complete_execution_bounded(
+        store,
+        params,
+        owner_pairing,
+        results.clone(),
+        removal_started,
+    )?;
     Ok(PlanExecution {
         job_id: params.job_id.to_string(),
         plan_version: params.expected_plan_version,
@@ -296,6 +302,7 @@ fn complete_execution_bounded(
     params: &ExecutePlanParams<'_>,
     owner_pairing: &str,
     results: Vec<ItemExecutionResult>,
+    removal_started: bool,
 ) -> Result<(), JobError> {
     // Round-13 (#5) + round-15 (#3/#4): removal has ALREADY RUN, so
     // settlement never reuses the caller's (possibly expired) request
@@ -331,7 +338,13 @@ fn complete_execution_bounded(
     // an original-key retry that can only meet the same terminal
     // error. A recorded checkpoint keeps the preserved-outcomes
     // `ExecutionFailed` path (the retry replays and finalizes).
-    if !checkpointed {
+    // Round-18: that terminal error applies only when removal
+    // actually started (the durable marker; empty/all-skipped plans
+    // never set it). A no-removal claim abandoned without a
+    // checkpoint stays safely re-runnable, so it keeps the retryable
+    // `ExecutionFailed` — removal never ran and the same key may
+    // re-execute after recovery.
+    if !checkpointed && removal_started {
         return Err(JobError::OutcomesUnrecorded);
     }
     Err(JobError::ExecutionFailed)
@@ -419,10 +432,13 @@ fn verify_context_unchanged(
 
 /// The claimed-execution body: evaluate every plan item, run the remover
 /// for the executable subset, and assemble per-item results in plan order.
+/// Also returns whether removal started (durable marker written), which
+/// settlement needs to choose between the terminal `OutcomesUnrecorded`
+/// and the retryable `ExecutionFailed` on exhausted writes (round-18).
 fn run_claimed_execution(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
-) -> Result<Vec<ItemExecutionResult>, JobError> {
+) -> Result<(Vec<ItemExecutionResult>, bool), JobError> {
     let context = store.decision_context(DecisionContextQuery {
         job_id: params.job_id,
         pairing_id: params.pairing_id,
@@ -465,7 +481,8 @@ fn run_claimed_execution(
     // deadline) — never a fresh lock window that could acquire after
     // the deadline and start removal anyway. Per-step settlement
     // budgets apply only AFTER removal, as before.
-    if !candidates.is_empty() {
+    let removal_started = !candidates.is_empty();
+    if removal_started {
         store.mark_execution_removal_started(MarkRemovalStartedParams {
             job_id: params.job_id,
             pairing_id: &context.job.pairing_id,
@@ -477,7 +494,7 @@ fn run_claimed_execution(
     for (item_id, outcome) in candidate_outcomes {
         preliminary.insert(item_id, outcome);
     }
-    Ok(context
+    let results = context
         .items
         .iter()
         .map(|item| {
@@ -485,7 +502,8 @@ fn run_claimed_execution(
                 .remove(&item.item_id)
                 .unwrap_or_else(|| skipped(&item.item_id, "skipped"))
         })
-        .collect())
+        .collect();
+    Ok((results, removal_started))
 }
 
 /// Everything one item evaluation needs: the plan context, embedded
@@ -3938,6 +3956,55 @@ mod tests {
             1,
             "same-key retry must never re-run removal"
         );
+    }
+
+    /// Round-18 (CR 4892604031): a no-removal plan (empty here, so no
+    /// candidates and no removal-started marker) whose checkpoint and
+    /// completion writes both exhaust must surface the RETRYABLE
+    /// `ExecutionFailed`, not the terminal `OutcomesUnrecorded` reserved
+    /// for removal-started claims. A same-key retry after recovery
+    /// re-executes and completes empty; the runner never runs.
+    #[test]
+    fn no_removal_checkpoint_failure_stays_retryable_on_same_key_retry() {
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(&store, "pairing-1", Vec::new());
+        let version = store.plan_version(&job_id).expect("version");
+        let invocations = Arc::new(AtomicUsize::new(0));
+        let runner: CleanRunner = {
+            let invocations = Arc::clone(&invocations);
+            Arc::new(move |items, _opts| {
+                invocations.fetch_add(1, Ordering::SeqCst);
+                Ok(deleted_report(items))
+            })
+        };
+        let attempt = |runner: &CleanRunner| {
+            execute(ExecuteSpec {
+                store: &store,
+                job_id: &job_id,
+                version,
+                key: "exec-empty-unrecorded",
+                runner,
+                min_age_hours: 0,
+            })
+        };
+        store.inject_outcome_failures(u32::MAX);
+        store.inject_complete_failures(u32::MAX);
+        let first = attempt(&runner);
+        assert_eq!(
+            first.err(),
+            Some(crate::jobs::DecisionError::ExecutionFailed),
+            "no-removal settlement failure stays retryable (round-18)",
+        );
+        assert_eq!(
+            invocations.load(Ordering::SeqCst),
+            0,
+            "runner must never run when no candidates exist"
+        );
+        store.inject_outcome_failures(0);
+        store.inject_complete_failures(0);
+        let retry = attempt(&runner).expect("no-removal retry completes after recovery");
+        assert!(retry.results.is_empty());
+        assert_eq!(invocations.load(Ordering::SeqCst), 0);
     }
 
     struct EmptyPlanReplaySpec<'a> {

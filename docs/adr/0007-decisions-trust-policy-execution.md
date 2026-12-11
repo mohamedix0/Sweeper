@@ -105,8 +105,10 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   non-retryable `OutcomesUnrecorded` error — removal may have
   occurred, outcomes cannot be replayed, rescan before a new
   decision; no original-key retry hint on MCP or GUI; round-17: when
-  checkpoint and completion both fail, that terminal error surfaces
-  on the FIRST attempt itself, not only on a same-key retry) and
+  checkpoint and completion both fail and abandonment succeeds, that
+  terminal error surfaces on the FIRST attempt itself, not only on a
+  same-key retry — if abandonment also fails, the first attempt
+  instead returns `AbandonFailed`, not `OutcomesUnrecorded`) and
   never reactivates into a second removal. Finalizing preserved
   outcomes REFUSES while another key holds a live claim on the plan
   (no bookkeeping mutation; already-finalized replays stay read-only),
@@ -125,15 +127,21 @@ pairing, and fail-closed store rules of ADR 0005 are unchanged.
   removal-started: a failed marker write refuses execution before any
   deletion (safely re-runnable), and once marked, a claim that settles
   without a recorded outcome checkpoint (checkpoint and completion
-  both failed) abandons into a NON-re-runnable TERMINAL state — the
-  first attempt already fails closed with `OutcomesUnrecorded`
-  (round-17; round-16 surfaced it on same-key retry), and a same-key
-  retry fails closed likewise, instead of re-running removal or
-  pretending a retry could recover it. (A recorded checkpoint with
-  failed completion still abandons retryably: the first attempt
-  returns `ExecutionFailed` and the original-key retry replays the
-  preserved outcomes.) The marker write obeys the CALLER's original
-  request lock deadline (e.g. the MCP connection deadline;
+  both failed) abandons into a NON-re-runnable TERMINAL state — when
+  abandonment succeeds, the first attempt already fails closed with
+  `OutcomesUnrecorded` (round-17; round-16 surfaced it on same-key
+  retry; if abandonment also fails the first attempt returns
+  `AbandonFailed` instead), and a same-key retry fails closed
+  likewise, instead of re-running removal or pretending a retry
+  could recover it. (A recorded checkpoint with failed completion
+  still abandons retryably: the first attempt returns
+  `ExecutionFailed` and the original-key retry replays the preserved
+  outcomes. Round-18: a plan that never started removal — empty or
+  all-skipped, so no removal-started marker — likewise abandons
+  retryably with `ExecutionFailed` when checkpoint and completion
+  both fail; `OutcomesUnrecorded` is reserved for removal-started
+  claims without a recorded checkpoint.) The marker write obeys the
+  CALLER's original request lock deadline (e.g. the MCP connection deadline;
   round-16): removal has
   not run yet, so no fresh lock window may carry execution past that
   deadline into deletion. Only post-removal settlement gets the

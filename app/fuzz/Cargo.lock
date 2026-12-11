@@ -3118,8 +3118,10 @@ dependencies = [
 name = "sweeper-core"
 version = "0.1.0"
 dependencies = [
+ "hex",
  "serde",
  "serde_json",
+ "sha2",
  "sweeper-knowledge",
  "sweeper-winfs",
  "thiserror 2.0.21",
