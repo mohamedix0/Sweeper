@@ -24,52 +24,37 @@ function NavGroup(props: { label: string; children: ReactNode }) {
   );
 }
 
-function WorkspaceLinks(props: { view: View; onSwitchView: SwitchView }) {
-  return (
-    <NavGroup label="Workspace">
-      <NavButton
-        active={props.view === 'scan'}
-        icon={<ScanIcon className="nav-icon" />}
-        label="Scan & Clean"
-        onClick={() => props.onSwitchView('scan')}
-      />
-      <NavButton
-        active={props.view === 'analyzer'}
-        icon={<AnalyzerIcon className="nav-icon" />}
-        label="Analyzer"
-        onClick={() => props.onSwitchView('analyzer')}
-      />
-      <NavButton
-        active={props.view === 'worktrees'}
-        icon={<GitBranchIcon className="nav-icon" />}
-        label="Git Worktrees"
-        onClick={() => props.onSwitchView('worktrees')}
-      />
-    </NavGroup>
-  );
-}
+type NavLinkItem = { view: View; label: string; icon: ReactNode };
 
-function SystemLinks(props: { view: View; onSwitchView: SwitchView }) {
+const WORKSPACE_LINKS: readonly NavLinkItem[] = [
+  { view: 'scan', label: 'Scan & Clean', icon: <ScanIcon className="nav-icon" /> },
+  { view: 'analyzer', label: 'Analyzer', icon: <AnalyzerIcon className="nav-icon" /> },
+  { view: 'worktrees', label: 'Git Worktrees', icon: <GitBranchIcon className="nav-icon" /> },
+];
+
+const SYSTEM_LINKS: readonly NavLinkItem[] = [
+  { view: 'settings', label: 'Settings', icon: <SettingsIcon className="nav-icon" /> },
+  { view: 'logs', label: 'Activity', icon: <LogsIcon className="nav-icon" /> },
+  { view: 'pairings', label: 'Agent Pairings', icon: <ShieldIcon className="nav-icon" /> },
+];
+
+function NavLinksSection(props: {
+  label: string;
+  links: readonly NavLinkItem[];
+  view: View;
+  onSwitchView: SwitchView;
+}) {
   return (
-    <NavGroup label="System">
-      <NavButton
-        active={props.view === 'settings'}
-        icon={<SettingsIcon className="nav-icon" />}
-        label="Settings"
-        onClick={() => props.onSwitchView('settings')}
-      />
-      <NavButton
-        active={props.view === 'logs'}
-        icon={<LogsIcon className="nav-icon" />}
-        label="Activity"
-        onClick={() => props.onSwitchView('logs')}
-      />
-      <NavButton
-        active={props.view === 'pairings'}
-        icon={<ShieldIcon className="nav-icon" />}
-        label="Agent Pairings"
-        onClick={() => props.onSwitchView('pairings')}
-      />
+    <NavGroup label={props.label}>
+      {props.links.map((link) => (
+        <NavButton
+          key={link.view}
+          active={props.view === link.view}
+          icon={link.icon}
+          label={link.label}
+          onClick={() => props.onSwitchView(link.view)}
+        />
+      ))}
     </NavGroup>
   );
 }
@@ -114,8 +99,8 @@ export function AppSidebar(props: {
           <span className="brand-text">Sweeper</span>
         </div>
         <nav className="nav" aria-label="Primary">
-          <WorkspaceLinks view={props.view} onSwitchView={props.onSwitchView} />
-          <SystemLinks view={props.view} onSwitchView={props.onSwitchView} />
+          <NavLinksSection label="Workspace" links={WORKSPACE_LINKS} view={props.view} onSwitchView={props.onSwitchView} />
+          <NavLinksSection label="System" links={SYSTEM_LINKS} view={props.view} onSwitchView={props.onSwitchView} />
         </nav>
       </div>
       <div className="sidebar-footer">
