@@ -18,7 +18,8 @@
 //!    gitdir, or Git positively rejects the repository during `rev-parse`
 //!    (other than ownership ambiguity, which is `Uncertain`). `.git`
 //!    pointer files are read with a generous 1 MiB bound (Git tolerates
-//!    LF-padded pointers well past 4 KiB; only the first line is parsed);
+//!    LF-padded pointers well past 4 KiB, up to its 1 MiB gitfile
+//!    limit; only the first line is parsed);
 //!    a `.git` file beyond the bound is positively broken from its
 //!    metadata alone and is never read whole into memory.
 //! 2. `Bare` — `rev-parse` reports a bare repository; there is no checked

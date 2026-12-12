@@ -210,11 +210,12 @@ impl GitRunner {
         let (status, timed_out) = self.wait_until(&mut child, deadline);
         let (stdout, truncated, out_timed_out) = collect_bounded(stdout_rx, deadline);
         let (stderr, _, err_timed_out) = collect_bounded(stderr_rx, deadline);
+        let collection_timed_out = out_timed_out || err_timed_out;
         GitOutput {
             status,
             stdout,
             stderr,
-            timed_out: timed_out || out_timed_out || err_timed_out,
+            timed_out: timed_out || collection_timed_out,
             spawn_failed: false,
             truncated,
         }
@@ -235,7 +236,16 @@ impl GitRunner {
         let (status, timed_out) = self.wait_until(&mut child, deadline);
         let (paths, overflow, out_timed_out) = collect_bounded(stdout_rx, deadline);
         let (_, _, err_timed_out) = collect_bounded(stderr_rx, deadline);
-        if timed_out || out_timed_out || err_timed_out || overflow {
+        if timed_out {
+            return None;
+        }
+        if out_timed_out {
+            return None;
+        }
+        if err_timed_out {
+            return None;
+        }
+        if overflow {
             return None;
         }
         if status != Some(0) {

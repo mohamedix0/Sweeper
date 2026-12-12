@@ -1,0 +1,236 @@
+//! Repository inspection: candidate gating, `rev-parse` facts, and
+//! porcelain enumeration into per-entry classification. Split from
+//! `discover.rs` (#196 round 9); behavior unchanged.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use super::super::parse::{output_lines, parse_worktree_porcelain};
+use super::super::runner::{GitOutput, GitRunner};
+use super::super::{WorktreeClassification, WorktreeRecord};
+use super::admin::{push_orphan_admin_records, scan_admin_dirs, AdminDir};
+use super::classify::classify_entry;
+use super::default_branch::default_head;
+use super::metadata::broken_dotgit_record;
+use super::size::{measure_size, SizeMeasure};
+use super::{display, norm, InspectFailure, RepoInfo};
+
+pub(super) fn inspect_candidate(
+    runner: &GitRunner,
+    candidate: &Path,
+    processed_commons: &mut HashSet<String>,
+    records: &mut Vec<WorktreeRecord>,
+) {
+    // A .git file pointing at a missing gitdir is positive Broken
+    // evidence, decidable without Git at all.
+    if let Some(record) = broken_dotgit_record(candidate) {
+        records.push(record);
+        return;
+    }
+    let info = match rev_parse_info(runner, candidate) {
+        Ok(info) => info,
+        Err(failure) => {
+            records.push(failure_record(candidate, failure));
+            return;
+        }
+    };
+    if !processed_commons.insert(norm(&info.common_dir)) {
+        return; // Already enumerated via this repository's porcelain list.
+    }
+    if info.is_bare {
+        inspect_bare_repository(runner, candidate, &info, records);
+        return;
+    }
+    inspect_repository(runner, candidate, &info, records);
+}
+
+/// A bare-only root must still enumerate the bare repository's linked
+/// worktrees (they may live outside every configured root): keep going
+/// through the porcelain enumeration, whose first entry is the bare
+/// record itself. If enumeration fails, the positively-known bare fact
+/// from `rev-parse` replaces the failure record.
+fn inspect_bare_repository(
+    runner: &GitRunner,
+    candidate: &Path,
+    info: &RepoInfo,
+    records: &mut Vec<WorktreeRecord>,
+) {
+    let start = records.len();
+    inspect_repository(runner, candidate, info, records);
+    let added_bare = records[start..]
+        .iter()
+        .any(|r| r.classification == WorktreeClassification::Bare);
+    if !added_bare && records.len() > start {
+        records[start] = bare_record(candidate);
+    }
+}
+
+pub(super) fn broken_record(candidate: &Path) -> WorktreeRecord {
+    let measured = measure_size(candidate);
+    WorktreeRecord {
+        repository_path: display(candidate),
+        worktree_path: display(candidate),
+        branch: None,
+        classification: WorktreeClassification::Broken,
+        reason_codes: vec!["broken_gitdir".to_string()],
+        size_bytes: measured.bytes,
+        prunable_residue_bytes: 0,
+        size_complete: measured.complete,
+    }
+}
+
+fn failure_record(candidate: &Path, failure: InspectFailure) -> WorktreeRecord {
+    let (classification, code) = match failure {
+        InspectFailure::GitUnavailable => (WorktreeClassification::Uncertain, "git_unavailable"),
+        InspectFailure::GitTimeout => (WorktreeClassification::Uncertain, "git_timeout"),
+        InspectFailure::DubiousOwnership => {
+            (WorktreeClassification::Uncertain, "dubious_ownership")
+        }
+        InspectFailure::Rejected => (WorktreeClassification::Broken, "git_inspection_failed"),
+        InspectFailure::Incomplete => (WorktreeClassification::Uncertain, "evidence_incomplete"),
+    };
+    // Broken candidates still report their checked-out content size
+    // (excluding .git); Uncertain git-level failures report a zero
+    // placeholder that was never measured, so it must read incomplete
+    // (the UI marks it partial) rather than a finished zero. Positively
+    // identified bare repositories keep their complete zero elsewhere
+    // (`bare_record` / the porcelain bare path).
+    let measured = if classification == WorktreeClassification::Broken {
+        measure_size(candidate)
+    } else {
+        SizeMeasure {
+            bytes: 0,
+            complete: false,
+        }
+    };
+    WorktreeRecord {
+        repository_path: display(candidate),
+        worktree_path: display(candidate),
+        branch: None,
+        classification,
+        reason_codes: vec![code.to_string()],
+        size_bytes: measured.bytes,
+        prunable_residue_bytes: 0,
+        size_complete: measured.complete,
+    }
+}
+
+fn bare_record(candidate: &Path) -> WorktreeRecord {
+    WorktreeRecord {
+        repository_path: display(candidate),
+        worktree_path: display(candidate),
+        branch: None,
+        classification: WorktreeClassification::Bare,
+        reason_codes: vec!["bare_repository".to_string()],
+        size_bytes: 0,
+        prunable_residue_bytes: 0,
+        size_complete: true,
+    }
+}
+
+/// `rev-parse --path-format=absolute --git-common-dir --absolute-git-dir
+/// --is-bare-repository` under the hardened runner. Ownership failures
+/// stay distinct: explicit `safe.directory` is passed, so a remaining
+/// dubious-ownership report means Git still refuses — fail closed.
+fn rev_parse_info(runner: &GitRunner, candidate: &Path) -> Result<RepoInfo, InspectFailure> {
+    let out = runner.run(
+        candidate,
+        &[candidate],
+        &[
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
+            "--absolute-git-dir",
+            "--is-bare-repository",
+        ],
+    );
+    if out.spawn_failed {
+        return Err(InspectFailure::GitUnavailable);
+    }
+    if out.timed_out {
+        return Err(InspectFailure::GitTimeout);
+    }
+    if out.truncated {
+        return Err(InspectFailure::Incomplete);
+    }
+    if out.status != Some(0) {
+        return Err(if out.is_dubious_ownership() {
+            InspectFailure::DubiousOwnership
+        } else {
+            InspectFailure::Rejected
+        });
+    }
+    let lines = output_lines(&out.stdout);
+    if lines.len() < 3 || lines[0].is_empty() {
+        return Err(InspectFailure::Incomplete);
+    }
+    Ok(RepoInfo {
+        common_dir: lines[0].clone(),
+        is_bare: lines[2] == "true",
+    })
+}
+
+/// Fail-closed mapping for a Git run that did not succeed cleanly:
+/// spawn/timeout stay distinct, any other non-success is incomplete
+/// evidence. `None` means the run succeeded (status 0).
+pub(super) fn output_failure(out: &GitOutput) -> Option<InspectFailure> {
+    if out.spawn_failed {
+        return Some(InspectFailure::GitUnavailable);
+    }
+    if out.timed_out {
+        return Some(InspectFailure::GitTimeout);
+    }
+    if out.truncated || out.status != Some(0) {
+        // Truncated capture is incomplete evidence: consumers (status,
+        // cherry, worktree list) must never classify from a prefix.
+        return Some(InspectFailure::Incomplete);
+    }
+    None
+}
+
+/// Enumerate one repository's worktrees and classify each entry.
+fn inspect_repository(
+    runner: &GitRunner,
+    candidate: &Path,
+    info: &RepoInfo,
+    records: &mut Vec<WorktreeRecord>,
+) {
+    let safe: [&Path; 2] = [candidate, Path::new(&info.common_dir)];
+    let out = runner.run(candidate, &safe, &["worktree", "list", "--porcelain", "-z"]);
+    if let Some(failure) = output_failure(&out) {
+        records.push(failure_record(candidate, failure));
+        return;
+    }
+    let entries = parse_worktree_porcelain(&out.stdout);
+    if entries.is_empty() {
+        records.push(failure_record(candidate, InspectFailure::Incomplete));
+        return;
+    }
+    let admins = scan_admin_dirs(&info.common_dir);
+    let default_head = default_head(runner, candidate, &safe, info);
+    let repository_path = entries[0].path.clone();
+    for (index, entry) in entries.iter().enumerate() {
+        records.push(classify_entry(
+            runner,
+            &RepoCtx {
+                common_dir: &info.common_dir,
+                safe: &safe,
+                default_head: default_head.as_deref(),
+                repository_path: &repository_path,
+                admins: &admins,
+            },
+            entry,
+            index == 0,
+        ));
+    }
+    push_orphan_admin_records(&entries, &admins, &repository_path, records);
+}
+
+/// Shared per-repository context for entry classification.
+pub(super) struct RepoCtx<'a> {
+    pub(super) common_dir: &'a str,
+    pub(super) safe: &'a [&'a Path],
+    pub(super) default_head: Option<&'a str>,
+    pub(super) repository_path: &'a str,
+    pub(super) admins: &'a [AdminDir],
+}
