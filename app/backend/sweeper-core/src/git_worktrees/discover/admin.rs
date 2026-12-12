@@ -233,10 +233,19 @@ pub(super) fn push_orphan_admin_records_rechecked(
     let Some(fresh_claimed) = recheck_claimed() else {
         return OrphanRecheckOutcome::RecheckFailed;
     };
+    let mut incomplete = false;
     for admin in orphans {
-        push_orphan_record(admin, &fresh_claimed, query.repository_path, query.records);
+        if push_orphan_record(admin, &fresh_claimed, query.repository_path, query.records)
+            == OrphanRecheckOutcome::RecheckFailed
+        {
+            incomplete = true;
+        }
     }
-    OrphanRecheckOutcome::Complete
+    if incomplete {
+        OrphanRecheckOutcome::RecheckFailed
+    } else {
+        OrphanRecheckOutcome::Complete
+    }
 }
 
 /// Whether an admin entry is an orphan candidate under `claimed`: its
@@ -255,25 +264,25 @@ fn is_unclaimed(admin: &AdminDir, claimed: &HashSet<String>) -> bool {
 /// the fresh list (CR 4898181335): a worktree moved after the scan
 /// changed its `gitdir` pointer, so the scanned target is stale and
 /// must be suppressed rather than reported at the old path; an
-/// unreadable pointer likewise suppresses. Only a stable pointer
-/// whose target the fresh list still does not claim is residue.
+/// unreadable pointer likewise suppresses the record but returns
+/// `RecheckFailed` so the caller surfaces incomplete discovery
+/// instead of silent success. Only a stable pointer whose target
+/// the fresh list still does not claim is residue; a stable or
+/// moved pointer verifies successfully and returns `Complete`.
 fn push_orphan_record(
     admin: &AdminDir,
     fresh_claimed: &HashSet<String>,
     repository_path: &str,
     records: &mut Vec<WorktreeRecord>,
-) {
+) -> OrphanRecheckOutcome {
     let Some(target) = admin.target_worktree.as_deref() else {
-        return;
+        return OrphanRecheckOutcome::Complete;
     };
     let Some(current) = admin_target_worktree(&admin.dir) else {
-        return;
+        return OrphanRecheckOutcome::RecheckFailed;
     };
-    if current != target {
-        return;
-    }
-    if fresh_claimed.contains(target) {
-        return;
+    if current != target || fresh_claimed.contains(target) {
+        return OrphanRecheckOutcome::Complete;
     }
     records.push(WorktreeRecord {
         repository_path: repository_path.to_string(),
@@ -286,6 +295,7 @@ fn push_orphan_record(
         size_complete: true,
         prunable_residue_complete: admin.size_complete,
     });
+    OrphanRecheckOutcome::Complete
 }
 
 #[cfg(test)]
@@ -429,7 +439,15 @@ mod tests {
             .expect("gitdir moved");
         let mut records = Vec::new();
         let claimed = HashSet::from([norm(&new_wt.to_string_lossy())]);
-        push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || Some(claimed));
+        let outcome =
+            push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || {
+                Some(claimed)
+            });
+        assert_eq!(
+            outcome,
+            OrphanRecheckOutcome::Complete,
+            "a readable moved pointer verifies successfully (normal suppression, not failed reread)"
+        );
         assert!(
             records.is_empty(),
             "admin whose pointer moved to a live worktree must not be prunable residue: {records:?}"
@@ -447,9 +465,15 @@ mod tests {
         // Empty pointer: re-read yields no target (unreadable class).
         std::fs::write(admin.join("gitdir"), "").expect("invalidate gitdir");
         let mut records = Vec::new();
-        push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || {
-            Some(HashSet::new())
-        });
+        let outcome =
+            push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || {
+                Some(HashSet::new())
+            });
+        assert_eq!(
+            outcome,
+            OrphanRecheckOutcome::RecheckFailed,
+            "failed pointer reread must surface incomplete discovery, never silent success"
+        );
         assert!(
             records.is_empty(),
             "admin whose pointer cannot be re-read as a target must be suppressed, never residue: {records:?}"

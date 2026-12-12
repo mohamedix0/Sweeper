@@ -5,6 +5,21 @@
 use super::support::*;
 use sweeper_core::git_worktrees::WorktreeClassification;
 
+/// Clear inherited Git config-injection variables from one child
+/// (positive control only); deliberate overrides set afterwards
+/// (e.g. `GIT_CONFIG_GLOBAL`) are retained.
+fn clear_config_injection(cmd: &mut std::process::Command) {
+    for var in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
+        cmd.env_remove(var);
+    }
+    for (key, _) in std::env::vars_os() {
+        let key = key.to_string_lossy();
+        if key.starts_with("GIT_CONFIG_KEY_") || key.starts_with("GIT_CONFIG_VALUE_") {
+            cmd.env_remove(key.as_ref());
+        }
+    }
+}
+
 #[test]
 fn hostile_repo_config_does_not_execute_fsmonitor_or_pager() {
     if !allow_git() {
@@ -175,12 +190,27 @@ fn fixture_commits_ignore_host_gpgsign_and_hooks_configuration() {
     // below, overridden by `git_command`'s isolation) must not. If
     // the isolation in `git_command` is removed, the wrapped child
     // sees the inherited hooksPath and this test fails.
-    let unwrapped = std::process::Command::new("git")
+    // Inherited config injection must not override the deliberate
+    // global file below: the control child clears GIT_CONFIG_COUNT /
+    // GIT_CONFIG_KEY_* / GIT_CONFIG_VALUE_* / GIT_CONFIG_PARAMETERS.
+    std::env::set_var("GIT_CONFIG_COUNT", "1");
+    std::env::set_var("GIT_CONFIG_KEY_0", "core.hooksPath");
+    std::env::set_var("GIT_CONFIG_VALUE_0", "/neutral/other-hooks");
+    std::env::set_var("GIT_CONFIG_PARAMETERS", "'core.hooksPath=x'");
+    let mut unwrapped_cmd = std::process::Command::new("git");
+    clear_config_injection(&mut unwrapped_cmd);
+    let unwrapped = unwrapped_cmd
         .env("GIT_CONFIG_GLOBAL", &host_config)
         .current_dir(&root)
         .args(["config", "--get", "core.hooksPath"])
         .output()
         .expect("spawn unwrapped git config");
+    for var in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
+        std::env::remove_var(var);
+    }
+    for var in ["GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"] {
+        std::env::remove_var(var);
+    }
     assert!(
         unwrapped.status.success(),
         "positive control: unwrapped git must read host hooksPath: {}",
@@ -216,29 +246,30 @@ fn fixture_commits_ignore_host_gpgsign_and_hooks_configuration() {
 
 #[test]
 fn fixture_commands_succeed_when_legacy_empty_config_path_is_a_directory() {
-    // CR 4898181342: a directory at the legacy fixed temp path must
-    // not break fixture git commands (private empty config file).
+    // CR 4898181342 / 4898495458: fixture commands use a private
+    // empty config file, so a directory at a legacy-shaped path must
+    // not break them. The stand-in lives at a unique test-owned
+    // location under this test's tempdir — never a fixed shared temp
+    // path, which concurrent processes could delete or clobber.
     if !allow_git() {
         return;
     }
-    let legacy = std::env::temp_dir().join("sweeper-fixture-empty-gitconfig");
-    let created = if legacy.is_dir() {
-        false
-    } else {
-        let _ = std::fs::remove_file(&legacy);
-        std::fs::create_dir_all(&legacy).expect("legacy dir");
-        true
-    };
     let tmp = tempfile::tempdir().expect("tempdir");
+    let owned = tmp.path().join("sweeper-fixture-empty-gitconfig");
+    std::fs::create_dir_all(&owned).expect("test-owned legacy-shaped dir");
+    write_file(&owned.join("sentinel.txt"), "do-not-delete");
     let root = fixture_root(tmp.path(), "roots");
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        init_repo(&root, "legacy-dir-repo")
-    }));
-    if created {
-        let _ = std::fs::remove_dir_all(&legacy);
-    }
-    let repo = result.expect("fixture init must succeed despite directory at legacy config path");
+    let repo = init_repo(&root, "legacy-dir-repo");
     assert!(repo.join(".git").exists(), "fixture repository must exist");
+    assert!(
+        owned.is_dir(),
+        "test-owned legacy-shaped path must remain untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(owned.join("sentinel.txt")).expect("sentinel"),
+        "do-not-delete",
+        "test-owned path contents must remain untouched"
+    );
 }
 
 #[test]

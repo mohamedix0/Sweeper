@@ -123,9 +123,11 @@
 //! `discovery_truncated` when a candidate or directory limit stopped
 //! the walk (later roots may be skipped), and
 //! `discovery_incomplete` when a directory could not be read, an
-//! entry could not be classified during the walk, or the fresh
+//! entry could not be classified during the walk, the fresh
 //! orphan-admin recheck failed while unclaimed candidates were
-//! pending (readable roots still succeed, with the warning surfaced
+//! pending, or a pending candidate's `gitdir` pointer could not be
+//! re-read during that recheck (readable roots still succeed, with
+//! the warning surfaced
 //! alongside partial results). Size measurement likewise refuses a
 //! link-point root
 //! outright (incomplete measurement, never traversal through it).
