@@ -333,13 +333,16 @@ fn failure_record(candidate: &Path, failure: InspectFailure) -> WorktreeRecord {
     };
     // Broken candidates still report their checked-out content size
     // (excluding .git); Uncertain git-level failures report a zero
-    // placeholder rather than a guessed size.
+    // placeholder that was never measured, so it must read incomplete
+    // (the UI marks it partial) rather than a finished zero. Positively
+    // identified bare repositories keep their complete zero elsewhere
+    // (`bare_record` / the porcelain bare path).
     let measured = if classification == WorktreeClassification::Broken {
         measure_size(candidate)
     } else {
         SizeMeasure {
             bytes: 0,
-            complete: true,
+            complete: false,
         }
     };
     WorktreeRecord {
@@ -783,21 +786,39 @@ fn cherry_evidence(runner: &GitRunner, query: &MergeQuery<'_>) -> MergeEvidence 
 /// its HEAD would bless that tip as merged. Resolution order:
 /// `refs/remotes/origin/HEAD` symref (local branch, else the remote
 /// ref), bare-repository `HEAD` symref, then verified local
-/// `main`/`master`. `None` (indeterminate) means incomplete evidence:
-/// merge classifications stay `Uncertain`, never guessed safe.
+/// `main`/`master`. The `main`/`master` fallback applies only when no
+/// origin symref names a default at all: a default that `origin/HEAD`
+/// names but Git cannot resolve (unusable name, missing ref) is known
+/// evidence gone missing, never licence to guess an unrelated branch.
+/// `None` (indeterminate) means incomplete evidence: merge
+/// classifications stay `Uncertain`, never guessed safe.
 fn default_head(
     runner: &GitRunner,
     candidate: &Path,
     safe: &[&Path],
     info: &RepoInfo,
 ) -> Option<String> {
-    if let Some(head) = origin_default_head(runner, candidate, safe) {
-        return Some(head);
+    match origin_default_head(runner, candidate, safe) {
+        OriginDefault::Resolved(head) => return Some(head),
+        OriginDefault::KnownUnresolvable => return None,
+        OriginDefault::Absent => {}
     }
     if let Some(head) = bare_default_head(runner, candidate, safe, info) {
         return Some(head);
     }
     verified_main_or_master_head(runner, candidate, safe)
+}
+
+/// Outcome of resolving the default branch via `refs/remotes/origin/HEAD`.
+enum OriginDefault {
+    /// The symref named a branch that verified against Git.
+    Resolved(String),
+    /// The symref named a default, but it cannot be resolved (name
+    /// unusable by the ref-format validator, or neither the local nor
+    /// the remote-tracking ref verifies): fail closed to `Uncertain`.
+    KnownUnresolvable,
+    /// No origin symref names a default: fallbacks still apply.
+    Absent,
 }
 
 /// Bare repositories only: the branch named by the bare gitdir's `HEAD`
@@ -832,23 +853,30 @@ fn verified_main_or_master_head(
 
 /// Default HEAD via `refs/remotes/origin/HEAD` (no fetch): the symref
 /// names the remote default branch; prefer the local branch of that
-/// name, else resolve the remote-tracking ref itself.
-fn origin_default_head(runner: &GitRunner, candidate: &Path, safe: &[&Path]) -> Option<String> {
+/// name, else resolve the remote-tracking ref itself. A symref that
+/// names a default this resolver cannot verify is
+/// `KnownUnresolvable`, never a cue to fall back to `main`/`master`.
+fn origin_default_head(runner: &GitRunner, candidate: &Path, safe: &[&Path]) -> OriginDefault {
     let out = runner.run(
         candidate,
         safe,
         &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
     );
     if output_failure(&out).is_some() {
-        return None;
+        return OriginDefault::Absent;
     }
-    let target = output_lines(&out.stdout).into_iter().next()?;
-    let name = target.strip_prefix("refs/remotes/origin/")?;
+    let Some(target) = output_lines(&out.stdout).into_iter().next() else {
+        return OriginDefault::Absent;
+    };
+    let Some(name) = target.strip_prefix("refs/remotes/origin/") else {
+        return OriginDefault::Absent;
+    };
     if !valid_default_branch_name(name) {
-        return None;
+        return OriginDefault::KnownUnresolvable;
     }
-    verified_reference_head(runner, candidate, safe, &format!("refs/heads/{name}"))
-        .or_else(|| verified_reference_head(runner, candidate, safe, &target))
+    let resolved = verified_reference_head(runner, candidate, safe, &format!("refs/heads/{name}"))
+        .or_else(|| verified_reference_head(runner, candidate, safe, &target));
+    resolved.map_or(OriginDefault::KnownUnresolvable, OriginDefault::Resolved)
 }
 
 /// Branch named by a bare gitdir's `HEAD` symref (`ref: refs/heads/x`),
@@ -874,29 +902,55 @@ fn head_symref_branch(common_dir: &str) -> Option<String> {
     valid_default_branch_name(name).then(|| name.to_string())
 }
 
-/// Conservative branch-name charset for names feeding ref construction:
-/// path segments of alphanumerics plus `.`/`_`/`-`, no empty/dot
-/// segments, no `..`, bounded length. Anything else is indeterminate.
+/// Bytes `git-check-ref-format` forbids anywhere in a refname, besides
+/// the controls/space/DEL excluded by the range test in
+/// `valid_default_branch_name`.
+const FORBIDDEN_REF_BYTES: &[u8] = b"~^:?*[\\";
+
+/// Branch-name validity for names feeding ref construction, following
+/// `git-check-ref-format`: slash-separated non-empty components, no
+/// `..` or `@{` sequences, no ASCII control characters, space, or
+/// `~ ^ : ? * [ \`, not the single character `@`, bounded length.
+/// Everything else Git permits (including `+`) is accepted; anything
+/// failing a rule is indeterminate, never resolved by guessing.
 fn valid_default_branch_name(name: &str) -> bool {
     let nonempty = !name.is_empty();
     let bounded = name.len() <= 256;
+    let not_single_at = name != "@";
     let no_double_dot = !name.contains("..");
+    let no_at_brace = !name.contains("@{");
+    let charset_ok = name
+        .bytes()
+        .all(|b| b > b' ' && b != 0x7f && !FORBIDDEN_REF_BYTES.contains(&b));
     let segments_ok = name.split('/').all(valid_branch_segment);
-    [nonempty, bounded, no_double_dot, segments_ok]
-        .iter()
-        .all(|check| *check)
+    [
+        nonempty,
+        bounded,
+        not_single_at,
+        no_double_dot,
+        no_at_brace,
+        charset_ok,
+        segments_ok,
+    ]
+    .iter()
+    .all(|check| *check)
 }
 
 fn valid_branch_segment(segment: &str) -> bool {
     let nonempty = !segment.is_empty();
     let no_leading_dot = !segment.starts_with('.');
+    let no_leading_dash = !segment.starts_with('-');
     let no_trailing_dot = !segment.ends_with('.');
-    let charset_ok = segment
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
-    [nonempty, no_leading_dot, no_trailing_dot, charset_ok]
-        .iter()
-        .all(|check| *check)
+    let no_lock_suffix = !segment.ends_with(".lock");
+    [
+        nonempty,
+        no_leading_dot,
+        no_leading_dash,
+        no_trailing_dot,
+        no_lock_suffix,
+    ]
+    .iter()
+    .all(|check| *check)
 }
 
 /// Verified HEAD object id for one ref, when Git resolves it cleanly.
@@ -1172,6 +1226,68 @@ mod tests {
         let measured = measure_size(&missing);
         assert_eq!(measured.bytes, 0);
         assert!(!measured.complete, "unreadable root must be partial");
+    }
+
+    #[test]
+    fn valid_default_branch_name_follows_git_ref_format_rules() {
+        // Legal per git-check-ref-format (including `+` and other
+        // punctuation Git permits): must resolve, never fall back.
+        for legal in [
+            "main",
+            "release+1",
+            "feat/login-fix",
+            "v1.2.3",
+            "under_score",
+            "with(paren)",
+            "semi;colon",
+            "eq=sign",
+            "at@sign",
+            "dollar$sign",
+            "percent%sign",
+            "bang!sign",
+            "hash#sign",
+            "apos'sign",
+            "brace}sign",
+            "comma,sign",
+            "amp&sign",
+        ] {
+            assert!(valid_default_branch_name(legal), "legal name: {legal}");
+        }
+        // Forbidden by git-check-ref-format (and the conservative
+        // leading-dash rule): rejected, keeping evidence Uncertain.
+        for illegal in [
+            "",
+            "@",
+            "bad..name",
+            "has space",
+            "tilde~x",
+            "caret^x",
+            "colon:x",
+            "question?x",
+            "star*x",
+            "bracket[x",
+            "back\\slash",
+            ".leadingdot",
+            "-leadingdash",
+            "seg/-dash",
+            "seg/.dot",
+            "trailingdot.",
+            "seg.",
+            "x.lock",
+            "seg/x.lock",
+            "a@{b}",
+            "a//b",
+            "/leading",
+            "trailing/",
+            "ctrl\u{1}x",
+            "del\u{7f}x",
+        ] {
+            assert!(
+                !valid_default_branch_name(illegal),
+                "illegal name: {illegal:?}"
+            );
+        }
+        assert!(!valid_default_branch_name(&"x".repeat(257)));
     }
 
     #[test]

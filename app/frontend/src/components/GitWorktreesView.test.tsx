@@ -1,4 +1,4 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { Settings, SweeperClient, WorktreeDiscovery } from '../api/client';
@@ -51,6 +51,15 @@ function discoveryFixture(): WorktreeDiscovery {
   };
 }
 
+// Size and prunable-residue cells (indexes 5 and 6) of the row whose
+// branch cell reads `branch`; scoped so partial markers are proven in
+// the cells themselves, not in the explanatory paragraph.
+function sizeCellsForBranch(branch: string): HTMLElement[] {
+  const row = screen.getByText(branch).closest('tr');
+  if (!row) throw new Error(`worktree row for branch ${branch} missing`);
+  return within(row).getAllByRole('cell');
+}
+
 function stubClient(overrides: Partial<SweeperClient> = {}): SweeperClient {
   return {
     getSettings: vi.fn(async () => baseSettings()),
@@ -72,9 +81,16 @@ describe('GitWorktreesView', () => {
     expect(await screen.findByText('fix-login')).toBeInTheDocument();
     expect(screen.getByText(/Safe Merged/i)).toBeInTheDocument();
     expect(screen.getByText(/branch_merged_into_default/)).toBeInTheDocument();
-    expect(screen.getByText(/1\.2 KB/)).toBeInTheDocument();
-    expect(screen.getAllByText(/partial/i).length).toBeGreaterThan(0);
     expect(screen.getByText('Main')).toBeInTheDocument();
+    // Both size cells of the incomplete fix-login row carry the
+    // partial suffix; the complete main row's cells never do.
+    const fixCells = sizeCellsForBranch('fix-login');
+    expect(fixCells[5].textContent).toContain('1.2 KB');
+    expect(fixCells[5].textContent).toContain('partial');
+    expect(fixCells[6].textContent).toContain('partial');
+    const mainCells = sizeCellsForBranch('main');
+    expect(mainCells[5].textContent).not.toContain('partial');
+    expect(mainCells[6].textContent).not.toContain('partial');
   });
 
   it('adds a validated root through settings and persists it', async () => {
@@ -142,6 +158,50 @@ describe('GitWorktreesView', () => {
     await user.click(await screen.findByRole('button', { name: /retry loading settings/i }));
     await screen.findByText(ROOT_PATH);
     expect(screen.getByRole('button', { name: /add root/i })).toBeEnabled();
+  });
+
+  it('clears the settings load error after a successful retry', async () => {
+    const user = userEvent.setup();
+    const getSettings = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('load failed'))
+      .mockResolvedValue(baseSettings());
+    render(<GitWorktreesView client={stubClient({ getSettings })} />);
+
+    expect(await screen.findByText('load failed')).toBeInTheDocument();
+    await user.type(screen.getByLabelText(/new worktree root/i), 'D:\\sandbox\\code');
+    await user.click(screen.getByRole('button', { name: /retry loading settings/i }));
+    await screen.findByText(ROOT_PATH);
+
+    await waitFor(() => expect(screen.queryByText('load failed')).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: /add root/i })).toBeEnabled();
+  });
+
+  it('keeps a saved root when an earlier settings load resolves late', async () => {
+    const user = userEvent.setup();
+    let resolveFirstLoad: ((settings: Settings) => void) | null = null;
+    const firstLoad = new Promise<Settings>((resolve) => {
+      resolveFirstLoad = resolve;
+    });
+    const getSettings = vi
+      .fn()
+      .mockImplementationOnce(() => firstLoad)
+      .mockResolvedValue(baseSettings());
+    render(<GitWorktreesView client={stubClient({ getSettings })} />);
+
+    // The retry's load lands first and a root is saved through it; the
+    // still-pending initial load then resolves with the older snapshot.
+    await user.click(await screen.findByRole('button', { name: /retry loading settings/i }));
+    await screen.findByText(ROOT_PATH);
+    await user.type(screen.getByLabelText(/new worktree root/i), 'D:\\sandbox\\code');
+    await user.click(screen.getByRole('button', { name: /add root/i }));
+    expect(await screen.findByText('D:\\sandbox\\code')).toBeInTheDocument();
+
+    await act(async () => {
+      resolveFirstLoad?.(baseSettings());
+    });
+    expect(screen.getByText('D:\\sandbox\\code')).toBeInTheDocument();
+    expect(screen.getByText(ROOT_PATH)).toBeInTheDocument();
   });
 
   it('retains the draft and shows the warning when the saved root is dropped', async () => {

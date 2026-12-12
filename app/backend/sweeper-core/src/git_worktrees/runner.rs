@@ -116,7 +116,7 @@ impl GitRunner {
             return None;
         }
         match out.status {
-            Some(0) => Some(parse_filter_driver_names(&out.stdout)),
+            Some(0) => parse_filter_driver_names(&out.stdout),
             Some(1) => Some(Vec::new()), // exit 1: no matching config keys.
             _ => None,
         }
@@ -267,20 +267,40 @@ fn add_filter_overrides(command: &mut Command, names: &[String]) {
 }
 
 /// Driver names from `-z` `--get-regexp` output (`key\nvalue\0` entries),
-/// validated and deduped. Malformed keys are ignored (never trusted as
-/// argv beyond the validated name charset).
-fn parse_filter_driver_names(stdout: &[u8]) -> Vec<String> {
+/// validated and deduped. `None` when any filter-driver-shaped key
+/// (`filter.<name>.clean|smudge|process`) carries a name that fails
+/// validation: enumeration is then unprovable, because the raw name
+/// cannot safely become an override either (a `-c` argument splits at
+/// the first `=`, and a subsection can contain one) — so `status` must
+/// be refused outright rather than run that driver. Non-filter keys
+/// (impossible from the `--get-regexp` pattern, tolerated here) are
+/// ignored.
+fn parse_filter_driver_names(stdout: &[u8]) -> Option<Vec<String>> {
     let text = String::from_utf8_lossy(stdout);
     let mut names: Vec<String> = Vec::new();
-    for entry in text.split('\0') {
+    for entry in text.split('\0').filter(|entry| !entry.is_empty()) {
         let key = entry.split('\n').next().unwrap_or("");
-        if let Some(name) = filter_driver_name(key) {
-            if !names.contains(&name) {
-                names.push(name);
+        match filter_driver_name(key) {
+            Some(name) => {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
             }
+            None if is_filter_driver_key(key) => return None,
+            None => {}
         }
     }
-    names
+    Some(names)
+}
+
+/// Whether `key` has the `filter.<name>.clean|smudge|process` shape a
+/// `--get-regexp` driver enumeration can return (regardless of whether
+/// `<name>` itself is usable).
+fn is_filter_driver_key(key: &str) -> bool {
+    let Some(rest) = key.strip_prefix("filter.") else {
+        return false;
+    };
+    rest.ends_with(".clean") || rest.ends_with(".smudge") || rest.ends_with(".process")
 }
 
 fn filter_driver_name(key: &str) -> Option<String> {
@@ -341,11 +361,25 @@ mod tests {
     }
 
     #[test]
-    fn filter_driver_names_parse_z_output_and_reject_hostile_names() {
-        let raw = b"filter.lfs.clean\ngit-lfs clean\0filter.evil.smudge\ntee x\0filter.evil.process\ntee x\0filter.bad..name.clean\nx\0filter.has space.clean\nx\0core.pager\ncat\0";
+    fn filter_driver_names_fail_closed_on_invalid_driver_names() {
+        // A driver-shaped key whose name fails validation (double dot,
+        // embedded space) makes enumeration unprovable: the raw name
+        // must never be used as an override (a `-c` argument splits at
+        // the first `=`, and a subsection can contain one), so the
+        // whole enumeration is refused and status never runs.
+        let dotted = b"filter.lfs.clean\ngit-lfs clean\0filter.bad..name.clean\nx\0";
+        assert_eq!(parse_filter_driver_names(dotted), None);
+        let spaced = b"filter.has space.clean\nx\0";
+        assert_eq!(parse_filter_driver_names(spaced), None);
+    }
+
+    #[test]
+    fn filter_driver_names_dedupe_valid_names_and_ignore_other_keys() {
+        let raw = b"filter.lfs.clean\ngit-lfs clean\0filter.evil.smudge\ntee x\0filter.evil.process\ntee x\0filter.lfs.process\ny\0core.pager\ncat\0";
         assert_eq!(
             parse_filter_driver_names(raw),
-            vec!["lfs".to_string(), "evil".to_string()]
+            Some(vec!["lfs".to_string(), "evil".to_string()])
         );
+        assert_eq!(parse_filter_driver_names(b""), Some(Vec::new()));
     }
 }

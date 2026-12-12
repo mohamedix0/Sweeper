@@ -2,6 +2,7 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
   type Dispatch,
   type SetStateAction,
@@ -75,12 +76,25 @@ async function resolveNewRoot(
 function useSettingsReload(
   client: SweeperClient,
   setSettings: (settings: Settings) => void,
-  setError: (message: string) => void,
+  setError: Dispatch<SetStateAction<string | null>>,
 ) {
+  // Generation guard: overlapping loads (initial load still pending
+  // when Retry is clicked) must apply newest-first only — a stale
+  // response arriving after a later load (and any root save through
+  // it) is ignored instead of overwriting the saved settings.
+  const generationRef = useRef(0);
   const reloadSettings = useCallback(async () => {
+    generationRef.current += 1;
+    const generation = generationRef.current;
     try {
-      setSettings(await client.getSettings());
+      const loaded = await client.getSettings();
+      if (generation !== generationRef.current) return;
+      setSettings(loaded);
+      // A successful load clears the load error it supersedes;
+      // discovery runs keep clearing/setting their own failures.
+      setError(null);
     } catch (e) {
+      if (generation !== generationRef.current) return;
       setError(formatContractError(e));
     }
   }, [client, setSettings, setError]);

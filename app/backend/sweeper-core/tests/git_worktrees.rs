@@ -891,7 +891,38 @@ fn truncated_cherry_output_is_uncertain_not_likely_merged() {
             },
         );
     }
-    git(&repo, &["cherry-pick", "main..feat-many"]);
+    // Identity must ride on the cherry-pick itself (`commit_file`'s `-c`
+    // flags do not persist), and a fixed committer date far from the
+    // originals' timestamps keeps the copies' SHAs distinct: identical
+    // metadata would recreate the original commits, leaving
+    // `git cherry` with one line and nothing for the cap to truncate.
+    let mut cherry_pick = git_command(
+        &repo,
+        &[
+            "-c",
+            "core.autocrlf=false",
+            "-c",
+            "user.email=tests@example.invalid",
+            "-c",
+            "user.name=Sweeper Tests",
+            "cherry-pick",
+            "main..feat-many",
+        ],
+    );
+    cherry_pick.env("GIT_COMMITTER_DATE", "1112911993 -0700");
+    let pick_out = cherry_pick.output().expect("spawn git cherry-pick");
+    assert!(
+        pick_out.status.success(),
+        "git cherry-pick failed in {}: {}",
+        repo.display(),
+        String::from_utf8_lossy(&pick_out.stderr)
+    );
+    let cherry_out = git(&root.join("linked-many"), &["cherry", "main", "feat-many"]);
+    assert!(
+        cherry_out.len() > 512,
+        "complete cherry output ({} bytes) must exceed the capture cap so this test exercises truncation",
+        cherry_out.len()
+    );
     git(
         &repo,
         &[
@@ -980,5 +1011,214 @@ fn worktree_root_validation_rejects_protected_and_missing_roots() {
     assert!(
         validate_worktree_root(root.to_str().unwrap()).allowed,
         "roots containing .git descendants must be allowed for read-only discovery"
+    );
+}
+
+#[test]
+fn git_unavailable_placeholder_size_is_marked_incomplete() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    let _repo = init_repo(&root, "repo");
+    // The checkout is nonempty (tracked.txt was committed), but with Git
+    // unavailable nothing is measured: the zero placeholder must report
+    // incomplete, never a finished measurement.
+    let config = GitInspectionConfig {
+        git_executable: PathBuf::from("definitely-not-a-real-git-binary-xyz"),
+        ..GitInspectionConfig::default()
+    };
+    let records = discover_with_config(&[&root], &config);
+    let rec = find(&records, "repo");
+    assert_eq!(rec.classification, WorktreeClassification::Uncertain);
+    assert!(
+        rec.reason_codes.iter().any(|c| c == "git_unavailable"),
+        "git-unavailable evidence must be reported: {:?}",
+        rec.reason_codes
+    );
+    assert_eq!(rec.size_bytes, 0);
+    assert!(
+        !rec.size_complete,
+        "an unmeasured checkout must not claim a complete size"
+    );
+}
+
+/// Arrange origin/HEAD → `refs/remotes/origin/<default_name>` where the
+/// default branch sits at the base commit while `main` advances one
+/// commit F past it, plus a clean linked worktree at F. F is an ancestor
+/// of `main` but NOT of the default branch, so falling back to `main`
+/// would wrongly report the linked worktree SafeMerged.
+fn arrange_origin_head_default(root: &Path, default_name: &str) -> PathBuf {
+    let repo = init_repo(root, "repo");
+    git(&repo, &["branch", default_name]);
+    commit_file(
+        &repo,
+        &CommitSpec {
+            name: "f.txt",
+            content: "f\n",
+            message: "tip f",
+        },
+    );
+    git(
+        &repo,
+        &[
+            "update-ref",
+            &format!("refs/remotes/origin/{default_name}"),
+            default_name,
+        ],
+    );
+    git(
+        &repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            &format!("refs/remotes/origin/{default_name}"),
+        ],
+    );
+    let linked = root.join("linked-origin");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat-origin",
+            linked.to_str().unwrap(),
+            "main",
+        ],
+    );
+    linked
+}
+
+#[test]
+fn origin_head_branch_with_plus_is_the_default_branch() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    // `release+1` is a legal Git branch name; rejecting it used to fall
+    // back to the unrelated `main` and bless the tip as merged.
+    let _linked = arrange_origin_head_default(&root, "release+1");
+    let records = discover(&[&root]);
+    let rec = find(&records, "linked-origin");
+    assert_eq!(
+        rec.classification,
+        WorktreeClassification::Uncertain,
+        "tip F is not merged into release+1 and must not fall back to main: {:?}",
+        rec.reason_codes
+    );
+    assert!(
+        rec.reason_codes.iter().any(|c| c == "unmerged_commits"),
+        "evidence must be judged against release+1: {:?}",
+        rec.reason_codes
+    );
+}
+
+#[test]
+fn origin_head_with_illegal_branch_name_stays_uncertain() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    let repo = init_repo(&root, "repo");
+    commit_file(
+        &repo,
+        &CommitSpec {
+            name: "f.txt",
+            content: "f\n",
+            message: "tip f",
+        },
+    );
+    // A leading-dash component can exist as a full ref but is rejected
+    // by the conservative validator; a known-but-unusable default must
+    // stay Uncertain instead of falling back to the unrelated `main`.
+    git(&repo, &["update-ref", "refs/remotes/origin/-dash", "main"]);
+    git(
+        &repo,
+        &[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/-dash",
+        ],
+    );
+    let linked = root.join("linked-illegal");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat-illegal",
+            linked.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let records = discover(&[&root]);
+    let rec = find(&records, "linked-illegal");
+    assert_eq!(
+        rec.classification,
+        WorktreeClassification::Uncertain,
+        "an unusable known default must never fall back to main: {:?}",
+        rec.reason_codes
+    );
+}
+
+#[test]
+fn invalid_filter_driver_name_never_executes_and_classifies_uncertain() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    let repo = init_repo(&root, "repo");
+    commit_file(
+        &repo,
+        &CommitSpec {
+            name: ".gitattributes",
+            content: "*.txt filter=bad..name\n",
+            message: "attributes",
+        },
+    );
+    let linked = add_linked_worktree(
+        &root,
+        &repo,
+        &LinkedSpec {
+            dir_name: "linked-badfilter",
+            branch: "f-badfilter",
+            commit: CommitSpec {
+                name: "x.txt",
+                content: "x\n",
+                message: "x",
+            },
+        },
+    );
+    // Same `tee` canary shape as the valid-name filter test: identity
+    // pass-through that leaves a marker whenever Git invokes it. The
+    // driver name fails validation, so enumeration cannot be proven
+    // complete and status must be refused outright (fail closed).
+    let canary = canonical_stripped(tmp.path()).join("bad-filter-canary.txt");
+    let tee_cmd = format!("tee {}", canary.to_string_lossy().replace('\\', "/"));
+    git(&repo, &["config", "filter.bad..name.clean", &tee_cmd]);
+    git(&repo, &["config", "filter.bad..name.smudge", &tee_cmd]);
+    write_file(&linked.join("tracked.txt"), "xxxx\n");
+
+    let records = discover(&[&root]);
+    assert!(
+        !canary.exists(),
+        "an invalid filter driver name must refuse status, never execute the driver"
+    );
+    assert_eq!(
+        find(&records, "linked-badfilter").classification,
+        WorktreeClassification::Uncertain,
+        "refused status evidence must classify Uncertain"
     );
 }
