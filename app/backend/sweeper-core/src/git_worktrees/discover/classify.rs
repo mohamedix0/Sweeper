@@ -130,27 +130,46 @@ fn submodule_checkout(entry: &PorcelainWorktree, gitdir: &Path) -> Option<PathBu
 /// last value winning; `None` when absent or unreadable.
 fn core_worktree(gitdir: &Path) -> Option<PathBuf> {
     let text = read_bounded_text(&gitdir.join("config"), MAX_METADATA_FILE_BYTES)?;
-    let mut in_core = false;
-    let mut found: Option<PathBuf> = None;
-    for raw in text.lines() {
+    let scan = text.lines().fold(CoreScan::default(), CoreScan::step);
+    scan.worktree
+}
+
+/// Line-by-line `[core]` scan state for `core_worktree`: section
+/// tracking plus the last parsed `worktree` value seen in `[core]`.
+#[derive(Default)]
+struct CoreScan {
+    in_core: bool,
+    worktree: Option<PathBuf>,
+}
+
+impl CoreScan {
+    /// Advance the scan by one config line: a section header resets
+    /// the in-core flag, a `worktree` key inside `[core]` replaces
+    /// the candidate value, and every other line is inert.
+    fn step(mut self, raw: &str) -> Self {
         let line = raw.trim();
         if line.starts_with('[') {
-            in_core = is_core_section_header(line);
-            continue;
+            self.in_core = is_core_section_header(line);
+            return self;
         }
-        if !in_core {
-            continue;
+        if let Some(parsed) = core_worktree_value(line, self.in_core) {
+            self.worktree = Some(parsed);
         }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim().eq_ignore_ascii_case("worktree") {
-            if let Some(parsed) = config_value(value) {
-                found = Some(PathBuf::from(parsed));
-            }
-        }
+        self
     }
-    found
+}
+
+/// Parsed `worktree` value of one config line, when the line is a
+/// `worktree` key inside `[core]` with a parseable value.
+fn core_worktree_value(line: &str, in_core: bool) -> Option<PathBuf> {
+    if !in_core {
+        return None;
+    }
+    let (key, value) = line.split_once('=')?;
+    if !key.trim().eq_ignore_ascii_case("worktree") {
+        return None;
+    }
+    config_value(value).map(PathBuf::from)
 }
 
 /// True for a `[core]` section header (no subsection).

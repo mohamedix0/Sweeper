@@ -139,7 +139,7 @@ fn fixture_git_commands_ignore_inherited_git_dir() {
 }
 
 #[test]
-fn fixture_commits_ignore_host_gpgsign_configuration() {
+fn fixture_commits_ignore_host_gpgsign_and_hooks_configuration() {
     if !allow_git() {
         return;
     }
@@ -148,17 +148,25 @@ fn fixture_commits_ignore_host_gpgsign_configuration() {
     // Host global config demanding signatures from a bogus signer:
     // fixture identity commands must disable signing (-c overrides
     // the global file) or commit_file fails before discovery runs.
+    // A host `core.hooksPath` whose pre-commit always fails must
+    // likewise never reach fixture commits: the shared wrapper
+    // isolates system/global config from every fixture command.
+    let hooks = fixture_root(tmp.path(), "host-hooks");
+    write_file(&hooks.join("pre-commit"), "#!/bin/sh\nexit 1\n");
+    let hooks_value = hooks.to_string_lossy().replace('\\', "/");
     let host_config = tmp.path().join("host-gitconfig");
     write_file(
         &host_config,
-        "[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = bogus-nonexistent-key-for-test\n[gpg]\n\tprogram = definitely-not-a-real-gpg-program-xyz\n[tag]\n\tgpgsign = true\n",
+        &format!(
+            "[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = bogus-nonexistent-key-for-test\n[gpg]\n\tprogram = definitely-not-a-real-gpg-program-xyz\n[tag]\n\tgpgsign = true\n[core]\n\thooksPath = {hooks_value}\n"
+        ),
     );
     std::env::set_var("GIT_CONFIG_GLOBAL", &host_config);
     let fixture = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         init_repo(&root, "signed-host-repo")
     }));
     std::env::remove_var("GIT_CONFIG_GLOBAL");
-    let repo = fixture.expect("fixture commits must succeed despite host gpgsign=true");
+    let repo = fixture.expect("fixture commits must succeed despite hostile host config");
     assert!(repo.join(".git").exists(), "fixture repository must exist");
     assert!(
         !git(&repo, &["rev-parse", "HEAD"]).is_empty(),

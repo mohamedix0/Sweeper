@@ -38,13 +38,47 @@ const GIT_LOCATION_ENV_VARS: &[&str] = &[
     "GIT_CEILING_DIRECTORIES",
 ];
 
+/// Inherited Git config-injection variables that must never leak
+/// into fixture commands: `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`
+/// pairs and `GIT_CONFIG_PARAMETERS` re-apply a parent `git -c`
+/// invocation, and `GIT_TEMPLATE_DIR` can seed hooks into every
+/// initialized fixture.
+const GIT_CONFIG_ENV_VARS: &[&str] = &[
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_TEMPLATE_DIR",
+];
+
 pub fn git_command(dir: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     for var in GIT_LOCATION_ENV_VARS {
         cmd.env_remove(var);
     }
+    for var in GIT_CONFIG_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    // Isolate host configuration entirely: no system config, and a
+    // nonexistent global file (Git treats a missing global config
+    // as empty). A developer machine's global `core.hooksPath`
+    // pointing at a failing hook, signing setup, or pager must
+    // never fail fixture setup before discovery runs; explicit
+    // `-c` arguments and repo-local config still apply as passed.
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_CONFIG_GLOBAL", empty_global_config_path());
     cmd.current_dir(dir).args(args);
     cmd
+}
+
+/// Path of a global-config file that does not exist (removed on
+/// every call so a stale hostile file at this fixed name can
+/// never be picked up): Git reads a missing global config as
+/// empty.
+fn empty_global_config_path() -> PathBuf {
+    let path = std::env::temp_dir().join("sweeper-fixture-empty-gitconfig");
+    let _ = std::fs::remove_file(&path);
+    path
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> String {

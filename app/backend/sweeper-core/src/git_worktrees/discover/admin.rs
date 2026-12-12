@@ -36,39 +36,70 @@ pub(super) struct AdminScan {
 }
 
 pub(super) fn scan_admin_dirs(common_dir: &str) -> AdminScan {
-    let base = Path::new(common_dir).join("worktrees");
-    let entries = match std::fs::read_dir(&base) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return AdminScan {
-                dirs: Vec::new(),
-                complete: true,
-            };
-        }
-        Err(_) => {
-            return AdminScan {
-                dirs: Vec::new(),
-                complete: false,
-            };
-        }
-    };
-    let mut dirs = Vec::new();
-    let mut complete = true;
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(_) => {
-                complete = false;
-                continue;
-            }
-        };
-        match entry.metadata() {
-            Ok(meta) if meta.is_dir() => dirs.push(admin_dir_of(entry.path())),
-            Ok(_) => {}
-            Err(_) => complete = false,
-        }
+    match admin_entries(Path::new(common_dir)) {
+        AdminEntries::Listed(entries) => collect_admin_scan(*entries),
+        AdminEntries::Missing => AdminScan {
+            dirs: Vec::new(),
+            complete: true,
+        },
+        AdminEntries::Failed => AdminScan {
+            dirs: Vec::new(),
+            complete: false,
+        },
     }
+}
+
+/// Listing outcome for `<common-dir>/worktrees/`: a missing
+/// directory is a proven empty scan, any other failure is not.
+enum AdminEntries {
+    Listed(Box<std::fs::ReadDir>),
+    Missing,
+    Failed,
+}
+
+fn admin_entries(common_dir: &Path) -> AdminEntries {
+    match std::fs::read_dir(common_dir.join("worktrees")) {
+        Ok(entries) => AdminEntries::Listed(Box::new(entries)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => AdminEntries::Missing,
+        Err(_) => AdminEntries::Failed,
+    }
+}
+
+/// Fold one listing into the scan result: directory entries are
+/// measured, plain files are ignored, and any entry or metadata
+/// failure marks the scan incomplete.
+fn collect_admin_scan(entries: std::fs::ReadDir) -> AdminScan {
+    let (dirs, complete) =
+        entries.fold(
+            (Vec::new(), true),
+            |(mut dirs, complete), entry| match admin_entry_outcome(entry) {
+                AdminEntryOutcome::Dir(path) => {
+                    dirs.push(admin_dir_of(path));
+                    (dirs, complete)
+                }
+                AdminEntryOutcome::Ignored => (dirs, complete),
+                AdminEntryOutcome::Failed => (dirs, false),
+            },
+        );
     AdminScan { dirs, complete }
+}
+
+/// Outcome of classifying one listing entry.
+enum AdminEntryOutcome {
+    Dir(PathBuf),
+    Ignored,
+    Failed,
+}
+
+fn admin_entry_outcome(entry: std::io::Result<std::fs::DirEntry>) -> AdminEntryOutcome {
+    let Ok(entry) = entry else {
+        return AdminEntryOutcome::Failed;
+    };
+    match entry.metadata() {
+        Ok(meta) if meta.is_dir() => AdminEntryOutcome::Dir(entry.path()),
+        Ok(_) => AdminEntryOutcome::Ignored,
+        Err(_) => AdminEntryOutcome::Failed,
+    }
 }
 
 fn admin_dir_of(dir: PathBuf) -> AdminDir {
@@ -155,15 +186,23 @@ pub(super) fn residue_for_prunable(
 /// orphan at all — stale-snapshot evidence never declares prunable.
 /// The recheck runs at most once, and only when an unclaimed
 /// candidate exists.
+/// Bundled inputs for reporting orphaned admin records: the
+/// snapshot entries, the admin scan, the repository path stamped
+/// on each record, and the records being appended to.
+pub(super) struct OrphanRecheck<'a> {
+    pub(super) entries: &'a [PorcelainWorktree],
+    pub(super) admins: &'a [AdminDir],
+    pub(super) repository_path: &'a str,
+    pub(super) records: &'a mut Vec<WorktreeRecord>,
+}
+
 pub(super) fn push_orphan_admin_records_rechecked(
-    entries: &[PorcelainWorktree],
-    admins: &[AdminDir],
-    repository_path: &str,
-    records: &mut Vec<WorktreeRecord>,
+    query: OrphanRecheck<'_>,
     recheck_claimed: impl FnOnce() -> Option<HashSet<String>>,
 ) {
-    let claimed: HashSet<String> = entries.iter().map(|e| norm(&e.path)).collect();
-    let orphans: Vec<&AdminDir> = admins
+    let claimed: HashSet<String> = query.entries.iter().map(|e| norm(&e.path)).collect();
+    let orphans: Vec<&AdminDir> = query
+        .admins
         .iter()
         .filter(|admin| is_unclaimed(admin, &claimed))
         .collect();
@@ -174,7 +213,7 @@ pub(super) fn push_orphan_admin_records_rechecked(
         return;
     };
     for admin in orphans {
-        push_orphan_record(admin, &fresh_claimed, repository_path, records);
+        push_orphan_record(admin, &fresh_claimed, query.repository_path, query.records);
     }
 }
 
@@ -258,6 +297,18 @@ mod tests {
         );
     }
 
+    fn orphan_query<'a>(
+        admins: &'a [AdminDir],
+        records: &'a mut Vec<WorktreeRecord>,
+    ) -> OrphanRecheck<'a> {
+        OrphanRecheck {
+            entries: &[],
+            admins,
+            repository_path: "repo",
+            records,
+        }
+    }
+
     fn admin_with_target(target: &Path, bytes: u64) -> AdminDir {
         AdminDir {
             target_worktree: Some(norm(&target.to_string_lossy())),
@@ -273,7 +324,7 @@ mod tests {
         let admins = [admin_with_target(&wt, 10)];
         let mut records = Vec::new();
         let claimed = HashSet::from([norm(&wt.to_string_lossy())]);
-        push_orphan_admin_records_rechecked(&[], &admins, "repo", &mut records, || Some(claimed));
+        push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || Some(claimed));
         assert!(
             records.is_empty(),
             "worktree added after the list snapshot must not be reported prunable: {records:?}"
@@ -286,7 +337,7 @@ mod tests {
         let wt = dir.path().join("wt");
         let admins = [admin_with_target(&wt, 10)];
         let mut records = Vec::new();
-        push_orphan_admin_records_rechecked(&[], &admins, "repo", &mut records, || {
+        push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || {
             Some(HashSet::new())
         });
         assert_eq!(records.len(), 1);
@@ -303,7 +354,7 @@ mod tests {
         let wt = dir.path().join("wt");
         let admins = [admin_with_target(&wt, 10)];
         let mut records = Vec::new();
-        push_orphan_admin_records_rechecked(&[], &admins, "repo", &mut records, || None);
+        push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || None);
         assert!(
             records.is_empty(),
             "failed recheck must not declare prunable from the stale snapshot: {records:?}"
@@ -364,7 +415,7 @@ mod tests {
         // incomplete zero, separate from checkout completeness.
         let residue = residue_for_prunable(&dir.path().to_string_lossy(), &admins, true);
         let mut records = Vec::new();
-        push_orphan_admin_records_rechecked(&[], &admins, "repo", &mut records, || {
+        push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || {
             Some(HashSet::new())
         });
         assert!(

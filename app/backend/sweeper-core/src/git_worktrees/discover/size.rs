@@ -24,59 +24,98 @@ pub(super) fn measure_size(root: &Path) -> SizeMeasure {
     // A link-point root is never measured through: the traversal
     // below only link-checks children, so reject the root itself as
     // an incomplete measurement before queueing it.
-    if let Ok(meta) = std::fs::symlink_metadata(root) {
-        if meta.file_type().is_symlink() {
-            return SizeMeasure {
-                bytes: 0,
-                complete: false,
-            };
-        }
-    }
-    let mut total: u64 = 0;
-    let mut complete = true;
-    let mut stack = vec![root.to_path_buf()];
-    let mut visited = 0usize;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            complete = false;
-            continue;
+    if is_link_point_root(root) {
+        return SizeMeasure {
+            bytes: 0,
+            complete: false,
         };
-        for entry in entries {
-            match entry {
-                Ok(entry) => {
-                    complete &= add_entry_size(&entry, &mut stack, &mut total, &mut visited)
-                }
-                Err(_) => complete = false,
-            }
-            if !complete {
-                return SizeMeasure {
-                    bytes: total,
-                    complete,
-                };
-            }
-        }
     }
-    SizeMeasure {
-        bytes: total,
-        complete,
-    }
+    SizeWalk::new(root).run()
 }
 
-/// Add one entry's size; false when the entry cap is hit or the entry
-/// cannot be sized (its bytes are then missing from the total).
-fn add_entry_size(
-    entry: &std::fs::DirEntry,
-    stack: &mut Vec<PathBuf>,
-    total: &mut u64,
-    visited: &mut usize,
-) -> bool {
-    *visited += 1;
-    if *visited > MAX_SIZE_ENTRIES {
-        return false;
+/// Whether `root` itself is a link point (lexical metadata only).
+fn is_link_point_root(root: &Path) -> bool {
+    matches!(
+        std::fs::symlink_metadata(root),
+        Ok(meta) if meta.file_type().is_symlink()
+    )
+}
+
+/// Iterative size-walk state: pending directories, the byte total
+/// so far, the visited-entry count against the cap, and whether
+/// the traversal is still complete. Once incomplete, no further
+/// entry is counted — exactly the early exit the old inline loop
+/// took — so the reported total is the same partial sum.
+struct SizeWalk {
+    stack: Vec<PathBuf>,
+    total: u64,
+    visited: usize,
+    complete: bool,
+}
+
+impl SizeWalk {
+    fn new(root: &Path) -> Self {
+        SizeWalk {
+            stack: vec![root.to_path_buf()],
+            total: 0,
+            visited: 0,
+            complete: true,
+        }
     }
-    let (size, complete) = entry_size(entry, stack);
-    *total += size;
-    complete
+
+    fn run(mut self) -> SizeMeasure {
+        while let Some(dir) = self.next_dir() {
+            self.visit_dir(dir);
+        }
+        SizeMeasure {
+            bytes: self.total,
+            complete: self.complete,
+        }
+    }
+
+    /// Next directory to visit, or `None` once the walk is
+    /// incomplete (or the stack is drained).
+    fn next_dir(&mut self) -> Option<PathBuf> {
+        if self.complete {
+            self.stack.pop()
+        } else {
+            None
+        }
+    }
+
+    fn visit_dir(&mut self, dir: PathBuf) {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            self.complete = false;
+            return;
+        };
+        for entry in entries {
+            self.visit_entry(entry);
+        }
+    }
+
+    fn visit_entry(&mut self, entry: std::io::Result<std::fs::DirEntry>) {
+        if !self.complete {
+            return;
+        }
+        match entry {
+            Ok(entry) => self.add_entry_size(&entry),
+            Err(_) => self.complete = false,
+        }
+    }
+
+    /// Add one entry's size, marking the walk incomplete when the
+    /// entry cap is hit or the entry cannot be sized (its bytes
+    /// are then missing from the total).
+    fn add_entry_size(&mut self, entry: &std::fs::DirEntry) {
+        self.visited += 1;
+        if self.visited > MAX_SIZE_ENTRIES {
+            self.complete = false;
+            return;
+        }
+        let (size, complete) = entry_size(entry, &mut self.stack);
+        self.total += size;
+        self.complete &= complete;
+    }
 }
 
 fn entry_size(entry: &std::fs::DirEntry, stack: &mut Vec<PathBuf>) -> (u64, bool) {

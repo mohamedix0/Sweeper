@@ -8,9 +8,9 @@ use std::path::Path;
 use super::super::parse::{output_lines, parse_worktree_porcelain};
 use super::super::runner::{GitOutput, GitRunner};
 use super::super::{WorktreeClassification, WorktreeRecord};
-use super::admin::{push_orphan_admin_records_rechecked, scan_admin_dirs, AdminDir};
+use super::admin::{push_orphan_admin_records_rechecked, scan_admin_dirs, AdminDir, OrphanRecheck};
 use super::classify::classify_entry;
-use super::default_branch::default_head;
+use super::default_branch::{default_head, DefaultHeadQuery};
 use super::metadata::broken_dotgit_record;
 use super::size::{measure_size, SizeMeasure};
 use super::{display, norm, InspectFailure, RepoInfo};
@@ -233,7 +233,13 @@ fn inspect_repository(
     // repository (porcelain main entry is the bare record): the bare
     // HEAD symref rule must apply either way, never the fallback.
     let repository_is_bare = info.is_bare || entries.first().is_some_and(|entry| entry.bare);
-    let default_head = default_head(runner, candidate, &safe, info, repository_is_bare);
+    let default_head = default_head(&DefaultHeadQuery {
+        runner,
+        candidate,
+        safe: &safe,
+        common_dir: &info.common_dir,
+        repository_is_bare,
+    });
     let repository_path = entries[0].path.clone();
     for (index, entry) in entries.iter().enumerate() {
         records.push(classify_entry(
@@ -254,9 +260,15 @@ fn inspect_repository(
     // list before reporting residue: a worktree added between the
     // snapshot above and the admin scan is live, not prunable, and a
     // failed recheck reports no orphan rather than guessing.
-    push_orphan_admin_records_rechecked(&entries, &scan.dirs, &repository_path, records, || {
-        fresh_claimed_worktrees(runner, candidate, &safe)
-    });
+    push_orphan_admin_records_rechecked(
+        OrphanRecheck {
+            entries: &entries,
+            admins: &scan.dirs,
+            repository_path: &repository_path,
+            records,
+        },
+        || fresh_claimed_worktrees(runner, candidate, &safe),
+    );
     true
 }
 

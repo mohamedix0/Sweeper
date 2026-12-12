@@ -7,7 +7,6 @@ use std::path::Path;
 use super::super::parse::{output_lines, valid_object_id};
 use super::super::runner::{GitOutput, GitRunner};
 use super::metadata::{read_bounded_text, MAX_METADATA_FILE_BYTES};
-use super::RepoInfo;
 
 /// Freshly resolved HEAD of one worktree checkout, validated hex-only.
 pub(super) fn fresh_head(runner: &GitRunner, cwd: &Path, safe: &[&Path]) -> Option<String> {
@@ -29,30 +28,30 @@ pub(super) fn fresh_head(runner: &GitRunner, cwd: &Path, safe: &[&Path]) -> Opti
 /// when no bare symref evidence exists at all.
 /// `None` (indeterminate) means incomplete evidence: merge
 /// classifications stay `Uncertain`, never guessed safe.
-pub(super) fn default_head(
-    runner: &GitRunner,
-    candidate: &Path,
-    safe: &[&Path],
-    info: &RepoInfo,
-    repository_is_bare: bool,
-) -> Option<String> {
-    match origin_default_head(runner, candidate, safe) {
+/// Bundled inputs for default-branch resolution: the runner, the
+/// candidate and safe directories queries run in, the common dir
+/// whose bare `HEAD` symref may name the default, and whether the
+/// repository is bare (only then does the bare step apply).
+pub(super) struct DefaultHeadQuery<'a> {
+    pub(super) runner: &'a GitRunner,
+    pub(super) candidate: &'a Path,
+    pub(super) safe: &'a [&'a Path],
+    pub(super) common_dir: &'a str,
+    pub(super) repository_is_bare: bool,
+}
+
+pub(super) fn default_head(query: &DefaultHeadQuery<'_>) -> Option<String> {
+    match origin_default_head(query.runner, query.candidate, query.safe) {
         OriginDefault::Resolved(head) => return Some(head),
         OriginDefault::KnownUnresolvable => return None,
         OriginDefault::Absent => {}
     }
-    match bare_default_head(
-        runner,
-        candidate,
-        safe,
-        repository_is_bare,
-        &info.common_dir,
-    ) {
+    match bare_default_head(query) {
         OriginDefault::Resolved(head) => return Some(head),
         OriginDefault::KnownUnresolvable => return None,
         OriginDefault::Absent => {}
     }
-    verified_main_or_master_head(runner, candidate, safe)
+    verified_main_or_master_head(query.runner, query.candidate, query.safe)
 }
 
 /// Outcome of resolving the default branch via `refs/remotes/origin/HEAD`.
@@ -78,20 +77,14 @@ pub(super) enum OriginDefault {
 /// `main`/`master` fallback must not substitute an unrelated branch.
 /// Only the absence of any bare symref evidence (`Absent`: non-bare
 /// candidate, missing HEAD, or a detached HEAD) reaches the fallback.
-fn bare_default_head(
-    runner: &GitRunner,
-    candidate: &Path,
-    safe: &[&Path],
-    repository_is_bare: bool,
-    common_dir: &str,
-) -> OriginDefault {
-    if !repository_is_bare {
+fn bare_default_head(query: &DefaultHeadQuery<'_>) -> OriginDefault {
+    if !query.repository_is_bare {
         return OriginDefault::Absent;
     }
-    match bare_head_evidence(common_dir) {
+    match bare_head_evidence(query.common_dir) {
         BareHeadEvidence::Branch(name) => {
             let reference = format!("refs/heads/{name}");
-            verified_reference_head(runner, candidate, safe, &reference)
+            verified_reference_head(query.runner, query.candidate, query.safe, &reference)
                 .map_or(OriginDefault::KnownUnresolvable, OriginDefault::Resolved)
         }
         BareHeadEvidence::SymrefUnresolvable => OriginDefault::KnownUnresolvable,
