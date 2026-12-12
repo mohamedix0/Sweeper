@@ -13,12 +13,17 @@ export function defaultSettings(): Settings {
     minAgeHours: 24,
     allowDeleteUnknown: false,
     customPaths: [],
+    gitWorktreeRoots: [],
     staleProjectDays: 30,
   };
 }
 
 function cloneSettings(settings: Settings): Settings {
-  return { ...settings, customPaths: [...settings.customPaths] };
+  return {
+    ...settings,
+    customPaths: [...settings.customPaths],
+    gitWorktreeRoots: [...(settings.gitWorktreeRoots ?? [])],
+  };
 }
 
 function validatePath(input: { path: string }): CustomPathVerdict {
@@ -34,6 +39,7 @@ function normalizeUpdatedSettings(settings: Settings): Settings {
     ...settings,
     enableElevationTargets: settings.enableElevationTargets ?? false,
     customPaths: [...(settings.customPaths ?? [])],
+    gitWorktreeRoots: [...(settings.gitWorktreeRoots ?? [])],
   };
 }
 

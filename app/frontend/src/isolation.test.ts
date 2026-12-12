@@ -73,6 +73,8 @@ const VALID_ARGUMENTS: Record<string, unknown> = {
   list_pending_notifications: {},
   resolve_pending_notification: { notificationId: 'notif-1', approve: true },
   execute_scan_job_plan: { jobId: 'job-1', planVersion: '1', idempotencyKey: 'exec-1' },
+  discover_git_worktrees: {},
+  validate_worktree_root: { path: 'some-path' },
 };
 
 /** Command names generated into bindings.ts (the contract's IPC surface). */

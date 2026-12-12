@@ -154,6 +154,7 @@ pub fn settings_provider_with(
     Arc::new(move || sweeper_core::settings::SanitizedSettings {
         settings: settings.clone(),
         warnings: Vec::new(),
+        discovery_warnings: Vec::new(),
     })
 }
 

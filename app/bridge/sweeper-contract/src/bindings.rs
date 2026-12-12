@@ -94,6 +94,10 @@ fn register_types(type_map: &mut TypeCollection) {
     let _ = <PendingNotificationDto as NamedType>::definition_named_data_type(type_map);
     let _ = <PlanExecutionItemDto as NamedType>::definition_named_data_type(type_map);
     let _ = <PlanExecutionDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <WorktreeClassificationDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <WorktreeDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <WorktreeDiscoveryDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ValidateWorktreeRootResponse as NamedType>::definition_named_data_type(type_map);
 }
 
 fn strip_specta_typescript_headers(s: &str) -> String {
@@ -129,6 +133,7 @@ fn render_commands(
     commands.extend(daemon_pairing_commands(cfg, type_map)?);
     commands.extend(daemon_job_commands(cfg, type_map)?);
     commands.extend(daemon_decision_commands(cfg, type_map)?);
+    commands.extend(git_worktree_commands(cfg, type_map)?);
     Ok(format!(
         "export const commands = {{\n{}\n}}",
         commands.join(",\n")
@@ -362,6 +367,33 @@ fn daemon_decision_commands(
         )?,
         cmd_resolve_pending_notification(cfg, type_map)?,
         cmd_execute_scan_job_plan(cfg, type_map)?,
+    ])
+}
+
+// Read-only Git worktree discovery (#196): the GUI discovers/classifies
+// worktrees under the configured `gitWorktreeRoots` settings and validates
+// candidate roots before saving them. Discovery accepts no path argument
+// (roots come from validated settings); validation is side-effect free.
+fn git_worktree_commands(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(vec![
+        cmd_noarg::<WorktreeDiscoveryDto>(
+            cfg,
+            type_map,
+            "discoverGitWorktrees",
+            "discover_git_worktrees",
+        )?,
+        cmd_one::<ValidateWorktreeRootResponse, String>(
+            cfg,
+            type_map,
+            CmdOneSpec::new(
+                "validateWorktreeRoot",
+                "validate_worktree_root",
+                ("path", Some(ArgTy::Str)),
+            ),
+        )?,
     ])
 }
 

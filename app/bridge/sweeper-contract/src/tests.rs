@@ -287,6 +287,42 @@ fn typed_contract_exposes_session_scoped_cancel_scan() {
     );
 }
 
+/// #196: the contract exposes read-only worktree discovery DTOs, the two
+/// GUI commands, and the `gitWorktreeRoots` settings field.
+#[test]
+fn contract_exposes_git_worktree_discovery_surface() {
+    let rendered = crate::render_bindings().expect("render bindings");
+    for needle in [
+        "discoverGitWorktrees",
+        "validateWorktreeRoot",
+        "WorktreeDto",
+        "async discoverGitWorktrees()",
+        "WorktreeClassificationDto",
+        "prunableResidueBytes",
+        "prunableResidueComplete",
+        "reasonCodes",
+        "gitWorktreeRoots",
+    ] {
+        assert!(rendered.contains(needle), "bindings must contain {needle}");
+    }
+    let dto = crate::WorktreeDto {
+        repository_path: "repo".into(),
+        worktree_path: "wt".into(),
+        branch: Some("feat".into()),
+        classification: crate::WorktreeClassificationDto::SafeMerged,
+        reason_codes: vec!["branch_merged_into_default".into()],
+        size_bytes: crate::U64String(42),
+        prunable_residue_bytes: crate::U64String(0),
+        size_complete: false,
+        prunable_residue_complete: false,
+    };
+    let value = serde_json::to_value(&dto).unwrap();
+    assert_eq!(value["classification"], serde_json::json!("safeMerged"));
+    assert_eq!(value["sizeBytes"], serde_json::json!("42"));
+    let back: crate::WorktreeDto = serde_json::from_value(value).unwrap();
+    assert_eq!(back, dto);
+}
+
 #[test]
 fn export_ts_bindings_matches_committed_file() {
     let committed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

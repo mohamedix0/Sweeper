@@ -6,6 +6,7 @@ mod daemon_decisions;
 mod daemon_jobs;
 mod daemon_pairing;
 mod elevation;
+mod git_worktrees;
 mod log_ancestors;
 mod scan;
 mod settings_logs;
@@ -47,6 +48,7 @@ pub use daemon_decisions::{
 pub use daemon_jobs::{cancel_scan_job, get_scan_job_report, list_scan_jobs};
 pub use daemon_pairing::{create_pairing, list_pairings, revoke_pairing};
 pub use elevation::{get_elevation_status, relaunch_elevated};
+pub use git_worktrees::{discover_git_worktrees, validate_worktree_root};
 pub use scan::{cancel_scan, explain_item, get_scan_results, preview_clean, start_scan};
 pub(crate) use settings_logs::record_clean_log_summary;
 pub use settings_logs::{

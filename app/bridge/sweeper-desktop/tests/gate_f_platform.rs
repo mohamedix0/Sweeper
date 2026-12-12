@@ -73,6 +73,7 @@ fn tauri_capability_command_surface_snapshot() {
             "cancel_scan".to_string(),
             "cancel_scan_job".to_string(),
             "create_pairing".to_string(),
+            "discover_git_worktrees".to_string(),
             "execute_clean".to_string(),
             "execute_scan_job_plan".to_string(),
             "explain_item".to_string(),
@@ -98,6 +99,7 @@ fn tauri_capability_command_surface_snapshot() {
             "update_settings".to_string(),
             "update_trust_policy".to_string(),
             "validate_custom_path".to_string(),
+            "validate_worktree_root".to_string(),
         ]
     );
 }

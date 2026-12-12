@@ -26,6 +26,9 @@ pub struct SettingsStore {
     analyzer_generation: u64,
     /// Last non-fatal sanitization warnings from load/parse (best-effort diagnostics).
     warnings: Vec<String>,
+    /// Discovery-scoped sanitization warnings (`git_worktree_roots`
+    /// drops): surfaced in DTO diagnostics, never cleanup-blocking.
+    discovery_warnings: Vec<String>,
 }
 
 impl SettingsStore {
@@ -41,6 +44,7 @@ impl SettingsStore {
             generation: 0,
             analyzer_generation: 0,
             warnings: Vec::new(),
+            discovery_warnings: Vec::new(),
         }
     }
 
@@ -68,6 +72,7 @@ impl SettingsStore {
             None => settings::SanitizedSettings {
                 settings: SweeperSettings::default(),
                 warnings: vec!["settings path unavailable; using safe defaults".to_string()],
+                discovery_warnings: Vec::new(),
             },
         }
     }
@@ -82,6 +87,7 @@ impl SettingsStore {
             .unwrap_or_else(|| settings::parse_untrusted_settings_json("{}"));
         self.settings = sanitized.settings;
         self.warnings = sanitized.warnings;
+        self.discovery_warnings = sanitized.discovery_warnings;
     }
 
     /// Get current validated settings as a contract DTO.
@@ -97,6 +103,12 @@ impl SettingsStore {
     /// Last non-fatal sanitization warnings from load/parse.
     pub fn warnings(&self) -> &[String] {
         &self.warnings
+    }
+
+    /// Discovery-scoped sanitization warnings (worktree-root drops);
+    /// displayed to the user but never used to refuse execution.
+    pub fn discovery_warnings(&self) -> &[String] {
+        &self.discovery_warnings
     }
 
     /// Update settings from an untrusted DTO-like payload after sanitization and persist if configured.
@@ -142,6 +154,7 @@ impl SettingsStore {
         }
         self.settings = sanitized.settings;
         self.warnings = sanitized.warnings;
+        self.discovery_warnings = sanitized.discovery_warnings;
         Ok(to_dto(&self.settings))
     }
 
@@ -165,6 +178,7 @@ fn to_dto(settings: &SweeperSettings) -> SettingsDto {
         min_age_hours: settings.min_age_hours,
         allow_delete_unknown: settings.allow_delete_unknown,
         custom_paths: settings.custom_paths.clone(),
+        git_worktree_roots: settings.git_worktree_roots.clone(),
         stale_project_days: settings.stale_project_days,
         // Diagnostics are attached by the command layer, which is the only
         // place that owns the store lock when the response is built (#146).
@@ -337,6 +351,44 @@ mod tests {
             .expect("write succeeds");
 
         assert_eq!(store.analyzer_generation(), initial_analyzer_gen);
+    }
+
+    /// Round-3 (#10): a dropped `git_worktree_roots` entry is a
+    /// discovery-scoped warning only — fresh cleanup execution samples
+    /// `warnings` (blocking) and must stay allowed; a corrupt core
+    /// settings file still lands in `warnings` and blocks.
+    #[test]
+    fn invalid_worktree_root_is_discovery_scoped_not_cleanup_blocking() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "{\"git_worktree_roots\":[\"C:\\\\Windows\"]}")
+            .expect("write settings with invalid root");
+        let store = SettingsStore::with_path(path.clone());
+        let sampled = store.sample_fresh();
+        assert!(
+            sampled.settings.git_worktree_roots.is_empty(),
+            "invalid root must be dropped from discovery"
+        );
+        assert!(
+            sampled.warnings.is_empty(),
+            "root drops must not block cleanup: {:?}",
+            sampled.warnings
+        );
+        assert!(
+            sampled
+                .discovery_warnings
+                .iter()
+                .any(|w| w.contains("git_worktree_roots")),
+            "root drop must surface as discovery warning: {:?}",
+            sampled.discovery_warnings
+        );
+
+        std::fs::write(&path, "{not json").expect("write corrupt settings");
+        let sampled = store.sample_fresh();
+        assert!(
+            !sampled.warnings.is_empty(),
+            "corrupt core settings must stay cleanup-blocking"
+        );
     }
 
     /// A successful write persists first, bumps the generation once, and leaves
