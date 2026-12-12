@@ -3,6 +3,7 @@
 //! fixture helpers live in [`super::support`].
 
 use super::support::*;
+use std::path::{Path, PathBuf};
 use sweeper_core::git_worktrees::WorktreeClassification;
 
 /// Clear inherited Git config-injection variables from one child
@@ -18,6 +19,101 @@ fn clear_config_injection(cmd: &mut std::process::Command) {
             cmd.env_remove(key.as_ref());
         }
     }
+}
+
+/// Hostile host global config arranged under one test tempdir: a
+/// failing `pre-commit` hook plus signing demands that fixture
+/// identity commands must never inherit.
+struct HostileHostConfig {
+    host_config: PathBuf,
+    hooks_value: String,
+}
+
+fn arrange_hostile_host_config(tmp: &Path) -> HostileHostConfig {
+    // A host `core.hooksPath` whose pre-commit always fails must
+    // never reach fixture commits: the shared wrapper isolates
+    // system/global config from every fixture command.
+    let hooks = fixture_root(tmp, "host-hooks");
+    write_file(&hooks.join("pre-commit"), "#!/bin/sh\nexit 1\n");
+    // CR 4898181339: executable hook bit (unix) so a leaked global
+    // config would actually reject commits on Linux too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(hooks.join("pre-commit"), PermissionsExt::from_mode(0o755))
+            .expect("make pre-commit executable");
+    }
+    let hooks_value = hooks.to_string_lossy().replace('\\', "/");
+    // Host global config demanding signatures from a bogus signer:
+    // fixture identity commands must disable signing (-c overrides
+    // the global file) or commit_file fails before discovery runs.
+    let host_config = tmp.join("host-gitconfig");
+    write_file(
+        &host_config,
+        &format!(
+            "[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = bogus-nonexistent-key-for-test\n[gpg]\n\tprogram = definitely-not-a-real-gpg-program-xyz\n[tag]\n\tgpgsign = true\n[core]\n\thooksPath = {hooks_value}\n"
+        ),
+    );
+    HostileHostConfig {
+        host_config,
+        hooks_value,
+    }
+}
+
+/// Positive control (CR 4898181339): an unwrapped git child with
+/// the host config set on the child itself sees `core.hooksPath`.
+/// Inherited config injection must not override the deliberate
+/// global file: the control child clears `GIT_CONFIG_COUNT` /
+/// `GIT_CONFIG_KEY_*` / `GIT_CONFIG_VALUE_*` / `GIT_CONFIG_PARAMETERS`.
+fn assert_unwrapped_control_sees_host_hooks_path(root: &Path, arranged: &HostileHostConfig) {
+    std::env::set_var("GIT_CONFIG_COUNT", "1");
+    std::env::set_var("GIT_CONFIG_KEY_0", "core.hooksPath");
+    std::env::set_var("GIT_CONFIG_VALUE_0", "/neutral/other-hooks");
+    std::env::set_var("GIT_CONFIG_PARAMETERS", "'core.hooksPath=x'");
+    let mut unwrapped_cmd = std::process::Command::new("git");
+    clear_config_injection(&mut unwrapped_cmd);
+    let unwrapped = unwrapped_cmd
+        .env("GIT_CONFIG_GLOBAL", &arranged.host_config)
+        .current_dir(root)
+        .args(["config", "--get", "core.hooksPath"])
+        .output()
+        .expect("spawn unwrapped git config");
+    for var in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
+        std::env::remove_var(var);
+    }
+    for var in ["GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"] {
+        std::env::remove_var(var);
+    }
+    assert!(
+        unwrapped.status.success(),
+        "positive control: unwrapped git must read host hooksPath: {}",
+        String::from_utf8_lossy(&unwrapped.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&unwrapped.stdout).trim(),
+        arranged.hooks_value,
+        "positive control: unwrapped git must see host core.hooksPath"
+    );
+}
+
+/// The wrapped fixture child (inheriting the hostile process env,
+/// overridden by `git_command`'s isolation) must not see the host
+/// `core.hooksPath`. If the isolation in `git_command` is removed,
+/// the wrapped child sees the inherited hooksPath and this fails.
+/// Leaves `GIT_CONFIG_GLOBAL` set on the process: the caller clears
+/// it after the fixture commits run under it.
+fn assert_wrapped_control_is_isolated(root: &Path, arranged: &HostileHostConfig) {
+    std::env::set_var("GIT_CONFIG_GLOBAL", &arranged.host_config);
+    let wrapped = git_command(root, &["config", "--get", "core.hooksPath"])
+        .output()
+        .expect("spawn wrapped git config");
+    assert!(
+        !wrapped.status.success()
+            && String::from_utf8_lossy(&wrapped.stdout).trim().is_empty(),
+        "wrapped fixture git must not see host core.hooksPath (config isolation): status={} stdout={:?}",
+        wrapped.status,
+        String::from_utf8_lossy(&wrapped.stdout)
+    );
 }
 
 #[test]
@@ -160,78 +256,9 @@ fn fixture_commits_ignore_host_gpgsign_and_hooks_configuration() {
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = fixture_root(tmp.path(), "roots");
-    // Host global config demanding signatures from a bogus signer:
-    // fixture identity commands must disable signing (-c overrides
-    // the global file) or commit_file fails before discovery runs.
-    // A host `core.hooksPath` whose pre-commit always fails must
-    // likewise never reach fixture commits: the shared wrapper
-    // isolates system/global config from every fixture command.
-    let hooks = fixture_root(tmp.path(), "host-hooks");
-    write_file(&hooks.join("pre-commit"), "#!/bin/sh\nexit 1\n");
-    // CR 4898181339: executable hook bit (unix) so a leaked global
-    // config would actually reject commits on Linux too.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(hooks.join("pre-commit"), PermissionsExt::from_mode(0o755))
-            .expect("make pre-commit executable");
-    }
-    let hooks_value = hooks.to_string_lossy().replace('\\', "/");
-    let host_config = tmp.path().join("host-gitconfig");
-    write_file(
-        &host_config,
-        &format!(
-            "[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = bogus-nonexistent-key-for-test\n[gpg]\n\tprogram = definitely-not-a-real-gpg-program-xyz\n[tag]\n\tgpgsign = true\n[core]\n\thooksPath = {hooks_value}\n"
-        ),
-    );
-    // Positive controls (CR 4898181339): an unwrapped git child with
-    // the host config set on the child itself sees `core.hooksPath`;
-    // the wrapped fixture child (inheriting the hostile process env
-    // below, overridden by `git_command`'s isolation) must not. If
-    // the isolation in `git_command` is removed, the wrapped child
-    // sees the inherited hooksPath and this test fails.
-    // Inherited config injection must not override the deliberate
-    // global file below: the control child clears GIT_CONFIG_COUNT /
-    // GIT_CONFIG_KEY_* / GIT_CONFIG_VALUE_* / GIT_CONFIG_PARAMETERS.
-    std::env::set_var("GIT_CONFIG_COUNT", "1");
-    std::env::set_var("GIT_CONFIG_KEY_0", "core.hooksPath");
-    std::env::set_var("GIT_CONFIG_VALUE_0", "/neutral/other-hooks");
-    std::env::set_var("GIT_CONFIG_PARAMETERS", "'core.hooksPath=x'");
-    let mut unwrapped_cmd = std::process::Command::new("git");
-    clear_config_injection(&mut unwrapped_cmd);
-    let unwrapped = unwrapped_cmd
-        .env("GIT_CONFIG_GLOBAL", &host_config)
-        .current_dir(&root)
-        .args(["config", "--get", "core.hooksPath"])
-        .output()
-        .expect("spawn unwrapped git config");
-    for var in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
-        std::env::remove_var(var);
-    }
-    for var in ["GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0"] {
-        std::env::remove_var(var);
-    }
-    assert!(
-        unwrapped.status.success(),
-        "positive control: unwrapped git must read host hooksPath: {}",
-        String::from_utf8_lossy(&unwrapped.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&unwrapped.stdout).trim(),
-        hooks_value,
-        "positive control: unwrapped git must see host core.hooksPath"
-    );
-    std::env::set_var("GIT_CONFIG_GLOBAL", &host_config);
-    let wrapped = git_command(&root, &["config", "--get", "core.hooksPath"])
-        .output()
-        .expect("spawn wrapped git config");
-    assert!(
-        !wrapped.status.success()
-            && String::from_utf8_lossy(&wrapped.stdout).trim().is_empty(),
-        "wrapped fixture git must not see host core.hooksPath (config isolation): status={} stdout={:?}",
-        wrapped.status,
-        String::from_utf8_lossy(&wrapped.stdout)
-    );
+    let arranged = arrange_hostile_host_config(tmp.path());
+    assert_unwrapped_control_sees_host_hooks_path(&root, &arranged);
+    assert_wrapped_control_is_isolated(&root, &arranged);
     let fixture = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         init_repo(&root, "signed-host-repo")
     }));
