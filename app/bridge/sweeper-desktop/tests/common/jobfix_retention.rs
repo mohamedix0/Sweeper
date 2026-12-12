@@ -87,6 +87,7 @@ pub fn restarted_daemon_report_body(
             settings_provider: Arc::new(|| sweeper_core::settings::SanitizedSettings {
                 settings: sweeper_core::settings::SweeperSettings::default(),
                 warnings: Vec::new(),
+                discovery_warnings: Vec::new(),
             }),
             spawner: sweeper_desktop::daemon::production_thread_spawner(),
             system_anchor_provider: Arc::new(|| None),

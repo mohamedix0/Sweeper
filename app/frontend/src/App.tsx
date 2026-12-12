@@ -8,6 +8,7 @@ import { AnalyzerView } from './components/AnalyzerView';
 import { CloseDraftDialog } from './components/CloseDraftDialog';
 import { AppSidebar, type View } from './components/AppSidebar';
 import { LogsView } from './components/LogsView';
+import { GitWorktreesView } from './components/GitWorktreesView';
 import { PairingView } from './components/PairingView';
 import { ScanAndPreviewView, type ScanAndPreviewViewHandle } from './components/ScanAndPreviewView';
 import { SettingsView } from './components/SettingsView';
@@ -146,6 +147,17 @@ function PairingsPanel(props: { view: View; client: ReturnType<typeof createClie
   return <PairingView client={props.client} />;
 }
 
+function WorktreesPanel(props: {
+  view: View;
+  client: ReturnType<typeof createClient>;
+  onSaved: (s: Settings) => void;
+}) {
+  if (props.view !== 'worktrees') return null;
+  // Root saves publish through App's handleSaved (#13) so App-held
+  // settings stay the single source the Settings view saves from.
+  return <GitWorktreesView client={props.client} onSaved={props.onSaved} />;
+}
+
 function ScanPanel(props: { client: ReturnType<typeof createClient>; settings: Settings | null; settingsVersion: number; elevation: ElevationStatus; scanRef: React.RefObject<ScanAndPreviewViewHandle>; onOpenLog: (logId: string) => void; onOpenSettings: (focus: SettingsFocusTarget, prefillCustomPath: string | null) => void }) {
   return (
     <ScanAndPreviewView
@@ -184,6 +196,7 @@ function ViewPanels(props: ViewPanelsProps) {
       <SettingsPanel view={props.view} client={props.client} settings={props.settings} elevation={props.elevation} theme={props.theme} setTheme={props.setTheme} deepLink={props.deepLink} onDeepLinkConsumed={props.onDeepLinkConsumed} onSaved={props.onSaved} onDirtyChange={props.onSettingsDirtyChange} relaunching={props.relaunching} closePending={props.closePending} />
       <LogsPanel view={props.view} client={props.client} focusLogId={props.focusLogId} onFocusConsumed={props.onFocusConsumed} onScanAgain={props.onScanAgain} />
       <PairingsPanel view={props.view} client={props.client} />
+      <WorktreesPanel view={props.view} client={props.client} onSaved={props.onSaved} />
     </>
   );
 }

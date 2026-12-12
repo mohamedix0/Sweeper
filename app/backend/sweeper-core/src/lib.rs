@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod analyzer;
+pub mod git_worktrees;
 pub mod journal;
 pub mod paths;
 pub mod policy;

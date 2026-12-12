@@ -5,6 +5,7 @@ import { buildPreviewApi } from './previewOps';
 import { buildCleanApi } from './cleanOps';
 import { buildConfigApi, defaultSettings } from './configOps';
 import { buildDecisionApi } from './decisionOps';
+import { buildWorktreeApi } from './worktreeOps';
 import { buildJobApi } from './jobOps';
 import { buildPairingApi } from './pairingOps';
 import { buildTestApi } from './testOps';
@@ -61,5 +62,5 @@ export function createMockController(): SweeperClient & {
       state.settingsGeneration += 1;
     },
   };
-  return { ...buildScanAnalyzerApi(ctx), ...buildPreviewApi(ctx), ...buildCleanApi(ctx), ...buildConfigApi(ctx), ...buildPairingApi(ctx), ...buildJobApi(ctx), ...buildDecisionApi(ctx), ...buildTestApi(ctx) };
+  return { ...buildScanAnalyzerApi(ctx), ...buildPreviewApi(ctx), ...buildCleanApi(ctx), ...buildConfigApi(ctx), ...buildPairingApi(ctx), ...buildJobApi(ctx), ...buildDecisionApi(ctx), ...buildWorktreeApi(ctx), ...buildTestApi(ctx) };
 }

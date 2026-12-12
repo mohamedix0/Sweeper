@@ -79,6 +79,21 @@ export type PlanExecutionResult = Extract<
   { status: 'ok' }
 >['data'];
 
+// Read-only Git worktree discovery DTOs (#196) come from the generated
+// bindings: the GUI lists repository / worktree / branch / classification
+// / size and never submits a deletion path.
+export type WorktreeDiscovery = Extract<
+  Awaited<ReturnType<typeof commands.discoverGitWorktrees>>,
+  { status: 'ok' }
+>['data'];
+
+export type WorktreeRecord = WorktreeDiscovery['worktrees'][number];
+
+export type ValidateWorktreeRootResult = Extract<
+  Awaited<ReturnType<typeof commands.validateWorktreeRoot>>,
+  { status: 'ok' }
+>['data'];
+
 export type ElevationStatus = { isElevated: boolean };
 export type RelaunchResult = { launched: boolean };
 
@@ -146,6 +161,9 @@ export type Settings = {
   minAgeHours: number;
   allowDeleteUnknown: boolean;
   customPaths: string[];
+  // Validated read-only Git worktree scan roots (#196). Optional so older
+  // persisted payloads and mock fixtures stay compatible.
+  gitWorktreeRoots?: string[];
   staleProjectDays: number;
   // Non-fatal sanitization diagnostics from the store's load/parse (#146).
   // Optional so older persisted payloads and mock clients stay compatible.
@@ -183,6 +201,8 @@ export interface SweeperClient {
   listPendingNotifications(): Promise<PendingNotification[]>;
   resolvePendingNotification(notificationId: string, approve: boolean): Promise<PendingNotification>;
   executeScanJobPlan(jobId: string, planVersion: string, idempotencyKey: string): Promise<PlanExecutionResult>;
+  discoverGitWorktrees(): Promise<WorktreeDiscovery>;
+  validateWorktreeRoot(path: string): Promise<ValidateWorktreeRootResult>;
 }
 
 function isTauriRuntime(): boolean {
@@ -202,7 +222,11 @@ function unwrap<T>(res: { status: 'ok'; data: T } | { status: 'error'; error: Co
 }
 
 function normalizeSettings(settings: Settings & { enableElevationTargets?: boolean }): Settings {
-  return { ...settings, enableElevationTargets: settings.enableElevationTargets ?? false };
+  return {
+    ...settings,
+    enableElevationTargets: settings.enableElevationTargets ?? false,
+    gitWorktreeRoots: settings.gitWorktreeRoots ?? [],
+  };
 }
 
 async function withScanProgress<T>(onProgress: ((e: ScanProgressEvent) => void) | undefined, run: () => Promise<{ status: 'ok'; data: T } | { status: 'error'; error: ContractError }>): Promise<T> {
@@ -282,6 +306,8 @@ export function createTauriClient(): SweeperClient {
       unwrap(await commands.resolvePendingNotification({ notificationId, approve })),
     executeScanJobPlan: async (jobId, planVersion, idempotencyKey) =>
       unwrap(await commands.executeScanJobPlan({ jobId, planVersion, idempotencyKey })),
+    discoverGitWorktrees: async () => unwrap(await commands.discoverGitWorktrees()),
+    validateWorktreeRoot: async (path) => unwrap(await commands.validateWorktreeRoot({ path })),
   };
 }
 

@@ -21,6 +21,7 @@ pub(crate) fn clean_sanitized(settings: SweeperSettings) -> SanitizedSettings {
     SanitizedSettings {
         settings,
         warnings: Vec::new(),
+        discovery_warnings: Vec::new(),
     }
 }
 
@@ -57,6 +58,7 @@ pub fn configured_settings_provider() -> SettingsProvider {
         None => Arc::new(|| SanitizedSettings {
             settings: SweeperSettings::default(),
             warnings: vec!["settings path unavailable; using safe defaults".to_string()],
+            discovery_warnings: Vec::new(),
         }),
     }
 }
