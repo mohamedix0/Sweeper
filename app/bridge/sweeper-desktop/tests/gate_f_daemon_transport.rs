@@ -1261,3 +1261,57 @@ fn stdio_bridge_successful_batch_response_passes_through_unchanged() {
     let entries = lines[1].as_array().expect("successful batch array");
     assert_successful_bridge_batch_entries(entries, &lines);
 }
+
+/// Assert an invalid present batch id becomes `null` in synthesized
+/// transport-failure errors, valid string/integer ids are preserved,
+/// and the id-less notification member is omitted.
+fn assert_bridge_batch_invalid_id_entries(
+    entries: &[serde_json::Value],
+    expected_code: i64,
+    converted: &serde_json::Value,
+) {
+    assert_eq!(entries.len(), 3, "invalid-id batch entries: {converted}");
+    assert_eq!(entries[0]["id"], serde_json::Value::Null, "{converted}");
+    assert_eq!(entries[1]["id"], "req-3", "{converted}");
+    assert_eq!(entries[2]["id"], 2, "{converted}");
+    for entry in entries {
+        assert_eq!(entry["jsonrpc"], "2.0", "{converted}");
+        assert_eq!(entry["error"]["code"], expected_code, "{converted}");
+    }
+}
+
+#[test]
+fn stdio_bridge_batch_invalid_id_becomes_null_on_transport_failure() {
+    let fx = make_job_fixture(canned_runner());
+    let batch = serde_json::json!([
+        { "jsonrpc": "2.0", "id": {}, "method": "ping" },
+        { "jsonrpc": "2.0", "method": "notifications/initialized" },
+        { "jsonrpc": "2.0", "id": "req-3", "method": "ping" },
+        { "jsonrpc": "2.0", "id": 2, "method": "ping" },
+    ])
+    .to_string();
+
+    // Bare-HTTP-401 path: bogus credential against the live daemon.
+    let lines = run_bridge(BridgeRun {
+        addr: fx.addr,
+        credential: "bogus-credential",
+        input: &format!("{batch}\n"),
+    });
+    assert_eq!(lines.len(), 1, "converted batch is one line: {lines:?}");
+    let entries = lines[0].as_array().expect("batch error array");
+    assert_bridge_batch_invalid_id_entries(entries, -32001, &lines[0]);
+
+    // Unreachable-daemon path: same conversion, internal-error code.
+    let dead = BridgeConfig::new(unused_loopback_addr(), "whatever".to_string());
+    let mut out: Vec<u8> = Vec::new();
+    run_stdio_bridge(
+        Cursor::new(format!("{batch}\n").as_bytes()),
+        &mut out,
+        &dead,
+    )
+    .expect("bridge run");
+    let text = String::from_utf8(out).expect("utf8");
+    let converted: serde_json::Value = serde_json::from_str(text.trim()).expect("one JSON line");
+    let entries = converted.as_array().expect("batch error array");
+    assert_bridge_batch_invalid_id_entries(entries, -32603, &converted);
+}

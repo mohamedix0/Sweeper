@@ -814,7 +814,7 @@ fn tool_result_for(protocol_version: &str, structured: Value) -> Value {
 /// Whether the request envelope carries a correlatable JSON-RPC id: present
 /// and either a string or an integer (negative integers included; unsigned
 /// values beyond `i64` still count as integers).
-fn valid_request_id(request: &Value) -> bool {
+pub(crate) fn valid_request_id(request: &Value) -> bool {
     match request.get("id") {
         Some(Value::String(_)) => true,
         Some(id) => id.as_i64().is_some() || id.as_u64().is_some(),

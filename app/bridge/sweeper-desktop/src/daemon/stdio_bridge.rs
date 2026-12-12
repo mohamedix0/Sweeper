@@ -23,7 +23,7 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::supported_protocol_version;
+use super::{mcp::valid_request_id, supported_protocol_version};
 
 /// Fixed message when a forwarded request cannot reach the daemon.
 const BRIDGE_CONNECT_TIMEOUT_SECS: u64 = 10;
@@ -300,13 +300,21 @@ fn transport_error_shape(status: Option<u16>) -> (i64, &'static str) {
 fn batch_request_ids(request: &Value) -> Vec<Value> {
     request
         .as_array()
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(|item| item.get("id").cloned())
-                .collect()
-        })
+        .map(|items| items.iter().filter_map(batch_member_error_id).collect())
         .unwrap_or_default()
+}
+
+/// The id to synthesize for one batch member: the member's id when it
+/// satisfies the shared `valid_request_id` rule (string or integer),
+/// `null` when an id is present but invalid, and none when the member
+/// carries no id at all.
+fn batch_member_error_id(item: &Value) -> Option<Value> {
+    let id = item.get("id")?;
+    Some(if valid_request_id(item) {
+        id.clone()
+    } else {
+        Value::Null
+    })
 }
 
 /// Whether a daemon answer to a batch is a transport-only failure
