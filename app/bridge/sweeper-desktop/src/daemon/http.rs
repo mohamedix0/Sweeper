@@ -14,6 +14,7 @@ use crate::clock::Clock;
 
 use super::authority::check_host_and_origin;
 use super::chunked::read_chunked_body;
+use super::mcp::McpRequestContext;
 use super::service::DaemonService;
 use super::{
     negotiate_protocol_version, CONNECTION_DEADLINE_SECS, MAX_HEADER_BYTES, MAX_REQUEST_BYTES,
@@ -460,9 +461,11 @@ fn route_mcp<C: Clock>(
     };
     service.handle_mcp(
         &parsed,
-        head.authorization.as_deref(),
-        negotiate_protocol_version(head.mcp_protocol_version.as_deref()),
-        deadline,
+        McpRequestContext {
+            authorization: head.authorization.as_deref(),
+            protocol_version: negotiate_protocol_version(head.mcp_protocol_version.as_deref()),
+            lock_deadline: deadline,
+        },
     )
 }
 

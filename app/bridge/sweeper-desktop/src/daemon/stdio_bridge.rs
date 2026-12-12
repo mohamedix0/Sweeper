@@ -102,16 +102,46 @@ fn parse_loopback_authority(authority: &str) -> Option<(String, u16)> {
         return port.parse().ok().map(|p| (host.to_string(), p));
     }
     let (host, port) = authority.rsplit_once(':')?;
-    if host.is_empty() || host.contains(':') || host.contains('@') {
+    if !is_plain_host(host) {
         return None;
     }
-    let is_loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .parse::<std::net::Ipv4Addr>()
-            .is_ok_and(|ip| ip.octets()[0] == 127);
-    if !is_loopback {
-        return None;
+    if is_localhost_name(host) {
+        return parse_host_port(host, port);
     }
+    if is_ipv4_loopback(host) {
+        return parse_host_port(host, port);
+    }
+    None
+}
+
+/// Whether a non-bracketed authority host is a single plain name or
+/// address (no empty host, no nested colon, no userinfo marker).
+fn is_plain_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if host.contains(':') {
+        return false;
+    }
+    if host.contains('@') {
+        return false;
+    }
+    true
+}
+
+fn is_localhost_name(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+}
+
+/// Whether `host` is a dotted-quad IPv4 address in 127.0.0.0/8.
+fn is_ipv4_loopback(host: &str) -> bool {
+    match host.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => ip.octets()[0] == 127,
+        Err(_) => false,
+    }
+}
+
+fn parse_host_port(host: &str, port: &str) -> Option<(String, u16)> {
     port.parse().ok().map(|p| (host.to_string(), p))
 }
 
@@ -133,25 +163,55 @@ pub fn run_stdio_bridge<R: BufRead, W: Write>(
         if reader.read_line(&mut line)? == 0 {
             return Ok(());
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
-        let Ok(request) = serde_json::from_str::<Value>(trimmed) else {
-            write_line(&mut writer, &parse_error_body())?;
-            continue;
-        };
-        match forward(config, &request, negotiated) {
-            Ok(Some(response)) => {
-                if request.get("method").and_then(Value::as_str) == Some("initialize") {
-                    negotiated = negotiated_version(&response, negotiated);
-                }
-                write_line(&mut writer, &response)?;
+        let request = match parse_bridge_line(line.trim()) {
+            Ok(request) => request,
+            Err(()) => {
+                write_line(&mut writer, &parse_error_body())?;
+                continue;
             }
-            Ok(None) => {}
-            Err(()) => write_line(&mut writer, &internal_error_body(&request))?,
-        }
+        };
+        write_forward_result(&mut writer, config, &request, &mut negotiated)?;
         writer.flush()?;
+    }
+}
+
+/// Parse one trimmed bridge input line as a JSON-RPC request value.
+fn parse_bridge_line(trimmed: &str) -> Result<Value, ()> {
+    serde_json::from_str(trimmed).map_err(|_| ())
+}
+
+/// Whether `request` is an `initialize` request.
+fn is_initialize(request: &Value) -> bool {
+    request.get("method").and_then(Value::as_str) == Some("initialize")
+}
+
+/// Forward one parsed request and write its output line (if any),
+/// updating the negotiated revision from a successful initialize
+/// response. Transport failures map to the fixed internal-error body.
+fn write_forward_result<W: Write>(
+    writer: &mut W,
+    config: &BridgeConfig,
+    request: &Value,
+    negotiated: &mut Option<&'static str>,
+) -> std::io::Result<()> {
+    match forward(config, request, *negotiated) {
+        Ok(Some(response)) => {
+            update_negotiated(request, &response, negotiated);
+            write_line(writer, &response)
+        }
+        Ok(None) => Ok(()),
+        Err(()) => write_line(writer, &internal_error_body(request)),
+    }
+}
+
+/// Adopt the revision an initialize response negotiated, when the
+/// forwarded request was an `initialize` call.
+fn update_negotiated(request: &Value, response: &Value, negotiated: &mut Option<&'static str>) {
+    if is_initialize(request) {
+        *negotiated = negotiated_version(response, *negotiated);
     }
 }
 
@@ -182,7 +242,7 @@ fn forward(
         .set_write_timeout(Some(Duration::from_secs(BRIDGE_CONNECT_TIMEOUT_SECS)))
         .map_err(|_| ())?;
     let version_header = match negotiated {
-        Some(version) if request.get("method").and_then(Value::as_str) != Some("initialize") => {
+        Some(version) if !is_initialize(request) => {
             format!("MCP-Protocol-Version: {version}\r\n")
         }
         _ => String::new(),

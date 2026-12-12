@@ -18,7 +18,59 @@ use sweeper_desktop::commands_impl;
 use sweeper_desktop::daemon::{run_stdio_bridge, BridgeConfig};
 use sweeper_desktop::AppState;
 
-const REVISIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-11-25"];
+/// One supported MCP protocol revision, spelled as its wire string only
+/// at the transport boundary ([`Revision::as_str`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Revision {
+    Legacy2024,
+    Current2025_03,
+    Latest2025_11,
+}
+
+impl Revision {
+    const ALL: [Revision; 3] = [
+        Revision::Legacy2024,
+        Revision::Current2025_03,
+        Revision::Latest2025_11,
+    ];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Revision::Legacy2024 => "2024-11-05",
+            Revision::Current2025_03 => "2025-03-26",
+            Revision::Latest2025_11 => "2025-11-25",
+        }
+    }
+
+    fn is_legacy(self) -> bool {
+        self == Revision::Legacy2024
+    }
+}
+
+/// The host endpoint + credential + revision a revision-matrix helper
+/// runs against: one record instead of three parallel parameters.
+#[derive(Clone, Copy)]
+struct RevisionContext<'a> {
+    addr: std::net::SocketAddr,
+    credential: &'a str,
+    revision: Revision,
+}
+
+/// One revision-carrying `tools/call`: the host record plus the tool
+/// name and its arguments.
+struct ToolCallSpec<'a> {
+    context: RevisionContext<'a>,
+    tool: &'a str,
+    arguments: serde_json::Value,
+}
+
+/// One stdio-bridge run: the daemon endpoint + credential to forward
+/// with, and the scripted input lines.
+struct BridgeRun<'a> {
+    addr: std::net::SocketAddr,
+    credential: &'a str,
+    input: &'a str,
+}
 
 /// Create + redeem one named host pairing on the shared state file;
 /// returns (pairing_id, credential).
@@ -52,24 +104,19 @@ fn redeem_job_host(fx: &JobFixture, name: &str) -> String {
 fn initialize_with(
     addr: std::net::SocketAddr,
     credential: Option<&str>,
-    version: &str,
+    revision: Revision,
 ) -> (u16, serde_json::Value) {
-    call_initialize(addr, version, credential)
+    call_initialize(addr, revision.as_str(), credential)
 }
 
 /// One authenticated tools/call carrying an explicit protocol-version header.
-fn call_tool_at_revision(
-    addr: std::net::SocketAddr,
-    credential: &str,
-    revision: &str,
-    tool: &str,
-    arguments: serde_json::Value,
-) -> (u16, serde_json::Value) {
-    let params = serde_json::json!({ "name": tool, "arguments": arguments });
+fn call_tool_at_revision(spec: ToolCallSpec<'_>) -> (u16, serde_json::Value) {
+    let revision = spec.context.revision.as_str();
+    let params = serde_json::json!({ "name": spec.tool, "arguments": spec.arguments });
     call_mcp_method(
-        addr,
+        spec.context.addr,
         McpRequestParams {
-            credential: Some(credential),
+            credential: Some(spec.context.credential),
             extra_headers: &[("MCP-Protocol-Version", revision)],
             id: 21,
             method: "tools/call",
@@ -91,12 +138,10 @@ fn assert_unauthenticated_request(status: u16, body: &serde_json::Value, label: 
     );
 }
 
-#[test]
-fn every_mcp_route_class_rejects_unauthenticated_requests() {
-    let fx = make_fixture();
-    let (_id, credential) = redeem_host(&fx, "Route Host");
-
-    // initialize, ping, tools/list, unknown method: all now gated.
+/// Assert every JSON-RPC request route class (initialize, ping,
+/// tools/list, unknown method) rejects missing and bogus credentials
+/// with the deterministic unauthenticated shape, echoing the request id.
+fn assert_methods_reject_bad_credentials(fx: &Fixture) {
     for (method, params) in [
         (
             "initialize",
@@ -131,8 +176,11 @@ fn every_mcp_route_class_rejects_unauthenticated_requests() {
         );
         assert_unauthenticated_request(status, &body, method);
     }
+}
 
-    // Id-less notifications are gated too (no JSON-RPC id to echo).
+/// Assert id-less notifications are gated too (no JSON-RPC id to echo)
+/// and that authenticated notifications keep the empty 202.
+fn assert_notification_auth_gate(fx: &Fixture, credential: &str) {
     let body = serde_json::json!({ "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }).to_string();
     let (status, parsed) = http_post(fx.addr, "/mcp", &body, &[]);
     assert_eq!(
@@ -144,7 +192,6 @@ fn every_mcp_route_class_rejects_unauthenticated_requests() {
         serde_json::json!({ "error": "authentication required" })
     );
 
-    // Authenticated notifications keep the empty 202.
     let auth = format!("Bearer {credential}");
     let (status, raw) = http_post_raw(HttpPostParams {
         addr: fx.addr,
@@ -155,8 +202,11 @@ fn every_mcp_route_class_rejects_unauthenticated_requests() {
     });
     assert_eq!(status, 202, "authenticated notification must be accepted");
     assert_eq!(raw, "", "authenticated notification must have no body");
+}
 
-    // GET /mcp (the SSE-stream route class) is authenticated before its 405.
+/// Assert GET /mcp (the SSE-stream route class) is authenticated
+/// before its authenticated 405.
+fn assert_get_route_auth_gate(fx: &Fixture, credential: &str) {
     let unauth = "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let raw = http_raw_full_response(fx.addr, unauth.as_bytes(), false);
     assert!(
@@ -175,6 +225,16 @@ fn every_mcp_route_class_rejects_unauthenticated_requests() {
         raw.contains("\r\nAllow: POST\r\n"),
         "405 must advertise Allow: POST: {raw}"
     );
+}
+
+#[test]
+fn every_mcp_route_class_rejects_unauthenticated_requests() {
+    let fx = make_fixture();
+    let (_id, credential) = redeem_host(&fx, "Route Host");
+
+    assert_methods_reject_bad_credentials(&fx);
+    assert_notification_auth_gate(&fx, &credential);
+    assert_get_route_auth_gate(&fx, &credential);
 }
 
 #[test]
@@ -225,11 +285,12 @@ fn origin_policy_missing_loopback_and_cross_origin() {
 }
 
 /// Assert the identical eight-tool list on one revision.
-fn assert_revision_tool_list(addr: std::net::SocketAddr, credential: &str, revision: &str) {
+fn assert_revision_tool_list(ctx: RevisionContext<'_>) {
+    let revision = ctx.revision.as_str();
     let (status, body) = call_mcp_method(
-        addr,
+        ctx.addr,
         McpRequestParams {
-            credential: Some(credential),
+            credential: Some(ctx.credential),
             extra_headers: &[("MCP-Protocol-Version", revision)],
             id: 41,
             method: "tools/list",
@@ -249,20 +310,19 @@ fn assert_revision_tool_list(addr: std::net::SocketAddr, credential: &str, revis
 
 /// Assert the status result shape on one revision: text content always;
 /// structuredContent only from 2025-03-26 onward.
-fn assert_revision_status_shape(addr: std::net::SocketAddr, credential: &str, revision: &str) {
-    let (status, body) = call_tool_at_revision(
-        addr,
-        credential,
-        revision,
-        "sweeper_status",
-        serde_json::json!({}),
-    );
+fn assert_revision_status_shape(ctx: RevisionContext<'_>) {
+    let revision = ctx.revision.as_str();
+    let (status, body) = call_tool_at_revision(ToolCallSpec {
+        context: ctx,
+        tool: "sweeper_status",
+        arguments: serde_json::json!({}),
+    });
     assert_eq!(status, 200, "status {revision}: {body}");
     let result = &body["result"];
     let text = result["content"][0]["text"].as_str().expect("content text");
     let parsed: serde_json::Value = serde_json::from_str(text).expect("status text JSON");
     assert_eq!(parsed["principal_name"], "Matrix Host");
-    if revision == "2024-11-05" {
+    if ctx.revision.is_legacy() {
         assert!(
             result.get("structuredContent").is_none(),
             "2024-11-05 has no structuredContent: {body}"
@@ -280,24 +340,21 @@ fn assert_revision_status_shape(addr: std::net::SocketAddr, credential: &str, re
 }
 
 /// Assert revision-invariant error mapping on one revision.
-fn assert_revision_error_mapping(addr: std::net::SocketAddr, credential: &str, revision: &str) {
-    let (status, body) = call_tool_at_revision(
-        addr,
-        credential,
-        revision,
-        "no_such_tool",
-        serde_json::json!({}),
-    );
+fn assert_revision_error_mapping(ctx: RevisionContext<'_>) {
+    let revision = ctx.revision.as_str();
+    let (status, body) = call_tool_at_revision(ToolCallSpec {
+        context: ctx,
+        tool: "no_such_tool",
+        arguments: serde_json::json!({}),
+    });
     assert_eq!(status, 200, "unknown tool {revision}: {body}");
     assert_eq!(body["error"]["code"], -32602, "{revision}: {body}");
 
-    let (status, body) = call_tool_at_revision(
-        addr,
-        credential,
-        revision,
-        GET_REPORT_TOOL,
-        serde_json::json!({ "job_id": "no-such-job", "limit": 0 }),
-    );
+    let (status, body) = call_tool_at_revision(ToolCallSpec {
+        context: ctx,
+        tool: GET_REPORT_TOOL,
+        arguments: serde_json::json!({ "job_id": "no-such-job", "limit": 0 }),
+    });
     assert_eq!(status, 200, "invalid limit {revision}: {body}");
     assert_eq!(body["error"]["code"], -32602, "{revision}: {body}");
     assert_eq!(body["error"]["message"], "invalid limit");
@@ -305,14 +362,13 @@ fn assert_revision_error_mapping(addr: std::net::SocketAddr, credential: &str, r
 
 /// Start a developer-caches scan on one revision; returns the job handle
 /// (carried in the text content on every revision).
-fn start_job_at_revision(addr: std::net::SocketAddr, credential: &str, revision: &str) -> String {
-    let (status, body) = call_tool_at_revision(
-        addr,
-        credential,
-        revision,
-        START_TOOL,
-        serde_json::json!({ "profile": "developer-caches" }),
-    );
+fn start_job_at_revision(ctx: RevisionContext<'_>) -> String {
+    let revision = ctx.revision.as_str();
+    let (status, body) = call_tool_at_revision(ToolCallSpec {
+        context: ctx,
+        tool: START_TOOL,
+        arguments: serde_json::json!({ "profile": "developer-caches" }),
+    });
     assert_eq!(status, 200, "start {revision}: {body}");
     let text = body["result"]["content"][0]["text"]
         .as_str()
@@ -325,13 +381,15 @@ fn start_job_at_revision(addr: std::net::SocketAddr, credential: &str, revision:
 
 /// Fetch one report page at one revision; returns the parsed page payload.
 fn report_page_at_revision(
-    addr: std::net::SocketAddr,
-    credential: &str,
-    revision: &str,
+    ctx: RevisionContext<'_>,
     arguments: serde_json::Value,
 ) -> serde_json::Value {
-    let (status, body) =
-        call_tool_at_revision(addr, credential, revision, GET_REPORT_TOOL, arguments);
+    let revision = ctx.revision.as_str();
+    let (status, body) = call_tool_at_revision(ToolCallSpec {
+        context: ctx,
+        tool: GET_REPORT_TOOL,
+        arguments,
+    });
     assert_eq!(status, 200, "report {revision}: {body}");
     let text = body["result"]["content"][0]["text"]
         .as_str()
@@ -341,12 +399,8 @@ fn report_page_at_revision(
 
 /// Walk every cursor page on one revision, asserting the walk covers
 /// exactly the reported total (and that pagination actually paginates).
-fn assert_pagination_walk(
-    addr: std::net::SocketAddr,
-    credential: &str,
-    revision: &str,
-    job_id: &str,
-) {
+fn assert_pagination_walk(ctx: RevisionContext<'_>, job_id: &str) {
+    let revision = ctx.revision.as_str();
     let mut cursor: Option<String> = None;
     let mut seen = 0usize;
     loop {
@@ -354,19 +408,14 @@ fn assert_pagination_walk(
         if let Some(c) = &cursor {
             args["cursor"] = serde_json::json!(c);
         }
-        let page = report_page_at_revision(addr, credential, revision, args);
+        let page = report_page_at_revision(ctx, args);
         seen += page["items"].as_array().expect("items").len();
         match page["next_cursor"].as_str() {
             Some(next) => cursor = Some(next.to_string()),
             None => break,
         }
     }
-    let page = report_page_at_revision(
-        addr,
-        credential,
-        revision,
-        serde_json::json!({ "job_id": job_id, "limit": 200 }),
-    );
+    let page = report_page_at_revision(ctx, serde_json::json!({ "job_id": job_id, "limit": 200 }));
     let total: usize = page["total_item_count"]
         .as_str()
         .expect("total")
@@ -387,22 +436,28 @@ fn protocol_revision_matrix_tool_list_status_and_errors() {
     let fx = make_job_fixture(canned_runner());
     let credential = redeem_job_host(&fx, "Matrix Host");
 
-    for revision in REVISIONS {
+    for revision in Revision::ALL {
+        let ctx = RevisionContext {
+            addr: fx.addr,
+            credential: &credential,
+            revision,
+        };
+        let revision_name = revision.as_str();
         // Negotiation echoes a supported requested revision.
         let (status, body) = initialize_with(fx.addr, Some(&credential), revision);
-        assert_eq!(status, 200, "initialize {revision}: {body}");
+        assert_eq!(status, 200, "initialize {revision_name}: {body}");
         assert_eq!(
-            body["result"]["protocolVersion"], revision,
-            "echo {revision}: {body}"
+            body["result"]["protocolVersion"], revision_name,
+            "echo {revision_name}: {body}"
         );
 
-        assert_revision_tool_list(fx.addr, &credential, revision);
-        assert_revision_status_shape(fx.addr, &credential, revision);
-        assert_revision_error_mapping(fx.addr, &credential, revision);
+        assert_revision_tool_list(ctx);
+        assert_revision_status_shape(ctx);
+        assert_revision_error_mapping(ctx);
     }
 
     // An unsupported requested revision negotiates to the latest supported.
-    let (status, body) = initialize_with(fx.addr, Some(&credential), "1999-01-01");
+    let (status, body) = call_initialize(fx.addr, "1999-01-01", Some(&credential));
     assert_eq!(status, 200, "unsupported initialize: {body}");
     assert_eq!(body["result"]["protocolVersion"], "2025-11-25");
 }
@@ -412,26 +467,31 @@ fn protocol_revision_matrix_job_handle_and_pagination() {
     let fx = make_job_fixture(canned_runner());
     let credential = redeem_job_host(&fx, "Jobs Matrix Host");
 
-    for revision in REVISIONS {
+    for revision in Revision::ALL {
+        let ctx = RevisionContext {
+            addr: fx.addr,
+            credential: &credential,
+            revision,
+        };
+        let revision_name = revision.as_str();
         let (status, body) = initialize_with(fx.addr, Some(&credential), revision);
-        assert_eq!(status, 200, "initialize {revision}: {body}");
+        assert_eq!(status, 200, "initialize {revision_name}: {body}");
 
-        let job_id = start_job_at_revision(fx.addr, &credential, revision);
+        let job_id = start_job_at_revision(ctx);
         let completed = poll_until_terminal(fx.addr, &credential, &job_id);
-        assert_eq!(completed["status"], "completed", "{revision}: {completed}");
-        assert_pagination_walk(fx.addr, &credential, revision, &job_id);
+        assert_eq!(
+            completed["status"], "completed",
+            "{revision_name}: {completed}"
+        );
+        assert_pagination_walk(ctx, &job_id);
     }
 }
 
 /// Run the stdio bridge over scripted input lines; returns output lines.
-fn run_bridge(
-    fx_addr: std::net::SocketAddr,
-    credential: &str,
-    input: &str,
-) -> Vec<serde_json::Value> {
-    let config = BridgeConfig::new(fx_addr, credential.to_string());
+fn run_bridge(run: BridgeRun<'_>) -> Vec<serde_json::Value> {
+    let config = BridgeConfig::new(run.addr, run.credential.to_string());
     let mut out: Vec<u8> = Vec::new();
-    run_stdio_bridge(Cursor::new(input.as_bytes()), &mut out, &config).expect("bridge run");
+    run_stdio_bridge(Cursor::new(run.input.as_bytes()), &mut out, &config).expect("bridge run");
     let text = String::from_utf8(out).expect("bridge output utf8");
     text.lines()
         .filter(|line| !line.trim().is_empty())
@@ -466,7 +526,11 @@ fn stdio_bridge_round_trip_shares_daemon_store() {
     .join("\n")
         + "\n";
 
-    let lines = run_bridge(fx.addr, &credential, &input);
+    let lines = run_bridge(BridgeRun {
+        addr: fx.addr,
+        credential: &credential,
+        input: &input,
+    });
     // initialize + status + start + parse-error: the notification emits none.
     assert_eq!(lines.len(), 4, "bridge lines: {lines:?}");
     assert_eq!(
@@ -521,7 +585,11 @@ fn stdio_bridge_bad_credential_and_unreachable_daemon_fail_closed() {
 
     // Wrong credential: daemon 401 body is forwarded verbatim as the line.
     let input = tool_call_line(9, "sweeper_status", serde_json::json!({})) + "\n";
-    let lines = run_bridge(fx.addr, "bogus-credential", &input);
+    let lines = run_bridge(BridgeRun {
+        addr: fx.addr,
+        credential: "bogus-credential",
+        input: &input,
+    });
     assert_eq!(lines.len(), 1, "lines: {lines:?}");
     assert_eq!(
         lines[0]["error"]["code"], -32001,
@@ -669,7 +737,7 @@ fn opencode_onboarding_simulation_pairing_status_then_scan() {
     let fx = make_job_fixture(canned_runner());
     let credential = redeem_job_host(&fx, "OpenCode Host");
 
-    let (status, body) = initialize_with(fx.addr, Some(&credential), "2025-03-26");
+    let (status, body) = initialize_with(fx.addr, Some(&credential), Revision::Current2025_03);
     assert_eq!(status, 200, "opencode initialize: {body}");
     assert_eq!(body["result"]["protocolVersion"], "2025-03-26");
 
@@ -716,7 +784,11 @@ fn t3_code_onboarding_simulation_stdio_bridge_status_then_scan() {
     .join("\n")
         + "\n";
 
-    let lines = run_bridge(fx.addr, &credential, &input);
+    let lines = run_bridge(BridgeRun {
+        addr: fx.addr,
+        credential: &credential,
+        input: &input,
+    });
     assert_eq!(lines.len(), 3, "t3 bridge lines: {lines:?}");
     assert_eq!(
         lines[0]["result"]["protocolVersion"], "2025-03-26",

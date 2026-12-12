@@ -49,13 +49,21 @@ struct PlanCallArguments<'a> {
     idempotency_key: &'a str,
 }
 
+/// Per-request transport context for [`DaemonService::handle_mcp`]: the
+/// bearer credential presented for this request, the protocol revision
+/// negotiated from the transport headers, and the connection lock
+/// deadline. Bundled so the seam stays a two-argument call.
+pub(crate) struct McpRequestContext<'a> {
+    pub authorization: Option<&'a str>,
+    pub protocol_version: &'static str,
+    pub lock_deadline: Instant,
+}
+
 impl<C: Clock> DaemonService<C> {
     pub(crate) fn handle_mcp(
         &self,
         request: &Value,
-        authorization: Option<&str>,
-        protocol_version: &'static str,
-        lock_deadline: Instant,
+        context: McpRequestContext<'_>,
     ) -> (u16, Value) {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
@@ -64,7 +72,7 @@ impl<C: Clock> DaemonService<C> {
         // call alike. The one authentication at this seam resolves the
         // principal once and passes it down; client self-descriptions
         // (`clientInfo`) are never consulted.
-        let principal = match self.authenticate(authorization, lock_deadline) {
+        let principal = match self.authenticate(context.authorization, context.lock_deadline) {
             Ok(principal) => principal,
             Err(error) => return authentication_failure(request, &id, error),
         };
@@ -77,7 +85,7 @@ impl<C: Clock> DaemonService<C> {
             return (202, Value::Null);
         }
         match method {
-            "initialize" => jsonrpc_ok(&id, initialize_result(request, protocol_version)),
+            "initialize" => jsonrpc_ok(&id, initialize_result(request, context.protocol_version)),
             // An id-bearing `notifications/initialized` is a request, not a
             // notification (handled above): it falls through to the
             // method-not-found arm below, echoing the request id. Only the
@@ -88,8 +96,8 @@ impl<C: Clock> DaemonService<C> {
                 request,
                 principal,
                 id: &id,
-                lock_deadline,
-                protocol_version,
+                lock_deadline: context.lock_deadline,
+                protocol_version: context.protocol_version,
             }),
             _ => jsonrpc_error(&id, -32601, "method not found"),
         }
