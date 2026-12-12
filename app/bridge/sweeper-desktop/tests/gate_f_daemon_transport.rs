@@ -980,6 +980,40 @@ fn batch_at_2025_03_26_empty_and_invalid_members_are_errors() {
 }
 
 #[test]
+fn batch_at_2025_03_26_invalid_envelopes_are_errors_without_dispatch() {
+    let fx = make_fixture();
+    let (_id, credential) = redeem_host(&fx, "Batch Envelope Host");
+
+    let batch = serde_json::json!([
+        { "jsonrpc": "1.0", "id": 7, "method": "tools/call",
+          "params": { "name": "sweeper_start_profile_scan", "arguments": { "profile": "developer-caches" } } },
+        {},
+        { "jsonrpc": "2.0", "id": 1.5, "method": "ping" },
+        { "jsonrpc": "1.0", "method": "notifications/initialized" },
+        { "jsonrpc": "2.0", "method": "notifications/initialized" },
+        { "jsonrpc": "2.0", "id": 3, "method": "ping" },
+    ])
+    .to_string();
+    let (status, body) = post_mcp_body(fx.addr, Some(&credential), Some("2025-03-26"), &batch);
+    assert_eq!(status, 200, "envelope batch: {body}");
+    let entries = body.as_array().expect("batch response array");
+    assert_eq!(entries.len(), 5, "valid notification omitted only: {body}");
+    for entry in &entries[..4] {
+        assert_eq!(entry["error"]["code"], -32600, "invalid envelope: {entry}");
+    }
+    assert_eq!(entries[0]["id"], 7, "validly extractable id echoed: {body}");
+    for entry in &entries[1..4] {
+        assert_eq!(
+            entry["id"],
+            serde_json::Value::Null,
+            "unextractable id: {body}"
+        );
+    }
+    assert_eq!(entries[4]["id"], 3);
+    assert_eq!(entries[4]["result"], serde_json::json!({}));
+}
+
+#[test]
 fn batch_outside_2025_03_26_keeps_single_request_behavior() {
     let fx = make_fixture();
     let (_id, credential) = redeem_host(&fx, "Batch Legacy Host");
@@ -1037,4 +1071,85 @@ fn stdio_bridge_notification_never_writes_a_response_line() {
     assert_eq!(lines.len(), 1, "only the request is answered: {lines:?}");
     assert_eq!(lines[0]["id"], 9);
     assert_eq!(lines[0]["error"]["code"], -32001);
+}
+
+#[test]
+fn stdio_bridge_batch_transport_failure_becomes_per_id_mcp_errors() {
+    let fx = make_job_fixture(canned_runner());
+    let _credential = redeem_job_host(&fx, "Bridge Batch Failure Host");
+
+    let batch = serde_json::json!([
+        { "jsonrpc": "2.0", "id": 2, "method": "tools/list" },
+        { "jsonrpc": "2.0", "method": "notifications/initialized" },
+        { "jsonrpc": "2.0", "id": "req-3", "method": "ping" },
+    ])
+    .to_string();
+
+    // Revoked/bogus credential: the daemon's bare 401 object must become
+    // one valid MCP error per request id; the notification gets none.
+    let lines = run_bridge(BridgeRun {
+        addr: fx.addr,
+        credential: "bogus-credential",
+        input: &format!("{batch}\n"),
+    });
+    assert_eq!(lines.len(), 1, "converted batch is one line: {lines:?}");
+    let entries = lines[0].as_array().expect("batch error array");
+    assert_eq!(entries.len(), 2, "only request ids answered: {lines:?}");
+    assert_eq!(entries[0]["jsonrpc"], "2.0");
+    assert_eq!(entries[0]["id"], 2);
+    assert_eq!(entries[0]["error"]["code"], -32001, "{entries:?}");
+    assert_eq!(entries[1]["id"], "req-3");
+    assert_eq!(entries[1]["error"]["code"], -32001, "{entries:?}");
+
+    // Unreachable daemon: same per-id conversion, internal-error code.
+    let dead = BridgeConfig::new(unused_loopback_addr(), "whatever".to_string());
+    let mut out: Vec<u8> = Vec::new();
+    run_stdio_bridge(
+        Cursor::new(format!("{batch}\n").as_bytes()),
+        &mut out,
+        &dead,
+    )
+    .expect("bridge run");
+    let text = String::from_utf8(out).expect("utf8");
+    let converted: serde_json::Value = serde_json::from_str(text.trim()).expect("one JSON line");
+    let entries = converted.as_array().expect("batch error array");
+    assert_eq!(entries.len(), 2, "unreachable batch: {converted}");
+    assert_eq!(entries[0]["id"], 2);
+    assert_eq!(entries[0]["error"]["code"], -32603, "{converted}");
+    assert_eq!(entries[1]["id"], "req-3");
+    assert_eq!(entries[1]["error"]["code"], -32603, "{converted}");
+}
+
+#[test]
+fn stdio_bridge_successful_batch_response_passes_through_unchanged() {
+    let fx = make_job_fixture(canned_runner());
+    let credential = redeem_job_host(&fx, "Bridge Batch Success Host");
+
+    let initialize = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "bridge-batch", "version": "0" } }
+    })
+    .to_string();
+    let batch = serde_json::json!([
+        { "jsonrpc": "2.0", "id": 2, "method": "ping" },
+        { "jsonrpc": "2.0", "method": "notifications/initialized" },
+        { "jsonrpc": "2.0", "id": 3, "method": "tools/list" },
+    ])
+    .to_string();
+    let lines = run_bridge(BridgeRun {
+        addr: fx.addr,
+        credential: &credential,
+        input: &format!("{initialize}\n{batch}\n"),
+    });
+    assert_eq!(lines.len(), 2, "bridge lines: {lines:?}");
+    let entries = lines[1].as_array().expect("successful batch array");
+    assert_eq!(
+        entries.len(),
+        2,
+        "notification omitted by daemon: {lines:?}"
+    );
+    assert_eq!(entries[0]["id"], 2);
+    assert_eq!(entries[0]["result"], serde_json::json!({}));
+    assert_eq!(entries[1]["id"], 3);
+    assert!(entries[1]["result"]["tools"].is_array(), "{lines:?}");
 }

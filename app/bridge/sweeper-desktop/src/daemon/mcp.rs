@@ -119,11 +119,15 @@ impl<C: Clock> DaemonService<C> {
         principal: &AuthenticatedPrincipal,
         context: &McpRequestContext<'_>,
     ) -> Option<Value> {
+        // Envelope validation precedes notification classification and
+        // dispatch: a malformed member is always a per-element `-32600`,
+        // never silently omitted as a notification or routed to a tool.
+        // The single-message path keeps its pre-existing semantics.
+        if let Some(error) = batch_envelope_error(item) {
+            return Some(error);
+        }
         if is_idless_notification(item) {
             return None;
-        }
-        if !item.is_object() {
-            return Some(jsonrpc_error(&Value::Null, -32600, "invalid request").1);
         }
         Some(self.dispatch_message(item, principal, context).1)
     }
@@ -388,6 +392,24 @@ impl<C: Clock> DaemonService<C> {
             self.call_status_for_protocol(principal, protocol_version),
         )
     }
+}
+
+/// Validate one batch member's JSON-RPC envelope: an object with
+/// `jsonrpc` exactly `"2.0"`, a string `method`, and — when an `id` member
+/// is present — a correlatable id (string or integer, the codebase's
+/// `valid_request_id` rule). Returns the per-element `-32600` body for an
+/// invalid envelope, echoing the id only when it is validly extractable.
+fn batch_envelope_error(item: &Value) -> Option<Value> {
+    let echo = if valid_request_id(item) {
+        item.get("id").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let valid = item.is_object()
+        && item.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && item.get("method").and_then(Value::as_str).is_some()
+        && (item.get("id").is_none() || valid_request_id(item));
+    (!valid).then(|| jsonrpc_error(&echo, -32600, "invalid request").1)
 }
 
 /// Whether the message is an MCP notification: no `id` member and a

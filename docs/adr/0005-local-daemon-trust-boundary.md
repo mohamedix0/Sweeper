@@ -184,7 +184,11 @@ rule, pairing lifecycle, and shared-store discipline are unchanged.
   track and re-send its negotiated revision). JSON-RPC batches are
   dispatched element-wise only at `2025-03-26` (authenticated once,
   notification elements omitted, an empty batch is one `-32600`
-  error); later revisions keep single-message handling. Tool list,
+  error, and every member's envelope — `jsonrpc` exactly `"2.0"`,
+  string `method`, string-or-integer `id` when present — is validated
+  before classification or dispatch, invalid envelopes taking a
+  per-element `-32600` and never reaching a tool); later revisions
+  keep single-message handling. Tool list,
   handles, pagination, and error mapping are revision-invariant;
   `structuredContent` is emitted only from `2025-03-26` onward
   (2024-11-05 receives the text payload).
@@ -194,6 +198,10 @@ rule, pairing lifecycle, and shared-store discipline are unchanged.
   memory only. It owns no job/plan/pairing state: bridge clients and
   direct HTTP clients share the same durable store and principal
   binding, and a bridge disconnect or restart cannot corrupt either.
+  A batch that fails at transport level (bare HTTP error body or
+  unreachable daemon) is converted by the bridge into one valid MCP
+  error per request id — notifications omitted — rather than leaking
+  the bare body to stdout; successful batch responses pass unchanged.
 - **Onboarding.** User-facing transport/auth/onboarding documentation
   lives in [`docs/DAEMON_MCP.md`](../DAEMON_MCP.md). Automated tests
   simulate both primary host shapes (OpenCode-style remote HTTP with

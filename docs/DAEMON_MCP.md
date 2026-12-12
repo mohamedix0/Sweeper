@@ -26,7 +26,11 @@ durable jobs, plans, and principal binding:
   pairing state of its own, re-sends the revision its `initialize`
   negotiated on later requests, and never writes a response for an
   id-less notification — even when the daemon is unreachable or
-  rejects the credential.
+  rejects the credential. When a forwarded batch fails at the
+  transport level (a bare HTTP error body, or an unreachable daemon),
+  the bridge instead synthesizes one valid MCP error per request id
+  in the batch (notifications omitted) rather than leaking the bare
+  body to stdout; successful batch responses pass through unchanged.
 
 The bridge is configured by environment variables:
 
@@ -90,9 +94,14 @@ plan execution, effective permissions):
   removed from later revisions): the batch is authenticated once,
   each request element is answered in order, notification elements
   produce no entries, an empty batch is a single `-32600` error, and
-  invalid members get per-element errors. A batch of only
-  notifications is the empty `202`. At other revisions an array keeps
-  the single-message handling.
+  invalid members get per-element errors. Every member's envelope is
+  validated before notification classification or dispatch:
+  `jsonrpc` must be exactly `"2.0"`, `method` must be a present
+  string, and a present `id` must be a string or integer. An invalid
+  envelope is a per-element `-32600` (the id echoed when validly
+  extractable, otherwise `null`) and never reaches dispatch. A batch
+  of only notifications is the empty `202`. At other revisions an
+  array keeps the single-message handling.
 
 ## Onboarding
 

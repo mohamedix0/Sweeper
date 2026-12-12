@@ -4,7 +4,11 @@
 //! pairing state of its own — it injects the configured bearer
 //! credential on every forwarded request and passes the daemon's
 //! response line back verbatim, so bridge clients and direct HTTP
-//! clients share the same durable store and principal binding.
+//! clients share the same durable store and principal binding. The one
+//! exception is a batch whose daemon answer is a transport-only failure
+//! (a bare HTTP error body or an unreachable daemon): the bridge then
+//! synthesizes one valid MCP error per request id in the batch instead
+//! of leaking the bare body to stdout.
 //!
 //! Configuration (machine-neutral env vars, read by the binary):
 //! - `SWEEPER_DAEMON_CREDENTIAL` (required): the bearer credential
@@ -150,7 +154,8 @@ fn parse_host_port(host: &str, port: &str) -> Option<(String, u16)> {
 /// line to `writer`. Id-less notifications the daemon accepts with 202
 /// produce no output line; a malformed input line produces a JSON-RPC
 /// parse error; an unreachable daemon produces an internal-error line
-/// carrying the request id. Runs until EOF on `reader`.
+/// carrying the request id (one per request id for a batch). Runs until
+/// EOF on `reader`.
 pub fn run_stdio_bridge<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
@@ -190,10 +195,12 @@ fn is_initialize(request: &Value) -> bool {
 
 /// Forward one parsed request and write its output line (if any),
 /// updating the negotiated revision from a successful initialize
-/// response. Transport failures map to the fixed internal-error body.
-/// Id-less notifications never produce an output line: a daemon success,
-/// a daemon error object, and a transport failure alike are dropped to
-/// stderr instead, because a notification has no id to correlate with.
+/// response. Transport failures map to the fixed internal-error body;
+/// a batch transport failure maps to one internal/auth error per
+/// request id instead. Id-less notifications never produce an output
+/// line: a daemon success, a daemon error object, and a transport
+/// failure alike are dropped to stderr instead, because a notification
+/// has no id to correlate with.
 fn write_forward_result<W: Write>(
     writer: &mut W,
     config: &BridgeConfig,
@@ -201,21 +208,127 @@ fn write_forward_result<W: Write>(
     negotiated: &mut Option<&'static str>,
 ) -> std::io::Result<()> {
     match forward(config, request, *negotiated) {
-        Ok(Some(_response)) if is_idless_notification(request) => {
+        Ok(Some(_result)) if is_idless_notification(request) => {
             eprintln!("sweeper-stdio-bridge: notification response suppressed");
             Ok(())
         }
-        Ok(Some(response)) => {
-            update_negotiated(request, &response, negotiated);
-            write_line(writer, &response)
-        }
+        Ok(Some(ref result)) => write_success_response(writer, request, result, negotiated),
         Ok(None) => Ok(()),
-        Err(()) if is_idless_notification(request) => {
-            eprintln!("sweeper-stdio-bridge: notification forward failed; response suppressed");
+        Err(()) => write_forward_failure(writer, request),
+    }
+}
+
+/// Write one daemon answer that arrived over HTTP. A batch whose answer
+/// is a transport-only failure (bare HTTP error body) is converted to
+/// per-request-id MCP errors; every other answer — successful batches
+/// included — passes through verbatim.
+fn write_success_response<W: Write>(
+    writer: &mut W,
+    request: &Value,
+    result: &(u16, Value),
+    negotiated: &mut Option<&'static str>,
+) -> std::io::Result<()> {
+    let (status, response) = result;
+    if request.is_array() && is_transport_batch_failure(*status, response) {
+        return write_batch_failure(writer, request, Some(*status));
+    }
+    update_negotiated(request, response, negotiated);
+    write_line(writer, response)
+}
+
+/// Map a forward (transport/framing) failure to its output: nothing for
+/// an id-less notification, one MCP error per request id for a batch,
+/// and the fixed internal-error body for a single request.
+fn write_forward_failure<W: Write>(writer: &mut W, request: &Value) -> std::io::Result<()> {
+    if is_idless_notification(request) {
+        eprintln!("sweeper-stdio-bridge: notification forward failed; response suppressed");
+        return Ok(());
+    }
+    if request.is_array() {
+        return write_batch_failure(writer, request, None);
+    }
+    write_line(writer, &internal_error_body(request))
+}
+
+/// Write the converted batch failure for `request`: one MCP error per
+/// member carrying an id (notifications carry none and are omitted).
+/// A batch with no request ids produces no stdout line.
+fn write_batch_failure<W: Write>(
+    writer: &mut W,
+    request: &Value,
+    status: Option<u16>,
+) -> std::io::Result<()> {
+    match batch_error_value(request, status) {
+        Some(value) => write_line(writer, &value),
+        None => {
+            eprintln!("sweeper-stdio-bridge: batch failure without request ids suppressed");
             Ok(())
         }
-        Err(()) => write_line(writer, &internal_error_body(request)),
     }
+}
+
+/// The synthesized batch failure body: an array with one fixed-shape
+/// error per request id, coded from the HTTP status (`None` when the
+/// daemon was unreachable). `None` when the batch carries no ids.
+fn batch_error_value(request: &Value, status: Option<u16>) -> Option<Value> {
+    let (code, message) = transport_error_shape(status);
+    let entries: Vec<Value> = batch_request_ids(request)
+        .into_iter()
+        .map(|id| {
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": message },
+            })
+        })
+        .collect();
+    (!entries.is_empty()).then_some(Value::Array(entries))
+}
+
+/// The fixed `(code, message)` a transport-only failure converts to.
+fn transport_error_shape(status: Option<u16>) -> (i64, &'static str) {
+    match status {
+        Some(401) => (-32001, "authentication required"),
+        Some(403) => (-32001, "insufficient scope"),
+        Some(400) => (-32600, "invalid request"),
+        _ => (-32603, "internal error"),
+    }
+}
+
+/// The ids of a forwarded batch's request members, in order. Members
+/// without an `id` (notifications above all) contribute none.
+fn batch_request_ids(request: &Value) -> Vec<Value> {
+    request
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("id").cloned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether a daemon answer to a batch is a transport-only failure
+/// rather than a pass-through MCP response: a bare HTTP error body, a
+/// non-JSON-RPC array member, or a single uncorrelatable body on an
+/// error status. Successful batch arrays (and the one single-object
+/// `200` shape for an empty batch) are not failures.
+fn is_transport_batch_failure(status: u16, response: &Value) -> bool {
+    let pass_through = match response.as_array() {
+        Some(entries) => !entries.is_empty() && entries.iter().all(is_mcp_message),
+        None => status < 400 && is_mcp_message(response),
+    };
+    !pass_through
+}
+
+/// Whether `value` is one complete MCP message (versioned object with
+/// an id and a result or an error).
+fn is_mcp_message(value: &Value) -> bool {
+    value.is_object()
+        && value.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && value.get("id").is_some()
+        && (value.get("result").is_some() || value.get("error").is_some())
 }
 
 /// Whether the message is an MCP notification (no `id`, `notifications/*`
@@ -245,15 +358,17 @@ fn negotiated_version(response: &Value, previous: Option<&'static str>) -> Optio
     supported_protocol_version(reported).or(previous)
 }
 
-/// Forward one request to the daemon. `Ok(Some(body))` is the daemon's
-/// JSON response (any status, forwarded verbatim); `Ok(None)` is the
-/// empty 202 accepted-notification answer; `Err(())` is any transport
-/// or framing failure (the caller maps it to a fixed internal error).
+/// Forward one request to the daemon. `Ok(Some((status, body)))` is the
+/// daemon's JSON response with its HTTP status (the caller decides
+/// verbatim pass-through versus batch transport-failure conversion);
+/// `Ok(None)` is the empty 202 accepted-notification answer; `Err(())`
+/// is any transport or framing failure (the caller maps it to a fixed
+/// internal error).
 fn forward(
     config: &BridgeConfig,
     request: &Value,
     negotiated: Option<&'static str>,
-) -> Result<Option<Value>, ()> {
+) -> Result<Option<(u16, Value)>, ()> {
     let body = request.to_string();
     let mut stream = TcpStream::connect((config.host.as_str(), config.port)).map_err(|_| ())?;
     stream
@@ -284,8 +399,9 @@ fn forward(
 
 /// Parse one complete daemon response (status line, headers, body; the
 /// daemon always closes the connection). A 202 carries no body and maps
-/// to `Ok(None)`; any other status must carry a JSON body.
-fn parse_daemon_response(raw: &str) -> Result<Option<Value>, ()> {
+/// to `Ok(None)`; any other status must carry a JSON body and keeps its
+/// status for the caller's pass-through decision.
+fn parse_daemon_response(raw: &str) -> Result<Option<(u16, Value)>, ()> {
     let (head, body) = raw.split_once("\r\n\r\n").ok_or(())?;
     let status: u16 = head
         .split_whitespace()
@@ -295,7 +411,8 @@ fn parse_daemon_response(raw: &str) -> Result<Option<Value>, ()> {
     if status == 202 {
         return Ok(None);
     }
-    serde_json::from_str(body.trim()).map(Some).map_err(|_| ())
+    let parsed = serde_json::from_str(body.trim()).map_err(|_| ())?;
+    Ok(Some((status, parsed)))
 }
 
 /// Write one compact JSON line (the daemon's serialization never
