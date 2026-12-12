@@ -1,0 +1,134 @@
+# Sweeper daemon MCP transport and host onboarding (#200)
+
+The per-user daemon (`sweeper-daemon`) serves MCP (Model Context
+Protocol) over loopback HTTP. This document describes the transports,
+authentication, supported protocol revisions, and onboarding flows for
+desktop agent hosts. The trust-boundary rationale lives in
+[ADR 0005](./adr/0005-local-daemon-trust-boundary.md) (including its
+#200 extension) and [ADR 0007](./adr/0007-decisions-trust-policy-execution.md).
+
+## Transports
+
+Two transports reach the same daemon service and therefore the same
+durable jobs, plans, and principal binding:
+
+- **Streamable HTTP (primary):** `POST http://127.0.0.1:43117/mcp`
+  (port overridable with `SWEEPER_DAEMON_PORT`). One JSON-RPC message
+  per POST; id-less notifications are answered with an empty `202`.
+  There is no GET SSE stream: an authenticated non-POST request to
+  `/mcp` is `405` with `Allow: POST`.
+- **Stdio bridge (`sweeper-stdio-bridge`):** for hosts that launch a
+  local command and speak newline-delimited JSON-RPC over
+  stdin/stdout. The bridge forwards every message to the daemon over
+  HTTP and writes each response back as one line. It keeps no job or
+  pairing state of its own.
+
+The bridge is configured by environment variables:
+
+- `SWEEPER_DAEMON_CREDENTIAL` (required): the bearer credential from
+  pairing redemption.
+- `SWEEPER_DAEMON_URL` (optional): `http://127.0.0.1:43117/mcp`;
+  only an `http` loopback URL ending in `/mcp` is accepted.
+
+## Authentication and Origin policy
+
+- **Every `/mcp` request is authenticated**, including `initialize`,
+  `ping`, `tools/list`, notifications, and every `tools/call`.
+  Unauthenticated id-bearing requests fail with HTTP `401` and the
+  JSON-RPC error `-32001 authentication required` echoing the request
+  id; id-less notifications fail with HTTP `401`
+  `{"error":"authentication required"}`. Store failures fail closed
+  with the fixed `500` internal-error shape. No detail ever crosses
+  this boundary.
+- `POST /pairings/redeem` is the one exception: the one-time pairing
+  code in the body is the credential there.
+- **Hosts:** every request must carry a present, strict-loopback
+  `Host` header (the listener binds `127.0.0.1` only).
+- **Origin:** a present `Origin` must be a strict loopback origin
+  (`http`/`https` scheme; authority exactly `localhost`, `[::1]`, or a
+  dotted-quad IPv4 in 127.0.0.0/8; no userinfo, path, trailing dot, or
+  suffix lookalike). Cross-origin, opaque (`null`), and malformed
+  origins are rejected with `403` before body or authentication.
+  A **missing** `Origin` is allowed: non-browser MCP hosts (curl, the
+  desktop hosts below, the stdio bridge) send none, and per MCP the
+  server validates a present Origin rather than requiring one.
+- Client self-descriptions (`clientInfo`) never authenticate; scopes
+  come only from the stored pairing record.
+
+## Supported MCP protocol revisions
+
+`2024-11-05`, `2025-03-26`, and `2025-11-25` are supported.
+`initialize` echoes the requested revision when supported and answers
+the latest supported revision otherwise (and when none is requested).
+After negotiation, the client may send `MCP-Protocol-Version` with
+the negotiated revision; the stdio bridge does this automatically.
+
+Per-revision behavior on the shared tool surface (the eight tools:
+status, profile-scan start/get/report/cancel, decision submission,
+plan execution, effective permissions):
+
+- Tool list, job handles, pagination cursors, and error codes are
+  identical on every revision.
+- `structuredContent` in tool results is included on `2025-03-26` and
+  later. On `2024-11-05` the same payload is carried as text
+  `content` only.
+
+## Onboarding
+
+1. In the Sweeper GUI, create a pairing for the host (for example
+   `OpenCode` or `T3 Code`). The one-time code is shown once and
+   expires after 10 minutes. Only its hash is stored.
+2. On the host machine, run `sweeper-daemon` (default port 43117).
+3. Redeem the code once:
+
+   ```text
+   POST http://127.0.0.1:43117/pairings/redeem
+   {"code":"<one-time-code>"}
+   ```
+
+   The response contains the bearer credential; store it only in the
+   host's MCP configuration (a secret, like any API key).
+4. Configure the host (below), then make a first `sweeper_status`
+   call, then a first `sweeper_start_profile_scan` call.
+
+### OpenCode (streamable HTTP host)
+
+OpenCode connects to a remote MCP server URL with custom headers:
+
+```json
+{
+  "mcp": {
+    "sweeper": {
+      "type": "remote",
+      "url": "http://127.0.0.1:43117/mcp",
+      "headers": { "Authorization": "Bearer <credential>" }
+    }
+  }
+}
+```
+
+### T3 Code (local stdio host)
+
+T3 Code launches a local MCP server command; point it at the stdio
+bridge with the credential in the environment:
+
+```text
+command: sweeper-stdio-bridge
+env:
+  SWEEPER_DAEMON_CREDENTIAL=<credential>
+  SWEEPER_DAEMON_URL=http://127.0.0.1:43117/mcp
+```
+
+## Disconnects, revocation, and re-pairing
+
+- Client disconnects never lose work: scan jobs run on daemon worker
+  threads independent of any connection, and reconnecting with the
+  same credential resumes polling the same durable job, plan version,
+  and report.
+- A different principal never sees another principal's jobs (handles
+  are indistinguishable from unknown).
+- Revoking a pairing in the GUI kills its credential on the very next
+  daemon request; the durable job records are untouched. Re-pairing
+  mints a new binding (new credential, possibly new scopes) — it does
+  not inherit the old principal's jobs. An expired one-time code is
+  redeemed nowhere; create a fresh pairing instead.

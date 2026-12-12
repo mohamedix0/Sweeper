@@ -348,13 +348,25 @@ pub fn call_tool_args(
     post_tool_call(ToolCallRequest::new(addr, credential, tool).with_arguments(arguments))
 }
 
-pub fn call_initialize(addr: SocketAddr, requested_version: &str) -> (u16, serde_json::Value) {
+pub fn call_initialize(
+    addr: SocketAddr,
+    requested_version: &str,
+    credential: Option<&str>,
+) -> (u16, serde_json::Value) {
     let body = serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": { "protocolVersion": requested_version, "capabilities": {}, "clientInfo": { "name": "gate-f-host", "version": "0" } }
     })
     .to_string();
-    http_post(addr, "/mcp", &body, &[])
+    let auth;
+    let headers: &[(&str, &str)] = match credential {
+        Some(value) => {
+            auth = format!("Bearer {value}");
+            &[("Authorization", &auth)]
+        }
+        None => &[],
+    };
+    http_post(addr, "/mcp", &body, headers)
 }
 
 /// POST one JSON-RPC request to `/mcp` from `params`. Callers carry the

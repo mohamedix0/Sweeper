@@ -6,18 +6,38 @@
 mod common;
 
 use common::*;
+use sweeper_desktop::commands_impl;
+
+/// Redeem one host credential (initialize is authenticated since #200).
+fn redeem_authority_host(fx: &Fixture) -> String {
+    let created =
+        commands_impl::create_pairing(&fx.state, "Authority Host".to_string()).expect("create");
+    let (status, redeemed) = redeem_code(fx.addr, &created.code);
+    assert_eq!(status, 200, "redeem body: {redeemed}");
+    redeemed["credential"]
+        .as_str()
+        .expect("credential")
+        .to_string()
+}
 
 #[test]
 fn initialize_handshake_echoes_supported_protocol_version() {
     let fx = make_fixture();
-    let (status, body) = call_initialize(fx.addr, "2025-11-25");
+    let credential = redeem_authority_host(&fx);
+    let (status, body) = call_initialize(fx.addr, "2025-11-25", Some(&credential));
     assert_eq!(status, 200, "initialize body: {body}");
     assert_eq!(body["result"]["protocolVersion"], "2025-11-25");
 
-    // Unsupported-version behaviour is pinned: the tracer negotiates by
-    // answering with its single supported revision, never echoing back an
+    // Unsupported-version behaviour is pinned: the daemon negotiates by
+    // answering with the latest supported revision, never echoing back an
     // unsupported request and never failing the handshake with an error.
-    let (status, body) = call_initialize(fx.addr, "1999-01-01");
+    // Supported older revisions echo the requested revision (#200).
+    for revision in ["2024-11-05", "2025-03-26"] {
+        let (status, body) = call_initialize(fx.addr, revision, Some(&credential));
+        assert_eq!(status, 200, "initialize {revision} body: {body}");
+        assert_eq!(body["result"]["protocolVersion"], revision);
+    }
+    let (status, body) = call_initialize(fx.addr, "1999-01-01", Some(&credential));
     assert_eq!(status, 200, "unsupported initialize body: {body}");
     assert_eq!(body["result"]["protocolVersion"], "2025-11-25");
     assert_eq!(body["result"]["serverInfo"]["name"], "sweeper-daemon");
@@ -26,6 +46,8 @@ fn initialize_handshake_echoes_supported_protocol_version() {
 #[test]
 fn initialized_notification_returns_202_with_empty_body() {
     let fx = make_fixture();
+    let credential = redeem_authority_host(&fx);
+    let auth = format!("Bearer {credential}");
     let body = serde_json::json!({
         "jsonrpc": "2.0", "method": "notifications/initialized", "params": {}
     })
@@ -34,7 +56,7 @@ fn initialized_notification_returns_202_with_empty_body() {
         addr: fx.addr,
         path: "/mcp",
         body: &body,
-        headers: &[],
+        headers: &[("Authorization", &auth)],
         host: Some("127.0.0.1"),
     });
     assert_eq!(status, 202, "initialized notification must be accepted");
@@ -44,6 +66,8 @@ fn initialized_notification_returns_202_with_empty_body() {
 #[test]
 fn initialized_with_id_is_method_not_found_and_id_less_is_202() {
     let fx = make_fixture();
+    let credential = redeem_authority_host(&fx);
+    let auth = format!("Bearer {credential}");
 
     // Id-bearing `notifications/initialized` is a request, not a
     // notification: it falls through to JSON-RPC method-not-found
@@ -52,7 +76,7 @@ fn initialized_with_id_is_method_not_found_and_id_less_is_202() {
         "jsonrpc": "2.0", "id": 5, "method": "notifications/initialized", "params": {}
     })
     .to_string();
-    let (status, parsed) = http_post(fx.addr, "/mcp", &body, &[]);
+    let (status, parsed) = http_post(fx.addr, "/mcp", &body, &[("Authorization", &auth)]);
     assert_eq!(
         status, 200,
         "id-bearing initialized must be a JSON-RPC response: {parsed}"
@@ -77,7 +101,7 @@ fn initialized_with_id_is_method_not_found_and_id_less_is_202() {
         addr: fx.addr,
         path: "/mcp",
         body: &body,
-        headers: &[],
+        headers: &[("Authorization", &auth)],
         host: Some("127.0.0.1"),
     });
     assert_eq!(status, 202, "id-less initialized must stay 202");
@@ -87,6 +111,8 @@ fn initialized_with_id_is_method_not_found_and_id_less_is_202() {
 #[test]
 fn origin_table_drive_on_both_endpoints() {
     let fx = make_fixture();
+    let credential = redeem_authority_host(&fx);
+    let auth = format!("Bearer {credential}");
     let allowed = [
         "http://localhost:43117",
         "http://127.0.0.1:43117",
@@ -111,8 +137,13 @@ fn origin_table_drive_on_both_endpoints() {
     })
     .to_string();
     for origin in allowed {
-        // /mcp: a valid loopback Origin proceeds (unauthenticated initialize).
-        let (status, _) = http_post(fx.addr, "/mcp", &init_body, &[("Origin", origin)]);
+        // /mcp: a valid loopback Origin proceeds (authenticated initialize).
+        let (status, _) = http_post(
+            fx.addr,
+            "/mcp",
+            &init_body,
+            &[("Authorization", &auth), ("Origin", origin)],
+        );
         assert_eq!(status, 200, "allowed Origin must proceed on /mcp: {origin}");
         // /pairings/redeem: proceeds past the gate (401 for a garbage code,
         // which is distinct from a 403 gate rejection).
@@ -124,7 +155,12 @@ fn origin_table_drive_on_both_endpoints() {
         );
     }
     for origin in rejected {
-        let (status, _) = http_post(fx.addr, "/mcp", &init_body, &[("Origin", origin)]);
+        let (status, _) = http_post(
+            fx.addr,
+            "/mcp",
+            &init_body,
+            &[("Authorization", &auth), ("Origin", origin)],
+        );
         assert_eq!(
             status, 403,
             "foreign Origin must be rejected on /mcp: {origin}"
@@ -141,6 +177,8 @@ fn origin_table_drive_on_both_endpoints() {
 #[test]
 fn host_header_must_be_present_and_loopback() {
     let fx = make_fixture();
+    let credential = redeem_authority_host(&fx);
+    let auth = format!("Bearer {credential}");
     let init_body = serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
         "params": { "protocolVersion": "2025-11-25" }
@@ -162,7 +200,7 @@ fn host_header_must_be_present_and_loopback() {
             addr: fx.addr,
             path: "/mcp",
             body: &init_body,
-            headers: &[],
+            headers: &[("Authorization", &auth)],
             host,
         });
         assert_eq!(status, expected, "{label} must yield {expected}");

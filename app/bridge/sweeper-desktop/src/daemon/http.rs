@@ -15,7 +15,9 @@ use crate::clock::Clock;
 use super::authority::check_host_and_origin;
 use super::chunked::read_chunked_body;
 use super::service::DaemonService;
-use super::{CONNECTION_DEADLINE_SECS, MAX_HEADER_BYTES, MAX_REQUEST_BYTES};
+use super::{
+    negotiate_protocol_version, CONNECTION_DEADLINE_SECS, MAX_HEADER_BYTES, MAX_REQUEST_BYTES,
+};
 
 pub(crate) fn handle_connection<C: Clock>(
     mut stream: TcpStream,
@@ -91,6 +93,11 @@ pub(crate) struct RequestHead {
     /// A second `Host` field is rejected before dispatch (see
     /// `authorization_seen`).
     pub(crate) host_seen: bool,
+    pub(crate) mcp_protocol_version: Option<String>,
+    /// A second `MCP-Protocol-Version` field is rejected before dispatch
+    /// (see `authorization_seen`): the negotiated revision must never be
+    /// ambiguous between two fields.
+    pub(crate) mcp_protocol_version_seen: bool,
 }
 
 /// Early exit from [`dispatch_inner`]: either a complete HTTP response
@@ -238,6 +245,8 @@ fn parse_head(head: &str) -> Result<RequestHead, (u16, Value)> {
         origin_seen: false,
         host: None,
         host_seen: false,
+        mcp_protocol_version: None,
+        mcp_protocol_version_seen: false,
     };
     for (name, value) in lines.filter_map(|line| line.split_once(':')) {
         apply_header(&mut parsed, name, value)?;
@@ -284,6 +293,11 @@ fn apply_header(head: &mut RequestHead, name: &str, value: &str) -> Result<(), (
         }
         "origin" => apply_singleton_header(&mut head.origin_seen, &mut head.origin, value)?,
         "host" => apply_singleton_header(&mut head.host_seen, &mut head.host, value)?,
+        "mcp-protocol-version" => apply_singleton_header(
+            &mut head.mcp_protocol_version_seen,
+            &mut head.mcp_protocol_version,
+            value,
+        )?,
         _ => {}
     }
     Ok(())
@@ -382,7 +396,7 @@ fn route_request<C: Clock>(
     deadline: Instant,
 ) -> (u16, Value) {
     if head.method != "POST" {
-        return route_non_post(head);
+        return route_non_post(service, head, deadline);
     }
     match head.path.as_str() {
         "/pairings/redeem" => route_redeem(service, body, deadline),
@@ -393,9 +407,19 @@ fn route_request<C: Clock>(
 
 /// Route one non-POST request. The MCP endpoint offers no GET SSE stream,
 /// so non-POST methods there are 405 (with `Allow: POST`); unknown paths
-/// stay 404.
-fn route_non_post(head: &RequestHead) -> (u16, Value) {
+/// stay 404. Authentication runs first on `/mcp` (#200): an
+/// unauthenticated request to the stream route class is rejected with
+/// the same 401 shape as every other MCP request, never reaching the
+/// 405 method decision.
+fn route_non_post<C: Clock>(
+    service: &DaemonService<C>,
+    head: &RequestHead,
+    deadline: Instant,
+) -> (u16, Value) {
     if head.path == "/mcp" {
+        if let Err(error) = service.authenticate(head.authorization.as_deref(), deadline) {
+            return error;
+        }
         return (405, json!({ "error": "method not allowed" }));
     }
     (404, json!({ "error": "not found" }))
@@ -434,7 +458,12 @@ fn route_mcp<C: Clock>(
             }),
         );
     };
-    service.handle_mcp(&parsed, head.authorization.as_deref(), deadline)
+    service.handle_mcp(
+        &parsed,
+        head.authorization.as_deref(),
+        negotiate_protocol_version(head.mcp_protocol_version.as_deref()),
+        deadline,
+    )
 }
 
 pub(crate) fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {

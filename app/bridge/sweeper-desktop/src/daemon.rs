@@ -26,6 +26,7 @@ mod mcp;
 mod server;
 mod service;
 mod settings_provider;
+mod stdio_bridge;
 mod target_roots;
 mod worker;
 
@@ -36,9 +37,32 @@ pub use service::{
     ExecutePlanRequest, JobComponents, JobStartError, ScanReportPageRequest, ScanRunner,
     SettingsProvider, SubmitDecisionsRequest, SystemAnchorProvider, ThreadSpawner,
 };
+pub use stdio_bridge::{run_stdio_bridge, BridgeConfig};
 
-/// The single MCP protocol revision the tracer negotiates.
+/// MCP protocol revisions the daemon negotiates (#200): hosts on any of
+/// these revisions (2024-11-05, 2025-03-26, 2025-11-25) share the same
+/// tool surface and durable job store; results are shaped per revision
+/// (see `mcp::tool_result_for`).
+pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-11-25"];
+/// The latest MCP protocol revision: answered when a client requests an
+/// unsupported (or no) revision, per MCP negotiation rules.
 pub const SUPPORTED_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// The supported revision equal to `requested`, when there is one.
+pub(crate) fn supported_protocol_version(requested: Option<&str>) -> Option<&'static str> {
+    requested.and_then(|value| {
+        SUPPORTED_PROTOCOL_VERSIONS
+            .iter()
+            .copied()
+            .find(|supported| *supported == value)
+    })
+}
+
+/// Negotiate the revision to answer with: the requested revision when
+/// supported, otherwise the latest supported revision.
+pub(crate) fn negotiate_protocol_version(requested: Option<&str>) -> &'static str {
+    supported_protocol_version(requested).unwrap_or(SUPPORTED_PROTOCOL_VERSION)
+}
 /// MCP tool name for the tracer status operation.
 pub const STATUS_TOOL: &str = "sweeper_status";
 /// MCP tool name to start an authorized cleanup profile scan (#193).

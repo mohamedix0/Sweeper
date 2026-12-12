@@ -141,3 +141,51 @@ starts an agent session, and runs without administrator rights.
   never settings — through the existing validated loader.
 - **Read-only.** #193 adds no decision or deletion capability: the job tools are start, status,
   report page, and cancel. Decisions/execution remain #194, worktree profiles #196+.
+
+## Extension for transport compatibility and host onboarding (#200)
+
+This extension supersedes two tracer-era decisions above: the
+intentionally unauthenticated `initialize`/`ping`/`tools/list`, and the
+single negotiated revision (`2025-11-25`). The loopback binding, Host
+rule, pairing lifecycle, and shared-store discipline are unchanged.
+
+- **Every MCP request is authenticated.** The daemon authenticates at
+  the MCP seam before any dispatch — `initialize`, `ping`,
+  `tools/list`, notifications, and `tools/call` alike — resolving the
+  principal once per request from the stored pairing record (the
+  bearer credential is the only input; `clientInfo` is never
+  consulted). Unauthenticated id-bearing requests fail with HTTP 401
+  and JSON-RPC `-32001 authentication required` echoing the id;
+  id-less notifications fail with the transport-level 401 body; store
+  failures fail closed with the fixed 500 shape. Authenticated
+  non-POST requests to `/mcp` (the stream route class; no GET SSE
+  stream is offered) are 405 only after authentication. The redeem
+  endpoint stays code-authenticated. Hosts therefore configure the
+  bearer credential before the first handshake message.
+- **Origin policy (unchanged rule, now also contractual):** a present
+  `Origin` must be a strict loopback origin and is rejected with 403
+  (before body read or authentication) otherwise — including cross
+  origins, the opaque `null` origin, userinfo and path shapes. A
+  missing `Origin` remains allowed: non-browser MCP hosts send none,
+  and the MCP streamable-HTTP security model requires validating a
+  present Origin, not mandating one. `Host` remains mandatory and
+  strict-loopback.
+- **Three protocol revisions, one surface.** `2024-11-05`,
+  `2025-03-26`, and `2025-11-25` are supported. `initialize` echoes a
+  supported requested revision and otherwise answers the latest
+  supported one; the negotiated revision may be echoed back in
+  `MCP-Protocol-Version`. Tool list, handles, pagination, and error
+  mapping are revision-invariant; `structuredContent` is emitted only
+  from `2025-03-26` onward (2024-11-05 receives the text payload).
+- **Stdio bridge.** `sweeper-stdio-bridge` speaks MCP over
+  stdin/stdout and forwards each message to the daemon with the
+  configured credential, tracking the negotiated revision in bridge
+  memory only. It owns no job/plan/pairing state: bridge clients and
+  direct HTTP clients share the same durable store and principal
+  binding, and a bridge disconnect or restart cannot corrupt either.
+- **Onboarding.** User-facing transport/auth/onboarding documentation
+  lives in [`docs/DAEMON_MCP.md`](../DAEMON_MCP.md). Automated tests
+  simulate both primary host shapes (OpenCode-style remote HTTP with
+  an Authorization header; T3 Code-style local stdio via the bridge)
+  from pairing through first status and scan calls against temp
+  stores; the real-host steps remain a manual verification in the PR.
