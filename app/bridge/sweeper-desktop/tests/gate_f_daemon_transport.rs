@@ -809,3 +809,232 @@ fn t3_code_onboarding_simulation_stdio_bridge_status_then_scan() {
         "completed"
     );
 }
+
+/// POST one raw JSON body to `/mcp` with an optional credential and
+/// protocol-version header.
+fn post_mcp_body(
+    addr: std::net::SocketAddr,
+    credential: Option<&str>,
+    version_header: Option<&str>,
+    body: &str,
+) -> (u16, serde_json::Value) {
+    let auth;
+    let mut headers: Vec<(&str, &str)> = Vec::new();
+    if let Some(credential) = credential {
+        auth = format!("Bearer {credential}");
+        headers.push(("Authorization", &auth));
+    }
+    if let Some(version) = version_header {
+        headers.push(("MCP-Protocol-Version", version));
+    }
+    http_post(addr, "/mcp", body, &headers)
+}
+
+#[test]
+fn unsupported_protocol_version_header_rejected_before_dispatch() {
+    let fx = make_job_fixture(canned_runner());
+    let credential = redeem_job_host(&fx, "Header Host");
+
+    let list = serde_json::json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}
+    })
+    .to_string();
+    let (status, body) = post_mcp_body(fx.addr, Some(&credential), Some("1999-01-01"), &list);
+    assert_eq!(status, 400, "unsupported header tools/list: {body}");
+    assert_eq!(
+        body,
+        serde_json::json!({ "error": "unsupported protocol version" })
+    );
+
+    // A tools/call rejected on the header must not dispatch: no job starts.
+    let call = tool_call_line(
+        2,
+        START_TOOL,
+        serde_json::json!({ "profile": "developer-caches" }),
+    );
+    let (status, body) = post_mcp_body(fx.addr, Some(&credential), Some("1999-01-01"), &call);
+    assert_eq!(status, 400, "unsupported header tools/call: {body}");
+    assert!(
+        fx.jobs.list().expect("job list").is_empty(),
+        "rejected call must not start a job: {body}"
+    );
+
+    // Supported headers are unchanged.
+    for revision in Revision::ALL {
+        let (status, body) =
+            post_mcp_body(fx.addr, Some(&credential), Some(revision.as_str()), &list);
+        assert_eq!(
+            status,
+            200,
+            "supported header {}: {body}",
+            revision.as_str()
+        );
+    }
+}
+
+#[test]
+fn missing_protocol_header_after_initialize_assumes_2025_03_26() {
+    let fx = make_fixture();
+    let (_id, credential) = redeem_host(&fx, "Missing Header Host");
+
+    for negotiated in Revision::ALL {
+        let (status, body) = initialize_with(fx.addr, Some(&credential), negotiated);
+        assert_eq!(status, 200, "initialize: {body}");
+        assert_eq!(body["result"]["protocolVersion"], negotiated.as_str());
+        // Headerless subsequent request: the stateless HTTP transport has
+        // no session to stick to, so the spec backwards-compatibility
+        // assumption (2025-03-26) applies deterministically.
+        let (status, body) = call_tool(fx.addr, Some(&credential), &[], "sweeper_status");
+        assert_eq!(status, 200, "headerless status: {body}");
+        assert_eq!(
+            body["result"]["structuredContent"]["protocol_version"],
+            "2025-03-26",
+            "headerless after {} must assume 2025-03-26: {body}",
+            negotiated.as_str()
+        );
+    }
+
+    // An explicit legacy header still preserves the legacy shape.
+    let (status, body) = call_tool(
+        fx.addr,
+        Some(&credential),
+        &[("MCP-Protocol-Version", "2024-11-05")],
+        "sweeper_status",
+    );
+    assert_eq!(status, 200, "legacy-header status: {body}");
+    assert!(body["result"].get("structuredContent").is_none());
+}
+
+#[test]
+fn batch_at_2025_03_26_dispatches_each_element_and_omits_notifications() {
+    let fx = make_fixture();
+    let (_id, credential) = redeem_host(&fx, "Batch Host");
+
+    let batch = serde_json::json!([
+        { "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} },
+        { "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} },
+        { "jsonrpc": "2.0", "id": 3, "method": "ping" },
+    ])
+    .to_string();
+    let (status, body) = post_mcp_body(fx.addr, Some(&credential), Some("2025-03-26"), &batch);
+    assert_eq!(status, 200, "batch: {body}");
+    let entries = body.as_array().expect("batch response array");
+    assert_eq!(entries.len(), 2, "notification omitted: {body}");
+    assert_eq!(entries[0]["id"], 2);
+    assert!(entries[0]["result"]["tools"].is_array(), "{body}");
+    assert_eq!(entries[1]["id"], 3);
+    assert_eq!(entries[1]["result"], serde_json::json!({}));
+
+    // A batch of only notifications is accepted with an empty 202.
+    let only_notif = serde_json::json!([
+        { "jsonrpc": "2.0", "method": "notifications/initialized", "params": {} }
+    ])
+    .to_string();
+    let auth = format!("Bearer {credential}");
+    let (status, raw) = http_post_raw(HttpPostParams {
+        addr: fx.addr,
+        path: "/mcp",
+        body: &only_notif,
+        headers: &[
+            ("Authorization", &auth),
+            ("MCP-Protocol-Version", "2025-03-26"),
+        ],
+        host: Some("127.0.0.1"),
+    });
+    assert_eq!(status, 202, "all-notification batch must be 202: {raw}");
+    assert_eq!(raw, "", "all-notification batch must have no body");
+
+    // Unauthenticated batches fail once, before any element dispatch.
+    let (status, body) = post_mcp_body(fx.addr, None, Some("2025-03-26"), &batch);
+    assert_eq!(status, 401, "unauthenticated batch: {body}");
+    assert_eq!(
+        body,
+        serde_json::json!({ "error": "authentication required" })
+    );
+}
+
+#[test]
+fn batch_at_2025_03_26_empty_and_invalid_members_are_errors() {
+    let fx = make_fixture();
+    let (_id, credential) = redeem_host(&fx, "Batch Error Host");
+
+    let (status, body) = post_mcp_body(fx.addr, Some(&credential), Some("2025-03-26"), "[]");
+    assert_eq!(status, 200, "empty batch: {body}");
+    assert!(body.is_object(), "empty batch is a single error: {body}");
+    assert_eq!(body["id"], serde_json::Value::Null);
+    assert_eq!(body["error"]["code"], -32600);
+
+    let mixed = serde_json::json!([
+        { "jsonrpc": "2.0", "id": 1, "method": "ping" },
+        42,
+    ])
+    .to_string();
+    let (status, body) = post_mcp_body(fx.addr, Some(&credential), Some("2025-03-26"), &mixed);
+    assert_eq!(status, 200, "mixed batch: {body}");
+    let entries = body.as_array().expect("batch response array");
+    assert_eq!(entries.len(), 2, "per-element errors: {body}");
+    assert_eq!(entries[0]["id"], 1);
+    assert_eq!(entries[0]["result"], serde_json::json!({}));
+    assert_eq!(entries[1]["id"], serde_json::Value::Null);
+    assert_eq!(entries[1]["error"]["code"], -32600);
+}
+
+#[test]
+fn batch_outside_2025_03_26_keeps_single_request_behavior() {
+    let fx = make_fixture();
+    let (_id, credential) = redeem_host(&fx, "Batch Legacy Host");
+
+    // Batching was removed after 2025-03-26: a latest-revision array keeps
+    // the pre-existing single-message handling (one method-not-found).
+    let batch = serde_json::json!([{ "jsonrpc": "2.0", "id": 1, "method": "ping" }]).to_string();
+    let (status, body) = post_mcp_body(fx.addr, Some(&credential), Some("2025-11-25"), &batch);
+    assert_eq!(status, 200, "latest batch: {body}");
+    assert!(
+        body.is_object(),
+        "single-message shape outside batches: {body}"
+    );
+    assert_eq!(body["error"]["code"], -32601);
+}
+
+#[test]
+fn stdio_bridge_notification_never_writes_a_response_line() {
+    let fx = make_job_fixture(canned_runner());
+    let _credential = redeem_job_host(&fx, "Bridge Notification Host");
+    let notification = serde_json::json!({
+        "jsonrpc": "2.0", "method": "notifications/initialized", "params": {}
+    })
+    .to_string();
+
+    // Bad credential: the daemon's bare error object must not reach stdout.
+    let input = format!("{notification}\n");
+    let lines = run_bridge(BridgeRun {
+        addr: fx.addr,
+        credential: "bogus-credential",
+        input: &input,
+    });
+    assert!(lines.is_empty(), "bad-credential notification: {lines:?}");
+
+    // Unreachable daemon: the synthesized error must not reach stdout.
+    let dead = BridgeConfig::new(unused_loopback_addr(), "whatever".to_string());
+    let mut out: Vec<u8> = Vec::new();
+    run_stdio_bridge(Cursor::new(input.as_bytes()), &mut out, &dead).expect("bridge run");
+    assert!(
+        out.is_empty(),
+        "unreachable notification leaked to stdout: {}",
+        String::from_utf8_lossy(&out)
+    );
+
+    // A request after the notification is still answered.
+    let with_request = format!(
+        "{notification}\n{}\n",
+        tool_call_line(9, "sweeper_status", serde_json::json!({}))
+    );
+    let lines = run_bridge(BridgeRun {
+        addr: fx.addr,
+        credential: "bogus-credential",
+        input: &with_request,
+    });
+    assert_eq!(lines.len(), 1, "only the request is answered: {lines:?}");
+    assert_eq!(lines[0]["id"], 9);
+    assert_eq!(lines[0]["error"]["code"], -32001);
+}

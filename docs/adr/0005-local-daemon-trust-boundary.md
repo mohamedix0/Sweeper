@@ -173,10 +173,21 @@ rule, pairing lifecycle, and shared-store discipline are unchanged.
 - **Three protocol revisions, one surface.** `2024-11-05`,
   `2025-03-26`, and `2025-11-25` are supported. `initialize` echoes a
   supported requested revision and otherwise answers the latest
-  supported one; the negotiated revision may be echoed back in
-  `MCP-Protocol-Version`. Tool list, handles, pagination, and error
-  mapping are revision-invariant; `structuredContent` is emitted only
-  from `2025-03-26` onward (2024-11-05 receives the text payload).
+  supported one. Clients must send the negotiated revision in
+  `MCP-Protocol-Version` on subsequent requests to preserve that
+  revision's response shape: a present-but-unsupported header is
+  rejected with `400` before dispatch (an unsupported revision named
+  only in the `initialize` parameters still negotiates, above), and a
+  missing header on a non-`initialize` request assumes `2025-03-26`
+  per the MCP backwards-compatibility rule, because the stateless
+  HTTP transport tracks no session to stick to (the stdio bridge does
+  track and re-send its negotiated revision). JSON-RPC batches are
+  dispatched element-wise only at `2025-03-26` (authenticated once,
+  notification elements omitted, an empty batch is one `-32600`
+  error); later revisions keep single-message handling. Tool list,
+  handles, pagination, and error mapping are revision-invariant;
+  `structuredContent` is emitted only from `2025-03-26` onward
+  (2024-11-05 receives the text payload).
 - **Stdio bridge.** `sweeper-stdio-bridge` speaks MCP over
   stdin/stdout and forwards each message to the daemon with the
   configured credential, tracking the negotiated revision in bridge

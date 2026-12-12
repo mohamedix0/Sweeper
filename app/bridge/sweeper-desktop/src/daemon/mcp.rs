@@ -65,8 +65,18 @@ impl<C: Clock> DaemonService<C> {
         request: &Value,
         context: McpRequestContext<'_>,
     ) -> (u16, Value) {
+        // JSON-RPC batches are a 2025-03-26 feature (batching was removed
+        // from later MCP revisions): only that revision's arrays are
+        // dispatched element-wise; other arrays keep single-message
+        // handling exactly as before.
+        if request.is_array() && context.protocol_version == "2025-03-26" {
+            return self.handle_batch(request, &context);
+        }
+        self.handle_single(request, &context)
+    }
+
+    fn handle_single(&self, request: &Value, context: &McpRequestContext<'_>) -> (u16, Value) {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
         // Every MCP request is authenticated before any dispatch (#200):
         // initialize, ping, tools/list, notifications, and every tool
         // call alike. The one authentication at this seam resolves the
@@ -76,12 +86,62 @@ impl<C: Clock> DaemonService<C> {
             Ok(principal) => principal,
             Err(error) => return authentication_failure(request, &id, error),
         };
+        self.dispatch_message(request, &principal, context)
+    }
+
+    /// Dispatch a 2025-03-26 JSON-RPC batch: authenticate once for the
+    /// whole batch, answer each request element in order, omit
+    /// notification elements, and map invalid elements to per-element
+    /// errors. An empty batch is one `-32600` error; a batch of only
+    /// notifications is the empty 202.
+    fn handle_batch(&self, request: &Value, context: &McpRequestContext<'_>) -> (u16, Value) {
+        let principal = match self.authenticate(context.authorization, context.lock_deadline) {
+            Ok(principal) => principal,
+            Err(error) => return authentication_failure(request, &Value::Null, error),
+        };
+        let items = request.as_array().expect("batch array");
+        if items.is_empty() {
+            return jsonrpc_error(&Value::Null, -32600, "invalid request");
+        }
+        let responses: Vec<Value> = items
+            .iter()
+            .filter_map(|item| self.batch_element_response(item, &principal, context))
+            .collect();
+        if responses.is_empty() {
+            return (202, Value::Null);
+        }
+        (200, Value::Array(responses))
+    }
+
+    fn batch_element_response(
+        &self,
+        item: &Value,
+        principal: &AuthenticatedPrincipal,
+        context: &McpRequestContext<'_>,
+    ) -> Option<Value> {
+        if is_idless_notification(item) {
+            return None;
+        }
+        if !item.is_object() {
+            return Some(jsonrpc_error(&Value::Null, -32600, "invalid request").1);
+        }
+        Some(self.dispatch_message(item, principal, context).1)
+    }
+
+    fn dispatch_message(
+        &self,
+        request: &Value,
+        principal: &AuthenticatedPrincipal,
+        context: &McpRequestContext<'_>,
+    ) -> (u16, Value) {
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        let method = request.get("method").and_then(Value::as_str).unwrap_or("");
         // MCP notifications (`notifications/*` with no `id` member) never
         // receive a JSON-RPC response: accepted notifications are answered
         // with an empty 202 before request dispatch. The tracer handles
         // requests synchronously, so `notifications/cancelled` needs no
         // bookkeeping and is accepted like `notifications/initialized`.
-        if request.get("id").is_none() && method.starts_with("notifications/") {
+        if is_idless_notification(request) {
             return (202, Value::Null);
         }
         match method {
@@ -94,7 +154,7 @@ impl<C: Clock> DaemonService<C> {
             "tools/list" => jsonrpc_ok(&id, tools_list_result()),
             "tools/call" => self.dispatch_tool_call(StatusToolCall {
                 request,
-                principal,
+                principal: principal.clone(),
                 id: &id,
                 lock_deadline: context.lock_deadline,
                 protocol_version: context.protocol_version,
@@ -328,6 +388,17 @@ impl<C: Clock> DaemonService<C> {
             self.call_status_for_protocol(principal, protocol_version),
         )
     }
+}
+
+/// Whether the message is an MCP notification: no `id` member and a
+/// `notifications/*` method. Id-bearing notification methods are
+/// requests, not notifications, and are dispatched as such.
+fn is_idless_notification(request: &Value) -> bool {
+    request.get("id").is_none()
+        && request
+            .get("method")
+            .and_then(Value::as_str)
+            .is_some_and(|method| method.starts_with("notifications/"))
 }
 
 /// Map a failed seam authentication to its deterministic shape: an

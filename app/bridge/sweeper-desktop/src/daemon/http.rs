@@ -17,7 +17,8 @@ use super::chunked::read_chunked_body;
 use super::mcp::McpRequestContext;
 use super::service::DaemonService;
 use super::{
-    negotiate_protocol_version, CONNECTION_DEADLINE_SECS, MAX_HEADER_BYTES, MAX_REQUEST_BYTES,
+    protocol_version_for_request, supported_protocol_version, CONNECTION_DEADLINE_SECS,
+    MAX_HEADER_BYTES, MAX_REQUEST_BYTES,
 };
 
 pub(crate) fn handle_connection<C: Clock>(
@@ -142,6 +143,7 @@ fn dispatch_inner<C: Clock>(
     // Host/Origin gate runs before the body is read: a rejected peer cannot
     // make the daemon buffer (or wait for) its body at all.
     check_host_and_origin(&head).map_err(DispatchExit::Response)?;
+    validate_protocol_version_header(&head).map_err(DispatchExit::Response)?;
     let body = if head.chunked {
         // Chunked framing supersedes Content-Length (RFC 9112 §7.1); the
         // decoded byte cap and the connection deadline apply throughout.
@@ -440,6 +442,30 @@ fn route_redeem<C: Clock>(
     service.redeem(&parsed, deadline)
 }
 
+/// Reject a present-but-unsupported `MCP-Protocol-Version` header on
+/// `/mcp` with 400 before the body is read or any dispatch runs (MCP
+/// transport rule for invalid/unsupported version headers). An absent
+/// header is not an error: [`protocol_version_for_request`] applies the
+/// initialize fallback or the `2025-03-26` backwards-compatibility
+/// assumption. Unsupported revisions named in an `initialize` body's
+/// `protocolVersion` parameter are unaffected: they still negotiate.
+fn validate_protocol_version_header(head: &RequestHead) -> Result<(), (u16, Value)> {
+    if head.path != "/mcp" {
+        return Ok(());
+    }
+    match head.mcp_protocol_version.as_deref() {
+        None => Ok(()),
+        Some(value) if supported_protocol_version(Some(value)).is_some() => Ok(()),
+        Some(_) => Err((400, json!({ "error": "unsupported protocol version" }))),
+    }
+}
+
+/// Whether the parsed body is an `initialize` request (single-object
+/// bodies only; batch arrays are never initialize requests here).
+fn is_initialize_message(request: &Value) -> bool {
+    request.get("method").and_then(Value::as_str) == Some("initialize")
+}
+
 /// Route one POST `/mcp` body. A body that is not valid JSON is a JSON-RPC
 /// parse error (-32700, id null) returned before method dispatch, never
 /// masked as a method-not-found; valid JSON keeps the existing routing.
@@ -463,7 +489,10 @@ fn route_mcp<C: Clock>(
         &parsed,
         McpRequestContext {
             authorization: head.authorization.as_deref(),
-            protocol_version: negotiate_protocol_version(head.mcp_protocol_version.as_deref()),
+            protocol_version: protocol_version_for_request(
+                head.mcp_protocol_version.as_deref(),
+                is_initialize_message(&parsed),
+            ),
             lock_deadline: deadline,
         },
     )

@@ -14,14 +14,19 @@ durable jobs, plans, and principal binding:
 
 - **Streamable HTTP (primary):** `POST http://127.0.0.1:43117/mcp`
   (port overridable with `SWEEPER_DAEMON_PORT`). One JSON-RPC message
-  per POST; id-less notifications are answered with an empty `202`.
-  There is no GET SSE stream: an authenticated non-POST request to
-  `/mcp` is `405` with `Allow: POST`.
+  per POST, except at `2025-03-26` where a JSON-RPC batch array is
+  also accepted (see Supported revisions); id-less notifications are
+  answered with an empty `202`. There is no GET SSE stream: an
+  authenticated non-POST request to `/mcp` is `405` with
+  `Allow: POST`.
 - **Stdio bridge (`sweeper-stdio-bridge`):** for hosts that launch a
   local command and speak newline-delimited JSON-RPC over
   stdin/stdout. The bridge forwards every message to the daemon over
   HTTP and writes each response back as one line. It keeps no job or
-  pairing state of its own.
+  pairing state of its own, re-sends the revision its `initialize`
+  negotiated on later requests, and never writes a response for an
+  id-less notification — even when the daemon is unreachable or
+  rejects the credential.
 
 The bridge is configured by environment variables:
 
@@ -59,9 +64,18 @@ The bridge is configured by environment variables:
 
 `2024-11-05`, `2025-03-26`, and `2025-11-25` are supported.
 `initialize` echoes the requested revision when supported and answers
-the latest supported revision otherwise (and when none is requested).
-After negotiation, the client may send `MCP-Protocol-Version` with
-the negotiated revision; the stdio bridge does this automatically.
+the latest supported revision otherwise (and when none is requested);
+an unsupported revision named only in the `initialize` parameters
+still negotiates this way.
+
+After negotiation, the client must send `MCP-Protocol-Version` with
+the negotiated revision on subsequent requests to preserve that
+revision's response shape; the stdio bridge does this automatically.
+The HTTP transport is stateless and tracks no session, so the
+missing-header rule is deterministic: a present-but-unsupported
+`MCP-Protocol-Version` header is rejected with `400` before dispatch,
+and a missing header on a non-`initialize` request assumes
+`2025-03-26` (the MCP backwards-compatibility assumption).
 
 Per-revision behavior on the shared tool surface (the eight tools:
 status, profile-scan start/get/report/cancel, decision submission,
@@ -72,6 +86,13 @@ plan execution, effective permissions):
 - `structuredContent` in tool results is included on `2025-03-26` and
   later. On `2024-11-05` the same payload is carried as text
   `content` only.
+- JSON-RPC batches are dispatched only at `2025-03-26` (batching was
+  removed from later revisions): the batch is authenticated once,
+  each request element is answered in order, notification elements
+  produce no entries, an empty batch is a single `-32600` error, and
+  invalid members get per-element errors. A batch of only
+  notifications is the empty `202`. At other revisions an array keeps
+  the single-message handling.
 
 ## Onboarding
 

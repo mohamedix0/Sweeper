@@ -191,6 +191,9 @@ fn is_initialize(request: &Value) -> bool {
 /// Forward one parsed request and write its output line (if any),
 /// updating the negotiated revision from a successful initialize
 /// response. Transport failures map to the fixed internal-error body.
+/// Id-less notifications never produce an output line: a daemon success,
+/// a daemon error object, and a transport failure alike are dropped to
+/// stderr instead, because a notification has no id to correlate with.
 fn write_forward_result<W: Write>(
     writer: &mut W,
     config: &BridgeConfig,
@@ -198,13 +201,31 @@ fn write_forward_result<W: Write>(
     negotiated: &mut Option<&'static str>,
 ) -> std::io::Result<()> {
     match forward(config, request, *negotiated) {
+        Ok(Some(_response)) if is_idless_notification(request) => {
+            eprintln!("sweeper-stdio-bridge: notification response suppressed");
+            Ok(())
+        }
         Ok(Some(response)) => {
             update_negotiated(request, &response, negotiated);
             write_line(writer, &response)
         }
         Ok(None) => Ok(()),
+        Err(()) if is_idless_notification(request) => {
+            eprintln!("sweeper-stdio-bridge: notification forward failed; response suppressed");
+            Ok(())
+        }
         Err(()) => write_line(writer, &internal_error_body(request)),
     }
+}
+
+/// Whether the message is an MCP notification (no `id`, `notifications/*`
+/// method), mirroring the daemon's notification rule.
+fn is_idless_notification(request: &Value) -> bool {
+    request.get("id").is_none()
+        && request
+            .get("method")
+            .and_then(Value::as_str)
+            .is_some_and(|method| method.starts_with("notifications/"))
 }
 
 /// Adopt the revision an initialize response negotiated, when the
