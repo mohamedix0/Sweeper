@@ -111,10 +111,12 @@ impl GitRunner {
     /// recurses into submodules and would otherwise execute a driver
     /// defined only in a submodule's own config. Submodules are
     /// enumerated from index gitlinks (`ls-files --stage`, which lists
-    /// exactly the entries status recurses into) and their configs are
-    /// read with `git config --get-regexp` — queries that execute no
-    /// driver. `None` when enumeration anywhere cannot be proven
-    /// complete (status is then refused, fail-closed).
+    /// exactly the entries status recurses into; the stream is filtered
+    /// to gitlinks as it arrives so ordinary entries never consume the
+    /// evidence budget) and their configs are read with
+    /// `git config --get-regexp` — queries that execute no driver.
+    /// `None` when enumeration anywhere cannot be proven complete
+    /// (status is then refused, fail-closed).
     fn filter_driver_names(&self, cwd: &Path, safe_directory: &[&Path]) -> Option<Vec<String>> {
         let enumeration = DriverEnumeration::new(self, safe_directory, cwd.to_path_buf());
         enumeration.enumerate()
@@ -142,25 +144,18 @@ impl GitRunner {
     }
 
     /// Index gitlink paths (`160000` entries) of one repository —
-    /// the submodules `status` may recurse into. `None` when the
-    /// listing cannot be proven complete.
+    /// the submodules `status` may recurse into. The `ls-files`
+    /// stream is filtered as it arrives: ordinary entries are
+    /// discarded on the fly and only gitlink entries are retained, so
+    /// a large index cannot spend the evidence budget (or memory) on
+    /// files no submodule could hide behind. `None` when the listing
+    /// cannot be proven complete, or the retained gitlink evidence
+    /// itself exceeds the output budget.
     fn gitlink_paths(&self, cwd: &Path, safe_directory: &[&Path]) -> Option<Vec<String>> {
         let mut command = self.base_command(cwd, safe_directory);
         command.args(["ls-files", "--stage", "-z", "--full-name"]);
-        let out = self.await_bounded(command.spawn().ok()?);
-        if out.spawn_failed {
-            return None;
-        }
-        if out.timed_out {
-            return None;
-        }
-        if out.truncated {
-            return None;
-        }
-        if out.status != Some(0) {
-            return None;
-        }
-        Some(parse_gitlink_paths(&out.stdout))
+        let child = command.spawn().ok()?;
+        self.await_gitlinks(child)
     }
 
     /// Assemble the hardened argv/environment shell shared by every run:
@@ -223,6 +218,30 @@ impl GitRunner {
             spawn_failed: false,
             truncated,
         }
+    }
+
+    /// Bounded wait for a gitlink enumeration child: stdout is stream-
+    /// filtered to gitlink entries (see `read_gitlink_entries`), stderr
+    /// is drained capped. `None` on timeout, spawn-class waits, kept-
+    /// evidence overflow, or a non-zero exit — enumeration unprovable.
+    fn await_gitlinks(&self, mut child: Child) -> Option<Vec<String>> {
+        let cap = self.max_output_bytes;
+        let stdout_rx = child
+            .stdout
+            .take()
+            .map(|pipe| gitlink_reader_channel(pipe, cap));
+        let stderr_rx = child.stderr.take().map(|pipe| reader_channel(pipe, cap));
+        let deadline = Instant::now() + self.timeout;
+        let (status, timed_out) = self.wait_until(&mut child, deadline);
+        let (paths, overflow, out_timed_out) = collect_bounded(stdout_rx, deadline);
+        let (_, _, err_timed_out) = collect_bounded(stderr_rx, deadline);
+        if timed_out || out_timed_out || err_timed_out || overflow {
+            return None;
+        }
+        if status != Some(0) {
+            return None;
+        }
+        Some(paths)
     }
 
     /// Poll `try_wait` until exit or deadline; on expiry, kill the child
@@ -384,21 +403,35 @@ fn reader_channel<R: Read + Send + 'static>(
     rx
 }
 
+/// Drain one `ls-files` pipe on a detached reader thread, retaining
+/// only gitlink entries (bounded by `cap` kept bytes; excess flags
+/// overflow so callers refuse the enumeration).
+fn gitlink_reader_channel<R: Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+) -> std::sync::mpsc::Receiver<(Vec<String>, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_gitlink_entries(&mut pipe, cap));
+    });
+    rx
+}
+
 /// Receive one reader result by `deadline`. On expiry the reader
 /// thread is detached (its sender now fails harmlessly when the pipe
 /// eventually closes) and the result is empty + truncated + timed
 /// out: incomplete evidence, never a blocked caller.
-fn collect_bounded(
-    rx: Option<std::sync::mpsc::Receiver<(Vec<u8>, bool)>>,
+fn collect_bounded<T: Default>(
+    rx: Option<std::sync::mpsc::Receiver<(T, bool)>>,
     deadline: Instant,
-) -> (Vec<u8>, bool, bool) {
+) -> (T, bool, bool) {
     let Some(rx) = rx else {
-        return (Vec::new(), false, false);
+        return (T::default(), false, false);
     };
     let remaining = deadline.saturating_duration_since(Instant::now());
     match rx.recv_timeout(remaining) {
-        Ok((bytes, truncated)) => (bytes, truncated, false),
-        Err(_) => (Vec::new(), true, true),
+        Ok((value, truncated)) => (value, truncated, false),
+        Err(_) => (T::default(), true, true),
     }
 }
 
@@ -428,20 +461,103 @@ const FILTER_DRIVER_RE: &str = r"^filter\..*\.(clean|smudge|process)$";
 /// drivers are enumerated before `status` may run.
 const MAX_SUBMODULE_REPOS: usize = 256;
 
-/// Gitlink paths from `ls-files --stage -z --full-name` output
-/// (`<mode> <oid> <stage>\t<path>\0` entries; only mode `160000`).
-fn parse_gitlink_paths(stdout: &[u8]) -> Vec<String> {
-    let text = String::from_utf8_lossy(stdout);
-    let mut paths = Vec::new();
-    for entry in text.split('\0').filter(|e| !e.is_empty()) {
-        let Some((meta, path)) = entry.split_once('\t') else {
-            continue;
-        };
-        if meta.split(' ').next() == Some("160000") {
-            paths.push(path.to_string());
+/// Stream-filter `ls-files --stage -z --full-name` output
+/// (`<mode> <oid> <stage>\t<path>\0` entries): ordinary entries are
+/// discarded as their terminating NUL arrives, only mode `160000`
+/// gitlink paths are retained. Kept bytes are bounded by `cap` — past
+/// it the overflow flag refuses the enumeration — and the pending
+/// partial entry is likewise bounded, so neither output size nor a
+/// single huge path can grow memory without limit.
+fn read_gitlink_entries(pipe: &mut impl Read, cap: usize) -> (Vec<String>, bool) {
+    let mut state = GitlinkFilter::new(cap);
+    let mut chunk = [0u8; 8192];
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) => break,
+            // Past the kept-evidence cap, keep draining (discarding) so
+            // the child never blocks on a full pipe while we wait.
+            Ok(n) => {
+                if !state.overflow {
+                    state.push_bytes(&chunk[..n]);
+                }
+            }
+            Err(_) => {
+                state.overflow = true;
+                break;
+            }
         }
     }
-    paths
+    state.finish()
+}
+
+/// Incremental gitlink filter state: completed entries are judged at
+/// their NUL; `pending` holds only the current partial entry.
+struct GitlinkFilter {
+    paths: Vec<String>,
+    pending: Vec<u8>,
+    kept_bytes: usize,
+    cap: usize,
+    overflow: bool,
+}
+
+impl GitlinkFilter {
+    fn new(cap: usize) -> Self {
+        Self {
+            paths: Vec::new(),
+            pending: Vec::new(),
+            kept_bytes: 0,
+            cap,
+            overflow: false,
+        }
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        self.pending.extend_from_slice(bytes);
+        self.drain_entries();
+        if self.pending.len() > self.cap {
+            self.overflow = true;
+            self.pending.clear();
+        }
+    }
+
+    fn drain_entries(&mut self) {
+        while let Some(end) = self.pending.iter().position(|b| *b == 0) {
+            let entry: Vec<u8> = self.pending.drain(..end).collect();
+            self.pending.drain(..1);
+            self.record_entry(&entry);
+        }
+    }
+
+    fn record_entry(&mut self, entry: &[u8]) {
+        let Some(path) = gitlink_entry_path(entry) else {
+            return;
+        };
+        self.kept_bytes += entry.len() + 1;
+        if self.kept_bytes > self.cap {
+            self.overflow = true;
+            return;
+        }
+        self.paths.push(path);
+    }
+
+    fn finish(mut self) -> (Vec<String>, bool) {
+        if !self.pending.is_empty() {
+            let entry = std::mem::take(&mut self.pending);
+            self.record_entry(&entry);
+        }
+        (self.paths, self.overflow)
+    }
+}
+
+/// Path of one `ls-files --stage` entry when it is a gitlink (mode
+/// `160000`); `None` for ordinary entries and malformed records.
+fn gitlink_entry_path(entry: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(entry);
+    let (meta, path) = text.split_once('\t')?;
+    if meta.split(' ').next() != Some("160000") {
+        return None;
+    }
+    Some(path.to_string())
 }
 
 /// Resolve one gitlink path against its repository. Outer `None`
@@ -625,6 +741,38 @@ mod tests {
     use super::*;
     use crate::git_worktrees::GitInspectionConfig;
 
+    /// Inherited Git repository-location overrides that fixture setup
+    /// commands must never honour: `current_dir` alone does not isolate
+    /// them (a stray `GIT_DIR` would redirect init/config into another
+    /// repository and mutate it).
+    const FIXTURE_GIT_LOCATION_VARS: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_CEILING_DIRECTORIES",
+    ];
+
+    fn fixture_git_command(dir: &Path, args: &[&str]) -> Command {
+        let mut cmd = Command::new("git");
+        for var in FIXTURE_GIT_LOCATION_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.current_dir(dir).args(args);
+        cmd
+    }
+
+    fn fixture_git(dir: &Path, args: &[&str]) {
+        let status = fixture_git_command(dir, args)
+            .status()
+            .expect("spawn fixture git");
+        assert!(status.success(), "fixture git {args:?} failed in {dir:?}");
+    }
+
     #[test]
     fn missing_executable_reports_spawn_failure_not_panic() {
         let config = GitInspectionConfig {
@@ -666,18 +814,15 @@ mod tests {
         // stderr pipe; killing the direct child at the deadline must
         // still return promptly (detached readers, bounded collection).
         let dir = tempfile::tempdir().expect("tempdir");
-        let init = std::process::Command::new("git")
-            .current_dir(dir.path())
-            .args(["init", "-q", "."])
-            .status()
-            .expect("git init");
-        assert!(init.success());
-        let cfg = std::process::Command::new("git")
-            .current_dir(dir.path())
-            .args(["config", "alias.sleepy", "!ping -n 6 127.0.0.1; exit 0"])
-            .status()
-            .expect("git config alias");
-        assert!(cfg.success());
+        fixture_git(dir.path(), &["init", "-q", "."]);
+        assert!(
+            dir.path().join(".git").exists(),
+            "init must select the fixture repository before config writes"
+        );
+        fixture_git(
+            dir.path(),
+            &["config", "alias.sleepy", "!ping -n 6 127.0.0.1; exit 0"],
+        );
         let config = GitInspectionConfig {
             timeout: Duration::from_millis(300),
             ..GitInspectionConfig::default()
@@ -699,8 +844,122 @@ mod tests {
     #[test]
     fn gitlink_paths_keep_only_submodule_entries() {
         let raw: &[u8] = b"100644 abc123 0\tfile.txt\x00160000 def456 0\tsub\0";
-        assert_eq!(parse_gitlink_paths(raw), vec!["sub".to_string()]);
-        assert!(parse_gitlink_paths(b"").is_empty());
+        let mut cursor = std::io::Cursor::new(raw);
+        assert_eq!(
+            read_gitlink_entries(&mut cursor, 4096),
+            (vec!["sub".to_string()], false)
+        );
+        let mut empty = std::io::Cursor::new(&b""[..]);
+        assert_eq!(read_gitlink_entries(&mut empty, 4096), (Vec::new(), false));
+    }
+
+    #[test]
+    fn gitlink_filter_kept_budget_bounds_only_gitlink_evidence() {
+        // Ordinary entries never count against the kept budget, however
+        // many arrive; retained gitlink evidence past the cap does.
+        let mut raw = Vec::new();
+        for i in 0..5000 {
+            raw.extend_from_slice(format!("100644 abc{i} 0\tordinary-{i}.txt\0").as_bytes());
+        }
+        raw.extend_from_slice(b"160000 def456 0\tsub\0");
+        let mut cursor = std::io::Cursor::new(&raw);
+        assert_eq!(
+            read_gitlink_entries(&mut cursor, 64),
+            (vec!["sub".to_string()], false)
+        );
+        let mut many = Vec::new();
+        for i in 0..50 {
+            many.extend_from_slice(format!("160000 def{i} 0\tlink-{i}\0").as_bytes());
+        }
+        let mut cursor = std::io::Cursor::new(&many);
+        let (_paths, overflow) = read_gitlink_entries(&mut cursor, 64);
+        assert!(overflow, "retained gitlink evidence past cap must refuse");
+    }
+
+    #[test]
+    fn fixture_git_commands_ignore_inherited_git_dir() {
+        let decoy_dir = tempfile::tempdir().expect("decoy tempdir");
+        let fixture_dir = tempfile::tempdir().expect("fixture tempdir");
+        fixture_git(decoy_dir.path(), &["init", "-q", "."]);
+        let decoy_config = decoy_dir.path().join(".git").join("config");
+        let decoy_before = std::fs::read_to_string(&decoy_config).expect("decoy config");
+        std::env::set_var("GIT_DIR", decoy_dir.path().join(".git"));
+        std::env::set_var("GIT_WORK_TREE", decoy_dir.path());
+        fixture_git(fixture_dir.path(), &["init", "-q", "."]);
+        let fixture_selected = fixture_dir.path().join(".git").exists();
+        if fixture_selected {
+            fixture_git(
+                fixture_dir.path(),
+                &["config", "alias.sleepy", "!ping -n 6 127.0.0.1; exit 0"],
+            );
+        }
+        std::env::remove_var("GIT_DIR");
+        std::env::remove_var("GIT_WORK_TREE");
+        assert!(fixture_selected, "init must select the fixture repository");
+        let fixture_config =
+            std::fs::read_to_string(fixture_dir.path().join(".git").join("config"))
+                .expect("fixture config");
+        assert!(
+            fixture_config.contains("[alias]") && fixture_config.contains("sleepy"),
+            "config must land in the fixture repository"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&decoy_config).expect("decoy config"),
+            decoy_before,
+            "inherited GIT_DIR repository must stay untouched"
+        );
+    }
+
+    #[test]
+    fn gitlink_paths_found_beyond_ordinary_index_output_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        fixture_git(repo, &["init", "-q", "-b", "main", "."]);
+        assert!(repo.join(".git").exists(), "init must select this repo");
+        std::fs::write(repo.join("tracked.txt"), "base\n").expect("tracked");
+        fixture_git(repo, &["add", "."]);
+        fixture_git(
+            repo,
+            &[
+                "-c",
+                "user.email=tests@example.invalid",
+                "-c",
+                "user.name=Sweeper Tests",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        // 21,000 ordinary entries: their `ls-files --stage` output alone
+        // exceeds the default 1 MiB capture cap, so a whole-index capture
+        // truncates before the gitlink entry is ever reached.
+        for i in 0..21_000 {
+            std::fs::write(repo.join(format!("f{i:05}")), "").expect("ordinary file");
+        }
+        fixture_git(repo, &["add", "."]);
+        let head = {
+            let out = fixture_git_command(repo, &["rev-parse", "HEAD"])
+                .output()
+                .expect("rev-parse HEAD");
+            assert!(out.status.success(), "rev-parse HEAD must succeed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        fixture_git(
+            repo,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{head},sub"),
+            ],
+        );
+        let runner = GitRunner::new(&GitInspectionConfig::default());
+        assert_eq!(
+            runner.gitlink_paths(repo, &[repo]),
+            Some(vec!["sub".to_string()]),
+            "ordinary index entries must not consume the gitlink budget"
+        );
     }
 
     #[test]

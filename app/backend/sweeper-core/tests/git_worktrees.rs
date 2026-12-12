@@ -7,13 +7,16 @@
 
 #![allow(clippy::disallowed_methods)] // Test-only fixture setup (arranging a prunable worktree deletes its checkout); production removal stays enforced in core::remover.
 
+#[path = "git_worktrees/partial_clone.rs"]
+mod partial_clone;
+#[path = "git_worktrees/submodule.rs"]
+mod submodule;
 #[path = "git_worktrees/support.rs"]
 mod support;
 
 use std::path::PathBuf;
 
 use support::*;
-use sweeper_core::git_worktrees::runner::GitRunner;
 use sweeper_core::git_worktrees::{
     validate_worktree_root, GitInspectionConfig, WorktreeClassification,
 };
@@ -203,42 +206,6 @@ fn bare_repository_and_broken_gitdir_classify() {
 }
 
 #[test]
-fn submodule_nested_worktree_classifies_separately() {
-    if !allow_git() {
-        return;
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = fixture_root(tmp.path(), "roots");
-    let inner = init_repo(&root, "inner-src");
-    let outer = init_repo(&root, "outer");
-    git(
-        &outer,
-        &[
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "add",
-            "-q",
-            inner.to_str().unwrap(),
-            "sub",
-        ],
-    );
-    git_with_test_identity(&outer, &["commit", "-q", "-m", "add submodule"]);
-
-    let records = discover(&[&root]);
-    let sub = find(&records, "sub");
-    assert_eq!(
-        sub.classification,
-        WorktreeClassification::SubmoduleNested,
-        "a worktree whose gitdir lives under .git/modules must not be an ordinary linked worktree"
-    );
-    assert_eq!(
-        find(&records, "outer").classification,
-        WorktreeClassification::Main
-    );
-}
-
-#[test]
 fn reported_size_excludes_shared_object_store() {
     if !allow_git() {
         return;
@@ -349,7 +316,7 @@ fn hostile_repo_config_does_not_execute_fsmonitor_or_pager() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = fixture_root(tmp.path(), "roots");
     let repo = init_repo(&root, "repo");
-    let canary = canonical_stripped(tmp.path()).join("canary.txt");
+    let canary = spaced_canary(tmp.path(), "canary.txt");
     // A hostile fsmonitor: if `git status` ever spawns it, the canary appears.
     let fsmonitor = canonical_stripped(tmp.path()).join("evil-fsmonitor.cmd");
     write_file(
@@ -556,11 +523,20 @@ fn filter_clean_driver_canary_never_executes_during_discovery() {
     // A `tee` identity clean/smudge driver: passes content through
     // unchanged but leaves a canary file whenever git invokes it. A
     // same-size edit forces status to hash the file through the driver.
-    let canary = canonical_stripped(tmp.path()).join("filter-canary.txt");
+    let canary = spaced_canary(tmp.path(), "filter-canary.txt");
     let tee_cmd = tee_canary_command(&canary);
     git(&repo, &["config", "filter.evil.clean", &tee_cmd]);
     git(&repo, &["config", "filter.evil.smudge", &tee_cmd]);
     write_file(&linked.join("tracked.txt"), "xxxx\n");
+    // Positive control: outside discovery, a plain `git add` DOES run
+    // the clean driver — at this spaced path it must leave the marker,
+    // proving the absence assertion below can detect invocation.
+    git(&linked, &["add", "tracked.txt"]);
+    assert!(
+        canary.exists(),
+        "control: tee canary must write its spaced marker path when git invokes the driver"
+    );
+    std::fs::remove_file(&canary).expect("remove control marker");
 
     let records = discover(&[&root]);
     assert!(
@@ -804,7 +780,7 @@ fn invalid_filter_driver_name_never_executes_and_classifies_uncertain() {
     // pass-through that leaves a marker whenever Git invokes it. The
     // driver name fails validation, so enumeration cannot be proven
     // complete and status must be refused outright (fail closed).
-    let canary = canonical_stripped(tmp.path()).join("bad-filter-canary.txt");
+    let canary = spaced_canary(tmp.path(), "bad-filter-canary.txt");
     let tee_cmd = tee_canary_command(&canary);
     git(&repo, &["config", "filter.bad..name.clean", &tee_cmd]);
     git(&repo, &["config", "filter.bad..name.smudge", &tee_cmd]);
@@ -850,80 +826,5 @@ fn oversized_dotgit_file_classifies_broken_promptly() {
         started.elapsed() < std::time::Duration::from_secs(10),
         "oversized .git must not be read whole: {:?}",
         started.elapsed()
-    );
-}
-
-#[test]
-fn submodule_ignore_all_config_never_hides_dirty_submodule() {
-    if !allow_git() {
-        return;
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = fixture_root(tmp.path(), "roots");
-    let linked = arrange_merged_linked_with_submodule(&root, false);
-    git(&linked, &["config", "submodule.sub.ignore", "all"]);
-    write_file(&linked.join("sub").join("tracked.txt"), "changed\n");
-
-    let records = discover(&[&root]);
-    assert_eq!(
-        find(&records, "linked-merged").classification,
-        WorktreeClassification::Dirty,
-        "ignore=all must not hide a modified submodule from status"
-    );
-}
-
-#[test]
-fn submodule_local_filter_driver_never_executes_during_discovery() {
-    if !allow_git() {
-        return;
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = fixture_root(tmp.path(), "roots");
-    let linked = arrange_merged_linked_with_submodule(&root, true);
-    let canary = canonical_stripped(tmp.path()).join("nested-filter-canary.txt");
-    let tee_cmd = tee_canary_command(&canary);
-    git(
-        &linked.join("sub"),
-        &["config", "filter.nested.clean", &tee_cmd],
-    );
-    write_file(&linked.join("sub").join("tracked.txt"), "xxxx\n");
-
-    let records = discover(&[&root]);
-    assert!(
-        !canary.exists(),
-        "submodule-local filter drivers must be neutralized before recursive status"
-    );
-    assert_eq!(
-        find(&records, "linked-merged").classification,
-        WorktreeClassification::Dirty,
-        "dirty submodule must still be detected under neutralized drivers"
-    );
-}
-
-#[test]
-fn partial_clone_cherry_never_lazy_fetches_during_inspection() {
-    if !allow_git() {
-        return;
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let origin_root = fixture_root(tmp.path(), "origins");
-    let origin = arrange_cherry_picked_origin(&origin_root);
-    let root = fixture_root(tmp.path(), "roots");
-    let canary = canonical_stripped(tmp.path()).join("fetch-canary.txt");
-    let partial = clone_blob_filter_partial(&origin, &root, &canary);
-    let runner = GitRunner::new(&GitInspectionConfig::default());
-    let out = runner.run(
-        &partial,
-        &[&partial],
-        &["cherry", "origin/main", "origin/feat"],
-    );
-    assert!(
-        !canary.exists(),
-        "inspection must never lazy-fetch promisor objects"
-    );
-    assert_ne!(
-        out.status,
-        Some(0),
-        "missing-object cherry evidence must fail closed (Uncertain upstream)"
     );
 }

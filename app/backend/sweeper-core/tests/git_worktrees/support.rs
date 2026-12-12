@@ -202,8 +202,22 @@ pub fn find<'a>(
 }
 
 /// `tee` identity command leaving a canary file whenever Git runs it.
+/// Git executes filter/upload-pack commands through a POSIX shell, so
+/// the marker path is single-quoted (embedded quotes escaped): a temp
+/// path containing spaces stays one argument instead of splitting
+/// into a truncated path that would hide a real invocation.
 pub fn tee_canary_command(canary: &Path) -> String {
-    format!("tee {}", canary.to_string_lossy().replace('\\', "/"))
+    let raw = canary.to_string_lossy().replace('\\', "/");
+    let quoted = raw.replace('\'', "'\\''");
+    format!("tee '{quoted}'")
+}
+
+/// Canary path under a `space dir` subdirectory of `tmp`, so every
+/// canary case exercises marker paths containing a space.
+pub fn spaced_canary(tmp: &Path, name: &str) -> PathBuf {
+    let dir = tmp.join("space dir");
+    std::fs::create_dir_all(&dir).expect("space dir");
+    canonical_stripped(&dir).join(name)
 }
 
 fn arrange_dirty_linked(root: &Path, repo: &Path) {

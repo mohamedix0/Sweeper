@@ -24,11 +24,14 @@ const MAX_SIZE_ENTRIES: usize = 1_000_000;
 /// markers (build/vendor trees cannot be worktree roots of interest).
 const SKIP_DESCEND: [&str; 2] = ["node_modules", "target"];
 /// Maximum bytes read from a `.git` pointer file (or `HEAD`/`gitdir`
-/// metadata file): such files hold a single path/reference line, so
-/// 4 KiB is generous; anything larger is malformed evidence, never a
-/// reason to allocate the whole file (a multi-gigabyte regular `.git`
-/// file must classify promptly without a giant allocation).
-const MAX_METADATA_FILE_BYTES: u64 = 4096;
+/// metadata file): such files hold a single path/reference line and
+/// only the first line is parsed, but Git tolerates arbitrarily
+/// LF-padded pointers (4130-byte `.git` and 4123-byte admin `gitdir`
+/// files observed), so the bound is a generous 1 MiB aligned with the
+/// runner's default output cap. Anything beyond it is unknown evidence,
+/// never a reason to allocate the whole file (a multi-gigabyte regular
+/// `.git` file must classify promptly without a giant allocation).
+const MAX_METADATA_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Discover and classify every Git worktree reachable from `roots`.
 ///
@@ -276,9 +279,10 @@ fn broken_dotgit_record(candidate: &Path) -> Option<WorktreeRecord> {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    // An oversized `.git` file cannot be a valid gitdir pointer:
-    // positively broken evidence, decided from metadata alone so a
-    // multi-gigabyte file is never read into memory.
+    // A `.git` file beyond the generous 1 MiB bound classifies Broken
+    // from metadata alone so a multi-gigabyte file is never read into
+    // memory; LF-padded pointers within the bound parse their first
+    // line normally (Git tolerates them).
     if meta.len() > MAX_METADATA_FILE_BYTES {
         return Some(broken_record(candidate));
     }
@@ -844,11 +848,15 @@ fn default_head(
 enum OriginDefault {
     /// The symref named a branch that verified against Git.
     Resolved(String),
-    /// The symref named a default, but it cannot be resolved (name
-    /// unusable by the ref-format validator, or neither the local nor
-    /// the remote-tracking ref verifies): fail closed to `Uncertain`.
+    /// A default may exist but cannot be established: the query timed
+    /// out, was truncated, could not spawn, failed unexpectedly, or
+    /// named a default this resolver cannot verify (unusable name, or
+    /// neither the local nor the remote-tracking ref verifies). Fail
+    /// closed to `Uncertain`; never a licence to fall back to `main`.
     KnownUnresolvable,
-    /// No origin symref names a default: fallbacks still apply.
+    /// `symbolic-ref -q` completed cleanly with exit 1: no origin
+    /// symref names a default, so fallbacks still apply. This is the
+    /// ONLY absence outcome.
     Absent,
 }
 
@@ -893,14 +901,19 @@ fn origin_default_head(runner: &GitRunner, candidate: &Path, safe: &[&Path]) -> 
         safe,
         &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
     );
-    if output_failure(&out).is_some() {
-        return OriginDefault::Absent;
+    if out.spawn_failed || out.timed_out || out.truncated {
+        return OriginDefault::KnownUnresolvable;
     }
-    let Some(target) = output_lines(&out.stdout).into_iter().next() else {
-        return OriginDefault::Absent;
+    match out.status {
+        Some(1) => return OriginDefault::Absent,
+        Some(0) => {}
+        _ => return OriginDefault::KnownUnresolvable,
+    }
+    let Some(target) = exact_first_line(&out.stdout).filter(|l| !l.is_empty()) else {
+        return OriginDefault::KnownUnresolvable;
     };
     let Some(name) = target.strip_prefix("refs/remotes/origin/") else {
-        return OriginDefault::Absent;
+        return OriginDefault::KnownUnresolvable;
     };
     if !valid_default_branch_name(name) {
         return OriginDefault::KnownUnresolvable;
@@ -910,6 +923,16 @@ fn origin_default_head(runner: &GitRunner, candidate: &Path, safe: &[&Path]) -> 
     resolved.map_or(OriginDefault::KnownUnresolvable, OriginDefault::Resolved)
 }
 
+/// First line of `bytes` with only the CR/LF terminator removed: ref
+/// names may end in characters a whitespace trim would eat (Git
+/// permits a trailing U+00A0), so the exact ref must be preserved.
+fn exact_first_line(bytes: &[u8]) -> Option<String> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .next()
+        .map(str::to_string)
+}
+
 /// Branch named by a bare gitdir's `HEAD` symref (`ref: refs/heads/x`),
 /// read-only and size-capped; a detached or malformed HEAD is `None`.
 fn head_symref_branch(common_dir: &str) -> Option<String> {
@@ -917,7 +940,7 @@ fn head_symref_branch(common_dir: &str) -> Option<String> {
     let meta = std::fs::symlink_metadata(&head).ok()?;
     let is_link = meta.file_type().is_symlink();
     let is_regular_file = meta.is_file();
-    let is_oversized = meta.len() > 4096;
+    let is_oversized = meta.len() > MAX_METADATA_FILE_BYTES;
     if is_link {
         return None;
     }
@@ -928,7 +951,10 @@ fn head_symref_branch(common_dir: &str) -> Option<String> {
         return None;
     }
     let text = read_bounded_text(&head, MAX_METADATA_FILE_BYTES)?;
-    let target = text.trim().strip_prefix("ref:")?.trim();
+    // Strip only the line terminator and the separator space after
+    // `ref:`: a trailing U+00A0 is part of the exact branch name.
+    let line = text.lines().next()?;
+    let target = line.strip_prefix("ref:")?.trim_start_matches(' ');
     let name = target.strip_prefix("refs/heads/")?;
     valid_default_branch_name(name).then(|| name.to_string())
 }
@@ -1052,9 +1078,9 @@ fn gitdir_is_submodule(gitdir: &Path) -> bool {
 
 /// One `<common-dir>/worktrees/<id>` administrative directory.
 struct AdminDir {
-    /// Admin directory path (display fallback for orphan records).
-    dir: PathBuf,
-    /// Normalized checked-out worktree path the admin entry points at.
+    /// Normalized checked-out worktree path the admin entry points at,
+    /// or `None` when the pointer is unreadable within the bound
+    /// (unknown target: never proven prunable residue).
     target_worktree: Option<String>,
     /// Total bytes under the admin directory.
     size_bytes: u64,
@@ -1075,22 +1101,35 @@ fn scan_admin_dirs(common_dir: &str) -> Vec<AdminDir> {
 }
 
 fn admin_dir_of(dir: PathBuf) -> AdminDir {
-    // The `gitdir` file inside names "<worktree>/.git"; its parent is
-    // the checked-out worktree that admin entry belongs to.
-    let target_worktree = read_bounded_text(&dir.join("gitdir"), MAX_METADATA_FILE_BYTES)
-        .and_then(|text| text.lines().next().map(|l| l.trim().to_string()))
-        .and_then(|gitfile| {
-            Path::new(&gitfile)
-                .parent()
-                .map(|p| norm(&p.to_string_lossy()))
-        });
+    let target_worktree = admin_target_worktree(&dir);
     let measured = measure_size(&dir);
     AdminDir {
         size_bytes: measured.bytes,
         size_complete: measured.complete,
         target_worktree,
-        dir,
     }
+}
+
+/// Normalized checked-out worktree the admin `gitdir` file points at
+/// (its parent), or `None` when the pointer cannot be read within the
+/// bound — an unknown target, never proven residue. Relative pointers
+/// (`worktree add --relative-paths`) resolve against the admin dir;
+/// absolute pointers are unchanged.
+fn admin_target_worktree(dir: &Path) -> Option<String> {
+    let text = read_bounded_text(&dir.join("gitdir"), MAX_METADATA_FILE_BYTES)?;
+    let gitfile = text.lines().next()?.trim();
+    if gitfile.is_empty() {
+        return None;
+    }
+    let target = Path::new(gitfile);
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        dir.join(target)
+    };
+    normalize_dots(&resolved)
+        .parent()
+        .map(|p| norm(&p.to_string_lossy()))
 }
 
 /// Orphaned admin directories (no porcelain worktree claims them) are
@@ -1103,20 +1142,19 @@ fn push_orphan_admin_records(
 ) {
     let claimed: HashSet<String> = entries.iter().map(|e| norm(&e.path)).collect();
     for admin in admins {
-        let claimed_admin = admin
-            .target_worktree
-            .as_ref()
-            .map(|t| claimed.contains(t))
-            .unwrap_or(false);
-        if claimed_admin {
+        // An admin entry whose target could not be read (oversized or
+        // unreadable `gitdir`) is unknown evidence: its bytes are never
+        // proven prunable residue. Only a successfully resolved target
+        // that no listed worktree claims is orphaned residue.
+        let Some(target) = admin.target_worktree.as_deref() else {
+            continue;
+        };
+        if claimed.contains(target) {
             continue;
         }
         records.push(WorktreeRecord {
             repository_path: repository_path.to_string(),
-            worktree_path: admin
-                .target_worktree
-                .clone()
-                .unwrap_or_else(|| display(&admin.dir)),
+            worktree_path: target.to_string(),
             branch: None,
             classification: WorktreeClassification::Prunable,
             reason_codes: vec!["orphaned_admin_metadata".to_string()],
@@ -1219,6 +1257,7 @@ fn display(path: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git_worktrees::GitInspectionConfig;
 
     fn head_evidence<'a>(
         recorded: Option<&'a str>,
@@ -1327,6 +1366,182 @@ mod tests {
             );
         }
         assert!(!valid_default_branch_name(&"x".repeat(257)));
+    }
+
+    #[test]
+    fn lf_padded_dotgit_pointer_resolves_existing_target() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("real-gitdir");
+        std::fs::create_dir_all(&target).expect("target");
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).expect("wt");
+        let mut content = format!("gitdir: {}\n", target.display());
+        content.push_str(&"\n".repeat(4096));
+        std::fs::write(wt.join(".git"), content).expect("write .git");
+        assert_eq!(
+            dot_git_gitdir(&wt.join(".git")),
+            Some(normalize_dots(&target))
+        );
+        assert!(
+            broken_dotgit_record(&wt).is_none(),
+            "4130-byte LF-padded pointer accepted by Git must not classify Broken"
+        );
+    }
+
+    #[test]
+    fn lf_padded_admin_gitdir_target_is_known() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).expect("wt");
+        let admin = dir.path().join("worktrees").join("id1");
+        std::fs::create_dir_all(&admin).expect("admin");
+        let mut content = format!("{}/.git\n", wt.display());
+        content.push_str(&"\n".repeat(4096));
+        std::fs::write(admin.join("gitdir"), content).expect("gitdir");
+        let parsed = admin_dir_of(admin);
+        assert_eq!(
+            parsed.target_worktree.as_deref(),
+            Some(norm(&wt.to_string_lossy()).as_str())
+        );
+    }
+
+    #[test]
+    fn relative_admin_gitdir_resolves_against_admin_dir() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wt = dir.path().join("w");
+        std::fs::create_dir_all(&wt).expect("wt");
+        let admin = dir
+            .path()
+            .join("repo")
+            .join(".git")
+            .join("worktrees")
+            .join("id1");
+        std::fs::create_dir_all(&admin).expect("admin");
+        std::fs::write(admin.join("gitdir"), "../../../../w/.git\n").expect("gitdir");
+        let parsed = admin_dir_of(admin);
+        assert_eq!(
+            parsed.target_worktree.as_deref(),
+            Some(norm(&wt.to_string_lossy()).as_str())
+        );
+    }
+
+    #[test]
+    fn oversized_admin_gitdir_is_not_counted_as_prunable_residue() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let admin = dir.path().join("worktrees").join("id1");
+        std::fs::create_dir_all(&admin).expect("admin");
+        let gitdir = admin.join("gitdir");
+        std::fs::write(&gitdir, format!("{}/.git\n", dir.path().display())).expect("gitdir");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&gitdir)
+            .expect("open gitdir");
+        file.set_len(1024 * 1024 + 1).expect("grow past cap");
+        drop(file);
+        let parsed = admin_dir_of(admin);
+        let mut records = Vec::new();
+        push_orphan_admin_records(&[], &[parsed], "repo", &mut records);
+        assert!(
+            records.is_empty(),
+            "unknown admin target must not be reported as proven prunable residue: {records:?}"
+        );
+    }
+
+    #[test]
+    fn origin_default_head_spawn_failure_is_unresolvable_not_absent() {
+        let config = GitInspectionConfig {
+            git_executable: PathBuf::from("definitely-not-a-real-git-binary-xyz"),
+            ..GitInspectionConfig::default()
+        };
+        let runner = GitRunner::new(&config);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let result = origin_default_head(&runner, dir.path(), &[dir.path()]);
+        assert!(
+            matches!(result, OriginDefault::KnownUnresolvable),
+            "spawn failure must be indeterminate, never Absent (fallback to main)"
+        );
+    }
+
+    #[test]
+    fn origin_head_nbsp_default_resolves_to_itself_not_main() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+        let git_out = |args: &[&str]| {
+            let out = setup_git_command(&repo, args)
+                .output()
+                .expect("spawn setup git");
+            assert!(
+                out.status.success(),
+                "setup git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        git_out(&["init", "-q", "-b", "main", "."]);
+        git_out(&["config", "user.email", "tests@example.invalid"]);
+        git_out(&["config", "user.name", "Sweeper Tests"]);
+        std::fs::write(repo.join("a.txt"), "a\n").expect("a");
+        git_out(&["add", "."]);
+        git_out(&["commit", "-q", "-m", "base"]);
+        let nbsp_branch = "main\u{a0}";
+        git_out(&["branch", nbsp_branch]);
+        std::fs::write(repo.join("b.txt"), "b\n").expect("b");
+        git_out(&["add", "."]);
+        git_out(&["commit", "-q", "-m", "advance main"]);
+        let nbsp_head = git_out(&["rev-parse", nbsp_branch]);
+        let main_head = git_out(&["rev-parse", "main"]);
+        assert_ne!(nbsp_head, main_head);
+        git_out(&[
+            "update-ref",
+            &format!("refs/remotes/origin/{nbsp_branch}"),
+            nbsp_branch,
+        ]);
+        git_out(&[
+            "symbolic-ref",
+            "refs/remotes/origin/HEAD",
+            &format!("refs/remotes/origin/{nbsp_branch}"),
+        ]);
+        let runner = GitRunner::new(&GitInspectionConfig::default());
+        let result = origin_default_head(&runner, &repo, &[&repo]);
+        match result {
+            OriginDefault::Resolved(head) => {
+                assert_eq!(head, nbsp_head, "NBSP default must resolve to itself")
+            }
+            OriginDefault::Absent => panic!("known NBSP default must not be Absent"),
+            OriginDefault::KnownUnresolvable => {
+                panic!("known NBSP default must resolve, not KnownUnresolvable")
+            }
+        }
+    }
+
+    fn setup_git_command(dir: &Path, args: &[&str]) -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+            "GIT_NAMESPACE",
+            "GIT_PREFIX",
+            "GIT_CEILING_DIRECTORIES",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.current_dir(dir).args(args);
+        cmd
+    }
+
+    #[test]
+    fn bare_head_symref_preserves_trailing_nbsp_branch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\u{a0}\n").expect("HEAD");
+        assert_eq!(
+            head_symref_branch(&dir.path().to_string_lossy()),
+            Some("main\u{a0}".to_string())
+        );
     }
 
     #[test]

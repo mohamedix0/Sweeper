@@ -17,16 +17,21 @@
 //! 1. `Broken` — a `.git` marker exists but points at a missing/unreadable
 //!    gitdir, or Git positively rejects the repository during `rev-parse`
 //!    (other than ownership ambiguity, which is `Uncertain`). `.git`
-//!    pointer files are read with a 4 KiB bound (single-line metadata);
-//!    an oversized `.git` file is positively broken from its metadata
-//!    alone and is never read whole into memory.
+//!    pointer files are read with a generous 1 MiB bound (Git tolerates
+//!    LF-padded pointers well past 4 KiB; only the first line is parsed);
+//!    a `.git` file beyond the bound is positively broken from its
+//!    metadata alone and is never read whole into memory.
 //! 2. `Bare` — `rev-parse` reports a bare repository; there is no checked
 //!    out working tree, so reclaimable size is always zero.
 //! 3. `Prunable` — `worktree list --porcelain` reports the checked-out
 //!    directory gone, or an administrative directory under
-//!    `<common-dir>/worktrees/<id>` is orphaned from every listed
-//!    worktree. Checked-out size is zero; the stale administrative
-//!    residue is reported separately in `prunable_residue_bytes`.
+//!    `<common-dir>/worktrees/<id>` whose resolved target is orphaned
+//!    from every listed worktree (relative admin pointers resolve
+//!    against the admin directory). An admin entry whose target cannot
+//!    be read within the metadata bound is unknown evidence and is
+//!    never counted as proven prunable residue. Checked-out size is
+//!    zero; the stale administrative residue is reported separately in
+//!    `prunable_residue_bytes`.
 //! 4. `SubmoduleNested` — the worktree's gitdir lives under a
 //!    `.git/modules/<name>` directory; submodule checkouts are never
 //!    treated as ordinary expendable linked worktrees in this slice.
