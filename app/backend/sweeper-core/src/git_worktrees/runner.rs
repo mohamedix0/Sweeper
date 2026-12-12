@@ -116,34 +116,8 @@ impl GitRunner {
     /// driver. `None` when enumeration anywhere cannot be proven
     /// complete (status is then refused, fail-closed).
     fn filter_driver_names(&self, cwd: &Path, safe_directory: &[&Path]) -> Option<Vec<String>> {
-        let mut names: Vec<String> = Vec::new();
-        let mut seen: Vec<PathBuf> = vec![cwd.to_path_buf()];
-        let mut queue: Vec<PathBuf> = vec![cwd.to_path_buf()];
-        while let Some(repo) = queue.pop() {
-            if seen.len() > MAX_SUBMODULE_REPOS {
-                return None;
-            }
-            let repo_safe: Vec<&Path> = safe_directory
-                .iter()
-                .copied()
-                .chain(std::iter::once(repo.as_path()))
-                .collect();
-            for name in self.driver_names_in(&repo, &repo_safe)? {
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-            for rel in self.gitlink_paths(&repo, &repo_safe)? {
-                match submodule_candidate(&repo, &rel)? {
-                    Some(candidate) if !seen.iter().any(|s| same_location(s, &candidate)) => {
-                        seen.push(candidate.clone());
-                        queue.push(candidate);
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Some(names)
+        let enumeration = DriverEnumeration::new(self, safe_directory, cwd.to_path_buf());
+        enumeration.enumerate()
     }
 
     /// Driver names defined in one repository's effective config.
@@ -151,7 +125,13 @@ impl GitRunner {
         let mut command = self.base_command(cwd, safe_directory);
         command.args(["config", "-z", "--get-regexp", FILTER_DRIVER_RE]);
         let out = self.await_bounded(command.spawn().ok()?);
-        if out.spawn_failed || out.timed_out || out.truncated {
+        if out.spawn_failed {
+            return None;
+        }
+        if out.timed_out {
+            return None;
+        }
+        if out.truncated {
             return None;
         }
         match out.status {
@@ -168,7 +148,16 @@ impl GitRunner {
         let mut command = self.base_command(cwd, safe_directory);
         command.args(["ls-files", "--stage", "-z", "--full-name"]);
         let out = self.await_bounded(command.spawn().ok()?);
-        if out.spawn_failed || out.timed_out || out.truncated || out.status != Some(0) {
+        if out.spawn_failed {
+            return None;
+        }
+        if out.timed_out {
+            return None;
+        }
+        if out.truncated {
+            return None;
+        }
+        if out.status != Some(0) {
             return None;
         }
         Some(parse_gitlink_paths(&out.stdout))
@@ -254,6 +243,106 @@ impl GitRunner {
             }
         }
     }
+}
+
+/// Worklist state for `filter_driver_names`: `names` accumulates the
+/// deduped driver names, `seen` every repository queued so far (the
+/// cap guard), and `queue` the repositories still to inspect.
+struct DriverEnumeration<'a> {
+    runner: &'a GitRunner,
+    safe_directory: &'a [&'a Path],
+    names: Vec<String>,
+    seen: Vec<PathBuf>,
+    queue: Vec<PathBuf>,
+}
+
+impl<'a> DriverEnumeration<'a> {
+    fn new(runner: &'a GitRunner, safe_directory: &'a [&'a Path], cwd: PathBuf) -> Self {
+        Self {
+            runner,
+            safe_directory,
+            names: Vec::new(),
+            seen: vec![cwd.clone()],
+            queue: vec![cwd],
+        }
+    }
+
+    fn enumerate(mut self) -> Option<Vec<String>> {
+        while let Some(next) = self.pop_within_cap() {
+            let repo = next?;
+            self.process_repo(&repo)?;
+        }
+        Some(self.names)
+    }
+
+    /// Next repository to inspect: outer `None` when the queue is
+    /// empty (done), `Some(None)` when the repository cap is exceeded
+    /// (enumeration unprovable, fail closed), else `Some(Some(repo))`.
+    fn pop_within_cap(&mut self) -> Option<Option<PathBuf>> {
+        if self.queue.is_empty() {
+            return None;
+        }
+        if self.seen.len() > MAX_SUBMODULE_REPOS {
+            return Some(None);
+        }
+        Some(self.queue.pop())
+    }
+
+    fn process_repo(&mut self, repo: &Path) -> Option<()> {
+        let repo_safe = repo_safe_directory(self.safe_directory, repo);
+        let discovered = self.runner.driver_names_in(repo, &repo_safe)?;
+        extend_unique_names(&mut self.names, discovered);
+        self.enqueue_submodules(repo, &repo_safe)
+    }
+
+    fn enqueue_submodules(&mut self, repo: &Path, repo_safe: &[&Path]) -> Option<()> {
+        for rel in self.runner.gitlink_paths(repo, repo_safe)? {
+            self.enqueue_candidate(repo, &rel)?;
+        }
+        Some(())
+    }
+
+    fn enqueue_candidate(&mut self, repo: &Path, rel: &str) -> Option<()> {
+        let candidate = submodule_candidate(repo, rel)?;
+        if let Some(candidate) = candidate {
+            self.enqueue_unique(candidate);
+        }
+        Some(())
+    }
+
+    fn enqueue_unique(&mut self, candidate: PathBuf) {
+        if self.is_seen(&candidate) {
+            return;
+        }
+        self.seen.push(candidate.clone());
+        self.queue.push(candidate);
+    }
+
+    fn is_seen(&self, candidate: &Path) -> bool {
+        self.seen.iter().any(|seen| same_location(seen, candidate))
+    }
+}
+
+/// `safe_directory` plus `repo` itself, for per-repository queries.
+fn repo_safe_directory<'a>(safe_directory: &'a [&'a Path], repo: &'a Path) -> Vec<&'a Path> {
+    safe_directory
+        .iter()
+        .copied()
+        .chain(std::iter::once(repo))
+        .collect()
+}
+
+fn extend_unique_names(names: &mut Vec<String>, discovered: Vec<String>) {
+    discovered
+        .into_iter()
+        .for_each(|name| push_unique_name(names, name));
+}
+
+fn push_unique_name(names: &mut Vec<String>, name: String) {
+    if names.contains(&name) {
+        return;
+    }
+    names.push(name);
 }
 
 /// Drain a pipe to EOF keeping at most `cap` bytes (excess is read and
@@ -364,24 +453,77 @@ fn submodule_candidate(repo: &Path, rel: &str) -> Option<Option<PathBuf>> {
     if relative.is_absolute() {
         return None;
     }
-    let mut candidate = repo.to_path_buf();
+    let candidate = resolve_gitlink_path(repo, relative)?;
+    let Some(candidate) = candidate else {
+        return Some(None);
+    };
+    initialized_candidate(candidate)
+}
+
+/// Advance `candidate` through every component of `relative`, one
+/// checked step at a time. A settled outcome (`None` refusal or
+/// `Some(None)` skip) is preserved unchanged by later components,
+/// matching the previous early-return walk exactly.
+fn resolve_gitlink_path(repo: &Path, relative: &Path) -> Option<Option<PathBuf>> {
+    let mut current = Some(Some(repo.to_path_buf()));
     for component in relative.components() {
-        match component {
-            std::path::Component::Normal(part) => candidate.push(part),
-            _ => return None,
-        }
-        let meta = std::fs::symlink_metadata(&candidate);
-        match meta {
-            Err(_) => return Some(None),
-            Ok(m) if m.file_type().is_symlink() => return None,
-            Ok(_) => {}
-        }
+        current = advance_settled(current, component);
     }
-    let dot_git = candidate.join(".git");
-    match std::fs::symlink_metadata(&dot_git) {
-        Err(_) => Some(None),
-        Ok(m) if m.file_type().is_symlink() => None,
-        Ok(_) => Some(Some(candidate)),
+    current
+}
+
+fn advance_settled(
+    current: Option<Option<PathBuf>>,
+    component: std::path::Component<'_>,
+) -> Option<Option<PathBuf>> {
+    let candidate = current?;
+    let Some(candidate) = candidate else {
+        return Some(None);
+    };
+    advance_component(candidate, component)
+}
+
+/// Append one normal component and classify the resulting path:
+/// missing (uninitialized) skips, a symlink refuses outright.
+fn advance_component(
+    mut candidate: PathBuf,
+    component: std::path::Component<'_>,
+) -> Option<Option<PathBuf>> {
+    let part = normal_component_part(component)?;
+    candidate.push(part);
+    match component_status(&candidate) {
+        ComponentStatus::Missing => Some(None),
+        ComponentStatus::Symlink => None,
+        ComponentStatus::Present => Some(Some(candidate)),
+    }
+}
+
+fn normal_component_part<'a>(component: std::path::Component<'a>) -> Option<&'a std::ffi::OsStr> {
+    match component {
+        std::path::Component::Normal(part) => Some(part),
+        _ => None,
+    }
+}
+
+fn initialized_candidate(candidate: PathBuf) -> Option<Option<PathBuf>> {
+    match component_status(&candidate.join(".git")) {
+        ComponentStatus::Missing => Some(None),
+        ComponentStatus::Symlink => None,
+        ComponentStatus::Present => Some(Some(candidate)),
+    }
+}
+
+enum ComponentStatus {
+    Missing,
+    Symlink,
+    Present,
+}
+
+fn component_status(path: &Path) -> ComponentStatus {
+    match std::fs::symlink_metadata(path) {
+        Err(_) => ComponentStatus::Missing,
+        Ok(meta) if meta.file_type().is_symlink() => ComponentStatus::Symlink,
+        Ok(_) => ComponentStatus::Present,
     }
 }
 
