@@ -16,6 +16,7 @@ const FIXTURE_DISCOVERY: WorktreeDiscovery = {
       sizeBytes: '4096',
       prunableResidueBytes: '0',
       sizeComplete: true,
+      prunableResidueComplete: true,
     },
     {
       repositoryPath: 'D:\\sandbox\\roots\\sample',
@@ -26,6 +27,7 @@ const FIXTURE_DISCOVERY: WorktreeDiscovery = {
       sizeBytes: '1234',
       prunableResidueBytes: '0',
       sizeComplete: true,
+      prunableResidueComplete: true,
     },
     {
       repositoryPath: 'D:\\sandbox\\roots\\sample',
@@ -36,6 +38,7 @@ const FIXTURE_DISCOVERY: WorktreeDiscovery = {
       sizeBytes: '0',
       prunableResidueBytes: '512',
       sizeComplete: true,
+      prunableResidueComplete: true,
     },
   ],
   warnings: [],

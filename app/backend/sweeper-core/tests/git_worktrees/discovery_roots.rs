@@ -24,7 +24,7 @@ fn reported_size_excludes_shared_object_store() {
         },
     );
     let linked_payload = "y".repeat(1234);
-    let _linked = add_linked_worktree(
+    let linked = add_linked_worktree(
         &root,
         &repo,
         &LinkedSpec {
@@ -39,7 +39,7 @@ fn reported_size_excludes_shared_object_store() {
     );
 
     let records = discover(&[&root]);
-    let main = find(&records, "repo");
+    let main = find_exact(&records, &repo);
     // Checked-out content only: tracked.txt (6 bytes incl newline content
     // "base\n" = 5) + payload.txt (4096). .git objects must be excluded
     // even though the object store is non-empty.
@@ -53,7 +53,7 @@ fn reported_size_excludes_shared_object_store() {
         "main size must exclude .git object store, got {}",
         main.size_bytes
     );
-    let linked_rec = find(&records, "linked-size");
+    let linked_rec = find_exact(&records, &linked);
     assert!(
         linked_rec.size_bytes >= 1234,
         "linked size counts its checked-out files: {}",
@@ -79,7 +79,7 @@ fn discovery_spans_multiple_roots_and_linked_worktrees_outside_roots() {
         std::fs::create_dir_all(d).expect("mkdir root");
     }
     let repo_a = init_repo(&root_a, "repo-a");
-    let _linked_outside = add_linked_worktree(
+    let linked_outside = add_linked_worktree(
         &outside,
         &repo_a,
         &LinkedSpec {
@@ -92,19 +92,19 @@ fn discovery_spans_multiple_roots_and_linked_worktrees_outside_roots() {
             },
         },
     );
-    let _repo_b = init_repo(&root_b, "repo-b");
+    let repo_b = init_repo(&root_b, "repo-b");
 
     let records = discover(&[&root_a, &root_b]);
     assert_eq!(
-        find(&records, "repo-a").classification,
+        find_exact(&records, &repo_a).classification,
         WorktreeClassification::Main
     );
     assert_eq!(
-        find(&records, "repo-b").classification,
+        find_exact(&records, &repo_b).classification,
         WorktreeClassification::Main
     );
     // Found through repository metadata even though it is under no root.
-    let outside_rec = find(&records, "linked-outside");
+    let outside_rec = find_exact(&records, &linked_outside);
     assert_eq!(outside_rec.branch.as_deref(), Some("f-out"));
 }
 
@@ -171,9 +171,9 @@ fn bare_only_root_enumerates_linked_worktrees_outside_roots() {
     );
     let records = discover(&[&root]);
     assert_eq!(
-        find(&records, "bare.git").classification,
+        find_exact(&records, &bare).classification,
         WorktreeClassification::Bare
     );
-    let linked_rec = find(&records, "linked-from-bare");
+    let linked_rec = find_exact(&records, &linked);
     assert_eq!(linked_rec.branch.as_deref(), Some("from-bare"));
 }

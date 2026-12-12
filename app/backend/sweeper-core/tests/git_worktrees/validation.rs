@@ -48,7 +48,7 @@ fn git_unavailable_placeholder_size_is_marked_incomplete() {
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = fixture_root(tmp.path(), "roots");
-    let _repo = init_repo(&root, "repo");
+    let repo = init_repo(&root, "repo");
     // The checkout is nonempty (tracked.txt was committed), but with Git
     // unavailable nothing is measured: the zero placeholder must report
     // incomplete, never a finished measurement.
@@ -57,7 +57,7 @@ fn git_unavailable_placeholder_size_is_marked_incomplete() {
         ..GitInspectionConfig::default()
     };
     let records = discover_with_config(&[&root], &config);
-    let rec = find(&records, "repo");
+    let rec = find_exact(&records, &repo);
     assert_eq!(rec.classification, WorktreeClassification::Uncertain);
     assert!(
         rec.reason_codes.iter().any(|c| c == "git_unavailable"),

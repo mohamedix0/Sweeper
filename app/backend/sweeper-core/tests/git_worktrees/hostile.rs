@@ -73,13 +73,30 @@ fn filter_clean_driver_canary_never_executes_during_discovery() {
     git(&repo, &["config", "filter.evil.clean", &tee_cmd]);
     git(&repo, &["config", "filter.evil.smudge", &tee_cmd]);
     write_file(&linked.join("tracked.txt"), "xxxx\n");
-    // Positive control: outside discovery, a plain `git add` DOES run
-    // the clean driver — at this spaced path it must leave the marker,
-    // proving the absence assertion below can detect invocation.
-    git(&linked, &["add", "tracked.txt"]);
+    // Positive control: the edit stays UNSTAGED (no `git add` — a
+    // staged edit would be reported dirty from the index alone and
+    // could pass without discovery ever exercising its clean-filter
+    // path). Outside discovery, a plain `git status`/`git diff` on
+    // the unstaged edit DOES run the clean driver and must leave the
+    // marker at this spaced path, proving the absence assertion
+    // below can detect invocation; the empty cached diff proves the
+    // edit is still unstaged when discovery runs.
+    let control_status = git(&linked, &["status", "--porcelain", "--", "tracked.txt"]);
+    assert!(
+        control_status.contains("tracked.txt"),
+        "control status must report the unstaged edit: {control_status:?}"
+    );
+    assert!(
+        git(&linked, &["diff", "--cached", "--", "tracked.txt"]).is_empty(),
+        "control edit must remain unstaged (empty cached diff) before discovery"
+    );
+    assert!(
+        !git(&linked, &["diff", "--", "tracked.txt"]).is_empty(),
+        "control unstaged diff must show the edit before discovery"
+    );
     assert!(
         canary.exists(),
-        "control: tee canary must write its spaced marker path when git invokes the driver"
+        "control: plain status/diff must write the tee canary marker when git invokes the driver"
     );
     std::fs::remove_file(&canary).expect("remove control marker");
 
@@ -89,7 +106,7 @@ fn filter_clean_driver_canary_never_executes_during_discovery() {
         "inspection must neutralize repository-defined filter drivers"
     );
     assert_eq!(
-        find(&records, "linked-filter").classification,
+        find_exact(&records, &linked).classification,
         WorktreeClassification::Dirty,
         "same-size edit must still classify through neutralized status"
     );
@@ -118,6 +135,34 @@ fn fixture_git_commands_ignore_inherited_git_dir() {
         git(&decoy, &["rev-parse", "HEAD"]),
         decoy_head,
         "inherited GIT_DIR must never be written by fixture commands"
+    );
+}
+
+#[test]
+fn fixture_commits_ignore_host_gpgsign_configuration() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = fixture_root(tmp.path(), "roots");
+    // Host global config demanding signatures from a bogus signer:
+    // fixture identity commands must disable signing (-c overrides
+    // the global file) or commit_file fails before discovery runs.
+    let host_config = tmp.path().join("host-gitconfig");
+    write_file(
+        &host_config,
+        "[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = bogus-nonexistent-key-for-test\n[gpg]\n\tprogram = definitely-not-a-real-gpg-program-xyz\n[tag]\n\tgpgsign = true\n",
+    );
+    std::env::set_var("GIT_CONFIG_GLOBAL", &host_config);
+    let fixture = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        init_repo(&root, "signed-host-repo")
+    }));
+    std::env::remove_var("GIT_CONFIG_GLOBAL");
+    let repo = fixture.expect("fixture commits must succeed despite host gpgsign=true");
+    assert!(repo.join(".git").exists(), "fixture repository must exist");
+    assert!(
+        !git(&repo, &["rev-parse", "HEAD"]).is_empty(),
+        "fixture commit must have landed unsigned"
     );
 }
 
@@ -166,7 +211,7 @@ fn invalid_filter_driver_name_never_executes_and_classifies_uncertain() {
         "an invalid filter driver name must refuse status, never execute the driver"
     );
     assert_eq!(
-        find(&records, "linked-badfilter").classification,
+        find_exact(&records, &linked).classification,
         WorktreeClassification::Uncertain,
         "refused status evidence must classify Uncertain"
     );

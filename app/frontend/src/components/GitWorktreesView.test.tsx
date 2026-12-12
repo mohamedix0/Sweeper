@@ -35,6 +35,7 @@ function discoveryFixture(): WorktreeDiscovery {
         sizeBytes: '4096',
         prunableResidueBytes: '0',
         sizeComplete: true,
+        prunableResidueComplete: true,
       },
       {
         repositoryPath: REPO_PATH,
@@ -45,6 +46,7 @@ function discoveryFixture(): WorktreeDiscovery {
         sizeBytes: '1234',
         prunableResidueBytes: '0',
         sizeComplete: false,
+        prunableResidueComplete: true,
       },
     ],
     warnings: [],
@@ -82,15 +84,46 @@ describe('GitWorktreesView', () => {
     expect(screen.getByText(/Safe Merged/i)).toBeInTheDocument();
     expect(screen.getByText(/branch_merged_into_default/)).toBeInTheDocument();
     expect(screen.getByText('Main')).toBeInTheDocument();
-    // Both size cells of the incomplete fix-login row carry the
-    // partial suffix; the complete main row's cells never do.
+    // Checked-out size and residue completeness are separate: the
+    // incomplete fix-login checkout is partial while its proven-zero
+    // residue is not; the complete main row's cells never are.
     const fixCells = sizeCellsForBranch('fix-login');
     expect(fixCells[5].textContent).toContain('1.2 KB');
     expect(fixCells[5].textContent).toContain('partial');
-    expect(fixCells[6].textContent).toContain('partial');
+    expect(fixCells[6].textContent).not.toContain('partial');
     const mainCells = sizeCellsForBranch('main');
     expect(mainCells[5].textContent).not.toContain('partial');
     expect(mainCells[6].textContent).not.toContain('partial');
+  });
+
+  it('marks prunable residue partial independently of a complete zero checkout size', async () => {
+    const user = userEvent.setup();
+    const discovery: WorktreeDiscovery = {
+      worktrees: [
+        {
+          repositoryPath: REPO_PATH,
+          worktreePath: LINKED_PATH,
+          branch: 'gone-branch',
+          classification: 'prunable',
+          reasonCodes: ['worktree_missing'],
+          sizeBytes: '0',
+          prunableResidueBytes: '0',
+          sizeComplete: true,
+          prunableResidueComplete: false,
+        },
+      ],
+      warnings: [],
+    };
+    const client = stubClient({
+      discoverGitWorktrees: vi.fn(async () => discovery),
+    });
+    render(<GitWorktreesView client={client} />);
+    await screen.findByText(ROOT_PATH);
+    await user.click(screen.getByRole('button', { name: /discover worktrees/i }));
+
+    const cells = sizeCellsForBranch('gone-branch');
+    expect(cells[5].textContent).not.toContain('partial');
+    expect(cells[6].textContent).toContain('partial');
   });
 
   it('adds a validated root through settings and persists it', async () => {

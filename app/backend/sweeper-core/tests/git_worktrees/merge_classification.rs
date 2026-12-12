@@ -14,7 +14,7 @@ fn main_and_linked_worktrees_classify_safe_merged_when_branch_merged() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = fixture_root(tmp.path(), "roots");
     let repo = init_repo(&root, "repo");
-    let _linked = add_linked_worktree(
+    let linked = add_linked_worktree(
         &root,
         &repo,
         &LinkedSpec {
@@ -35,10 +35,10 @@ fn main_and_linked_worktrees_classify_safe_merged_when_branch_merged() {
     );
 
     let records = discover(&[&root]);
-    let main = find(&records, "repo");
+    let main = find_exact(&records, &repo);
     assert_eq!(main.classification, WorktreeClassification::Main);
     assert_eq!(main.branch.as_deref(), Some("main"));
-    let linked_rec = find(&records, "linked-feat");
+    let linked_rec = find_exact(&records, &linked);
     assert_eq!(
         linked_rec.classification,
         WorktreeClassification::SafeMerged,
@@ -64,7 +64,7 @@ fn unmerged_linked_worktree_is_never_safe() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = fixture_root(tmp.path(), "roots");
     let repo = init_repo(&root, "repo");
-    let _linked = add_linked_worktree(
+    let linked = add_linked_worktree(
         &root,
         &repo,
         &LinkedSpec {
@@ -79,7 +79,7 @@ fn unmerged_linked_worktree_is_never_safe() {
     );
 
     let records = discover(&[&root]);
-    let rec = find(&records, "linked-unmerged");
+    let rec = find_exact(&records, &linked);
     assert_eq!(rec.classification, WorktreeClassification::Uncertain);
     assert!(
         rec.reason_codes.iter().any(|c| c == "unmerged_commits"),
@@ -96,7 +96,7 @@ fn squash_equivalent_linked_worktree_is_likely_merged_not_safe() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = fixture_root(tmp.path(), "roots");
     let repo = init_repo(&root, "repo");
-    let _linked = add_linked_worktree(
+    let linked = add_linked_worktree(
         &root,
         &repo,
         &LinkedSpec {
@@ -118,7 +118,7 @@ fn squash_equivalent_linked_worktree_is_likely_merged_not_safe() {
     amend_last_commit(&repo, "squashed (cherry-picked)");
 
     let records = discover(&[&root]);
-    let rec = find(&records, "linked-squash");
+    let rec = find_exact(&records, &linked);
     assert_eq!(
         rec.classification,
         WorktreeClassification::LikelyMerged,
@@ -166,7 +166,7 @@ fn default_branch_is_independent_of_main_worktree_checkout() {
         ],
     );
     let records = discover(&[&root]);
-    let linked_rec = find(&records, "linked-same-tip");
+    let linked_rec = find_exact(&records, &linked);
     assert_ne!(
         linked_rec.classification,
         WorktreeClassification::SafeMerged,
@@ -199,7 +199,7 @@ fn truncated_cherry_output_is_uncertain_not_likely_merged() {
         ..GitInspectionConfig::default()
     };
     let records = discover_with_config(&[&root], &config);
-    let rec = find(&records, "linked-many");
+    let rec = find_exact(&records, &root.join("linked-many"));
     assert_eq!(
         rec.classification,
         WorktreeClassification::Uncertain,
@@ -217,9 +217,9 @@ fn origin_head_branch_with_plus_is_the_default_branch() {
     let root = fixture_root(tmp.path(), "roots");
     // `release+1` is a legal Git branch name; rejecting it used to fall
     // back to the unrelated `main` and bless the tip as merged.
-    let _linked = arrange_origin_head_default(&root, "release+1");
+    let linked = arrange_origin_head_default(&root, "release+1");
     let records = discover(&[&root]);
-    let rec = find(&records, "linked-origin");
+    let rec = find_exact(&records, &linked);
     assert_eq!(
         rec.classification,
         WorktreeClassification::Uncertain,
@@ -275,7 +275,7 @@ fn origin_head_with_illegal_branch_name_stays_uncertain() {
         ],
     );
     let records = discover(&[&root]);
-    let rec = find(&records, "linked-illegal");
+    let rec = find_exact(&records, &linked);
     assert_eq!(
         rec.classification,
         WorktreeClassification::Uncertain,

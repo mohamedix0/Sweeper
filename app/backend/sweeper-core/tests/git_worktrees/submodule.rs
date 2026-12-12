@@ -11,7 +11,10 @@ fn submodule_nested_worktree_classifies_separately() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = fixture_root(tmp.path(), "roots");
+    // The root segment itself contains `sub`: substring matching
+    // would hit every record (inner-src first); exact-path lookup
+    // must still select only the real submodule checkout.
+    let root = fixture_root(tmp.path(), "sub-tests");
     let inner = init_repo(&root, "inner-src");
     let outer = init_repo(&root, "outer");
     git(
@@ -29,14 +32,17 @@ fn submodule_nested_worktree_classifies_separately() {
     git_with_test_identity(&outer, &["commit", "-q", "-m", "add submodule"]);
 
     let records = discover(&[&root]);
-    let sub = find(&records, "sub");
+    // The nested record's worktree path is the submodule gitdir
+    // under `.git/modules/` (its classified location), matched
+    // exactly — not the `sub-tests` root's inner-src record.
+    let sub = find_exact(&records, &outer.join(".git").join("modules").join("sub"));
     assert_eq!(
         sub.classification,
         WorktreeClassification::SubmoduleNested,
         "a worktree whose gitdir lives under .git/modules must not be an ordinary linked worktree"
     );
     assert_eq!(
-        find(&records, "outer").classification,
+        find_exact(&records, &outer).classification,
         WorktreeClassification::Main
     );
 }
@@ -54,7 +60,7 @@ fn submodule_ignore_all_config_never_hides_dirty_submodule() {
 
     let records = discover(&[&root]);
     assert_eq!(
-        find(&records, "linked-merged").classification,
+        find_exact(&records, &linked).classification,
         WorktreeClassification::Dirty,
         "ignore=all must not hide a modified submodule from status"
     );
@@ -82,8 +88,38 @@ fn submodule_local_filter_driver_never_executes_during_discovery() {
         "submodule-local filter drivers must be neutralized before recursive status"
     );
     assert_eq!(
-        find(&records, "linked-merged").classification,
+        find_exact(&records, &linked).classification,
         WorktreeClassification::Dirty,
         "dirty submodule must still be detected under neutralized drivers"
     );
+}
+
+#[test]
+fn find_exact_returns_exact_sub_worktree_not_sub_tests_substring_match() {
+    use sweeper_core::git_worktrees::WorktreeRecord;
+    fn record(worktree_path: &str, branch: &str) -> WorktreeRecord {
+        WorktreeRecord {
+            repository_path: "repo".to_string(),
+            worktree_path: worktree_path.to_string(),
+            branch: Some(branch.to_string()),
+            classification: WorktreeClassification::SubmoduleNested,
+            reason_codes: Vec::new(),
+            size_bytes: 0,
+            prunable_residue_bytes: 0,
+            size_complete: true,
+            prunable_residue_complete: true,
+        }
+    }
+    // A temp path containing a `sub-tests` directory plus a real
+    // `sub` worktree: substring lookup for `sub` would hit the
+    // inner-src record first; exact lookup returns only `sub`.
+    let records = vec![
+        record(r"D:\sandbox\sub-tests\inner-src", "inner"),
+        record(r"D:\sandbox\sub-tests\outer\sub", "real-sub"),
+    ];
+    let found = find_exact(
+        &records,
+        std::path::Path::new(r"D:\sandbox\sub-tests\outer\sub"),
+    );
+    assert_eq!(found.branch.as_deref(), Some("real-sub"));
 }

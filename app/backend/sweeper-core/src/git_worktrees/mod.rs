@@ -30,8 +30,10 @@
 //!    from every listed worktree (relative admin pointers resolve
 //!    against the admin directory). An admin entry whose target cannot
 //!    be read within the metadata bound is unknown evidence and is
-//!    never counted as proven prunable residue. Checked-out size is
-//!    zero; the stale administrative residue is reported separately in
+//!    never counted as proven prunable residue; for a Git-reported
+//!    prunable entry it instead marks the residue incomplete (see
+//!    `prunable_residue_complete`). Checked-out size is zero; the
+//!    stale administrative residue is reported separately in
 //!    `prunable_residue_bytes`.
 //! 4. `SubmoduleNested` — the worktree's gitdir lives under a
 //!    `.git/modules/<name>` directory; submodule checkouts are never
@@ -72,7 +74,14 @@
 //! traversal is capped or hits unreadable entries, `size_complete` is
 //! false and the bytes are a partial lower bound (GUI marks them
 //! partial); truncated Git output is likewise incomplete evidence and
-//! never grounds a merged classification.
+//! never grounds a merged classification. Prunable residue has its OWN
+//! completeness, `prunable_residue_complete`, separate from the
+//! checked-out `size_complete`: it is false when the matched admin
+//! residue traversal was partial, or when an admin entry with an
+//! unknown target (pointer unreadable or past the metadata bound)
+//! could be the missing checkout's admin directory — then the residue
+//! bytes are an unmeasured zero, never a complete zero, while the
+//! Git-reported `Prunable` classification is unchanged.
 
 pub mod runner;
 
@@ -156,11 +165,20 @@ pub struct WorktreeRecord {
     /// `<common-dir>/worktrees/<id>`, reported separately. Zero unless
     /// the worktree (or an orphaned admin entry) is prunable.
     pub prunable_residue_bytes: u64,
-    /// False when any size traversal behind this record was capped at
-    /// the entry bound or hit unreadable entries: the byte counts are
-    /// then a partial lower bound, never a complete measurement, and
-    /// the GUI must say so wherever sizes are shown.
+    /// False when the checked-out size traversal was capped at the
+    /// entry bound or hit unreadable entries: `size_bytes` is then a
+    /// partial lower bound, never a complete measurement, and the GUI
+    /// must say so wherever the checked-out size is shown. This never
+    /// speaks for residue completeness (see below).
     pub size_complete: bool,
+    /// Residue completeness, separate from `size_complete`: false
+    /// when `prunable_residue_bytes` is a partial lower bound (the
+    /// matched admin traversal was capped/unreadable) or an unknown
+    /// zero (no admin matched this prunable entry, but an admin entry
+    /// whose target could not be read within the bound could be its
+    /// admin directory). True when the residue measurement is
+    /// complete, including a proven zero with no residue.
+    pub prunable_residue_complete: bool,
 }
 
 /// Outcome of one discovery pass over the configured roots.

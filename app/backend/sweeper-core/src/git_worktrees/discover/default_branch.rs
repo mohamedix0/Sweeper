@@ -5,7 +5,7 @@
 use std::path::Path;
 
 use super::super::parse::{output_lines, valid_object_id};
-use super::super::runner::GitRunner;
+use super::super::runner::{GitOutput, GitRunner};
 use super::metadata::{read_bounded_text, MAX_METADATA_FILE_BYTES};
 use super::RepoInfo;
 
@@ -100,23 +100,58 @@ fn origin_default_head(runner: &GitRunner, candidate: &Path, safe: &[&Path]) -> 
         safe,
         &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
     );
+    match symref_completion(&out) {
+        SymrefCompletion::Absent => OriginDefault::Absent,
+        SymrefCompletion::Incomplete => OriginDefault::KnownUnresolvable,
+        SymrefCompletion::Completed(target) => {
+            interpret_origin_symref(runner, candidate, safe, &target)
+        }
+    }
+}
+
+/// Query completion for the origin symref, checked separately from
+/// interpreting the name it returns: spawn failure, timeout, or
+/// truncated output is incomplete evidence (never the clean exit-1
+/// absence), a clean exit 1 is `Absent`, and only a clean exit 0
+/// with a non-empty first line completes. The first line is exact
+/// (only its CR/LF terminator removed), preserving e.g. a trailing
+/// U+00A0 in the ref name.
+enum SymrefCompletion {
+    Absent,
+    Incomplete,
+    Completed(String),
+}
+
+fn symref_completion(out: &GitOutput) -> SymrefCompletion {
     if out.spawn_failed {
-        return OriginDefault::KnownUnresolvable;
+        return SymrefCompletion::Incomplete;
     }
     if out.timed_out {
-        return OriginDefault::KnownUnresolvable;
+        return SymrefCompletion::Incomplete;
     }
     if out.truncated {
-        return OriginDefault::KnownUnresolvable;
+        return SymrefCompletion::Incomplete;
     }
     match out.status {
-        Some(1) => return OriginDefault::Absent,
-        Some(0) => {}
-        _ => return OriginDefault::KnownUnresolvable,
+        Some(1) => SymrefCompletion::Absent,
+        Some(0) => match exact_first_line(&out.stdout).filter(|l| !l.is_empty()) {
+            Some(target) => SymrefCompletion::Completed(target),
+            None => SymrefCompletion::Incomplete,
+        },
+        _ => SymrefCompletion::Incomplete,
     }
-    let Some(target) = exact_first_line(&out.stdout).filter(|l| !l.is_empty()) else {
-        return OriginDefault::KnownUnresolvable;
-    };
+}
+
+/// Symref interpretation for a completed origin/HEAD query: the
+/// target must name a `refs/remotes/origin/<name>` default whose
+/// name is valid and which verifies locally or remotely; anything
+/// else is known-but-unresolvable, never licence to fall back.
+fn interpret_origin_symref(
+    runner: &GitRunner,
+    candidate: &Path,
+    safe: &[&Path],
+    target: &str,
+) -> OriginDefault {
     let Some(name) = target.strip_prefix("refs/remotes/origin/") else {
         return OriginDefault::KnownUnresolvable;
     };
@@ -124,7 +159,7 @@ fn origin_default_head(runner: &GitRunner, candidate: &Path, safe: &[&Path]) -> 
         return OriginDefault::KnownUnresolvable;
     }
     let resolved = verified_reference_head(runner, candidate, safe, &format!("refs/heads/{name}"))
-        .or_else(|| verified_reference_head(runner, candidate, safe, &target));
+        .or_else(|| verified_reference_head(runner, candidate, safe, target));
     resolved.map_or(OriginDefault::KnownUnresolvable, OriginDefault::Resolved)
 }
 

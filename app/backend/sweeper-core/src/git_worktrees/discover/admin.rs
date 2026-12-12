@@ -67,6 +67,41 @@ fn admin_target_worktree(dir: &Path) -> Option<String> {
         .map(|p| norm(&p.to_string_lossy()))
 }
 
+/// Residue attributed to one Git-reported prunable entry: measured
+/// bytes and their completeness, kept separate from the checked-out
+/// size completeness.
+pub(super) struct PrunableResidue {
+    pub(super) bytes: u64,
+    pub(super) complete: bool,
+}
+
+/// Residue for a prunable entry, from the admin scan alone (the
+/// small interface classification consumes; matching and
+/// unknown-target rules live here so the prunable and orphan paths
+/// cannot diverge). A matched admin reports its measured bytes and
+/// traversal completeness. With no match, an admin entry whose
+/// target is unknown (oversized/unreadable `gitdir` pointer) could
+/// be this entry's admin directory: the residue is then an
+/// incomplete zero, never a complete one. With neither match nor
+/// unknown entry, the residue is a proven complete zero.
+pub(super) fn residue_for_prunable(entry_path: &str, admins: &[AdminDir]) -> PrunableResidue {
+    let normalized = norm(entry_path);
+    if let Some(admin) = admins
+        .iter()
+        .find(|a| a.target_worktree.as_deref() == Some(normalized.as_str()))
+    {
+        return PrunableResidue {
+            bytes: admin.size_bytes,
+            complete: admin.size_complete,
+        };
+    }
+    let has_unknown = admins.iter().any(|a| a.target_worktree.is_none());
+    PrunableResidue {
+        bytes: 0,
+        complete: !has_unknown,
+    }
+}
+
 /// Orphaned admin directories (no porcelain worktree claims them) are
 /// prunable residue reported as their own records.
 pub(super) fn push_orphan_admin_records(
@@ -95,7 +130,8 @@ pub(super) fn push_orphan_admin_records(
             reason_codes: vec!["orphaned_admin_metadata".to_string()],
             size_bytes: 0,
             prunable_residue_bytes: admin.size_bytes,
-            size_complete: admin.size_complete,
+            size_complete: true,
+            prunable_residue_complete: admin.size_complete,
         });
     }
 }
@@ -156,12 +192,27 @@ mod tests {
             .expect("open gitdir");
         file.set_len(1024 * 1024 + 1).expect("grow past cap");
         drop(file);
-        let parsed = admin_dir_of(admin);
+        let admins = [admin_dir_of(admin)];
+        // For a Git-reported prunable entry the same unknown admin
+        // could account for the missing match: residue is an
+        // incomplete zero, separate from checkout completeness.
+        let residue = residue_for_prunable(&dir.path().to_string_lossy(), &admins);
         let mut records = Vec::new();
-        push_orphan_admin_records(&[], &[parsed], "repo", &mut records);
+        push_orphan_admin_records(&[], &admins, "repo", &mut records);
         assert!(
             records.is_empty(),
             "unknown admin target must not be reported as proven prunable residue: {records:?}"
+        );
+        assert_eq!(residue.bytes, 0);
+        assert!(
+            !residue.complete,
+            "unknown-target admin must mark residue incomplete"
+        );
+        let bare_residue = residue_for_prunable(&dir.path().to_string_lossy(), &[]);
+        assert_eq!(bare_residue.bytes, 0);
+        assert!(
+            bare_residue.complete,
+            "no admin and no unknown entry is a proven complete zero"
         );
     }
 }

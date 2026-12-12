@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 use super::super::parse::{cherry_all_equivalent, PorcelainWorktree};
 use super::super::runner::GitRunner;
 use super::super::{WorktreeClassification, WorktreeRecord};
+use super::admin::residue_for_prunable;
 use super::default_branch::fresh_head;
 use super::inspect::{output_failure, RepoCtx};
 use super::metadata::dot_git_gitdir;
-use super::norm;
 use super::size::measure_size;
 
 /// Evidence about merge state of one linked worktree HEAD.
@@ -39,6 +39,7 @@ pub(super) fn classify_entry(
         size_bytes: 0,
         prunable_residue_bytes: 0,
         size_complete: true,
+        prunable_residue_complete: true,
     };
     if entry.bare {
         return WorktreeRecord {
@@ -83,12 +84,13 @@ fn prunable_record(
     base.classification = WorktreeClassification::Prunable;
     base.reason_codes = vec!["worktree_missing".to_string()];
     base.size_bytes = 0;
-    let admin = ctx
-        .admins
-        .iter()
-        .find(|a| a.target_worktree.as_deref() == Some(norm(&entry.path).as_str()));
-    base.prunable_residue_bytes = admin.map(|a| a.size_bytes).unwrap_or(0);
-    base.size_complete = admin.map(|a| a.size_complete).unwrap_or(true);
+    // Checked-out zero is complete (the directory is gone); residue
+    // completeness is reported separately via the admin interface,
+    // so an unknown-target admin marks only the residue incomplete.
+    base.size_complete = true;
+    let residue = residue_for_prunable(&entry.path, ctx.admins);
+    base.prunable_residue_bytes = residue.bytes;
+    base.prunable_residue_complete = residue.complete;
     base
 }
 

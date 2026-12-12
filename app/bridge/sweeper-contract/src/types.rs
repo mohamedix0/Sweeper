@@ -828,10 +828,17 @@ pub struct WorktreeDto {
     /// Stale administrative residue size in bytes (decimal string),
     /// reported separately from checked-out size.
     pub prunable_residue_bytes: U64String,
-    /// False when a size traversal was capped or hit unreadable
-    /// entries: byte counts are then partial lower bounds and the GUI
-    /// marks them partial wherever shown.
+    /// False when the checked-out size traversal was capped or hit
+    /// unreadable entries: `size_bytes` is then a partial lower bound
+    /// and the GUI marks the checked-out size partial. This never
+    /// speaks for residue completeness.
     pub size_complete: bool,
+    /// Residue completeness, separate from `size_complete`: false
+    /// when the residue bytes are a partial lower bound or an
+    /// unknown-target admin entry could be this prunable entry's
+    /// residue (then zero is unmeasured, never complete). The GUI
+    /// marks the residue size partial wherever shown.
+    pub prunable_residue_complete: bool,
 }
 
 /// Result of one read-only worktree discovery pass (#196).

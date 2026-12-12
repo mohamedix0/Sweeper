@@ -16,20 +16,85 @@ fn dirty_locked_and_prunable_classifications() {
 
     let records = discover(&[&root]);
     assert_eq!(
-        find(&records, "linked-dirty").classification,
+        find_exact(&records, &root.join("linked-dirty")).classification,
         WorktreeClassification::Dirty
     );
     assert_eq!(
-        find(&records, "linked-locked").classification,
+        find_exact(&records, &root.join("linked-locked")).classification,
         WorktreeClassification::Locked
     );
-    let gone = find(&records, "linked-gone");
+    let gone = find_exact(&records, &root.join("linked-gone"));
     assert_eq!(gone.classification, WorktreeClassification::Prunable);
     assert_eq!(gone.size_bytes, 0, "prunable checkout no longer exists");
     assert!(
         gone.prunable_residue_bytes > 0,
         "stale admin residue under .git/worktrees must be reported separately, got {}",
         gone.prunable_residue_bytes
+    );
+    assert!(
+        gone.prunable_residue_complete,
+        "matched admin residue measurement is complete"
+    );
+}
+
+#[test]
+fn prunable_with_overflow_admin_gitdir_reports_residue_incomplete() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = fixture_root(tmp.path(), "roots");
+    let repo = init_repo(&root, "repo");
+    let prunable = add_linked_worktree(
+        &root,
+        &repo,
+        &LinkedSpec {
+            dir_name: "linked-gonepad",
+            branch: "f-gonepad",
+            commit: CommitSpec {
+                name: "y.txt",
+                content: "y\n",
+                message: "y",
+            },
+        },
+    );
+    std::fs::remove_dir_all(&prunable).expect("remove worktree dir");
+    // LF-pad the admin `gitdir` pointer past the 1 MiB read bound
+    // (Git still lists the missing checkout as prunable at this
+    // size): the admin target becomes unknown, so the residue size
+    // is unknown — incomplete, never a complete zero. The checked-out
+    // size stays a complete zero, separately from residue completeness.
+    let worktrees_dir = repo.join(".git").join("worktrees");
+    let admin = std::fs::read_dir(&worktrees_dir)
+        .expect("admin worktrees dir")
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .expect("one admin dir");
+    let gitdir = admin.join("gitdir");
+    let first_line = std::fs::read_to_string(&gitdir).expect("admin gitdir");
+    let first_line = first_line.lines().next().expect("gitdir first line");
+    let mut padded = format!("{first_line}\n");
+    while padded.len() < 1024 * 1024 + 32 {
+        padded.push('\n');
+    }
+    std::fs::write(&gitdir, padded).expect("pad admin gitdir past bound");
+
+    let records = discover(&[&root]);
+    let gone = find_exact(&records, &prunable);
+    assert_eq!(gone.classification, WorktreeClassification::Prunable);
+    assert_eq!(gone.size_bytes, 0, "prunable checkout no longer exists");
+    assert!(
+        gone.size_complete,
+        "checked-out zero is complete, separate from residue completeness"
+    );
+    assert_eq!(
+        gone.prunable_residue_bytes, 0,
+        "unmatched unknown admin contributes no measured residue bytes"
+    );
+    assert!(
+        !gone.prunable_residue_complete,
+        "unknown-target admin residue must report incomplete, not a complete zero"
     );
 }
 
@@ -51,14 +116,14 @@ fn bare_repository_and_broken_gitdir_classify() {
     );
 
     let records = discover(&[&root]);
-    let bare = find(&records, "bare.git");
+    let bare = find_exact(&records, &root.join("bare.git"));
     assert_eq!(bare.classification, WorktreeClassification::Bare);
     assert_eq!(
         bare.size_bytes, 0,
         "bare object store is never reclaimable size"
     );
     assert_eq!(
-        find(&records, "broken-one").classification,
+        find_exact(&records, &broken).classification,
         WorktreeClassification::Broken
     );
 }
@@ -96,7 +161,7 @@ fn lock_reason_with_newline_classifies_locked_not_prunable() {
     );
     let records = discover(&[&root]);
     assert_eq!(
-        find(&records, "linked-locknl").classification,
+        find_exact(&records, &linked).classification,
         WorktreeClassification::Locked
     );
 }
@@ -122,7 +187,7 @@ fn oversized_dotgit_file_classifies_broken_promptly() {
     let started = std::time::Instant::now();
     let records = discover(&[&root]);
     assert_eq!(
-        find(&records, "huge").classification,
+        find_exact(&records, &root.join("huge")).classification,
         WorktreeClassification::Broken
     );
     assert!(

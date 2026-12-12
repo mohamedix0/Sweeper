@@ -299,6 +299,7 @@ fn contract_exposes_git_worktree_discovery_surface() {
         "async discoverGitWorktrees()",
         "WorktreeClassificationDto",
         "prunableResidueBytes",
+        "prunableResidueComplete",
         "reasonCodes",
         "gitWorktreeRoots",
     ] {
@@ -313,6 +314,7 @@ fn contract_exposes_git_worktree_discovery_surface() {
         size_bytes: crate::U64String(42),
         prunable_residue_bytes: crate::U64String(0),
         size_complete: false,
+        prunable_residue_complete: false,
     };
     let value = serde_json::to_value(&dto).unwrap();
     assert_eq!(value["classification"], serde_json::json!("safeMerged"));

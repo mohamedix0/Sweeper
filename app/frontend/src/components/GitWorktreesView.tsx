@@ -53,7 +53,7 @@ function WorktreeRow(props: { record: WorktreeRecord }) {
       <td>{classificationLabel(record.classification)}</td>
       <td>{record.reasonCodes.join(', ')}</td>
       <td>{sizeText(record.sizeBytes, record.sizeComplete)}</td>
-      <td>{sizeText(record.prunableResidueBytes, record.sizeComplete)}</td>
+      <td>{sizeText(record.prunableResidueBytes, record.prunableResidueComplete)}</td>
     </tr>
   );
 }

@@ -112,11 +112,13 @@ impl GitRunner {
     /// defined only in a submodule's own config. Submodules are
     /// enumerated from index gitlinks (`ls-files --stage`, which lists
     /// exactly the entries status recurses into; the stream is filtered
-    /// to gitlinks as it arrives so ordinary entries never consume the
-    /// evidence budget) and their configs are read with
-    /// `git config --get-regexp` — queries that execute no driver.
-    /// `None` when enumeration anywhere cannot be proven complete
-    /// (status is then refused, fail-closed).
+    /// per record as it arrives so ordinary entries never consume the
+    /// gitlink evidence budget, wherever reads split them) and their
+    /// configs are read with `git config --get-regexp` — queries that
+    /// execute no driver. The 256-repository cap is enforced DURING
+    /// enumeration, at enqueue time, before further candidates are
+    /// resolved. `None` when enumeration anywhere cannot be proven
+    /// complete (status is then refused, fail-closed).
     fn filter_driver_names(&self, cwd: &Path, safe_directory: &[&Path]) -> Option<Vec<String>> {
         let enumeration = DriverEnumeration::new(self, safe_directory, cwd.to_path_buf());
         enumeration.enumerate()
@@ -334,17 +336,27 @@ impl<'a> DriverEnumeration<'a> {
     fn enqueue_candidate(&mut self, repo: &Path, rel: &str) -> Option<()> {
         let candidate = submodule_candidate(repo, rel)?;
         if let Some(candidate) = candidate {
-            self.enqueue_unique(candidate);
+            self.enqueue_unique(candidate)?;
         }
         Some(())
     }
 
-    fn enqueue_unique(&mut self, candidate: PathBuf) {
+    /// Queue one unique candidate. The repository cap is enforced
+    /// HERE, during enumeration: a new unique candidate at the cap
+    /// refuses (`None`) before any further candidate is resolved or
+    /// queued, so thousands of gitlinks cannot spend unbounded
+    /// duplicate-scan CPU before the refusal. A duplicate consumes
+    /// no slot and returns early.
+    fn enqueue_unique(&mut self, candidate: PathBuf) -> Option<()> {
         if self.is_seen(&candidate) {
-            return;
+            return Some(());
+        }
+        if self.seen.len() >= MAX_SUBMODULE_REPOS {
+            return None;
         }
         self.seen.push(candidate.clone());
         self.queue.push(candidate);
+        Some(())
     }
 
     fn is_seen(&self, candidate: &Path) -> bool {
@@ -468,16 +480,21 @@ fn add_neutralized_config(cmd: &mut Command) {
 const FILTER_DRIVER_RE: &str = r"^filter\..*\.(clean|smudge|process)$";
 
 /// Bound on repositories (superproject + submodules) whose filter
-/// drivers are enumerated before `status` may run.
+/// drivers are enumerated before `status` may run. Enforced at
+/// enqueue time during enumeration (see `enqueue_unique`), so the
+/// refusal is prompt however many gitlinks an index contains.
 const MAX_SUBMODULE_REPOS: usize = 256;
 
 /// Stream-filter `ls-files --stage -z --full-name` output
-/// (`<mode> <oid> <stage>\t<path>\0` entries): ordinary entries are
-/// discarded as their terminating NUL arrives, only mode `160000`
-/// gitlink paths are retained. Kept bytes are bounded by `cap` — past
-/// it the overflow flag refuses the enumeration — and the pending
-/// partial entry is likewise bounded, so neither output size nor a
-/// single huge path can grow memory without limit.
+/// (`<mode> <oid> <stage>\t<path>\0` entries), accounted per record:
+/// ordinary entries are identified by their mode and discarded
+/// through their terminating NUL without ever charging the kept
+/// budget — wherever a read splits them — and only mode `160000`
+/// gitlink paths are retained. Kept gitlink bytes are bounded by
+/// `cap` — past it the overflow flag refuses the enumeration — and a
+/// retained gitlink record cannot grow past the cap either, so
+/// neither output size nor a single huge path can grow memory
+/// without limit. EOF mid-record is fail-closed overflow.
 fn read_gitlink_entries(pipe: &mut impl Read, cap: usize) -> (Vec<String>, bool) {
     let mut state = GitlinkFilter::new(cap);
     let mut chunk = [0u8; 8192];
@@ -500,14 +517,23 @@ fn read_gitlink_entries(pipe: &mut impl Read, cap: usize) -> (Vec<String>, bool)
     state.finish()
 }
 
-/// Incremental gitlink filter state: completed entries are judged at
-/// their NUL; `pending` holds only the current partial entry.
+/// Incremental gitlink filter state, accounted PER RECORD: a record
+/// is assembled across chunk boundaries, its mode is identified from
+/// the first token, and only gitlink-record bytes count toward the
+/// kept budget. Ordinary records are discarded through their NUL
+/// without being retained or charged, however long they are or
+/// wherever a read happens to split them; gitlink records are
+/// retained only up to the cap. EOF mid-record (pending gitlink bytes
+/// or a discarded ordinary record with no terminating NUL) is
+/// fail-closed overflow, never a retained partial record.
 struct GitlinkFilter {
     paths: Vec<String>,
     pending: Vec<u8>,
     kept_bytes: usize,
     cap: usize,
     overflow: bool,
+    decided: bool,
+    discarding: bool,
 }
 
 impl GitlinkFilter {
@@ -518,24 +544,102 @@ impl GitlinkFilter {
             kept_bytes: 0,
             cap,
             overflow: false,
+            decided: false,
+            discarding: false,
         }
     }
 
     fn push_bytes(&mut self, bytes: &[u8]) {
-        self.pending.extend_from_slice(bytes);
-        self.drain_entries();
-        if self.pending.len() > self.cap {
-            self.overflow = true;
-            self.pending.clear();
+        let mut rest = bytes;
+        while !rest.is_empty() && !self.overflow {
+            let used = self.consume(rest);
+            rest = &rest[used..];
         }
     }
 
-    fn drain_entries(&mut self) {
-        while let Some(end) = self.pending.iter().position(|b| *b == 0) {
-            let entry: Vec<u8> = self.pending.drain(..end).collect();
-            self.pending.drain(..1);
-            self.record_entry(&entry);
+    /// Consume one segment of the current record; returns how many
+    /// input bytes were used.
+    fn consume(&mut self, bytes: &[u8]) -> usize {
+        if self.discarding {
+            return self.consume_discarding(bytes);
         }
+        if self.decided {
+            return self.consume_gitlink(bytes);
+        }
+        self.consume_undecided(bytes)
+    }
+
+    /// Until the mode token ends (space within the first bytes, a
+    /// NUL, or more than six mode bytes) at most a handful of bytes
+    /// are retained, so an ordinary record's length can never grow
+    /// this buffer or charge the gitlink budget.
+    fn consume_undecided(&mut self, bytes: &[u8]) -> usize {
+        let byte = bytes[0];
+        if byte == 0 {
+            self.complete_record();
+        } else {
+            self.pending.push(byte);
+            self.update_mode_decision();
+        }
+        1
+    }
+
+    fn update_mode_decision(&mut self) {
+        if self.pending.last() == Some(&b' ') {
+            self.decided = self.is_gitlink_mode_prefix();
+            if !self.decided {
+                self.start_discarding();
+            }
+        } else if self.pending.len() > 6 {
+            self.start_discarding();
+        }
+    }
+
+    fn is_gitlink_mode_prefix(&self) -> bool {
+        let mode_len = self.pending.len() - 1;
+        self.pending[..mode_len] == *b"160000"
+    }
+
+    fn start_discarding(&mut self) {
+        self.pending.clear();
+        self.decided = false;
+        self.discarding = true;
+    }
+
+    fn consume_discarding(&mut self, bytes: &[u8]) -> usize {
+        match bytes.iter().position(|b| *b == 0) {
+            Some(end) => {
+                self.reset_record();
+                end + 1
+            }
+            None => bytes.len(),
+        }
+    }
+
+    fn consume_gitlink(&mut self, bytes: &[u8]) -> usize {
+        let take = bytes.iter().position(|b| *b == 0).unwrap_or(bytes.len());
+        self.pending.extend_from_slice(&bytes[..take]);
+        if self.pending.len() > self.cap {
+            self.overflow = true;
+            self.start_discarding();
+            return take;
+        }
+        if take < bytes.len() {
+            self.complete_record();
+            return take + 1;
+        }
+        bytes.len()
+    }
+
+    fn complete_record(&mut self) {
+        let entry = std::mem::take(&mut self.pending);
+        self.reset_record();
+        self.record_entry(&entry);
+    }
+
+    fn reset_record(&mut self) {
+        self.decided = false;
+        self.discarding = false;
     }
 
     fn record_entry(&mut self, entry: &[u8]) {
@@ -551,9 +655,8 @@ impl GitlinkFilter {
     }
 
     fn finish(mut self) -> (Vec<String>, bool) {
-        if !self.pending.is_empty() {
-            let entry = std::mem::take(&mut self.pending);
-            self.record_entry(&entry);
+        if self.discarding || !self.pending.is_empty() {
+            self.overflow = true;
         }
         (self.paths, self.overflow)
     }
@@ -863,6 +966,101 @@ mod tests {
         assert_eq!(read_gitlink_entries(&mut empty, 4096), (Vec::new(), false));
     }
 
+    struct SplitReader {
+        data: Vec<u8>,
+        split_at: usize,
+        offset: usize,
+    }
+
+    impl std::io::Read for SplitReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.offset >= self.data.len() {
+                return Ok(0);
+            }
+            let end_limit = if self.offset < self.split_at {
+                self.split_at.min(self.data.len())
+            } else {
+                self.data.len()
+            };
+            let n = (end_limit - self.offset).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.offset..self.offset + n]);
+            self.offset += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn gitlink_filter_ordinary_record_split_across_reads_never_overflows_budget() {
+        // 512-byte cap: a long ordinary record (613 bytes) followed by a
+        // short gitlink must keep the gitlink whether the stream arrives
+        // in one read or is split 551 bytes into the ordinary record.
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"100644 abc123 0\t");
+        raw.extend(std::iter::repeat_n(b'x', 600));
+        raw.push(0);
+        raw.extend_from_slice(b"160000 def456 0\tsub\0");
+        let mut cursor = std::io::Cursor::new(&raw);
+        assert_eq!(
+            read_gitlink_entries(&mut cursor, 512),
+            (vec!["sub".to_string()], false),
+            "single-read placement must keep the gitlink"
+        );
+        let mut split = SplitReader {
+            data: raw,
+            split_at: 551,
+            offset: 0,
+        };
+        assert_eq!(
+            read_gitlink_entries(&mut split, 512),
+            (vec!["sub".to_string()], false),
+            "split-read placement must keep the gitlink"
+        );
+    }
+
+    #[test]
+    fn gitlink_filter_eof_mid_record_is_fail_closed() {
+        let mut eof_gitlink = std::io::Cursor::new(&b"160000 def456 0\tpartial"[..]);
+        let (paths, overflow) = read_gitlink_entries(&mut eof_gitlink, 512);
+        assert!(overflow, "EOF mid-gitlink-record must fail closed");
+        assert!(paths.is_empty(), "partial record must not be retained");
+        let mut ordinary = Vec::new();
+        ordinary.extend_from_slice(b"100644 abc123 0\t");
+        ordinary.extend(std::iter::repeat_n(b'x', 600));
+        let mut eof_ordinary = std::io::Cursor::new(&ordinary[..]);
+        let (_paths, overflow) = read_gitlink_entries(&mut eof_ordinary, 512);
+        assert!(overflow, "EOF mid-ordinary-record must fail closed");
+    }
+
+    #[test]
+    fn enqueue_candidate_refuses_at_repo_cap_during_enumeration() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        std::fs::create_dir_all(repo.join("sub-a").join(".git")).expect("sub-a gitdir");
+        std::fs::create_dir_all(repo.join("sub-b").join(".git")).expect("sub-b gitdir");
+        let runner = GitRunner::new(&GitInspectionConfig::default());
+        let safe = [repo];
+        let mut enumeration = DriverEnumeration::new(&runner, &safe, repo.to_path_buf());
+        // Fill the seen set to the cap with the repo itself first seen.
+        enumeration.seen = (0..MAX_SUBMODULE_REPOS)
+            .map(|i| repo.join(format!("filler-{i}")))
+            .collect();
+        enumeration.seen[0] = repo.join("sub-a");
+        // A duplicate consumes no slot even at the cap.
+        assert_eq!(
+            enumeration.enqueue_candidate(repo, "sub-a"),
+            Some(()),
+            "duplicate candidate must return early"
+        );
+        // A new unique candidate at the cap is refused during
+        // enumeration, before it is resolved/queued further.
+        assert_eq!(
+            enumeration.enqueue_candidate(repo, "sub-b"),
+            None,
+            "new unique candidate past the cap must refuse promptly"
+        );
+        assert_eq!(enumeration.seen.len(), MAX_SUBMODULE_REPOS);
+    }
+
     #[test]
     fn gitlink_filter_kept_budget_bounds_only_gitlink_evidence() {
         // Ordinary entries never count against the kept budget, however
@@ -970,6 +1168,67 @@ mod tests {
             Some(vec!["sub".to_string()]),
             "ordinary index entries must not consume the gitlink budget"
         );
+    }
+
+    #[test]
+    fn enumeration_over_repo_cap_refuses_status_promptly() {
+        // More initialized sibling submodule gitlinks than the
+        // 256-repository cap: enumeration refuses DURING enqueue
+        // (bounded work, no status run), never after resolving and
+        // queueing every candidate.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        fixture_git(repo, &["init", "-q", "-b", "main", "."]);
+        assert!(repo.join(".git").exists(), "init must select this repo");
+        std::fs::write(repo.join("tracked.txt"), "base\n").expect("tracked");
+        fixture_git(repo, &["add", "."]);
+        fixture_git(
+            repo,
+            &[
+                "-c",
+                "user.email=tests@example.invalid",
+                "-c",
+                "user.name=Sweeper Tests",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        let head = {
+            let out = fixture_git_command(repo, &["rev-parse", "HEAD"])
+                .output()
+                .expect("rev-parse HEAD");
+            assert!(out.status.success(), "rev-parse HEAD must succeed");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        for i in 0..(MAX_SUBMODULE_REPOS + 4) {
+            let name = format!("sub{i:03}");
+            std::fs::create_dir_all(repo.join(&name).join(".git")).expect("sub gitdir");
+            fixture_git(
+                repo,
+                &[
+                    "update-index",
+                    "--add",
+                    "--cacheinfo",
+                    &format!("160000,{head},{name}"),
+                ],
+            );
+        }
+        let runner = GitRunner::new(&GitInspectionConfig::default());
+        let started = Instant::now();
+        assert_eq!(
+            runner.filter_driver_names(repo, &[repo]),
+            None,
+            "enumeration past the repo cap must refuse"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "cap refusal must be prompt, took {:?}",
+            started.elapsed()
+        );
+        let out = runner.run(repo, &[repo], &["status", "--porcelain"]);
+        assert_eq!(out.status, None, "status must not run past the cap");
     }
 
     #[test]

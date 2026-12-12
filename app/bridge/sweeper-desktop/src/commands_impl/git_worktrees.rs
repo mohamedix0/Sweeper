@@ -62,6 +62,7 @@ fn worktree_dto(record: &sweeper_core::git_worktrees::WorktreeRecord) -> Worktre
         size_bytes: U64String(record.size_bytes),
         prunable_residue_bytes: U64String(record.prunable_residue_bytes),
         size_complete: record.size_complete,
+        prunable_residue_complete: record.prunable_residue_complete,
     }
 }
 

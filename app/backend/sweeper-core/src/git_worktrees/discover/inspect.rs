@@ -66,16 +66,34 @@ fn inspect_bare_repository(
 }
 
 pub(super) fn broken_record(candidate: &Path) -> WorktreeRecord {
-    let measured = measure_size(candidate);
+    candidate_record(
+        candidate,
+        WorktreeClassification::Broken,
+        "broken_gitdir",
+        measure_size(candidate),
+    )
+}
+
+/// Single-source constructor for candidate-only records (broken,
+/// bare, and inspected-failure candidates all describe the candidate
+/// itself as its own repository/worktree, with no branch and no
+/// prunable residue): every field is set here exactly once.
+fn candidate_record(
+    candidate: &Path,
+    classification: WorktreeClassification,
+    reason_code: &str,
+    measured: SizeMeasure,
+) -> WorktreeRecord {
     WorktreeRecord {
         repository_path: display(candidate),
         worktree_path: display(candidate),
         branch: None,
-        classification: WorktreeClassification::Broken,
-        reason_codes: vec!["broken_gitdir".to_string()],
+        classification,
+        reason_codes: vec![reason_code.to_string()],
         size_bytes: measured.bytes,
         prunable_residue_bytes: 0,
         size_complete: measured.complete,
+        prunable_residue_complete: true,
     }
 }
 
@@ -103,29 +121,19 @@ fn failure_record(candidate: &Path, failure: InspectFailure) -> WorktreeRecord {
             complete: false,
         }
     };
-    WorktreeRecord {
-        repository_path: display(candidate),
-        worktree_path: display(candidate),
-        branch: None,
-        classification,
-        reason_codes: vec![code.to_string()],
-        size_bytes: measured.bytes,
-        prunable_residue_bytes: 0,
-        size_complete: measured.complete,
-    }
+    candidate_record(candidate, classification, code, measured)
 }
 
 fn bare_record(candidate: &Path) -> WorktreeRecord {
-    WorktreeRecord {
-        repository_path: display(candidate),
-        worktree_path: display(candidate),
-        branch: None,
-        classification: WorktreeClassification::Bare,
-        reason_codes: vec!["bare_repository".to_string()],
-        size_bytes: 0,
-        prunable_residue_bytes: 0,
-        size_complete: true,
-    }
+    candidate_record(
+        candidate,
+        WorktreeClassification::Bare,
+        "bare_repository",
+        SizeMeasure {
+            bytes: 0,
+            complete: true,
+        },
+    )
 }
 
 /// `rev-parse --path-format=absolute --git-common-dir --absolute-git-dir

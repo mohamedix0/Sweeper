@@ -66,12 +66,20 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 /// Run one fixture git command with the shared test identity.
+/// Signing is disabled on the command line (`-c` outranks every
+/// config file): a developer machine whose global config sets
+/// `commit.gpgsign=true` with an unavailable signer must not fail
+/// fixture commits, cherry-picks, or amends before discovery runs.
 pub fn git_with_test_identity(dir: &Path, args: &[&str]) {
     let mut full: Vec<&str> = vec![
         "-c",
         "user.email=tests@example.invalid",
         "-c",
         "user.name=Sweeper Tests",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "tag.gpgsign=false",
     ];
     full.extend_from_slice(args);
     git(dir, &full);
@@ -179,26 +187,48 @@ pub fn discover_with_config(
     discover_worktrees_in_roots(&root_strs, config).worktrees
 }
 
-pub fn find<'a>(
+/// Lexical canonical key for exact path comparison: extended-length
+/// prefix stripped, `.`/`..` collapsed lexically, separators and
+/// case normalized (Windows semantics). No filesystem access, so it
+/// also works for prunable records whose checkout no longer exists.
+fn path_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let raw = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut parts: Vec<&str> = Vec::new();
+    for segment in raw.split(['\\', '/']) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    parts.join("/").to_ascii_lowercase()
+}
+
+/// The ONLY record whose worktree path equals `expected` exactly
+/// (normalized lexical equality — never a substring: a temp root
+/// containing `sub-tests` must not make every record match `sub`).
+/// Panics unless exactly one record matches.
+pub fn find_exact<'a>(
     records: &'a [sweeper_core::git_worktrees::WorktreeRecord],
-    path_fragment: &str,
+    expected: &Path,
 ) -> &'a sweeper_core::git_worktrees::WorktreeRecord {
-    records
+    let key = path_key(expected);
+    let mut matches = records
         .iter()
-        .find(|r| {
-            r.worktree_path
-                .to_ascii_lowercase()
-                .contains(&path_fragment.to_ascii_lowercase())
-        })
-        .unwrap_or_else(|| {
-            panic!(
-                "no record for {path_fragment:?}; got {:?}",
-                records
-                    .iter()
-                    .map(|r| (&r.worktree_path, &r.classification))
-                    .collect::<Vec<_>>()
-            )
-        })
+        .filter(|r| path_key(Path::new(&r.worktree_path)) == key);
+    match (matches.next(), matches.next()) {
+        (Some(one), None) => one,
+        _ => panic!(
+            "expected exactly one record for {expected:?}; got {:?}",
+            records
+                .iter()
+                .map(|r| (&r.worktree_path, &r.classification))
+                .collect::<Vec<_>>()
+        ),
+    }
 }
 
 /// `tee` identity command leaving a canary file whenever Git runs it.
@@ -461,6 +491,10 @@ pub fn cherry_pick_range_with_fixed_date(repo: &Path) {
             "user.email=tests@example.invalid",
             "-c",
             "user.name=Sweeper Tests",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "tag.gpgsign=false",
             "cherry-pick",
             "main..feat-many",
         ],
