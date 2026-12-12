@@ -34,6 +34,7 @@ function discoveryFixture(): WorktreeDiscovery {
         reasonCodes: ['main_worktree'],
         sizeBytes: '4096',
         prunableResidueBytes: '0',
+        sizeComplete: true,
       },
       {
         repositoryPath: REPO_PATH,
@@ -43,6 +44,7 @@ function discoveryFixture(): WorktreeDiscovery {
         reasonCodes: ['branch_merged_into_default'],
         sizeBytes: '1234',
         prunableResidueBytes: '0',
+        sizeComplete: false,
       },
     ],
     warnings: [],
@@ -71,6 +73,7 @@ describe('GitWorktreesView', () => {
     expect(screen.getByText(/Safe Merged/i)).toBeInTheDocument();
     expect(screen.getByText(/branch_merged_into_default/)).toBeInTheDocument();
     expect(screen.getByText(/1\.2 KB/)).toBeInTheDocument();
+    expect(screen.getAllByText(/partial/i).length).toBeGreaterThan(0);
     expect(screen.getByText('Main')).toBeInTheDocument();
   });
 
@@ -111,5 +114,53 @@ describe('GitWorktreesView', () => {
 
     expect(await screen.findByText(/protected/i)).toBeInTheDocument();
     expect(screen.queryByText('C:\\Windows')).not.toBeInTheDocument();
+  });
+
+  it('publishes saved roots to the App-level onSaved callback', async () => {
+    const user = userEvent.setup();
+    const onSaved = vi.fn();
+    render(<GitWorktreesView client={stubClient()} onSaved={onSaved} />);
+    await screen.findByText(ROOT_PATH);
+
+    await user.type(screen.getByLabelText(/new worktree root/i), 'D:\\sandbox\\code');
+    await user.click(screen.getByRole('button', { name: /add root/i }));
+
+    await waitFor(() => expect(onSaved).toHaveBeenCalled());
+    expect(onSaved.mock.calls[0][0].gitWorktreeRoots).toContain('D:\\sandbox\\code');
+  });
+
+  it('keeps Add disabled until settings load and offers a retry', async () => {
+    const user = userEvent.setup();
+    const getSettings = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('load failed'))
+      .mockResolvedValue(baseSettings());
+    render(<GitWorktreesView client={stubClient({ getSettings })} />);
+
+    await user.type(screen.getByLabelText(/new worktree root/i), 'D:\\sandbox\\code');
+    expect(screen.getByRole('button', { name: /add root/i })).toBeDisabled();
+    await user.click(await screen.findByRole('button', { name: /retry loading settings/i }));
+    await screen.findByText(ROOT_PATH);
+    expect(screen.getByRole('button', { name: /add root/i })).toBeEnabled();
+  });
+
+  it('retains the draft and shows the warning when the saved root is dropped', async () => {
+    const user = userEvent.setup();
+    const client = stubClient({
+      updateSettings: vi.fn(async (s: Settings) => ({
+        ...s,
+        gitWorktreeRoots: [ROOT_PATH],
+        warnings: ['git_worktree_roots dropped: path does not exist'],
+      })),
+    });
+    render(<GitWorktreesView client={client} />);
+    await screen.findByText(ROOT_PATH);
+
+    const input = screen.getByLabelText(/new worktree root/i);
+    await user.type(input, 'D:\\sandbox\\gone');
+    await user.click(screen.getByRole('button', { name: /add root/i }));
+
+    expect(await screen.findByText(/git_worktree_roots dropped/)).toBeInTheDocument();
+    expect(input).toHaveValue('D:\\sandbox\\gone');
   });
 });

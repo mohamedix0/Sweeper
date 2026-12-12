@@ -27,15 +27,38 @@ fn allow_git() -> bool {
         .unwrap_or(false)
 }
 
+/// Inherited Git repository-location overrides that must never leak
+/// into fixture commands: `current_dir` alone does not isolate them
+/// (a stray `GIT_DIR` would redirect init/add/commit into another
+/// repository and mutate its HEAD/index).
+const GIT_LOCATION_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES",
+];
+
+fn git_command(dir: &Path, args: &[&str]) -> Command {
+    let mut cmd = Command::new("git");
+    for var in GIT_LOCATION_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.current_dir(dir).args(args);
+    cmd
+}
+
 fn git(dir: &Path, args: &[&str]) -> String {
     // Pin autocrlf off in SETUP so checkouts match the hardened runner's
     // neutral config (the machine-global autocrlf=true would otherwise
     // make every checkout look dirty to a config-free status).
     let mut full: Vec<&str> = vec!["-c", "core.autocrlf=false"];
     full.extend_from_slice(args);
-    let out = Command::new("git")
-        .args(&full)
-        .current_dir(dir)
+    let out = git_command(dir, &full)
         .output()
         .expect("spawn git in test setup");
     assert!(
@@ -120,6 +143,10 @@ fn init_repo(root: &Path, name: &str) -> PathBuf {
     let repo = root.join(name);
     std::fs::create_dir_all(&repo).expect("mkdir repo");
     git(&repo, &["init", "-q", "-b", "main", "."]);
+    assert!(
+        repo.join(".git").exists(),
+        "fixture init must select the fixture repository"
+    );
     commit_file(
         &repo,
         &CommitSpec {
@@ -132,11 +159,18 @@ fn init_repo(root: &Path, name: &str) -> PathBuf {
 }
 
 fn discover(roots: &[&Path]) -> Vec<sweeper_core::git_worktrees::WorktreeRecord> {
+    discover_with_config(roots, &GitInspectionConfig::default())
+}
+
+fn discover_with_config(
+    roots: &[&Path],
+    config: &GitInspectionConfig,
+) -> Vec<sweeper_core::git_worktrees::WorktreeRecord> {
     let root_strs: Vec<String> = roots
         .iter()
         .map(|r| r.to_string_lossy().into_owned())
         .collect();
-    discover_worktrees_in_roots(&root_strs, &GitInspectionConfig::default()).worktrees
+    discover_worktrees_in_roots(&root_strs, config).worktrees
 }
 
 fn find<'a>(
@@ -616,6 +650,302 @@ fn hostile_repo_config_does_not_execute_fsmonitor_or_pager() {
     assert!(
         !canary.exists(),
         "read-only inspection must never execute repository-controlled fsmonitor/pager/hooks"
+    );
+}
+
+#[test]
+fn bare_candidate_cap_applies_to_sibling_bare_repositories() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    // 1,030 sibling bare-looking gitdirs: the 1,024 candidate cap must
+    // stop the walk exactly like it does for ordinary .git markers.
+    // Each also carries a broken `.git` file so inspection resolves it
+    // without spawning Git per candidate (the collection path under
+    // test is the bare-layout nomination either way).
+    for i in 0..1030 {
+        let bare = root.join(format!("bare-{i:04}"));
+        std::fs::create_dir_all(bare.join("objects")).expect("objects");
+        std::fs::create_dir_all(bare.join("refs")).expect("refs");
+        std::fs::write(bare.join("HEAD"), "ref: refs/heads/main\n").expect("HEAD");
+        std::fs::write(
+            bare.join(".git"),
+            format!("gitdir: {}\n", root.join("missing-gitdir").display()),
+        )
+        .expect(".git file");
+    }
+    let records = discover(&[&root]);
+    assert_eq!(
+        records.len(),
+        1024,
+        "bare candidates must stop at the candidate cap"
+    );
+}
+
+#[test]
+fn bare_only_root_enumerates_linked_worktrees_outside_roots() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let seed_root = canonical_stripped(tmp.path()).join("seed");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    let outside = canonical_stripped(tmp.path()).join("outside");
+    for d in [&seed_root, &root, &outside] {
+        std::fs::create_dir_all(d).expect("mkdir");
+    }
+    let seed = init_repo(&seed_root, "seed");
+    let bare = root.join("bare.git");
+    git(
+        &root,
+        &["clone", "-q", "--bare", seed.to_str().unwrap(), "bare.git"],
+    );
+    let linked = outside.join("linked-from-bare");
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "from-bare",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let records = discover(&[&root]);
+    assert_eq!(
+        find(&records, "bare.git").classification,
+        WorktreeClassification::Bare
+    );
+    let linked_rec = find(&records, "linked-from-bare");
+    assert_eq!(linked_rec.branch.as_deref(), Some("from-bare"));
+}
+
+#[test]
+fn default_branch_is_independent_of_main_worktree_checkout() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    let repo = init_repo(&root, "repo");
+    // Feature tip F: one commit ahead of main, never merged into main.
+    git(&repo, &["checkout", "-q", "-b", "feature"]);
+    commit_file(
+        &repo,
+        &CommitSpec {
+            name: "feat.txt",
+            content: "feat\n",
+            message: "feat tip",
+        },
+    );
+    // Linked worktree at the same tip F on its own branch, while the
+    // main worktree stays checked out on `feature`.
+    let linked = root.join("linked-same-tip");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feature-copy",
+            linked.to_str().unwrap(),
+            "feature",
+        ],
+    );
+    let records = discover(&[&root]);
+    let linked_rec = find(&records, "linked-same-tip");
+    assert_ne!(
+        linked_rec.classification,
+        WorktreeClassification::SafeMerged,
+        "a tip merely equal to the main worktree's checkout is not merged into the default branch: {:?}",
+        linked_rec.reason_codes
+    );
+    assert_eq!(linked_rec.classification, WorktreeClassification::Uncertain);
+}
+
+#[test]
+fn lock_reason_with_newline_classifies_locked_not_prunable() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    let repo = init_repo(&root, "repo");
+    let linked = add_linked_worktree(
+        &root,
+        &repo,
+        &LinkedSpec {
+            dir_name: "linked-locknl",
+            branch: "f-locknl",
+            commit: CommitSpec {
+                name: "x.txt",
+                content: "x\n",
+                message: "x",
+            },
+        },
+    );
+    git(
+        &repo,
+        &[
+            "worktree",
+            "lock",
+            "--reason",
+            "maintenance\nprunable injected",
+            linked.to_str().unwrap(),
+        ],
+    );
+    let records = discover(&[&root]);
+    assert_eq!(
+        find(&records, "linked-locknl").classification,
+        WorktreeClassification::Locked
+    );
+}
+
+#[test]
+fn filter_clean_driver_canary_never_executes_during_discovery() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    let repo = init_repo(&root, "repo");
+    commit_file(
+        &repo,
+        &CommitSpec {
+            name: ".gitattributes",
+            content: "*.txt filter=evil\n",
+            message: "attributes",
+        },
+    );
+    let linked = add_linked_worktree(
+        &root,
+        &repo,
+        &LinkedSpec {
+            dir_name: "linked-filter",
+            branch: "f-filter",
+            commit: CommitSpec {
+                name: "x.txt",
+                content: "x\n",
+                message: "x",
+            },
+        },
+    );
+    // A `tee` identity clean/smudge driver: passes content through
+    // unchanged but leaves a canary file whenever git invokes it. A
+    // same-size edit forces status to hash the file through the driver.
+    let canary = canonical_stripped(tmp.path()).join("filter-canary.txt");
+    let tee_cmd = format!("tee {}", canary.to_string_lossy().replace('\\', "/"));
+    git(&repo, &["config", "filter.evil.clean", &tee_cmd]);
+    git(&repo, &["config", "filter.evil.smudge", &tee_cmd]);
+    write_file(&linked.join("tracked.txt"), "xxxx\n");
+
+    let records = discover(&[&root]);
+    assert!(
+        !canary.exists(),
+        "inspection must neutralize repository-defined filter drivers"
+    );
+    assert_eq!(
+        find(&records, "linked-filter").classification,
+        WorktreeClassification::Dirty,
+        "same-size edit must still classify through neutralized status"
+    );
+}
+
+#[test]
+fn truncated_cherry_output_is_uncertain_not_likely_merged() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    let repo = init_repo(&root, "repo");
+    let _linked = add_linked_worktree(
+        &root,
+        &repo,
+        &LinkedSpec {
+            dir_name: "linked-many",
+            branch: "feat-many",
+            commit: CommitSpec {
+                name: "f00.txt",
+                content: "c0\n",
+                message: "c0",
+            },
+        },
+    );
+    for i in 1..20 {
+        commit_file(
+            &root.join("linked-many"),
+            &CommitSpec {
+                name: &format!("f{i:02}.txt"),
+                content: "v\n",
+                message: &format!("c{i}"),
+            },
+        );
+    }
+    git(&repo, &["cherry-pick", "main..feat-many"]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.email=tests@example.invalid",
+            "-c",
+            "user.name=Sweeper Tests",
+            "commit",
+            "--amend",
+            "-q",
+            "-m",
+            "many (cherry-picked)",
+        ],
+    );
+    // 512-byte capture cap: porcelain stays whole, but the 20-line
+    // `git cherry` output (860 bytes) truncates past the cap.
+    let config = GitInspectionConfig {
+        max_output_bytes: 512,
+        ..GitInspectionConfig::default()
+    };
+    let records = discover_with_config(&[&root], &config);
+    let rec = find(&records, "linked-many");
+    assert_eq!(
+        rec.classification,
+        WorktreeClassification::Uncertain,
+        "truncated cherry evidence must never round up to LikelyMerged: {:?}",
+        rec.reason_codes
+    );
+}
+
+#[test]
+fn fixture_git_commands_ignore_inherited_git_dir() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    let decoy = init_repo(&root, "decoy");
+    let decoy_head = git(&decoy, &["rev-parse", "HEAD"]);
+    std::env::set_var("GIT_DIR", decoy.join(".git"));
+    let fixture = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        init_repo(&root, "fixture-repo")
+    }));
+    std::env::remove_var("GIT_DIR");
+    let repo = fixture.expect("fixture setup must succeed despite inherited GIT_DIR");
+    assert!(
+        repo.join(".git").exists(),
+        "fixture init must create the fixture repository, not target GIT_DIR"
+    );
+    assert_eq!(
+        git(&decoy, &["rev-parse", "HEAD"]),
+        decoy_head,
+        "inherited GIT_DIR must never be written by fixture commands"
     );
 }
 

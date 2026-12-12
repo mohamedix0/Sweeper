@@ -5,12 +5,17 @@
 //! environment (inherited `GIT_*` overrides, pagers, editors, and
 //! credential helpers cannot leak in), disables repository-controlled
 //! configuration influence (`core.fsmonitor`, `core.pager`, hooks,
-//! credential helpers, attributes files), passes `safe.directory`
-//! explicitly for the exact paths being inspected, runs with
-//! `--no-optional-locks` so inspection cannot refresh the index, is
+//! credential helpers, attributes files), neutralizes repository-defined
+//! `filter.<name>.clean`/`smudge`/`process` drivers before any `status`
+//! run (a tracked `.gitattributes` can otherwise select a program from
+//! local config that status would execute while hashing), passes
+//! `safe.directory` explicitly for the exact paths being inspected, runs
+//! with `--no-optional-locks` so inspection cannot refresh the index, is
 //! bounded by a timeout (child killed on expiry) and by capped output
-//! capture, and performs no network operation by construction: only
-//! plumbing read queries are ever issued (see `discover`).
+//! capture — output past the cap is flagged `truncated` so callers treat
+//! it as incomplete evidence, never as a complete prefix — and performs
+//! no network operation by construction: only plumbing read queries are
+//! ever issued (see `discover`).
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -31,6 +36,11 @@ pub struct GitOutput {
     pub timed_out: bool,
     /// True when the executable could not be spawned at all.
     pub spawn_failed: bool,
+    /// True when stdout exceeded the capture cap and the tail was
+    /// discarded: the captured prefix is INCOMPLETE evidence and must
+    /// never be classified from (e.g. a truncated `git cherry` prefix
+    /// of all-equivalent lines is not `LikelyMerged`).
+    pub truncated: bool,
 }
 
 impl GitOutput {
@@ -66,6 +76,18 @@ impl GitRunner {
     /// plus already-validated object ids; never shell text.
     pub fn run(&self, cwd: &Path, safe_directory: &[&Path], args: &[&str]) -> GitOutput {
         let mut command = self.base_command(cwd, safe_directory);
+        // `status` hashes working-tree files through clean filters; a
+        // tracked `.gitattributes` can select a driver program defined
+        // in repository-local config. Enumerate every defined driver
+        // read-only and override each to the empty (identity) driver
+        // before status may run; if the enumeration itself cannot be
+        // proven complete, refuse to run status at all (fail closed).
+        if args.first() == Some(&"status") {
+            match self.filter_driver_names(cwd, safe_directory) {
+                Some(names) => add_filter_overrides(&mut command, &names),
+                None => return GitOutput::default(),
+            }
+        }
         command.args(args);
         match command.spawn() {
             Ok(child) => self.await_bounded(child),
@@ -73,6 +95,24 @@ impl GitRunner {
                 spawn_failed: true,
                 ..GitOutput::default()
             },
+        }
+    }
+
+    /// Names of every `filter.<name>.clean|smudge|process` driver in the
+    /// effective (global/system-sanitized) config, read via
+    /// `git config --get-regexp` — a query that executes no driver.
+    /// `None` when the enumeration cannot be proven complete.
+    fn filter_driver_names(&self, cwd: &Path, safe_directory: &[&Path]) -> Option<Vec<String>> {
+        let mut command = self.base_command(cwd, safe_directory);
+        command.args(["config", "-z", "--get-regexp", FILTER_DRIVER_RE]);
+        let out = self.await_bounded(command.spawn().ok()?);
+        if out.spawn_failed || out.timed_out || out.truncated {
+            return None;
+        }
+        match out.status {
+            Some(0) => Some(parse_filter_driver_names(&out.stdout)),
+            Some(1) => Some(Vec::new()), // exit 1: no matching config keys.
+            _ => None,
         }
     }
 
@@ -136,12 +176,14 @@ impl GitRunner {
         });
         let deadline = Instant::now() + self.timeout;
         let (status, timed_out) = self.wait_until(&mut child, deadline);
+        let (stdout, truncated) = join_capped(stdout_thread);
         GitOutput {
             status,
-            stdout: join_capped(stdout_thread),
-            stderr: join_capped(stderr_thread),
+            stdout,
+            stderr: join_capped(stderr_thread).0,
             timed_out,
             spawn_failed: false,
+            truncated,
         }
     }
 
@@ -166,9 +208,11 @@ impl GitRunner {
 }
 
 /// Drain a pipe to EOF keeping at most `cap` bytes (excess is read and
-/// discarded so the child never blocks on a full pipe).
-fn read_capped(pipe: &mut impl Read, cap: usize) -> Vec<u8> {
+/// discarded so the child never blocks on a full pipe). Returns the kept
+/// prefix and whether anything was discarded (truncated evidence).
+fn read_capped(pipe: &mut impl Read, cap: usize) -> (Vec<u8>, bool) {
     let mut buf = Vec::new();
+    let mut truncated = false;
     let mut chunk = [0u8; 8192];
     loop {
         match pipe.read(&mut chunk) {
@@ -176,17 +220,77 @@ fn read_capped(pipe: &mut impl Read, cap: usize) -> Vec<u8> {
             Ok(n) => {
                 if buf.len() < cap {
                     let keep = (cap - buf.len()).min(n);
+                    truncated |= keep < n;
                     buf.extend_from_slice(&chunk[..keep]);
+                } else {
+                    truncated = true;
                 }
             }
             Err(_) => break,
         }
     }
-    buf
+    (buf, truncated)
 }
 
-fn join_capped(handle: Option<std::thread::JoinHandle<Vec<u8>>>) -> Vec<u8> {
-    handle.and_then(|h| h.join().ok()).unwrap_or_default()
+fn join_capped(handle: Option<std::thread::JoinHandle<(Vec<u8>, bool)>>) -> (Vec<u8>, bool) {
+    handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or((Vec::new(), false))
+}
+
+/// `--get-regexp` pattern matching every filter-driver config key.
+const FILTER_DRIVER_RE: &str = r"^filter\..*\.(clean|smudge|process)$";
+
+/// Append `-c filter.<name>.clean=` / `.smudge=` / `.process=` for every
+/// enumerated driver. The empty value is Git's identity driver: for
+/// clean/smudge it is a pass-through, and an empty process value
+/// disables the long-running protocol entirely (probed on Git 2.55:
+/// status output is unchanged and no driver program runs; overriding
+/// process with a plain command would instead break its handshake).
+fn add_filter_overrides(command: &mut Command, names: &[String]) {
+    for name in names {
+        for kind in ["clean", "smudge", "process"] {
+            command.arg("-c");
+            command.arg(format!("filter.{name}.{kind}="));
+        }
+    }
+}
+
+/// Driver names from `-z` `--get-regexp` output (`key\nvalue\0` entries),
+/// validated and deduped. Malformed keys are ignored (never trusted as
+/// argv beyond the validated name charset).
+fn parse_filter_driver_names(stdout: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut names: Vec<String> = Vec::new();
+    for entry in text.split('\0') {
+        let key = entry.split('\n').next().unwrap_or("");
+        if let Some(name) = filter_driver_name(key) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+fn filter_driver_name(key: &str) -> Option<String> {
+    let rest = key.strip_prefix("filter.")?;
+    let name = rest
+        .strip_suffix(".clean")
+        .or_else(|| rest.strip_suffix(".smudge"))
+        .or_else(|| rest.strip_suffix(".process"))?;
+    valid_filter_name(name).then(|| name.to_string())
+}
+
+fn valid_filter_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.starts_with('.')
+        && !name.ends_with('.')
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 #[cfg(test)]
@@ -207,9 +311,21 @@ mod tests {
     }
 
     #[test]
-    fn read_capped_keeps_prefix_and_stops_at_cap() {
+    fn read_capped_keeps_prefix_and_reports_truncation() {
         let mut input: &[u8] = b"abcdefghij";
-        let kept = read_capped(&mut input, 4);
+        let (kept, truncated) = read_capped(&mut input, 4);
         assert_eq!(kept, b"abcd");
+        assert!(truncated, "discarded tail must flag truncation");
+        let mut exact: &[u8] = b"abcd";
+        assert_eq!(read_capped(&mut exact, 4), (b"abcd".to_vec(), false));
+    }
+
+    #[test]
+    fn filter_driver_names_parse_z_output_and_reject_hostile_names() {
+        let raw = b"filter.lfs.clean\ngit-lfs clean\0filter.evil.smudge\ntee x\0filter.evil.process\ntee x\0filter.bad..name.clean\nx\0filter.has space.clean\nx\0core.pager\ncat\0";
+        assert_eq!(
+            parse_filter_driver_names(raw),
+            vec!["lfs".to_string(), "evil".to_string()]
+        );
     }
 }

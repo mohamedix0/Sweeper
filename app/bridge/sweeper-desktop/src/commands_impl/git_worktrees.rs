@@ -61,6 +61,7 @@ fn worktree_dto(record: &sweeper_core::git_worktrees::WorktreeRecord) -> Worktre
         reason_codes: record.reason_codes.clone(),
         size_bytes: U64String(record.size_bytes),
         prunable_residue_bytes: U64String(record.prunable_residue_bytes),
+        size_complete: record.size_complete,
     }
 }
 
@@ -103,10 +104,29 @@ mod tests {
         }
     }
 
+    /// Inherited Git repository-location overrides removed from every
+    /// fixture command: `current_dir` alone lets a stray `GIT_DIR` /
+    /// `GIT_INDEX_FILE` redirect init/add/commit into another repo.
+    const GIT_LOCATION_ENV_VARS: &[&str] = &[
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_COMMON_DIR",
+        "GIT_NAMESPACE",
+        "GIT_PREFIX",
+        "GIT_CEILING_DIRECTORIES",
+    ];
+
     fn test_git(dir: &Path, args: &[&str]) {
         let mut full: Vec<&str> = vec!["-c", "core.autocrlf=false"];
         full.extend_from_slice(args);
-        let out = Command::new("git")
+        let mut cmd = Command::new("git");
+        for var in GIT_LOCATION_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        let out = cmd
             .args(&full)
             .current_dir(dir)
             .output()
@@ -122,6 +142,10 @@ mod tests {
         let repo = root.join("repo");
         std::fs::create_dir_all(&repo).expect("mkdir repo");
         test_git(&repo, &["init", "-q", "-b", "main", "."]);
+        assert!(
+            repo.join(".git").exists(),
+            "fixture init must select the fixture repository"
+        );
         std::fs::write(repo.join("a.txt"), "a\n").expect("write");
         test_git(&repo, &["add", "."]);
         test_git(

@@ -15,6 +15,7 @@ const FIXTURE_DISCOVERY: WorktreeDiscovery = {
       reasonCodes: ['main_worktree'],
       sizeBytes: '4096',
       prunableResidueBytes: '0',
+      sizeComplete: true,
     },
     {
       repositoryPath: 'D:\\sandbox\\roots\\sample',
@@ -24,6 +25,7 @@ const FIXTURE_DISCOVERY: WorktreeDiscovery = {
       reasonCodes: ['branch_merged_into_default'],
       sizeBytes: '1234',
       prunableResidueBytes: '0',
+      sizeComplete: true,
     },
     {
       repositoryPath: 'D:\\sandbox\\roots\\sample',
@@ -33,6 +35,7 @@ const FIXTURE_DISCOVERY: WorktreeDiscovery = {
       reasonCodes: ['worktree_missing'],
       sizeBytes: '0',
       prunableResidueBytes: '512',
+      sizeComplete: true,
     },
   ],
   warnings: [],

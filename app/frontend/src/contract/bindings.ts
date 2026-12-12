@@ -784,7 +784,13 @@ sizeBytes: string;
  * Stale administrative residue size in bytes (decimal string),
  * reported separately from checked-out size.
  */
-prunableResidueBytes: string }
+prunableResidueBytes: string; 
+/**
+ * False when a size traversal was capped or hit unreadable
+ * entries: byte counts are then partial lower bounds and the GUI
+ * marks them partial wherever shown.
+ */
+sizeComplete: boolean }
 
 /** tauri-specta globals **/
 

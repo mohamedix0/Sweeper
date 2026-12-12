@@ -110,7 +110,9 @@ fn visit_dir(dir: &Path, depth: usize, state: &mut WalkState<'_>) -> bool {
     // recognise the layout so bare candidates are not missed.
     if looks_like_gitdir(dir) {
         push_candidate(Some(dir.to_path_buf()), state.candidates, state.seen);
-        return false;
+        // Bare candidates count against the same cap as ordinary
+        // `.git` markers: sibling bare repositories must stop the walk.
+        return state.candidates.len() >= MAX_CANDIDATES;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
@@ -229,14 +231,35 @@ fn inspect_candidate(
             return;
         }
     };
-    if info.is_bare {
-        records.push(bare_record(candidate));
-        return;
-    }
     if !processed_commons.insert(norm(&info.common_dir)) {
         return; // Already enumerated via this repository's porcelain list.
     }
+    if info.is_bare {
+        inspect_bare_repository(runner, candidate, &info, records);
+        return;
+    }
     inspect_repository(runner, candidate, &info, records);
+}
+
+/// A bare-only root must still enumerate the bare repository's linked
+/// worktrees (they may live outside every configured root): keep going
+/// through the porcelain enumeration, whose first entry is the bare
+/// record itself. If enumeration fails, the positively-known bare fact
+/// from `rev-parse` replaces the failure record.
+fn inspect_bare_repository(
+    runner: &GitRunner,
+    candidate: &Path,
+    info: &RepoInfo,
+    records: &mut Vec<WorktreeRecord>,
+) {
+    let start = records.len();
+    inspect_repository(runner, candidate, info, records);
+    let added_bare = records[start..]
+        .iter()
+        .any(|r| r.classification == WorktreeClassification::Bare);
+    if !added_bare && records.len() > start {
+        records[start] = bare_record(candidate);
+    }
 }
 
 /// If `candidate/.git` is a file whose `gitdir:` target does not exist,
@@ -251,14 +274,16 @@ fn broken_dotgit_record(candidate: &Path) -> Option<WorktreeRecord> {
     if target.exists() {
         return None;
     }
+    let measured = measure_size(candidate);
     Some(WorktreeRecord {
         repository_path: display(candidate),
         worktree_path: display(candidate),
         branch: None,
         classification: WorktreeClassification::Broken,
         reason_codes: vec!["broken_gitdir".to_string()],
-        size_bytes: checked_out_size(candidate),
+        size_bytes: measured.bytes,
         prunable_residue_bytes: 0,
+        size_complete: measured.complete,
     })
 }
 
@@ -306,21 +331,26 @@ fn failure_record(candidate: &Path, failure: InspectFailure) -> WorktreeRecord {
         InspectFailure::Rejected => (WorktreeClassification::Broken, "git_inspection_failed"),
         InspectFailure::Incomplete => (WorktreeClassification::Uncertain, "evidence_incomplete"),
     };
+    // Broken candidates still report their checked-out content size
+    // (excluding .git); Uncertain git-level failures report a zero
+    // placeholder rather than a guessed size.
+    let measured = if classification == WorktreeClassification::Broken {
+        measure_size(candidate)
+    } else {
+        SizeMeasure {
+            bytes: 0,
+            complete: true,
+        }
+    };
     WorktreeRecord {
         repository_path: display(candidate),
         worktree_path: display(candidate),
         branch: None,
         classification,
         reason_codes: vec![code.to_string()],
-        // Broken candidates still report their checked-out content size
-        // (excluding .git); Uncertain git-level failures report zero
-        // rather than a guessed size.
-        size_bytes: if classification == WorktreeClassification::Broken {
-            checked_out_size(candidate)
-        } else {
-            0
-        },
+        size_bytes: measured.bytes,
         prunable_residue_bytes: 0,
+        size_complete: measured.complete,
     }
 }
 
@@ -333,6 +363,7 @@ fn bare_record(candidate: &Path) -> WorktreeRecord {
         reason_codes: vec!["bare_repository".to_string()],
         size_bytes: 0,
         prunable_residue_bytes: 0,
+        size_complete: true,
     }
 }
 
@@ -357,6 +388,9 @@ fn rev_parse_info(runner: &GitRunner, candidate: &Path) -> Result<RepoInfo, Insp
     }
     if out.timed_out {
         return Err(InspectFailure::GitTimeout);
+    }
+    if out.truncated {
+        return Err(InspectFailure::Incomplete);
     }
     if out.status != Some(0) {
         return Err(if out.is_dubious_ownership() {
@@ -385,7 +419,9 @@ fn output_failure(out: &GitOutput) -> Option<InspectFailure> {
     if out.timed_out {
         return Some(InspectFailure::GitTimeout);
     }
-    if out.status != Some(0) {
+    if out.truncated || out.status != Some(0) {
+        // Truncated capture is incomplete evidence: consumers (status,
+        // cherry, worktree list) must never classify from a prefix.
         return Some(InspectFailure::Incomplete);
     }
     None
@@ -410,7 +446,7 @@ fn inspect_repository(
         return;
     }
     let admins = scan_admin_dirs(&info.common_dir);
-    let default_head = default_head(runner, candidate, &safe, &entries);
+    let default_head = default_head(runner, candidate, &safe, info);
     let repository_path = entries[0].path.clone();
     for (index, entry) in entries.iter().enumerate() {
         records.push(classify_entry(
@@ -463,6 +499,7 @@ fn classify_entry(
         reason_codes: Vec::new(),
         size_bytes: 0,
         prunable_residue_bytes: 0,
+        size_complete: true,
     };
     if entry.bare {
         return WorktreeRecord {
@@ -475,10 +512,12 @@ fn classify_entry(
         return prunable_record(ctx, entry, base);
     }
     if is_submodule_entry(entry, is_main, ctx.common_dir) {
+        let measured = measure_size(Path::new(&entry.path));
         return WorktreeRecord {
             classification: WorktreeClassification::SubmoduleNested,
             reason_codes: vec!["submodule_gitdir".to_string()],
-            size_bytes: checked_out_size(Path::new(&entry.path)),
+            size_bytes: measured.bytes,
+            size_complete: measured.complete,
             ..base
         };
     }
@@ -501,12 +540,12 @@ fn prunable_record(
     base.classification = WorktreeClassification::Prunable;
     base.reason_codes = vec!["worktree_missing".to_string()];
     base.size_bytes = 0;
-    base.prunable_residue_bytes = ctx
+    let admin = ctx
         .admins
         .iter()
-        .find(|a| a.target_worktree.as_deref() == Some(norm(&entry.path).as_str()))
-        .map(|a| a.size_bytes)
-        .unwrap_or(0);
+        .find(|a| a.target_worktree.as_deref() == Some(norm(&entry.path).as_str()));
+    base.prunable_residue_bytes = admin.map(|a| a.size_bytes).unwrap_or(0);
+    base.size_complete = admin.map(|a| a.size_complete).unwrap_or(true);
     base
 }
 
@@ -530,15 +569,18 @@ fn classify_live_entry(
         is_main,
         mut base,
     } = live;
-    base.size_bytes = checked_out_size(Path::new(&entry.path));
-    let dirty = status_dirty(runner, Path::new(&entry.path), ctx.safe);
+    let measured = measure_size(Path::new(&entry.path));
+    base.size_bytes = measured.bytes;
+    base.size_complete = measured.complete;
     if is_main {
+        let dirty = status_dirty(runner, Path::new(&entry.path), ctx.safe);
         base.classification = WorktreeClassification::Main;
         base.reason_codes = vec!["main_worktree".to_string()];
         push_state_codes(&mut base, entry, dirty);
         return base;
     }
     if entry.locked.is_some() {
+        let dirty = status_dirty(runner, Path::new(&entry.path), ctx.safe);
         base.classification = WorktreeClassification::Locked;
         base.reason_codes = vec!["locked".to_string()];
         if dirty == Some(true) {
@@ -546,7 +588,12 @@ fn classify_live_entry(
         }
         return base;
     }
-    match dirty {
+    // HEAD is re-resolved immediately before status and again after it:
+    // a commit landing between the porcelain capture and status would
+    // otherwise pair a clean status of the NEW head with merge evidence
+    // tested on the recorded OLD head (a false SafeMerged).
+    let head_before = fresh_head(runner, Path::new(&entry.path), ctx.safe);
+    match status_dirty(runner, Path::new(&entry.path), ctx.safe) {
         None => {
             base.classification = WorktreeClassification::Uncertain;
             base.reason_codes = vec!["status_evidence_incomplete".to_string()];
@@ -555,9 +602,44 @@ fn classify_live_entry(
             base.classification = WorktreeClassification::Dirty;
             base.reason_codes = vec!["dirty_worktree".to_string()];
         }
-        Some(false) => apply_merge_evidence(runner, ctx, entry, &mut base),
+        Some(false) => classify_clean(runner, ctx, entry, &mut base, head_before.as_deref()),
     }
     base
+}
+
+/// Clean linked entry: only combine status with merge evidence when the
+/// porcelain HEAD, the pre-status HEAD, and the post-status HEAD all
+/// agree — any drift is incomplete evidence (`Uncertain`).
+fn classify_clean(
+    runner: &GitRunner,
+    ctx: &RepoCtx<'_>,
+    entry: &PorcelainWorktree,
+    base: &mut WorktreeRecord,
+    head_before: Option<&str>,
+) {
+    let head_after = fresh_head(runner, Path::new(&entry.path), ctx.safe);
+    if !head_evidence_consistent(entry.head.as_deref(), head_before, head_after.as_deref()) {
+        base.classification = WorktreeClassification::Uncertain;
+        base.reason_codes = vec!["merge_evidence_incomplete".to_string()];
+        return;
+    }
+    apply_merge_evidence(runner, ctx, entry, base);
+}
+
+fn head_evidence_consistent(
+    recorded: Option<&str>,
+    before_status: Option<&str>,
+    after_status: Option<&str>,
+) -> bool {
+    matches!(
+        (recorded, before_status, after_status),
+        (Some(a), Some(b), Some(c)) if a == b && b == c
+    )
+}
+
+/// Freshly resolved HEAD of one worktree checkout, validated hex-only.
+fn fresh_head(runner: &GitRunner, cwd: &Path, safe: &[&Path]) -> Option<String> {
+    verified_reference_head(runner, cwd, safe, "HEAD")
 }
 
 fn push_state_codes(base: &mut WorktreeRecord, entry: &PorcelainWorktree, dirty: Option<bool>) {
@@ -662,16 +744,31 @@ fn cherry_evidence(runner: &GitRunner, query: &MergeQuery<'_>) -> MergeEvidence 
     }
 }
 
-/// Default-branch HEAD: the main worktree's HEAD from porcelain, else
-/// `main`/`master` verified directly. `None` means incomplete evidence.
+/// Default-branch HEAD, resolved independently of any worktree's
+/// checkout: the first porcelain entry is the main WORKTREE, not the
+/// default branch — when it sits on an unmerged feature branch, using
+/// its HEAD would bless that tip as merged. Resolution order:
+/// `refs/remotes/origin/HEAD` symref (local branch, else the remote
+/// ref), bare-repository `HEAD` symref, then verified local
+/// `main`/`master`. `None` (indeterminate) means incomplete evidence:
+/// merge classifications stay `Uncertain`, never guessed safe.
 fn default_head(
     runner: &GitRunner,
     candidate: &Path,
     safe: &[&Path],
-    entries: &[PorcelainWorktree],
+    info: &RepoInfo,
 ) -> Option<String> {
-    if let Some(head) = entries.first().and_then(|e| e.head.clone()) {
-        return valid_object_id(&head);
+    if let Some(head) = origin_default_head(runner, candidate, safe) {
+        return Some(head);
+    }
+    if info.is_bare {
+        if let Some(branch) = head_symref_branch(&info.common_dir) {
+            if let Some(head) =
+                verified_reference_head(runner, candidate, safe, &format!("refs/heads/{branch}"))
+            {
+                return Some(head);
+            }
+        }
     }
     for reference in ["refs/heads/main", "refs/heads/master"] {
         if let Some(head) = verified_reference_head(runner, candidate, safe, reference) {
@@ -679,6 +776,58 @@ fn default_head(
         }
     }
     None
+}
+
+/// Default HEAD via `refs/remotes/origin/HEAD` (no fetch): the symref
+/// names the remote default branch; prefer the local branch of that
+/// name, else resolve the remote-tracking ref itself.
+fn origin_default_head(runner: &GitRunner, candidate: &Path, safe: &[&Path]) -> Option<String> {
+    let out = runner.run(
+        candidate,
+        safe,
+        &["symbolic-ref", "-q", "refs/remotes/origin/HEAD"],
+    );
+    if output_failure(&out).is_some() {
+        return None;
+    }
+    let target = output_lines(&out.stdout).into_iter().next()?;
+    let name = target.strip_prefix("refs/remotes/origin/")?;
+    if !valid_default_branch_name(name) {
+        return None;
+    }
+    verified_reference_head(runner, candidate, safe, &format!("refs/heads/{name}"))
+        .or_else(|| verified_reference_head(runner, candidate, safe, &target))
+}
+
+/// Branch named by a bare gitdir's `HEAD` symref (`ref: refs/heads/x`),
+/// read-only and size-capped; a detached or malformed HEAD is `None`.
+fn head_symref_branch(common_dir: &str) -> Option<String> {
+    let head = Path::new(common_dir).join("HEAD");
+    let meta = std::fs::symlink_metadata(&head).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&head).ok()?;
+    let target = text.trim().strip_prefix("ref:")?.trim();
+    let name = target.strip_prefix("refs/heads/")?;
+    valid_default_branch_name(name).then(|| name.to_string())
+}
+
+/// Conservative branch-name charset for names feeding ref construction:
+/// path segments of alphanumerics plus `.`/`_`/`-`, no empty/dot
+/// segments, no `..`, bounded length. Anything else is indeterminate.
+fn valid_default_branch_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && !name.contains("..")
+        && name.split('/').all(|seg| {
+            !seg.is_empty()
+                && !seg.starts_with('.')
+                && !seg.ends_with('.')
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+        })
 }
 
 /// Verified HEAD object id for one ref, when Git resolves it cleanly.
@@ -689,7 +838,7 @@ fn verified_reference_head(
     reference: &str,
 ) -> Option<String> {
     let out = runner.run(candidate, safe, &["rev-parse", "--verify", "-q", reference]);
-    if out.status != Some(0) {
+    if out.truncated || out.status != Some(0) {
         return None;
     }
     output_lines(&out.stdout)
@@ -746,6 +895,8 @@ struct AdminDir {
     target_worktree: Option<String>,
     /// Total bytes under the admin directory.
     size_bytes: u64,
+    /// False when the admin size traversal was partial (capped/errors).
+    size_complete: bool,
 }
 
 fn scan_admin_dirs(common_dir: &str) -> Vec<AdminDir> {
@@ -771,8 +922,10 @@ fn admin_dir_of(dir: PathBuf) -> AdminDir {
                 .parent()
                 .map(|p| norm(&p.to_string_lossy()))
         });
+    let measured = measure_size(&dir);
     AdminDir {
-        size_bytes: checked_out_size(&dir),
+        size_bytes: measured.bytes,
+        size_complete: measured.complete,
         target_worktree,
         dir,
     }
@@ -807,67 +960,131 @@ fn push_orphan_admin_records(
             reason_codes: vec!["orphaned_admin_metadata".to_string()],
             size_bytes: 0,
             prunable_residue_bytes: admin.size_bytes,
+            size_complete: admin.size_complete,
         });
     }
+}
+
+/// One size measurement: byte total plus whether the traversal was
+/// complete. Partial traversals (entry cap reached, unreadable
+/// directory, entry/metadata errors) report `complete: false` so the
+/// total is never presented as a finished measurement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SizeMeasure {
+    bytes: u64,
+    complete: bool,
 }
 
 /// Checked-out content size: iterative walk summing regular-file
 /// lengths, excluding every `.git` entry at any depth (shared object
 /// store / repository metadata), never following link points.
-fn checked_out_size(root: &Path) -> u64 {
+fn measure_size(root: &Path) -> SizeMeasure {
     let mut total: u64 = 0;
+    let mut complete = true;
     let mut stack = vec![root.to_path_buf()];
     let mut visited = 0usize;
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
+            complete = false;
             continue;
         };
-        if !add_entry_sizes(entries, &mut stack, &mut total, &mut visited) {
-            return total;
+        for entry in entries {
+            match entry {
+                Ok(entry) => {
+                    complete &= add_entry_size(&entry, &mut stack, &mut total, &mut visited)
+                }
+                Err(_) => complete = false,
+            }
+            if !complete {
+                return SizeMeasure {
+                    bytes: total,
+                    complete,
+                };
+            }
         }
     }
-    total
+    SizeMeasure {
+        bytes: total,
+        complete,
+    }
 }
 
-/// Add one directory's entry sizes; false when the entry cap is hit.
-fn add_entry_sizes(
-    entries: std::fs::ReadDir,
+/// Add one entry's size; false when the entry cap is hit or the entry
+/// cannot be sized (its bytes are then missing from the total).
+fn add_entry_size(
+    entry: &std::fs::DirEntry,
     stack: &mut Vec<PathBuf>,
     total: &mut u64,
     visited: &mut usize,
 ) -> bool {
-    for entry in entries.flatten() {
-        *visited += 1;
-        if *visited > MAX_SIZE_ENTRIES {
-            return false;
-        }
-        *total += entry_size(&entry, stack);
+    *visited += 1;
+    if *visited > MAX_SIZE_ENTRIES {
+        return false;
     }
-    true
+    let (size, complete) = entry_size(entry, stack);
+    *total += size;
+    complete
 }
 
-fn entry_size(entry: &std::fs::DirEntry, stack: &mut Vec<PathBuf>) -> u64 {
+fn entry_size(entry: &std::fs::DirEntry, stack: &mut Vec<PathBuf>) -> (u64, bool) {
     let name = entry.file_name();
     if name.eq_ignore_ascii_case(".git") {
-        return 0;
+        return (0, true);
     }
     let Ok(file_type) = entry.file_type() else {
-        return 0;
+        return (0, false);
     };
     if file_type.is_symlink() {
-        return 0;
+        return (0, true);
     }
     if file_type.is_dir() {
         stack.push(entry.path());
-        0
+        (0, true)
     } else if file_type.is_file() {
-        let Ok(meta) = entry.metadata() else { return 0 };
-        meta.len()
+        match entry.metadata() {
+            Ok(meta) => (meta.len(), true),
+            Err(_) => (0, false),
+        }
     } else {
-        0
+        (0, true)
     }
 }
 
 fn display(path: &Path) -> String {
     path.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn head_evidence_requires_all_three_heads_to_agree() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        assert!(head_evidence_consistent(Some(&a), Some(&a), Some(&a)));
+        assert!(!head_evidence_consistent(Some(&a), Some(&b), Some(&b)));
+        assert!(!head_evidence_consistent(Some(&a), Some(&a), Some(&b)));
+        assert!(!head_evidence_consistent(Some(&a), None, Some(&a)));
+        assert!(!head_evidence_consistent(None, None, None));
+    }
+
+    #[test]
+    fn measure_size_flags_missing_root_incomplete() {
+        let missing = std::env::temp_dir().join("sweeper-no-such-size-root-196");
+        let measured = measure_size(&missing);
+        assert_eq!(measured.bytes, 0);
+        assert!(!measured.complete, "unreadable root must be partial");
+    }
+
+    #[test]
+    fn measure_size_counts_files_and_excludes_git() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("a.txt"), b"12345").expect("write a");
+        std::fs::create_dir_all(dir.path().join(".git")).expect("git dir");
+        std::fs::write(dir.path().join(".git").join("obj"), b"123456789").expect("write obj");
+        let measured = measure_size(dir.path());
+        assert_eq!(measured.bytes, 5);
+        assert!(measured.complete);
+    }
 }

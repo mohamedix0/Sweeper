@@ -20,9 +20,15 @@ Git reads are performed only by trusted backend code under all of the following 
 - **Sanitized environment and configuration.** The child environment is built by Sweeper (no
   inherited `GIT_*` overrides, pager, editor, or credential helpers), and repository-controlled
   config influence is neutralized for the inspection commands (for example `core.fsmonitor`,
-  external diff/textconv drivers, hooks, and pagers stay disabled).
+  external diff/textconv drivers, hooks, and pagers stay disabled). Repository-defined
+  `filter.<name>.clean`/`smudge`/`process` drivers (selectable by a tracked `.gitattributes`)
+  are additionally neutralized before `status`: the runner enumerates defined drivers
+  read-only (`git config --get-regexp`, which executes nothing) and overrides each to the
+  empty identity driver; if enumeration cannot be proven complete, `status` does not run.
 - **Bounded and offline.** Every invocation has an output-size limit and a timeout, and
   inspection never fetches from the network and never requires repository hooks to run.
+  Output discarded past the cap is flagged truncated and treated as incomplete evidence —
+  no classification is ever made from a truncated prefix.
 - **Read-only.** Inspection records state; it never mutates the repository. Later worktree
   removal deletes checked-out content only through Sweeper's handle-based remover (ADR 0003)
   and then performs scoped Git administrative metadata cleanup; branch references are

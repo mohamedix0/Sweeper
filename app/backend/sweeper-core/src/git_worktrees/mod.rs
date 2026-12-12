@@ -39,6 +39,13 @@
 //! 8. `SafeMerged` — clean, unlocked linked worktree whose HEAD is an
 //!    ancestor of (or equal to) the default branch HEAD
 //!    (`merge-base --is-ancestor`): every commit is already reachable.
+//!    The default branch is resolved independently of any worktree's
+//!    checkout — `refs/remotes/origin/HEAD`, else a bare repository's
+//!    `HEAD` symref, else verified local `main`/`master`; when it
+//!    cannot be established, merge classifications stay `Uncertain`.
+//!    HEAD is re-resolved before and after `status`, and all three
+//!    observations (porcelain, pre-status, post-status) must agree
+//!    before status is combined with merge evidence.
 //! 9. `LikelyMerged` — clean and unlocked, not an ancestor, but `git cherry`
 //!    shows every unique commit is patch-equivalent (`-` lines) to a commit
 //!    already on the default branch (e.g. squash/rebase merge). Patch
@@ -50,7 +57,11 @@
 //!
 //! Reported `size_bytes` is the checked-out working-tree content only:
 //! every `.git` entry (the shared object store for linked worktrees, the
-//! repository directory for the main worktree) is excluded.
+//! repository directory for the main worktree) is excluded. When a size
+//! traversal is capped or hits unreadable entries, `size_complete` is
+//! false and the bytes are a partial lower bound (GUI marks them
+//! partial); truncated Git output is likewise incomplete evidence and
+//! never grounds a merged classification.
 
 pub mod runner;
 
@@ -134,6 +145,11 @@ pub struct WorktreeRecord {
     /// `<common-dir>/worktrees/<id>`, reported separately. Zero unless
     /// the worktree (or an orphaned admin entry) is prunable.
     pub prunable_residue_bytes: u64,
+    /// False when any size traversal behind this record was capped at
+    /// the entry bound or hit unreadable entries: the byte counts are
+    /// then a partial lower bound, never a complete measurement, and
+    /// the GUI must say so wherever sizes are shown.
+    pub size_complete: bool,
 }
 
 /// Outcome of one discovery pass over the configured roots.

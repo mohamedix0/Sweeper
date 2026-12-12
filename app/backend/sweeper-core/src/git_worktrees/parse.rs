@@ -24,19 +24,22 @@ pub struct PorcelainWorktree {
 
 /// Parse `worktree list --porcelain -z` output.
 ///
-/// With `-z`, attributes are NUL-terminated and records are separated by
-/// an empty entry; normalizing NULs to newlines yields the usual line
-/// form, where a blank line (or a fresh `worktree ` line) starts a new
-/// record. Non-`-z` line output parses identically.
+/// With `-z`, attributes are NUL-terminated tokens: splitting happens
+/// ONLY at NUL boundaries, so a lock reason containing an embedded
+/// newline (legal Git input) stays inside its one `locked` attribute
+/// and can never manufacture a separate `prunable` attribute. The
+/// worktree path is stored exactly as Git reports it (only the token
+/// terminator is removed — trailing spaces/NBSP are path bytes).
+/// Non-`-z` line output parses identically line by line.
 pub fn parse_worktree_porcelain(bytes: &[u8]) -> Vec<PorcelainWorktree> {
-    let text = String::from_utf8_lossy(bytes).replace('\0', "\n");
+    let text = String::from_utf8_lossy(bytes);
     let mut records = Vec::new();
     let mut current: Option<PorcelainWorktree> = None;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("worktree ") {
+    for token in porcelain_tokens(&text) {
+        if let Some(rest) = token.strip_prefix("worktree ") {
             finish_record(&mut current, &mut records);
             current = Some(PorcelainWorktree {
-                path: rest.trim().to_string(),
+                path: rest.to_string(),
                 ..PorcelainWorktree::default()
             });
             continue;
@@ -44,10 +47,22 @@ pub fn parse_worktree_porcelain(bytes: &[u8]) -> Vec<PorcelainWorktree> {
         let Some(record) = current.as_mut() else {
             continue;
         };
-        apply_porcelain_line(record, line);
+        apply_porcelain_line(record, token);
     }
     finish_record(&mut current, &mut records);
     records
+}
+
+/// Attribute tokens of porcelain output: NUL-split for `-z` output,
+/// LF-split (with CR stripped) for plain output.
+fn porcelain_tokens(text: &str) -> Vec<&str> {
+    if text.contains('\0') {
+        text.split('\0').collect()
+    } else {
+        text.split('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+            .collect()
+    }
 }
 
 fn finish_record(current: &mut Option<PorcelainWorktree>, records: &mut Vec<PorcelainWorktree>) {
@@ -172,6 +187,31 @@ mod tests {
             records[1].head.as_deref(),
             Some("0626b08b707d3b596ad71c2dfe5a52bb2ff43737")
         );
+    }
+
+    #[test]
+    fn lock_reason_with_embedded_newline_is_not_a_prunable_attribute() {
+        // Git 2.55 probe: -z porcelain is `locked maintenance\nprunable
+        // injected\0` — the embedded newline+word stays inside the one
+        // NUL-terminated locked attribute and must never manufacture a
+        // prunable flag on the live, locked worktree.
+        let raw = "worktree /repos/linked\0HEAD 0626b08b707d3b596ad71c2dfe5a52bb2ff43737\0branch refs/heads/feat\0locked maintenance\nprunable injected\0\0";
+        let records = parse_worktree_porcelain(raw.as_bytes());
+        assert_eq!(records.len(), 1);
+        assert_eq!(
+            records[0].locked.as_deref(),
+            Some("maintenance\nprunable injected")
+        );
+        assert_eq!(records[0].prunable, None);
+    }
+
+    #[test]
+    fn worktree_path_preserves_trailing_space_and_nbsp() {
+        let raw = "worktree /repos/trail \0HEAD 9f1b022bec8d140b98bc86312332749f2f5a9c89\0bare\0\0worktree /repos/nbsp\u{a0}\0HEAD 9f1b022bec8d140b98bc86312332749f2f5a9c89\0bare\0\0";
+        let records = parse_worktree_porcelain(raw.as_bytes());
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].path, "/repos/trail ");
+        assert_eq!(records[1].path, "/repos/nbsp\u{a0}");
     }
 
     #[test]

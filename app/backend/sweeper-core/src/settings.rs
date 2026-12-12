@@ -91,8 +91,16 @@ impl Default for SweeperSettings {
 pub struct SanitizedSettings {
     /// Sanitized, safe settings value.
     pub settings: SweeperSettings,
-    /// Non-fatal sanitization warnings (e.g. malformed JSON fallback, dropped custom paths).
+    /// Cleanup-blocking sanitization warnings (malformed JSON fallback,
+    /// dropped Custom Paths, invalid numeric/tier fields): any entry
+    /// makes fresh execution refuse fail-closed.
     pub warnings: Vec<String>,
+    /// Discovery-scoped warnings (`git_worktree_roots` sanitization
+    /// drops): surfaced in discovery/GUI diagnostics, excluded from
+    /// discovery, but NEVER blocking cleanup execution — worktree roots
+    /// feed read-only discovery only and cannot change what a cleanup
+    /// deletes.
+    pub discovery_warnings: Vec<String>,
 }
 
 impl SweeperSettings {
@@ -127,6 +135,7 @@ impl SweeperSettings {
                 warnings: vec![
                     "settings file missing or unreadable; using safe defaults".to_string()
                 ],
+                discovery_warnings: Vec::new(),
             },
         }
     }
@@ -163,11 +172,13 @@ impl SweeperSettings {
                     "settings file missing after settings were previously saved; using safe defaults"
                         .to_string(),
                 ],
+                discovery_warnings: Vec::new(),
             }
         } else {
             SanitizedSettings {
                 settings: Self::default(),
                 warnings: Vec::new(),
+                discovery_warnings: Vec::new(),
             }
         }
     }
@@ -182,6 +193,7 @@ impl SweeperSettings {
                     warnings: vec![
                         "settings JSON malformed or corrupt; using safe defaults".to_string()
                     ],
+                    discovery_warnings: Vec::new(),
                 };
             }
         };
@@ -195,17 +207,28 @@ impl SweeperSettings {
 
         let Some(obj) = value.as_object() else {
             warnings.push("settings JSON must be an object; using safe defaults".to_string());
-            return SanitizedSettings { settings, warnings };
+            return SanitizedSettings {
+                settings,
+                warnings,
+                discovery_warnings: Vec::new(),
+            };
         };
 
         apply_tier_flags(obj, &mut settings, &mut warnings);
         apply_numeric_fields(obj, &mut settings, &mut warnings);
         settings.custom_paths = parse_path_list_field(obj, CUSTOM_PATH_SPEC, &mut warnings);
+        // Worktree roots feed discovery only: their sanitization drops
+        // are discovery-scoped and must never set the cleanup refusal.
+        let mut discovery_warnings = Vec::new();
         settings.git_worktree_roots =
-            parse_path_list_field(obj, GIT_WORKTREE_ROOT_SPEC, &mut warnings);
+            parse_path_list_field(obj, GIT_WORKTREE_ROOT_SPEC, &mut discovery_warnings);
         push_protected_override_warning(obj, &mut warnings);
 
-        SanitizedSettings { settings, warnings }
+        SanitizedSettings {
+            settings,
+            warnings,
+            discovery_warnings,
+        }
     }
 }
 
@@ -709,6 +732,7 @@ mod tests {
             SanitizedSettings {
                 settings: SweeperSettings::default(),
                 warnings: Vec::new(),
+                discovery_warnings: Vec::new(),
             },
             "confirmed-absent settings file must load clean defaults"
         );
@@ -948,10 +972,15 @@ mod tests {
         );
         assert!(
             loaded
-                .warnings
+                .discovery_warnings
                 .iter()
                 .any(|w| w.contains("git_worktree_roots")),
-            "dropped roots must warn: {:?}",
+            "dropped roots must warn as discovery-scoped: {:?}",
+            loaded.discovery_warnings
+        );
+        assert!(
+            loaded.warnings.is_empty(),
+            "worktree-root drops must NOT block cleanup execution: {:?}",
             loaded.warnings
         );
     }

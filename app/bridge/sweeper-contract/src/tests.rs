@@ -312,6 +312,7 @@ fn contract_exposes_git_worktree_discovery_surface() {
         reason_codes: vec!["branch_merged_into_default".into()],
         size_bytes: crate::U64String(42),
         prunable_residue_bytes: crate::U64String(0),
+        size_complete: false,
     };
     let value = serde_json::to_value(&dto).unwrap();
     assert_eq!(value["classification"], serde_json::json!("safeMerged"));

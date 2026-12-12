@@ -298,6 +298,7 @@ pub fn make_job_fixture(runner: ScanRunner) -> JobFixture {
         Arc::new(|| sweeper_core::settings::SanitizedSettings {
             settings: sweeper_core::settings::SweeperSettings::default(),
             warnings: Vec::new(),
+            discovery_warnings: Vec::new(),
         }),
     )
 }
