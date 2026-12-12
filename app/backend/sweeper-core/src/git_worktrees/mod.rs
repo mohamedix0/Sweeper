@@ -42,12 +42,18 @@
 //!    `.git` file was removed the directory and files remain, so the
 //!    record is `prunable_checkout_present` with its content measured
 //!    (never `worktree_missing` with a zero), while a genuinely absent
-//!    checkout reports `worktree_missing` and a complete checked-out
-//!    zero. The stale administrative residue is reported separately in
-//!    `prunable_residue_bytes`. Orphaned-admin residue is re-verified
-//!    against a fresh worktree list before it is reported: a worktree
-//!    added between the list snapshot and the admin scan is live, not
-//!    residue, and a failed recheck reports no orphan at all.
+//!    checkout (proven `NotFound`, or a non-directory at the path)
+//!    reports `worktree_missing` and a complete checked-out zero. A
+//!    metadata access error other than `NotFound` (e.g. `EACCES` on an
+//!    existing parent directory) proves nothing about absence: the
+//!    record reports `checkout_evidence_incomplete` with an incomplete
+//!    zero size instead. The stale administrative residue is reported
+//!    separately in `prunable_residue_bytes`. Orphaned-admin residue is
+//!    re-verified against a fresh worktree list before it is reported:
+//!    a worktree added between the list snapshot and the admin scan is
+//!    live, not residue, and a failed recheck reports no orphan at all
+//!    (fail-closed) while surfacing a `discovery_incomplete` warning —
+//!    the pending candidate is unverified, never silently successful.
 //! 4. `SubmoduleNested` — the worktree's gitdir lives under a
 //!    `.git/modules/<name>` directory; submodule checkouts are never
 //!    treated as ordinary expendable linked worktrees in this slice.
@@ -55,7 +61,12 @@
 //!    checkout (resolved via the gitdir's `core.worktree` when
 //!    porcelain reports the gitdir itself), never the gitdir's own
 //!    `objects/`/`config` bytes; an unresolvable checkout reports an
-//!    incomplete zero size.
+//!    incomplete zero size. `core.worktree` values are parsed per
+//!    Git's config value rules (quoted/unquoted segment
+//!    concatenation, comments, quoted escapes); a value with an
+//!    unterminated quote, an unknown escape, or a backslash outside
+//!    quotes fails closed as unresolvable — a guessed prefix of the
+//!    value is never accepted as the checkout directory.
 //! 5. `Main` — the repository's main worktree (first porcelain entry).
 //!    Never an ordinary cleanable linked worktree in this slice; dirty
 //!    or locked facts are still reported as additional reason codes.
@@ -111,10 +122,12 @@
 //! completeness via path-free `WorktreeDiscovery.warnings` codes:
 //! `discovery_truncated` when a candidate or directory limit stopped
 //! the walk (later roots may be skipped), and
-//! `discovery_incomplete` when a directory could not be read or an
-//! entry could not be classified during the walk (readable roots
-//! still succeed, with the warning surfaced alongside partial
-//! results). Size measurement likewise refuses a link-point root
+//! `discovery_incomplete` when a directory could not be read, an
+//! entry could not be classified during the walk, or the fresh
+//! orphan-admin recheck failed while unclaimed candidates were
+//! pending (readable roots still succeed, with the warning surfaced
+//! alongside partial results). Size measurement likewise refuses a
+//! link-point root
 //! outright (incomplete measurement, never traversal through it).
 
 pub mod runner;

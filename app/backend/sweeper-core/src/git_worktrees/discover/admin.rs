@@ -13,6 +13,11 @@ use super::size::measure_size;
 
 /// One `<common-dir>/worktrees/<id>` administrative directory.
 pub(super) struct AdminDir {
+    /// Filesystem path of the admin directory itself, retained so the
+    /// orphan recheck can re-read its `gitdir` pointer after the fresh
+    /// list (a worktree moved after the scan must not be reported
+    /// under its stale scanned target).
+    pub(super) dir: PathBuf,
     /// Normalized checked-out worktree path the admin entry points at,
     /// or `None` when the pointer is unreadable within the bound
     /// (unknown target: never proven prunable residue).
@@ -106,6 +111,7 @@ fn admin_dir_of(dir: PathBuf) -> AdminDir {
     let target_worktree = admin_target_worktree(&dir);
     let measured = measure_size(&dir);
     AdminDir {
+        dir,
         size_bytes: measured.bytes,
         size_complete: measured.complete,
         target_worktree,
@@ -185,7 +191,10 @@ pub(super) fn residue_for_prunable(
 /// list is live, not residue, and a failed recheck (`None`) reports no
 /// orphan at all — stale-snapshot evidence never declares prunable.
 /// The recheck runs at most once, and only when an unclaimed
-/// candidate exists.
+/// candidate exists. A failed recheck with candidates pending is
+/// returned as `RecheckFailed` so the caller can surface incomplete
+/// discovery (a path-free `discovery_incomplete` warning) instead of
+/// silently dropping the candidate while reporting success.
 /// Bundled inputs for reporting orphaned admin records: the
 /// snapshot entries, the admin scan, the repository path stamped
 /// on each record, and the records being appended to.
@@ -196,10 +205,22 @@ pub(super) struct OrphanRecheck<'a> {
     pub(super) records: &'a mut Vec<WorktreeRecord>,
 }
 
+/// Whether the orphan recheck reconciled every unclaimed candidate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OrphanRecheckOutcome {
+    /// No candidate was left unverified: either none existed, or the
+    /// fresh claim set decided each one.
+    Complete,
+    /// Unclaimed candidates existed but the fresh list failed:
+    /// fail-closed suppression applied (no orphan reported), and the
+    /// caller must surface incomplete discovery.
+    RecheckFailed,
+}
+
 pub(super) fn push_orphan_admin_records_rechecked(
     query: OrphanRecheck<'_>,
     recheck_claimed: impl FnOnce() -> Option<HashSet<String>>,
-) {
+) -> OrphanRecheckOutcome {
     let claimed: HashSet<String> = query.entries.iter().map(|e| norm(&e.path)).collect();
     let orphans: Vec<&AdminDir> = query
         .admins
@@ -207,14 +228,15 @@ pub(super) fn push_orphan_admin_records_rechecked(
         .filter(|admin| is_unclaimed(admin, &claimed))
         .collect();
     if orphans.is_empty() {
-        return;
+        return OrphanRecheckOutcome::Complete;
     }
     let Some(fresh_claimed) = recheck_claimed() else {
-        return;
+        return OrphanRecheckOutcome::RecheckFailed;
     };
     for admin in orphans {
         push_orphan_record(admin, &fresh_claimed, query.repository_path, query.records);
     }
+    OrphanRecheckOutcome::Complete
 }
 
 /// Whether an admin entry is an orphan candidate under `claimed`: its
@@ -229,7 +251,12 @@ fn is_unclaimed(admin: &AdminDir, claimed: &HashSet<String>) -> bool {
 }
 
 /// Report one orphan admin entry as prunable residue unless the fresh
-/// claim set covers its target.
+/// claim set covers its target. The admin pointer is re-read after
+/// the fresh list (CR 4898181335): a worktree moved after the scan
+/// changed its `gitdir` pointer, so the scanned target is stale and
+/// must be suppressed rather than reported at the old path; an
+/// unreadable pointer likewise suppresses. Only a stable pointer
+/// whose target the fresh list still does not claim is residue.
 fn push_orphan_record(
     admin: &AdminDir,
     fresh_claimed: &HashSet<String>,
@@ -239,6 +266,12 @@ fn push_orphan_record(
     let Some(target) = admin.target_worktree.as_deref() else {
         return;
     };
+    let Some(current) = admin_target_worktree(&admin.dir) else {
+        return;
+    };
+    if current != target {
+        return;
+    }
     if fresh_claimed.contains(target) {
         return;
     }
@@ -309,22 +342,31 @@ mod tests {
         }
     }
 
-    fn admin_with_target(target: &Path, bytes: u64) -> AdminDir {
-        AdminDir {
-            target_worktree: Some(norm(&target.to_string_lossy())),
-            size_bytes: bytes,
-            size_complete: true,
-        }
+    fn admin_with_target(base: &Path, target: &Path, bytes: u64) -> AdminDir {
+        // Real on-disk admin dir so the recheck pointer re-read sees
+        // the same stable target the scan recorded.
+        let admin = base.join("worktrees").join("id1");
+        std::fs::create_dir_all(&admin).expect("admin");
+        std::fs::write(admin.join("gitdir"), format!("{}/.git\n", target.display()))
+            .expect("gitdir");
+        let mut parsed = admin_dir_of(admin);
+        parsed.size_bytes = bytes;
+        parsed.size_complete = true;
+        parsed
     }
 
     #[test]
     fn admin_target_claimed_on_recheck_is_not_prunable_residue() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wt = dir.path().join("wt");
-        let admins = [admin_with_target(&wt, 10)];
+        let admins = [admin_with_target(dir.path(), &wt, 10)];
         let mut records = Vec::new();
         let claimed = HashSet::from([norm(&wt.to_string_lossy())]);
-        push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || Some(claimed));
+        let outcome =
+            push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || {
+                Some(claimed)
+            });
+        assert_eq!(outcome, OrphanRecheckOutcome::Complete);
         assert!(
             records.is_empty(),
             "worktree added after the list snapshot must not be reported prunable: {records:?}"
@@ -335,11 +377,13 @@ mod tests {
     fn admin_target_still_unclaimed_on_recheck_is_prunable_residue() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wt = dir.path().join("wt");
-        let admins = [admin_with_target(&wt, 10)];
+        let admins = [admin_with_target(dir.path(), &wt, 10)];
         let mut records = Vec::new();
-        push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || {
-            Some(HashSet::new())
-        });
+        let outcome =
+            push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || {
+                Some(HashSet::new())
+            });
+        assert_eq!(outcome, OrphanRecheckOutcome::Complete);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].classification, WorktreeClassification::Prunable);
         assert_eq!(
@@ -352,12 +396,63 @@ mod tests {
     fn admin_recheck_failure_reports_no_prunable_orphan() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wt = dir.path().join("wt");
-        let admins = [admin_with_target(&wt, 10)];
+        let admins = [admin_with_target(dir.path(), &wt, 10)];
         let mut records = Vec::new();
-        push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || None);
+        let outcome =
+            push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || None);
+        assert_eq!(
+            outcome,
+            OrphanRecheckOutcome::RecheckFailed,
+            "failed recheck with an unclaimed candidate must surface incomplete discovery, never silent success"
+        );
         assert!(
             records.is_empty(),
             "failed recheck must not declare prunable from the stale snapshot: {records:?}"
+        );
+    }
+
+    #[test]
+    fn admin_target_moved_after_scan_is_not_prunable_residue() {
+        // CR 4898181335: worktree added after first list, moved after
+        // admin scan; fresh list claims the NEW path, scanned target
+        // is the OLD path. Re-reading the pointer must suppress.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let old_wt = dir.path().join("old");
+        let new_wt = dir.path().join("new");
+        let admin = dir.path().join("worktrees").join("id1");
+        std::fs::create_dir_all(&admin).expect("admin");
+        std::fs::write(admin.join("gitdir"), format!("{}/.git\n", old_wt.display()))
+            .expect("gitdir");
+        let admins = [admin_dir_of(admin.clone())];
+        // Move after scan: pointer now names the new checkout.
+        std::fs::write(admin.join("gitdir"), format!("{}/.git\n", new_wt.display()))
+            .expect("gitdir moved");
+        let mut records = Vec::new();
+        let claimed = HashSet::from([norm(&new_wt.to_string_lossy())]);
+        push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || Some(claimed));
+        assert!(
+            records.is_empty(),
+            "admin whose pointer moved to a live worktree must not be prunable residue: {records:?}"
+        );
+    }
+
+    #[test]
+    fn admin_target_invalid_after_scan_is_not_prunable_residue() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wt = dir.path().join("wt");
+        let admin = dir.path().join("worktrees").join("id1");
+        std::fs::create_dir_all(&admin).expect("admin");
+        std::fs::write(admin.join("gitdir"), format!("{}/.git\n", wt.display())).expect("gitdir");
+        let admins = [admin_dir_of(admin.clone())];
+        // Empty pointer: re-read yields no target (unreadable class).
+        std::fs::write(admin.join("gitdir"), "").expect("invalidate gitdir");
+        let mut records = Vec::new();
+        push_orphan_admin_records_rechecked(orphan_query(&admins, &mut records), || {
+            Some(HashSet::new())
+        });
+        assert!(
+            records.is_empty(),
+            "admin whose pointer cannot be re-read as a target must be suppressed, never residue: {records:?}"
         );
     }
 

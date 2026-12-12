@@ -174,9 +174,17 @@ fn bare_enumeration_truncation_keeps_failure_reason_visible() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let root = fixture_root(tmp.path(), "roots");
-    let src = init_repo(&root, "src");
-    let bare = root.join("bare.git");
+    // Single-character fixture segment names keep absolute paths
+    // short: the same 512-byte cap also bounds the earlier
+    // `rev-parse` call, which prints the bare gitdir TWICE
+    // (common dir + absolute git dir). With long segment names on
+    // a long temp root that output alone exceeds the cap (a
+    // 254-byte bare path yields 515 bytes), discovery fails before
+    // the bare repository is ever identified and the enumeration
+    // truncation under test is never reached.
+    let root = fixture_root(tmp.path(), "r");
+    let src = init_repo(&root, "s");
+    let bare = root.join("b");
     git(
         &root,
         &[
@@ -190,7 +198,7 @@ fn bare_enumeration_truncation_keeps_failure_reason_visible() {
     // Many linked worktrees outside the discovery root make the
     // porcelain enumeration exceed a small output cap while the
     // 3-line rev-parse output still fits.
-    let outside = canonical_stripped(tmp.path()).join("outside");
+    let outside = canonical_stripped(tmp.path()).join("o");
     std::fs::create_dir_all(&outside).expect("outside");
     for i in 0..8 {
         git(
@@ -200,8 +208,8 @@ fn bare_enumeration_truncation_keeps_failure_reason_visible() {
                 "add",
                 "-q",
                 "-b",
-                &format!("feat-bare-{i}"),
-                outside.join(format!("linked-{i}")).to_str().unwrap(),
+                &format!("f{i}"),
+                outside.join(format!("l{i}")).to_str().unwrap(),
                 "main",
             ],
         );

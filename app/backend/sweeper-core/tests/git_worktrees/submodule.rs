@@ -35,15 +35,25 @@ fn submodule_nested_worktree_classifies_separately() {
     // The nested record's worktree path is the submodule CHECKOUT
     // (`outer/sub`), not its gitdir under `.git/modules/`, matched
     // exactly — not the `sub-tests` root's inner-src record. Its
-    // size is the checkout content (tracked.txt, 5 bytes) with the
-    // `.git` pointer excluded, never the gitdir's objects/config.
+    // size is the checkout content (tracked.txt) with the `.git`
+    // pointer excluded, never the gitdir's objects/config. The
+    // expected length is read from the actual checked-out file:
+    // host Git attributes (`* text eol=crlf`) make the checkout
+    // bytes differ from the committed LF form, and discovery must
+    // report what is on disk either way.
     let sub = find_exact(&records, &outer.join("sub"));
     assert_eq!(
         sub.classification,
         WorktreeClassification::SubmoduleNested,
         "a worktree whose gitdir lives under .git/modules must not be an ordinary linked worktree"
     );
-    assert_eq!(sub.size_bytes, 5, "checkout content only (.git excluded)");
+    let actual_tracked_bytes = std::fs::metadata(outer.join("sub").join("tracked.txt"))
+        .expect("checked-out tracked.txt")
+        .len();
+    assert_eq!(
+        sub.size_bytes, actual_tracked_bytes,
+        "checkout content only (.git excluded), sized as checked out on disk"
+    );
     assert!(sub.size_complete, "checkout measurement must be complete");
     assert_eq!(
         find_exact(&records, &outer).classification,

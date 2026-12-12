@@ -60,8 +60,8 @@ pub fn git_command(dir: &Path, args: &[&str]) -> Command {
         cmd.env_remove(var);
     }
     // Isolate host configuration entirely: no system config, and a
-    // nonexistent global file (Git treats a missing global config
-    // as empty). A developer machine's global `core.hooksPath`
+    // private empty global file (Git reads an empty file as empty
+    // config). A developer machine's global `core.hooksPath`
     // pointing at a failing hook, signing setup, or pager must
     // never fail fixture setup before discovery runs; explicit
     // `-c` arguments and repo-local config still apply as passed.
@@ -71,13 +71,19 @@ pub fn git_command(dir: &Path, args: &[&str]) -> Command {
     cmd
 }
 
-/// Path of a global-config file that does not exist (removed on
-/// every call so a stale hostile file at this fixed name can
-/// never be picked up): Git reads a missing global config as
-/// empty.
+/// Path of a private empty global-config file (CR 4898181342): an
+/// empty file inside a test-owned temp directory kept alive for the
+/// test-binary lifetime in a `OnceLock`, so no other process can
+/// occupy or replace the path (a directory at a fixed shared temp
+/// path previously made `git init` fail). The file is created once
+/// if missing and never removed while commands may still run.
 fn empty_global_config_path() -> PathBuf {
-    let path = std::env::temp_dir().join("sweeper-fixture-empty-gitconfig");
-    let _ = std::fs::remove_file(&path);
+    static CONFIG_DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let dir = CONFIG_DIR.get_or_init(|| tempfile::tempdir().expect("private gitconfig dir"));
+    let path = dir.path().join("empty-gitconfig");
+    if !path.exists() {
+        std::fs::write(&path, b"").expect("empty global gitconfig");
+    }
     path
 }
 

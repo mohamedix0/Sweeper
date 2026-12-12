@@ -20,7 +20,7 @@ mod walks;
 
 use super::runner::GitRunner;
 use super::WorktreeDiscovery;
-use inspect::inspect_candidate;
+use inspect::{inspect_candidate, InspectSink};
 use walks::collect_candidates;
 
 /// Discover and classify every Git worktree reachable from `roots`.
@@ -39,8 +39,12 @@ pub fn discover_worktrees_in_roots(
     let runner = GitRunner::new(config);
     let mut records = Vec::new();
     let mut processed_commons: HashSet<String> = HashSet::new();
+    let mut sink = InspectSink {
+        records: &mut records,
+        warnings: &mut warnings,
+    };
     for candidate in candidates {
-        inspect_candidate(&runner, &candidate, &mut processed_commons, &mut records);
+        inspect_candidate(&runner, &candidate, &mut processed_commons, &mut sink);
     }
     records.sort_by(|a, b| {
         norm(&a.repository_path)

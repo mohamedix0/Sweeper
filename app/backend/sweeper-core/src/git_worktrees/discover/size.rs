@@ -90,6 +90,9 @@ impl SizeWalk {
         };
         for entry in entries {
             self.visit_entry(entry);
+            if !self.complete {
+                break;
+            }
         }
     }
 

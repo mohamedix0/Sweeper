@@ -153,6 +153,14 @@ fn fixture_commits_ignore_host_gpgsign_and_hooks_configuration() {
     // isolates system/global config from every fixture command.
     let hooks = fixture_root(tmp.path(), "host-hooks");
     write_file(&hooks.join("pre-commit"), "#!/bin/sh\nexit 1\n");
+    // CR 4898181339: executable hook bit (unix) so a leaked global
+    // config would actually reject commits on Linux too.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(hooks.join("pre-commit"), PermissionsExt::from_mode(0o755))
+            .expect("make pre-commit executable");
+    }
     let hooks_value = hooks.to_string_lossy().replace('\\', "/");
     let host_config = tmp.path().join("host-gitconfig");
     write_file(
@@ -161,7 +169,39 @@ fn fixture_commits_ignore_host_gpgsign_and_hooks_configuration() {
             "[commit]\n\tgpgsign = true\n[user]\n\tsigningkey = bogus-nonexistent-key-for-test\n[gpg]\n\tprogram = definitely-not-a-real-gpg-program-xyz\n[tag]\n\tgpgsign = true\n[core]\n\thooksPath = {hooks_value}\n"
         ),
     );
+    // Positive controls (CR 4898181339): an unwrapped git child with
+    // the host config set on the child itself sees `core.hooksPath`;
+    // the wrapped fixture child (inheriting the hostile process env
+    // below, overridden by `git_command`'s isolation) must not. If
+    // the isolation in `git_command` is removed, the wrapped child
+    // sees the inherited hooksPath and this test fails.
+    let unwrapped = std::process::Command::new("git")
+        .env("GIT_CONFIG_GLOBAL", &host_config)
+        .current_dir(&root)
+        .args(["config", "--get", "core.hooksPath"])
+        .output()
+        .expect("spawn unwrapped git config");
+    assert!(
+        unwrapped.status.success(),
+        "positive control: unwrapped git must read host hooksPath: {}",
+        String::from_utf8_lossy(&unwrapped.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&unwrapped.stdout).trim(),
+        hooks_value,
+        "positive control: unwrapped git must see host core.hooksPath"
+    );
     std::env::set_var("GIT_CONFIG_GLOBAL", &host_config);
+    let wrapped = git_command(&root, &["config", "--get", "core.hooksPath"])
+        .output()
+        .expect("spawn wrapped git config");
+    assert!(
+        !wrapped.status.success()
+            && String::from_utf8_lossy(&wrapped.stdout).trim().is_empty(),
+        "wrapped fixture git must not see host core.hooksPath (config isolation): status={} stdout={:?}",
+        wrapped.status,
+        String::from_utf8_lossy(&wrapped.stdout)
+    );
     let fixture = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         init_repo(&root, "signed-host-repo")
     }));
@@ -172,6 +212,33 @@ fn fixture_commits_ignore_host_gpgsign_and_hooks_configuration() {
         !git(&repo, &["rev-parse", "HEAD"]).is_empty(),
         "fixture commit must have landed unsigned"
     );
+}
+
+#[test]
+fn fixture_commands_succeed_when_legacy_empty_config_path_is_a_directory() {
+    // CR 4898181342: a directory at the legacy fixed temp path must
+    // not break fixture git commands (private empty config file).
+    if !allow_git() {
+        return;
+    }
+    let legacy = std::env::temp_dir().join("sweeper-fixture-empty-gitconfig");
+    let created = if legacy.is_dir() {
+        false
+    } else {
+        let _ = std::fs::remove_file(&legacy);
+        std::fs::create_dir_all(&legacy).expect("legacy dir");
+        true
+    };
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = fixture_root(tmp.path(), "roots");
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        init_repo(&root, "legacy-dir-repo")
+    }));
+    if created {
+        let _ = std::fs::remove_dir_all(&legacy);
+    }
+    let repo = result.expect("fixture init must succeed despite directory at legacy config path");
+    assert!(repo.join(".git").exists(), "fixture repository must exist");
 }
 
 #[test]

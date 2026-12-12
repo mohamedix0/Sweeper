@@ -8,29 +8,40 @@ use std::path::Path;
 use super::super::parse::{output_lines, parse_worktree_porcelain};
 use super::super::runner::{GitOutput, GitRunner};
 use super::super::{WorktreeClassification, WorktreeRecord};
-use super::admin::{push_orphan_admin_records_rechecked, scan_admin_dirs, AdminDir, OrphanRecheck};
+use super::admin::{
+    push_orphan_admin_records_rechecked, scan_admin_dirs, AdminDir, OrphanRecheck,
+    OrphanRecheckOutcome,
+};
 use super::classify::classify_entry;
 use super::default_branch::{default_head, DefaultHeadQuery};
 use super::metadata::broken_dotgit_record;
 use super::size::{measure_size, SizeMeasure};
 use super::{display, norm, InspectFailure, RepoInfo};
 
+/// Inspection output collected across candidates: the classified
+/// records plus path-free discovery warnings (e.g. an orphan recheck
+/// whose fresh list failed while candidates were pending).
+pub(super) struct InspectSink<'a> {
+    pub(super) records: &'a mut Vec<WorktreeRecord>,
+    pub(super) warnings: &'a mut Vec<String>,
+}
+
 pub(super) fn inspect_candidate(
     runner: &GitRunner,
     candidate: &Path,
     processed_commons: &mut HashSet<String>,
-    records: &mut Vec<WorktreeRecord>,
+    sink: &mut InspectSink<'_>,
 ) {
     // A .git file pointing at a missing gitdir is positive Broken
     // evidence, decidable without Git at all.
     if let Some(record) = broken_dotgit_record(candidate) {
-        records.push(record);
+        sink.records.push(record);
         return;
     }
     let info = match rev_parse_info(runner, candidate) {
         Ok(info) => info,
         Err(failure) => {
-            records.push(failure_record(candidate, failure));
+            sink.records.push(failure_record(candidate, failure));
             return;
         }
     };
@@ -38,10 +49,10 @@ pub(super) fn inspect_candidate(
         return; // Already enumerated via this repository's porcelain list.
     }
     if info.is_bare {
-        inspect_bare_repository(runner, candidate, &info, records);
+        inspect_bare_repository(runner, candidate, &info, sink);
         return;
     }
-    inspect_repository(runner, candidate, &info, records);
+    inspect_repository(runner, candidate, &info, sink);
 }
 
 /// A bare-only root must still enumerate the bare repository's linked
@@ -58,18 +69,18 @@ fn inspect_bare_repository(
     runner: &GitRunner,
     candidate: &Path,
     info: &RepoInfo,
-    records: &mut Vec<WorktreeRecord>,
+    sink: &mut InspectSink<'_>,
 ) {
-    let start = records.len();
-    let enumerated = inspect_repository(runner, candidate, info, records);
-    let added_bare = records[start..]
+    let start = sink.records.len();
+    let enumerated = inspect_repository(runner, candidate, info, sink);
+    let added_bare = sink.records[start..]
         .iter()
         .any(|r| r.classification == WorktreeClassification::Bare);
-    if !added_bare && records.len() > start {
+    if !added_bare && sink.records.len() > start {
         if enumerated {
-            records[start] = bare_record(candidate);
+            sink.records[start] = bare_record(candidate);
         } else {
-            records[start]
+            sink.records[start]
                 .reason_codes
                 .push("bare_repository".to_string());
         }
@@ -214,17 +225,18 @@ fn inspect_repository(
     runner: &GitRunner,
     candidate: &Path,
     info: &RepoInfo,
-    records: &mut Vec<WorktreeRecord>,
+    sink: &mut InspectSink<'_>,
 ) -> bool {
     let safe: [&Path; 2] = [candidate, Path::new(&info.common_dir)];
     let out = runner.run(candidate, &safe, &["worktree", "list", "--porcelain", "-z"]);
     if let Some(failure) = output_failure(&out) {
-        records.push(failure_record(candidate, failure));
+        sink.records.push(failure_record(candidate, failure));
         return false;
     }
     let entries = parse_worktree_porcelain(&out.stdout);
     if entries.is_empty() {
-        records.push(failure_record(candidate, InspectFailure::Incomplete));
+        sink.records
+            .push(failure_record(candidate, InspectFailure::Incomplete));
         return false;
     }
     let scan = scan_admin_dirs(&info.common_dir);
@@ -242,7 +254,7 @@ fn inspect_repository(
     });
     let repository_path = entries[0].path.clone();
     for (index, entry) in entries.iter().enumerate() {
-        records.push(classify_entry(
+        sink.records.push(classify_entry(
             runner,
             &RepoCtx {
                 common_dir: &info.common_dir,
@@ -259,16 +271,21 @@ fn inspect_repository(
     // Re-verify unclaimed admin targets against a fresh worktree
     // list before reporting residue: a worktree added between the
     // snapshot above and the admin scan is live, not prunable, and a
-    // failed recheck reports no orphan rather than guessing.
-    push_orphan_admin_records_rechecked(
+    // failed recheck reports no orphan rather than guessing — but it
+    // must not read as silent success either: surface it as a
+    // path-free incomplete-discovery warning.
+    let outcome = push_orphan_admin_records_rechecked(
         OrphanRecheck {
             entries: &entries,
             admins: &scan.dirs,
             repository_path: &repository_path,
-            records,
+            records: sink.records,
         },
         || fresh_claimed_worktrees(runner, candidate, &safe),
     );
+    if outcome == OrphanRecheckOutcome::RecheckFailed {
+        sink.warnings.push("discovery_incomplete".to_string());
+    }
     true
 }
 

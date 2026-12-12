@@ -183,23 +183,76 @@ fn is_core_section_header(line: &str) -> bool {
     name.eq_ignore_ascii_case("core") && (rest.is_empty() || rest.starts_with(']'))
 }
 
-/// Config value with surrounding whitespace removed and one layer of
-/// double-quoting (with backslash escapes) undone.
+/// Config value parsed per Git's value rules: quoted and unquoted
+/// segments concatenate (`"../../../s"ub` is `../../../sub`),
+/// unquoted leading/trailing whitespace is dropped, and a
+/// whitespace-preceded `#`/`;` starts a comment. Escapes are honored
+/// only inside quotes (`\n`, `\t`, `\b`, `\\`, `\"`); anything else —
+/// unterminated quote, unknown escape, or a backslash outside quotes
+/// — fails closed (`None`) rather than guessing a path from an
+/// ambiguous value. The caller treats `None` as an unresolvable
+/// submodule checkout (incomplete zero), never a guessed directory.
 fn config_value(value: &str) -> Option<String> {
-    let value = value.trim();
-    if let Some(quoted) = value.strip_prefix('"') {
-        let mut out = String::new();
-        let mut chars = quoted.chars();
-        while let Some(c) = chars.next() {
-            match c {
-                '"' => return Some(out),
-                '\\' => out.push(chars.next()?),
-                other => out.push(other),
+    let mut out = String::new();
+    let mut pending_ws = String::new();
+    let mut started = false;
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => {
+                let segment = quoted_segment(&mut chars)?;
+                flush_pending_ws(&mut out, &mut pending_ws, started);
+                out.push_str(&segment);
+                started = true;
+            }
+            '\\' => return None,
+            '#' | ';' if pending_ws.is_empty() && !started => return Some(out),
+            '#' | ';' if !pending_ws.is_empty() => return Some(out),
+            ' ' | '\t' => pending_ws.push(c),
+            other => {
+                flush_pending_ws(&mut out, &mut pending_ws, started);
+                out.push(other);
+                started = true;
             }
         }
-        return None;
     }
-    Some(value.to_string())
+    Some(out)
+}
+
+/// Flush buffered unquoted whitespace that turned out to be internal
+/// (a value character or quoted segment followed it); leading
+/// whitespace before the first segment is dropped. Trailing buffered
+/// whitespace is never flushed, which trims the value.
+fn flush_pending_ws(out: &mut String, pending_ws: &mut String, started: bool) {
+    if started {
+        out.push_str(pending_ws);
+    }
+    pending_ws.clear();
+}
+
+/// One double-quoted segment (opening quote already consumed), with
+/// Git escapes undone; `None` when unterminated or escaping unknown.
+fn quoted_segment(chars: &mut std::str::Chars<'_>) -> Option<String> {
+    let mut segment = String::new();
+    loop {
+        match chars.next()? {
+            '"' => return Some(segment),
+            '\\' => segment.push(escaped_char(chars.next()?)?),
+            other => segment.push(other),
+        }
+    }
+}
+
+/// Git's quoted-config escapes; any other escaped char is unresolvable.
+fn escaped_char(c: char) -> Option<char> {
+    match c {
+        'n' => Some('\n'),
+        't' => Some('\t'),
+        'b' => Some('\u{8}'),
+        '\\' => Some('\\'),
+        '"' => Some('"'),
+        _ => None,
+    }
 }
 
 fn prunable_record(
@@ -216,19 +269,30 @@ fn prunable_record(
     // root measures incomplete, never through the link); only a
     // genuinely absent checkout reports `worktree_missing` with a
     // complete zero. Residue accounting is unchanged either way.
-    if checkout_present(&entry.path) {
-        let measured = measure_size(Path::new(&entry.path));
-        base.reason_codes = vec!["prunable_checkout_present".to_string()];
-        base.size_bytes = measured.bytes;
-        base.size_complete = measured.complete;
-    } else {
-        base.reason_codes = vec!["worktree_missing".to_string()];
-        base.size_bytes = 0;
-        // Checked-out zero is complete (the directory is gone);
-        // residue completeness is reported separately via the admin
-        // interface, so an unknown-target admin marks only the
-        // residue incomplete.
-        base.size_complete = true;
+    match checkout_presence(&entry.path) {
+        CheckoutPresence::Present => {
+            let measured = measure_size(Path::new(&entry.path));
+            base.reason_codes = vec!["prunable_checkout_present".to_string()];
+            base.size_bytes = measured.bytes;
+            base.size_complete = measured.complete;
+        }
+        CheckoutPresence::Missing => {
+            base.reason_codes = vec!["worktree_missing".to_string()];
+            base.size_bytes = 0;
+            // Checked-out zero is complete (the directory is gone);
+            // residue completeness is reported separately via the
+            // admin interface, so an unknown-target admin marks only
+            // the residue incomplete.
+            base.size_complete = true;
+        }
+        CheckoutPresence::Unknown => {
+            // Metadata was inaccessible (e.g. EACCES on the parent):
+            // absence is unproven, so this is an incomplete zero and
+            // never a complete `worktree_missing`.
+            base.reason_codes = vec!["checkout_evidence_incomplete".to_string()];
+            base.size_bytes = 0;
+            base.size_complete = false;
+        }
     }
     let residue = residue_for_prunable(&entry.path, ctx.admins, ctx.admin_scan_complete);
     base.prunable_residue_bytes = residue.bytes;
@@ -236,13 +300,37 @@ fn prunable_record(
     base
 }
 
-/// Whether the porcelain checkout path itself still exists (lexical
-/// metadata only: a directory, or a link point whose own measurement
-/// will refuse traversal). Anything else is a missing checkout.
-fn checkout_present(path: &str) -> bool {
+/// What lexical metadata proves about a prunable checkout path.
+/// Only `Missing` is proven absence (a complete zero); an access
+/// error such as `EACCES` on an existing parent stays `Unknown` —
+/// Git may still list the entry as prunable, but the checkout's
+/// existence is unproven and its size must read incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CheckoutPresence {
+    /// Directory (or link point, whose own measurement refuses
+    /// traversal) still exists.
+    Present,
+    /// Proven absent: `NotFound`, or metadata for a non-directory.
+    Missing,
+    /// Metadata inaccessible for any other reason: unproven.
+    Unknown,
+}
+
+fn checkout_presence(path: &str) -> CheckoutPresence {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta.is_dir() || meta.file_type().is_symlink(),
-        Err(_) => false,
+        Ok(meta) if meta.is_dir() || meta.file_type().is_symlink() => CheckoutPresence::Present,
+        Ok(_) => CheckoutPresence::Missing,
+        Err(error) => presence_for_error(error.kind()),
+    }
+}
+
+/// Error-kind seam: `NotFound` is the only absence proof; every other
+/// access failure (permission denied included) is unknown presence.
+fn presence_for_error(kind: std::io::ErrorKind) -> CheckoutPresence {
+    if kind == std::io::ErrorKind::NotFound {
+        CheckoutPresence::Missing
+    } else {
+        CheckoutPresence::Unknown
     }
 }
 
@@ -528,6 +616,44 @@ mod tests {
     }
 
     #[test]
+    fn presence_for_error_only_not_found_proves_absence() {
+        use std::io::ErrorKind;
+        assert_eq!(
+            presence_for_error(ErrorKind::NotFound),
+            CheckoutPresence::Missing
+        );
+        assert_eq!(
+            presence_for_error(ErrorKind::PermissionDenied),
+            CheckoutPresence::Unknown,
+            "EACCES on an existing parent must not read as a missing checkout"
+        );
+        assert_eq!(
+            presence_for_error(ErrorKind::InvalidInput),
+            CheckoutPresence::Unknown
+        );
+    }
+
+    #[test]
+    fn checkout_presence_distinguishes_existing_missing_and_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            checkout_presence(&dir.path().to_string_lossy()),
+            CheckoutPresence::Present
+        );
+        assert_eq!(
+            checkout_presence(&dir.path().join("gone").to_string_lossy()),
+            CheckoutPresence::Missing
+        );
+        let file = dir.path().join("plain-file");
+        std::fs::write(&file, b"x").expect("file");
+        assert_eq!(
+            checkout_presence(&file.to_string_lossy()),
+            CheckoutPresence::Missing,
+            "a non-directory at the checkout path is a proven absent checkout"
+        );
+    }
+
+    #[test]
     fn core_worktree_reads_last_core_value_and_ignores_other_sections() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(
@@ -540,6 +666,54 @@ mod tests {
             core_worktree(dir.path()),
             Some(PathBuf::from("../last")),
             "quoted, case-insensitive key; last core value wins"
+        );
+    }
+
+    #[test]
+    fn core_worktree_concatenated_quoted_value_resolves_whole_path() {
+        // Git concatenates quoted and unquoted segments:
+        // `"../../../s"ub` is `../../../sub`, never `../../../s`.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let outer = dir.path().join("outer");
+        let gitdir = outer.join(".git").join("modules").join("sub");
+        std::fs::create_dir_all(&gitdir).expect("gitdir");
+        // Decoy: the wrong-directory acceptance reported by review.
+        std::fs::create_dir_all(outer.join("s")).expect("decoy s");
+        std::fs::create_dir_all(outer.join("sub")).expect("real sub");
+        std::fs::write(
+            gitdir.join("config"),
+            "[core]\n\tworktree = \"../../../s\"ub\n",
+        )
+        .expect("config");
+        assert_eq!(
+            core_worktree(&gitdir),
+            Some(PathBuf::from("../../../sub")),
+            "quoted segment followed by unquoted suffix concatenates"
+        );
+        let entry = PorcelainWorktree {
+            path: gitdir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        assert_eq!(
+            submodule_checkout(&entry, &gitdir),
+            Some(normalize_dots(&outer.join("sub"))),
+            "checkout must resolve to the real submodule dir, never the s decoy"
+        );
+    }
+
+    #[test]
+    fn config_value_fails_closed_on_unresolvable_escapes() {
+        assert_eq!(config_value("\"unterminated"), None);
+        assert_eq!(config_value("\"bad\\qescape\""), None);
+        assert_eq!(config_value("..\\unquoted\\backslash"), None);
+        assert_eq!(config_value("\"a\\tb\""), Some("a\tb".to_string()));
+        assert_eq!(
+            config_value("../sub ; trailing comment"),
+            Some("../sub".to_string())
+        );
+        assert_eq!(
+            config_value(" \"../x\" tail "),
+            Some("../x tail".to_string())
         );
     }
 
