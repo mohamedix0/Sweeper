@@ -907,6 +907,24 @@ mod tests {
     }
 
     #[test]
+    fn check_disallowed_unicode_rejects_non_del_controls_directly() {
+        // Direct call: the public parser is masked by validate_segment's own
+        // is_control check, so only this distinguishes `|| DEL` from `&& DEL`.
+        for c in ['\u{0001}', '\u{001F}', '\u{007F}', '\u{0080}'] {
+            let s = format!("foo{c}bar");
+            assert!(
+                matches!(
+                    check_disallowed_unicode(&s),
+                    Err(PathError::DisallowedUnicode)
+                ),
+                "expected disallowed unicode for U+{:04X}",
+                c as u32
+            );
+        }
+        assert!(check_disallowed_unicode("plain").is_ok());
+    }
+
+    #[test]
     fn normalize_lexical_returns_expected_string() {
         for input in [r"c:/Sandbox/Sub", r"C:\Sandbox\Sub"] {
             assert_eq!(normalize_lexical(input).unwrap(), r"C:\Sandbox\Sub");
