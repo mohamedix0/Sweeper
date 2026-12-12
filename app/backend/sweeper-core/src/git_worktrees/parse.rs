@@ -33,35 +33,95 @@ pub struct PorcelainWorktree {
 /// Non-`-z` line output parses identically line by line.
 pub fn parse_worktree_porcelain(bytes: &[u8]) -> Vec<PorcelainWorktree> {
     let text = String::from_utf8_lossy(bytes);
-    let mut records = Vec::new();
-    let mut current: Option<PorcelainWorktree> = None;
-    for token in porcelain_tokens(&text) {
-        if let Some(rest) = token.strip_prefix("worktree ") {
-            finish_record(&mut current, &mut records);
-            current = Some(PorcelainWorktree {
-                path: rest.to_string(),
-                ..PorcelainWorktree::default()
-            });
-            continue;
-        }
-        let Some(record) = current.as_mut() else {
-            continue;
-        };
-        apply_porcelain_line(record, token);
-    }
-    finish_record(&mut current, &mut records);
-    records
-}
-
-/// Attribute tokens of porcelain output: NUL-split for `-z` output,
-/// LF-split (with CR stripped) for plain output.
-fn porcelain_tokens(text: &str) -> Vec<&str> {
-    if text.contains('\0') {
+    // Attribute tokens: NUL-split for `-z` output, LF-split (with CR
+    // stripped) for plain output; each raw token is then classified
+    // into a typed porcelain token before it can touch a record.
+    let raw_tokens: Vec<&str> = if text.contains('\0') {
         text.split('\0').collect()
     } else {
         text.split('\n')
             .map(|line| line.strip_suffix('\r').unwrap_or(line))
             .collect()
+    };
+    let mut records = Vec::new();
+    let mut current: Option<PorcelainWorktree> = None;
+    for token in raw_tokens.into_iter().map(classify_porcelain_token) {
+        match token {
+            PorcelainToken::WorktreePath(path) => {
+                finish_record(&mut current, &mut records);
+                current = Some(PorcelainWorktree {
+                    path: path.to_string(),
+                    ..PorcelainWorktree::default()
+                });
+            }
+            other => {
+                if let Some(record) = current.as_mut() {
+                    apply_porcelain_token(record, other);
+                }
+            }
+        }
+    }
+    finish_record(&mut current, &mut records);
+    records
+}
+
+/// One classified porcelain attribute token. Payloads are the raw text
+/// after the attribute prefix, exactly as reported by Git.
+enum PorcelainToken<'a> {
+    WorktreePath(&'a str),
+    Head(&'a str),
+    Branch(&'a str),
+    Bare,
+    Detached,
+    Locked(&'a str),
+    Prunable(&'a str),
+    Other,
+}
+
+/// Classify one raw porcelain token into its typed attribute form.
+fn classify_porcelain_token(token: &str) -> PorcelainToken<'_> {
+    if let Some(path) = token.strip_prefix("worktree ") {
+        return PorcelainToken::WorktreePath(path);
+    }
+    if let Some(head) = token.strip_prefix("HEAD ") {
+        return PorcelainToken::Head(head);
+    }
+    if let Some(branch) = token.strip_prefix("branch ") {
+        return PorcelainToken::Branch(branch);
+    }
+    match token {
+        "bare" => return PorcelainToken::Bare,
+        "detached" => return PorcelainToken::Detached,
+        _ => {}
+    }
+    for flag in [PorcelainFlag::Locked, PorcelainFlag::Prunable] {
+        if let Some(reason) = flag_reason(token, flag) {
+            return flag.token(reason);
+        }
+    }
+    PorcelainToken::Other
+}
+
+/// A reason-carrying porcelain flag attribute.
+#[derive(Clone, Copy)]
+enum PorcelainFlag {
+    Locked,
+    Prunable,
+}
+
+impl PorcelainFlag {
+    fn prefix(self) -> &'static str {
+        match self {
+            PorcelainFlag::Locked => "locked",
+            PorcelainFlag::Prunable => "prunable",
+        }
+    }
+
+    fn token<'a>(self, reason: &'a str) -> PorcelainToken<'a> {
+        match self {
+            PorcelainFlag::Locked => PorcelainToken::Locked(reason),
+            PorcelainFlag::Prunable => PorcelainToken::Prunable(reason),
+        }
     }
 }
 
@@ -73,58 +133,42 @@ fn finish_record(current: &mut Option<PorcelainWorktree>, records: &mut Vec<Porc
     }
 }
 
-fn apply_porcelain_line(record: &mut PorcelainWorktree, line: &str) {
-    if let Some(head) = line.strip_prefix("HEAD ") {
-        record.head = valid_object_id(head.trim());
-        return;
-    }
-    if let Some(branch) = line.strip_prefix("branch ") {
-        record.branch = short_branch(branch.trim());
-        return;
-    }
-    apply_flag_line(record, line);
-}
-
-fn apply_flag_line(record: &mut PorcelainWorktree, line: &str) {
-    if line == "bare" {
-        record.bare = true;
-        return;
-    }
-    if line == "detached" {
-        record.detached = true;
-        return;
-    }
-    if let Some(reason) = flag_reason(line, "locked") {
-        record.locked = Some(reason.to_string());
-        return;
-    }
-    if let Some(reason) = flag_reason(line, "prunable") {
-        record.prunable = Some(reason.to_string());
+fn apply_porcelain_token(record: &mut PorcelainWorktree, token: PorcelainToken<'_>) {
+    match token {
+        // Object ids are validated before any argv use (see
+        // `valid_object_id`); anything else is incomplete evidence.
+        PorcelainToken::Head(head) => record.head = valid_object_id(head.trim()),
+        // Strip `refs/heads/`; any other ref form is kept whole
+        // (display only — branch names never reach Git as arguments).
+        PorcelainToken::Branch(reference) => {
+            let reference = reference.trim();
+            record.branch = if reference.is_empty() {
+                None
+            } else {
+                Some(
+                    reference
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(reference)
+                        .to_string(),
+                )
+            };
+        }
+        PorcelainToken::Bare => record.bare = true,
+        PorcelainToken::Detached => record.detached = true,
+        PorcelainToken::Locked(reason) => record.locked = Some(reason.to_string()),
+        PorcelainToken::Prunable(reason) => record.prunable = Some(reason.to_string()),
+        PorcelainToken::WorktreePath(_) | PorcelainToken::Other => {}
     }
 }
 
-/// Reason text of a `<name>` / `<name> <reason>` flag line, if present.
-fn flag_reason<'a>(line: &'a str, name: &str) -> Option<&'a str> {
-    let rest = line.strip_prefix(name)?;
+/// Reason text of a `<flag>` / `<flag> <reason>` token, if present.
+fn flag_reason(token: &str, flag: PorcelainFlag) -> Option<&str> {
+    let rest = token.strip_prefix(flag.prefix())?;
     if rest.is_empty() || rest.starts_with(' ') {
         Some(rest.trim())
     } else {
         None
     }
-}
-
-/// Strip `refs/heads/`; any other ref form is kept whole (display only —
-/// branch names are never passed back to Git as arguments).
-fn short_branch(reference: &str) -> Option<String> {
-    if reference.is_empty() {
-        return None;
-    }
-    Some(
-        reference
-            .strip_prefix("refs/heads/")
-            .unwrap_or(reference)
-            .to_string(),
-    )
 }
 
 /// Accept only plausible full object ids (40-hex SHA-1 or 64-hex

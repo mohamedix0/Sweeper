@@ -512,14 +512,7 @@ fn classify_entry(
         return prunable_record(ctx, entry, base);
     }
     if is_submodule_entry(entry, is_main, ctx.common_dir) {
-        let measured = measure_size(Path::new(&entry.path));
-        return WorktreeRecord {
-            classification: WorktreeClassification::SubmoduleNested,
-            reason_codes: vec!["submodule_gitdir".to_string()],
-            size_bytes: measured.bytes,
-            size_complete: measured.complete,
-            ..base
-        };
+        return submodule_record(entry, base);
     }
     classify_live_entry(
         runner,
@@ -530,6 +523,17 @@ fn classify_entry(
             base,
         },
     )
+}
+
+fn submodule_record(entry: &PorcelainWorktree, base: WorktreeRecord) -> WorktreeRecord {
+    let measured = measure_size(Path::new(&entry.path));
+    WorktreeRecord {
+        classification: WorktreeClassification::SubmoduleNested,
+        reason_codes: vec!["submodule_gitdir".to_string()],
+        size_bytes: measured.bytes,
+        size_complete: measured.complete,
+        ..base
+    }
 }
 
 fn prunable_record(
@@ -562,32 +566,15 @@ struct LiveEntry<'a> {
 fn classify_live_entry(
     runner: &GitRunner,
     ctx: &RepoCtx<'_>,
-    live: LiveEntry<'_>,
+    mut live: LiveEntry<'_>,
 ) -> WorktreeRecord {
-    let LiveEntry {
-        entry,
-        is_main,
-        mut base,
-    } = live;
-    let measured = measure_size(Path::new(&entry.path));
-    base.size_bytes = measured.bytes;
-    base.size_complete = measured.complete;
-    if is_main {
-        let dirty = status_dirty(runner, Path::new(&entry.path), ctx.safe);
-        base.classification = WorktreeClassification::Main;
-        base.reason_codes = vec!["main_worktree".to_string()];
-        push_state_codes(&mut base, entry, dirty);
-        return base;
+    let measured = measure_size(Path::new(&live.entry.path));
+    live.base.size_bytes = measured.bytes;
+    live.base.size_complete = measured.complete;
+    if apply_main_or_locked(runner, ctx, &mut live) {
+        return live.base;
     }
-    if entry.locked.is_some() {
-        let dirty = status_dirty(runner, Path::new(&entry.path), ctx.safe);
-        base.classification = WorktreeClassification::Locked;
-        base.reason_codes = vec!["locked".to_string()];
-        if dirty == Some(true) {
-            base.reason_codes.push("dirty_worktree".to_string());
-        }
-        return base;
-    }
+    let entry = live.entry;
     // HEAD is re-resolved immediately before status and again after it:
     // a commit landing between the porcelain capture and status would
     // otherwise pair a clean status of the NEW head with merge evidence
@@ -595,42 +582,88 @@ fn classify_live_entry(
     let head_before = fresh_head(runner, Path::new(&entry.path), ctx.safe);
     match status_dirty(runner, Path::new(&entry.path), ctx.safe) {
         None => {
-            base.classification = WorktreeClassification::Uncertain;
-            base.reason_codes = vec!["status_evidence_incomplete".to_string()];
+            live.base.classification = WorktreeClassification::Uncertain;
+            live.base.reason_codes = vec!["status_evidence_incomplete".to_string()];
         }
         Some(true) => {
-            base.classification = WorktreeClassification::Dirty;
-            base.reason_codes = vec!["dirty_worktree".to_string()];
+            live.base.classification = WorktreeClassification::Dirty;
+            live.base.reason_codes = vec!["dirty_worktree".to_string()];
         }
-        Some(false) => classify_clean(runner, ctx, entry, &mut base, head_before.as_deref()),
+        Some(false) => classify_clean(
+            CleanCheck {
+                runner,
+                ctx,
+                entry,
+                head_before: head_before.as_deref(),
+            },
+            &mut live.base,
+        ),
     }
-    base
+    live.base
+}
+
+/// Main and Locked outrank the live-evidence flow: stamp `live.base`
+/// in place and return true when either applies.
+fn apply_main_or_locked(runner: &GitRunner, ctx: &RepoCtx<'_>, live: &mut LiveEntry<'_>) -> bool {
+    if live.is_main {
+        let dirty = status_dirty(runner, Path::new(&live.entry.path), ctx.safe);
+        live.base.classification = WorktreeClassification::Main;
+        live.base.reason_codes = vec!["main_worktree".to_string()];
+        push_state_codes(&mut live.base, live.entry, dirty);
+        return true;
+    }
+    if live.entry.locked.is_some() {
+        let dirty = status_dirty(runner, Path::new(&live.entry.path), ctx.safe);
+        live.base.classification = WorktreeClassification::Locked;
+        live.base.reason_codes = vec!["locked".to_string()];
+        if dirty == Some(true) {
+            live.base.reason_codes.push("dirty_worktree".to_string());
+        }
+        return true;
+    }
+    false
+}
+
+/// Bundled inputs for classifying one clean linked entry.
+struct CleanCheck<'a> {
+    runner: &'a GitRunner,
+    ctx: &'a RepoCtx<'a>,
+    entry: &'a PorcelainWorktree,
+    head_before: Option<&'a str>,
 }
 
 /// Clean linked entry: only combine status with merge evidence when the
 /// porcelain HEAD, the pre-status HEAD, and the post-status HEAD all
 /// agree — any drift is incomplete evidence (`Uncertain`).
-fn classify_clean(
-    runner: &GitRunner,
-    ctx: &RepoCtx<'_>,
-    entry: &PorcelainWorktree,
-    base: &mut WorktreeRecord,
-    head_before: Option<&str>,
-) {
-    let head_after = fresh_head(runner, Path::new(&entry.path), ctx.safe);
-    if !head_evidence_consistent(entry.head.as_deref(), head_before, head_after.as_deref()) {
+fn classify_clean(check: CleanCheck<'_>, base: &mut WorktreeRecord) {
+    let head_after = fresh_head(check.runner, Path::new(&check.entry.path), check.ctx.safe);
+    let evidence = HeadEvidence {
+        recorded: check.entry.head.as_deref(),
+        before_status: check.head_before,
+        after_status: head_after.as_deref(),
+    };
+    if !head_evidence_consistent(evidence) {
         base.classification = WorktreeClassification::Uncertain;
         base.reason_codes = vec!["merge_evidence_incomplete".to_string()];
         return;
     }
-    apply_merge_evidence(runner, ctx, entry, base);
+    apply_merge_evidence(check.runner, check.ctx, check.entry, base);
 }
 
-fn head_evidence_consistent(
-    recorded: Option<&str>,
-    before_status: Option<&str>,
-    after_status: Option<&str>,
-) -> bool {
+/// The three HEAD observations that must agree before merge evidence
+/// may be combined with a clean status.
+struct HeadEvidence<'a> {
+    recorded: Option<&'a str>,
+    before_status: Option<&'a str>,
+    after_status: Option<&'a str>,
+}
+
+fn head_evidence_consistent(evidence: HeadEvidence<'_>) -> bool {
+    let HeadEvidence {
+        recorded,
+        before_status,
+        after_status,
+    } = evidence;
     matches!(
         (recorded, before_status, after_status),
         (Some(a), Some(b), Some(c)) if a == b && b == c
@@ -761,15 +794,34 @@ fn default_head(
     if let Some(head) = origin_default_head(runner, candidate, safe) {
         return Some(head);
     }
-    if info.is_bare {
-        if let Some(branch) = head_symref_branch(&info.common_dir) {
-            if let Some(head) =
-                verified_reference_head(runner, candidate, safe, &format!("refs/heads/{branch}"))
-            {
-                return Some(head);
-            }
-        }
+    if let Some(head) = bare_default_head(runner, candidate, safe, info) {
+        return Some(head);
     }
+    verified_main_or_master_head(runner, candidate, safe)
+}
+
+/// Bare repositories only: the branch named by the bare gitdir's `HEAD`
+/// symref, verified against Git. `None` for non-bare candidates (the
+/// symref step is skipped entirely) or when no branch verifies.
+fn bare_default_head(
+    runner: &GitRunner,
+    candidate: &Path,
+    safe: &[&Path],
+    info: &RepoInfo,
+) -> Option<String> {
+    if !info.is_bare {
+        return None;
+    }
+    let branch = head_symref_branch(&info.common_dir)?;
+    verified_reference_head(runner, candidate, safe, &format!("refs/heads/{branch}"))
+}
+
+/// Verified local `main`, else verified local `master`, else `None`.
+fn verified_main_or_master_head(
+    runner: &GitRunner,
+    candidate: &Path,
+    safe: &[&Path],
+) -> Option<String> {
     for reference in ["refs/heads/main", "refs/heads/master"] {
         if let Some(head) = verified_reference_head(runner, candidate, safe, reference) {
             return Some(head);
@@ -804,7 +856,16 @@ fn origin_default_head(runner: &GitRunner, candidate: &Path, safe: &[&Path]) -> 
 fn head_symref_branch(common_dir: &str) -> Option<String> {
     let head = Path::new(common_dir).join("HEAD");
     let meta = std::fs::symlink_metadata(&head).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 4096 {
+    let is_link = meta.file_type().is_symlink();
+    let is_regular_file = meta.is_file();
+    let is_oversized = meta.len() > 4096;
+    if is_link {
+        return None;
+    }
+    if !is_regular_file {
+        return None;
+    }
+    if is_oversized {
         return None;
     }
     let text = std::fs::read_to_string(&head).ok()?;
@@ -817,17 +878,25 @@ fn head_symref_branch(common_dir: &str) -> Option<String> {
 /// path segments of alphanumerics plus `.`/`_`/`-`, no empty/dot
 /// segments, no `..`, bounded length. Anything else is indeterminate.
 fn valid_default_branch_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 256
-        && !name.contains("..")
-        && name.split('/').all(|seg| {
-            !seg.is_empty()
-                && !seg.starts_with('.')
-                && !seg.ends_with('.')
-                && seg
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-        })
+    let nonempty = !name.is_empty();
+    let bounded = name.len() <= 256;
+    let no_double_dot = !name.contains("..");
+    let segments_ok = name.split('/').all(valid_branch_segment);
+    [nonempty, bounded, no_double_dot, segments_ok]
+        .iter()
+        .all(|check| *check)
+}
+
+fn valid_branch_segment(segment: &str) -> bool {
+    let nonempty = !segment.is_empty();
+    let no_leading_dot = !segment.starts_with('.');
+    let no_trailing_dot = !segment.ends_with('.');
+    let charset_ok = segment
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    [nonempty, no_leading_dot, no_trailing_dot, charset_ok]
+        .iter()
+        .all(|check| *check)
 }
 
 /// Verified HEAD object id for one ref, when Git resolves it cleanly.
@@ -1058,15 +1127,43 @@ fn display(path: &Path) -> String {
 mod tests {
     use super::*;
 
+    fn head_evidence<'a>(
+        recorded: Option<&'a str>,
+        before_status: Option<&'a str>,
+        after_status: Option<&'a str>,
+    ) -> HeadEvidence<'a> {
+        HeadEvidence {
+            recorded,
+            before_status,
+            after_status,
+        }
+    }
+
     #[test]
     fn head_evidence_requires_all_three_heads_to_agree() {
         let a = "a".repeat(40);
         let b = "b".repeat(40);
-        assert!(head_evidence_consistent(Some(&a), Some(&a), Some(&a)));
-        assert!(!head_evidence_consistent(Some(&a), Some(&b), Some(&b)));
-        assert!(!head_evidence_consistent(Some(&a), Some(&a), Some(&b)));
-        assert!(!head_evidence_consistent(Some(&a), None, Some(&a)));
-        assert!(!head_evidence_consistent(None, None, None));
+        assert!(head_evidence_consistent(head_evidence(
+            Some(&a),
+            Some(&a),
+            Some(&a)
+        )));
+        assert!(!head_evidence_consistent(head_evidence(
+            Some(&a),
+            Some(&b),
+            Some(&b)
+        )));
+        assert!(!head_evidence_consistent(head_evidence(
+            Some(&a),
+            Some(&a),
+            Some(&b)
+        )));
+        assert!(!head_evidence_consistent(head_evidence(
+            Some(&a),
+            None,
+            Some(&a)
+        )));
+        assert!(!head_evidence_consistent(head_evidence(None, None, None)));
     }
 
     #[test]

@@ -106,7 +106,13 @@ impl GitRunner {
         let mut command = self.base_command(cwd, safe_directory);
         command.args(["config", "-z", "--get-regexp", FILTER_DRIVER_RE]);
         let out = self.await_bounded(command.spawn().ok()?);
-        if out.spawn_failed || out.timed_out || out.truncated {
+        if out.spawn_failed {
+            return None;
+        }
+        if out.timed_out {
+            return None;
+        }
+        if out.truncated {
             return None;
         }
         match out.status {
@@ -134,22 +140,7 @@ impl GitRunner {
             .env("PAGER", "cat")
             .env("TERM", "dumb")
             .arg("--no-optional-locks");
-        // Repository-controlled config influence is neutralized here, on
-        // the command line (highest precedence), never trusted from disk.
-        for cfg in [
-            "-c",
-            "core.pager=cat",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "core.hooksPath=NUL",
-            "-c",
-            "core.attributesFile=NUL",
-            "-c",
-            "credential.helper=",
-        ] {
-            cmd.arg(cfg);
-        }
+        add_neutralized_config(&mut cmd);
         // PATH is the one inherited variable the child legitimately
         // needs (helper discovery); everything else is rebuilt above.
         if let Some(path) = std::env::var_os("PATH") {
@@ -238,6 +229,25 @@ fn join_capped(handle: Option<std::thread::JoinHandle<(Vec<u8>, bool)>>) -> (Vec
         .unwrap_or((Vec::new(), false))
 }
 
+/// Neutralize repository-controlled config influence on the command
+/// line (highest precedence), never trusted from disk.
+fn add_neutralized_config(cmd: &mut Command) {
+    for cfg in [
+        "-c",
+        "core.pager=cat",
+        "-c",
+        "core.fsmonitor=false",
+        "-c",
+        "core.hooksPath=NUL",
+        "-c",
+        "core.attributesFile=NUL",
+        "-c",
+        "credential.helper=",
+    ] {
+        cmd.arg(cfg);
+    }
+}
+
 /// `--get-regexp` pattern matching every filter-driver config key.
 const FILTER_DRIVER_RE: &str = r"^filter\..*\.(clean|smudge|process)$";
 
@@ -283,14 +293,24 @@ fn filter_driver_name(key: &str) -> Option<String> {
 }
 
 fn valid_filter_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && !name.starts_with('.')
-        && !name.ends_with('.')
-        && !name.contains("..")
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    let nonempty = !name.is_empty();
+    let bounded = name.len() <= 128;
+    let no_leading_dot = !name.starts_with('.');
+    let no_trailing_dot = !name.ends_with('.');
+    let no_double_dot = !name.contains("..");
+    let charset_ok = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    [
+        nonempty,
+        bounded,
+        no_leading_dot,
+        no_trailing_dot,
+        no_double_dot,
+        charset_ok,
+    ]
+    .iter()
+    .all(|check| *check)
 }
 
 #[cfg(test)]

@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useState,
+  type Dispatch,
+  type SetStateAction,
+} from 'react';
 import {
   formatContractError,
   type Settings,
@@ -92,20 +99,23 @@ function rootsContain(roots: string[], path: string): boolean {
   return roots.some((r) => normalizedRoot(r) === normalizedRoot(path));
 }
 
-function useGitWorktrees(client: SweeperClient, onSaved?: (settings: Settings) => void) {
-  const [settings, setSettings] = useState<Settings | null>(null);
-  const [newRoot, setNewRoot] = useState('');
-  const [rootError, setRootError] = useState<string | null>(null);
-  const [discovery, setDiscovery] = useState<WorktreeDiscovery | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+// Null when the saved settings retained `path`; otherwise the error to
+// show (the settings layer's diagnostic when it carried one).
+function retainedRootError(updated: Settings, path: string): string | null {
+  if (rootsContain(updated.gitWorktreeRoots ?? [], path)) return null;
+  const diagnostic = updated.warnings?.join('; ');
+  return diagnostic || `Root was not retained in settings: ${path}`;
+}
 
-  const roots = useMemo(() => settings?.gitWorktreeRoots ?? [], [settings]);
-  const settingsLoaded = settings !== null;
-
-  const retrySettings = useSettingsReload(client, setSettings, setError);
-
-  const persistRoots = useCallback(
+function usePersistRoots(props: {
+  client: SweeperClient;
+  settings: Settings | null;
+  onSaved?: (settings: Settings) => void;
+  setSettings: Dispatch<SetStateAction<Settings | null>>;
+  setRootError: Dispatch<SetStateAction<string | null>>;
+}) {
+  const { client, settings, onSaved, setSettings, setRootError } = props;
+  return useCallback(
     async (nextRoots: string[]): Promise<Settings | null> => {
       if (!settings) {
         setRootError('Settings have not loaded yet; retry loading them before saving roots.');
@@ -119,10 +129,23 @@ function useGitWorktrees(client: SweeperClient, onSaved?: (settings: Settings) =
       onSaved?.(updated);
       return updated;
     },
-    [client, onSaved, settings],
+    [client, onSaved, settings, setSettings, setRootError],
   );
+}
 
-  const addRoot = useCallback(async () => {
+function useAddRoot(props: {
+  client: SweeperClient;
+  newRoot: string;
+  roots: string[];
+  settings: Settings | null;
+  persistRoots: (nextRoots: string[]) => Promise<Settings | null>;
+  setBusy: Dispatch<SetStateAction<boolean>>;
+  setRootError: Dispatch<SetStateAction<string | null>>;
+  setNewRoot: Dispatch<SetStateAction<string>>;
+}) {
+  const { client, newRoot, roots, settings, persistRoots, setBusy, setRootError, setNewRoot } =
+    props;
+  return useCallback(async () => {
     const candidate = newRoot.trim();
     if (!candidate) return;
     if (!settings) {
@@ -142,9 +165,9 @@ function useGitWorktrees(client: SweeperClient, onSaved?: (settings: Settings) =
       // The settings layer re-validates on save (#15): if the root was
       // dropped between validation and persistence, keep the draft and
       // surface the returned diagnostic instead of clearing silently.
-      if (!rootsContain(updated.gitWorktreeRoots ?? [], outcome.path)) {
-        const diagnostic = updated.warnings?.join('; ');
-        setRootError(diagnostic || `Root was not retained in settings: ${outcome.path}`);
+      const retainedError = retainedRootError(updated, outcome.path);
+      if (retainedError) {
+        setRootError(retainedError);
         return;
       }
       setNewRoot('');
@@ -153,9 +176,17 @@ function useGitWorktrees(client: SweeperClient, onSaved?: (settings: Settings) =
     } finally {
       setBusy(false);
     }
-  }, [client, newRoot, persistRoots, roots, settings]);
+  }, [client, newRoot, persistRoots, roots, settings, setBusy, setRootError, setNewRoot]);
+}
 
-  const removeRoot = useCallback(
+function useRemoveRoot(props: {
+  persistRoots: (nextRoots: string[]) => Promise<Settings | null>;
+  roots: string[];
+  setBusy: Dispatch<SetStateAction<boolean>>;
+  setRootError: Dispatch<SetStateAction<string | null>>;
+}) {
+  const { persistRoots, roots, setBusy, setRootError } = props;
+  return useCallback(
     async (root: string) => {
       setBusy(true);
       setRootError(null);
@@ -167,10 +198,18 @@ function useGitWorktrees(client: SweeperClient, onSaved?: (settings: Settings) =
         setBusy(false);
       }
     },
-    [persistRoots, roots],
+    [persistRoots, roots, setBusy, setRootError],
   );
+}
 
-  const discover = useCallback(async () => {
+function useDiscoverWorktrees(props: {
+  client: SweeperClient;
+  setBusy: Dispatch<SetStateAction<boolean>>;
+  setError: Dispatch<SetStateAction<string | null>>;
+  setDiscovery: Dispatch<SetStateAction<WorktreeDiscovery | null>>;
+}) {
+  const { client, setBusy, setError, setDiscovery } = props;
+  return useCallback(async () => {
     setBusy(true);
     setError(null);
     try {
@@ -180,7 +219,35 @@ function useGitWorktrees(client: SweeperClient, onSaved?: (settings: Settings) =
     } finally {
       setBusy(false);
     }
-  }, [client]);
+  }, [client, setBusy, setError, setDiscovery]);
+}
+
+function useGitWorktrees(client: SweeperClient, onSaved?: (settings: Settings) => void) {
+  const [settings, setSettings] = useState<Settings | null>(null);
+  const [newRoot, setNewRoot] = useState('');
+  const [rootError, setRootError] = useState<string | null>(null);
+  const [discovery, setDiscovery] = useState<WorktreeDiscovery | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const roots = useMemo(() => settings?.gitWorktreeRoots ?? [], [settings]);
+  const settingsLoaded = settings !== null;
+
+  const retrySettings = useSettingsReload(client, setSettings, setError);
+
+  const persistRoots = usePersistRoots({ client, settings, onSaved, setSettings, setRootError });
+  const addRoot = useAddRoot({
+    client,
+    newRoot,
+    roots,
+    settings,
+    persistRoots,
+    setBusy,
+    setRootError,
+    setNewRoot,
+  });
+  const removeRoot = useRemoveRoot({ persistRoots, roots, setBusy, setRootError });
+  const discover = useDiscoverWorktrees({ client, setBusy, setError, setDiscovery });
 
   return {
     roots,
