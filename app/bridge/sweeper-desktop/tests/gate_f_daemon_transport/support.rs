@@ -3,7 +3,7 @@
 //! Declared as `mod support` (via `#[path]`) from
 //! `gate_f_daemon_transport.rs` (not a separate test binary):
 //! bridge runner, transport client helpers, and assertion bundles
-//! shared by the transport tests, which stay in the parent file.
+//! shared by the topical transport test submodules.
 
 use std::io::Cursor;
 
