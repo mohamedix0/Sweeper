@@ -905,6 +905,59 @@ fn missing_protocol_header_after_initialize_assumes_2025_03_26() {
     assert!(body["result"].get("structuredContent").is_none());
 }
 
+/// Assert the 2025-03-26 batch dispatch shape: the notification is
+/// omitted and each request element is answered in order.
+fn assert_batch_dispatch_entries(entries: &[serde_json::Value], body: &serde_json::Value) {
+    assert_eq!(entries.len(), 2, "notification omitted: {body}");
+    assert_batch_tools_entry(&entries[0], body);
+    assert_batch_ping_entry(&entries[1]);
+}
+
+/// Assert the tools/list element of a dispatched 2025-03-26 batch.
+fn assert_batch_tools_entry(entry: &serde_json::Value, body: &serde_json::Value) {
+    assert_eq!(entry["id"], 2);
+    assert!(entry["result"]["tools"].is_array(), "{body}");
+}
+
+/// Assert the ping element of a dispatched 2025-03-26 batch.
+fn assert_batch_ping_entry(entry: &serde_json::Value) {
+    assert_eq!(entry["id"], 3);
+    assert_eq!(entry["result"], serde_json::json!({}));
+}
+
+/// Assert an empty 2025-03-26 batch is a single -32600 error object.
+fn assert_empty_batch_error(status: u16, body: &serde_json::Value) {
+    assert_eq!(status, 200, "empty batch: {body}");
+    assert_empty_batch_single_error(body);
+}
+
+/// Assert the single error object of an empty 2025-03-26 batch.
+fn assert_empty_batch_single_error(body: &serde_json::Value) {
+    assert!(body.is_object(), "empty batch is a single error: {body}");
+    assert_eq!(body["id"], serde_json::Value::Null);
+    assert_eq!(body["error"]["code"], -32600);
+}
+
+/// Assert a mixed 2025-03-26 batch answers per element: the valid ping
+/// succeeds and the invalid member is a -32600 error with a null id.
+fn assert_mixed_batch_entries(entries: &[serde_json::Value], body: &serde_json::Value) {
+    assert_eq!(entries.len(), 2, "per-element errors: {body}");
+    assert_mixed_batch_ping_entry(&entries[0]);
+    assert_mixed_batch_invalid_entry(&entries[1]);
+}
+
+/// Assert the valid ping element of a mixed 2025-03-26 batch.
+fn assert_mixed_batch_ping_entry(entry: &serde_json::Value) {
+    assert_eq!(entry["id"], 1);
+    assert_eq!(entry["result"], serde_json::json!({}));
+}
+
+/// Assert the invalid member element of a mixed 2025-03-26 batch.
+fn assert_mixed_batch_invalid_entry(entry: &serde_json::Value) {
+    assert_eq!(entry["id"], serde_json::Value::Null);
+    assert_eq!(entry["error"]["code"], -32600);
+}
+
 #[test]
 fn batch_at_2025_03_26_dispatches_each_element_and_omits_notifications() {
     let fx = make_fixture();
@@ -919,11 +972,7 @@ fn batch_at_2025_03_26_dispatches_each_element_and_omits_notifications() {
     let (status, body) = post_mcp_body(fx.addr, Some(&credential), Some("2025-03-26"), &batch);
     assert_eq!(status, 200, "batch: {body}");
     let entries = body.as_array().expect("batch response array");
-    assert_eq!(entries.len(), 2, "notification omitted: {body}");
-    assert_eq!(entries[0]["id"], 2);
-    assert!(entries[0]["result"]["tools"].is_array(), "{body}");
-    assert_eq!(entries[1]["id"], 3);
-    assert_eq!(entries[1]["result"], serde_json::json!({}));
+    assert_batch_dispatch_entries(entries, &body);
 
     // A batch of only notifications is accepted with an empty 202.
     let only_notif = serde_json::json!([
@@ -959,10 +1008,7 @@ fn batch_at_2025_03_26_empty_and_invalid_members_are_errors() {
     let (_id, credential) = redeem_host(&fx, "Batch Error Host");
 
     let (status, body) = post_mcp_body(fx.addr, Some(&credential), Some("2025-03-26"), "[]");
-    assert_eq!(status, 200, "empty batch: {body}");
-    assert!(body.is_object(), "empty batch is a single error: {body}");
-    assert_eq!(body["id"], serde_json::Value::Null);
-    assert_eq!(body["error"]["code"], -32600);
+    assert_empty_batch_error(status, &body);
 
     let mixed = serde_json::json!([
         { "jsonrpc": "2.0", "id": 1, "method": "ping" },
@@ -972,11 +1018,7 @@ fn batch_at_2025_03_26_empty_and_invalid_members_are_errors() {
     let (status, body) = post_mcp_body(fx.addr, Some(&credential), Some("2025-03-26"), &mixed);
     assert_eq!(status, 200, "mixed batch: {body}");
     let entries = body.as_array().expect("batch response array");
-    assert_eq!(entries.len(), 2, "per-element errors: {body}");
-    assert_eq!(entries[0]["id"], 1);
-    assert_eq!(entries[0]["result"], serde_json::json!({}));
-    assert_eq!(entries[1]["id"], serde_json::Value::Null);
-    assert_eq!(entries[1]["error"]["code"], -32600);
+    assert_mixed_batch_entries(entries, &body);
 }
 
 #[test]
@@ -1073,6 +1115,89 @@ fn stdio_bridge_notification_never_writes_a_response_line() {
     assert_eq!(lines[0]["error"]["code"], -32001);
 }
 
+/// Assert a bogus-credential bridge batch failure becomes one -32001
+/// MCP error per request id; the notification gets none.
+fn assert_bridge_batch_auth_error_entries(
+    entries: &[serde_json::Value],
+    lines: &[serde_json::Value],
+) {
+    assert_eq!(entries.len(), 2, "only request ids answered: {lines:?}");
+    assert_bridge_batch_auth_first_error(&entries[0], entries);
+    assert_bridge_batch_auth_second_error(&entries[1], entries);
+}
+
+/// Assert the first per-id -32001 error of a converted bridge batch.
+fn assert_bridge_batch_auth_first_error(entry: &serde_json::Value, entries: &[serde_json::Value]) {
+    assert_eq!(entry["jsonrpc"], "2.0");
+    assert_eq!(entry["id"], 2);
+    assert_eq!(entry["error"]["code"], -32001, "{entries:?}");
+}
+
+/// Assert the second per-id -32001 error of a converted bridge batch.
+fn assert_bridge_batch_auth_second_error(entry: &serde_json::Value, entries: &[serde_json::Value]) {
+    assert_eq!(entry["id"], "req-3");
+    assert_eq!(entry["error"]["code"], -32001, "{entries:?}");
+}
+
+/// Assert an unreachable-daemon bridge batch failure becomes one -32603
+/// MCP error per request id.
+fn assert_bridge_batch_unreachable_entries(
+    entries: &[serde_json::Value],
+    converted: &serde_json::Value,
+) {
+    assert_eq!(entries.len(), 2, "unreachable batch: {converted}");
+    assert_bridge_batch_unreachable_first_error(&entries[0], converted);
+    assert_bridge_batch_unreachable_second_error(&entries[1], converted);
+}
+
+/// Assert the first per-id -32603 error of an unreachable bridge batch.
+fn assert_bridge_batch_unreachable_first_error(
+    entry: &serde_json::Value,
+    converted: &serde_json::Value,
+) {
+    assert_eq!(entry["id"], 2);
+    assert_eq!(entry["error"]["code"], -32603, "{converted}");
+}
+
+/// Assert the second per-id -32603 error of an unreachable bridge batch.
+fn assert_bridge_batch_unreachable_second_error(
+    entry: &serde_json::Value,
+    converted: &serde_json::Value,
+) {
+    assert_eq!(entry["id"], "req-3");
+    assert_eq!(entry["error"]["code"], -32603, "{converted}");
+}
+
+/// Assert a successful bridge batch answers each request element in
+/// order and omits the notification.
+fn assert_successful_bridge_batch_entries(
+    entries: &[serde_json::Value],
+    lines: &[serde_json::Value],
+) {
+    assert_eq!(
+        entries.len(),
+        2,
+        "notification omitted by daemon: {lines:?}"
+    );
+    assert_successful_bridge_batch_ping_entry(&entries[0]);
+    assert_successful_bridge_batch_tools_entry(&entries[1], lines);
+}
+
+/// Assert the ping element of a successful bridge batch.
+fn assert_successful_bridge_batch_ping_entry(entry: &serde_json::Value) {
+    assert_eq!(entry["id"], 2);
+    assert_eq!(entry["result"], serde_json::json!({}));
+}
+
+/// Assert the tools/list element of a successful bridge batch.
+fn assert_successful_bridge_batch_tools_entry(
+    entry: &serde_json::Value,
+    lines: &[serde_json::Value],
+) {
+    assert_eq!(entry["id"], 3);
+    assert!(entry["result"]["tools"].is_array(), "{lines:?}");
+}
+
 #[test]
 fn stdio_bridge_batch_transport_failure_becomes_per_id_mcp_errors() {
     let fx = make_job_fixture(canned_runner());
@@ -1094,12 +1219,7 @@ fn stdio_bridge_batch_transport_failure_becomes_per_id_mcp_errors() {
     });
     assert_eq!(lines.len(), 1, "converted batch is one line: {lines:?}");
     let entries = lines[0].as_array().expect("batch error array");
-    assert_eq!(entries.len(), 2, "only request ids answered: {lines:?}");
-    assert_eq!(entries[0]["jsonrpc"], "2.0");
-    assert_eq!(entries[0]["id"], 2);
-    assert_eq!(entries[0]["error"]["code"], -32001, "{entries:?}");
-    assert_eq!(entries[1]["id"], "req-3");
-    assert_eq!(entries[1]["error"]["code"], -32001, "{entries:?}");
+    assert_bridge_batch_auth_error_entries(entries, &lines);
 
     // Unreachable daemon: same per-id conversion, internal-error code.
     let dead = BridgeConfig::new(unused_loopback_addr(), "whatever".to_string());
@@ -1113,11 +1233,7 @@ fn stdio_bridge_batch_transport_failure_becomes_per_id_mcp_errors() {
     let text = String::from_utf8(out).expect("utf8");
     let converted: serde_json::Value = serde_json::from_str(text.trim()).expect("one JSON line");
     let entries = converted.as_array().expect("batch error array");
-    assert_eq!(entries.len(), 2, "unreachable batch: {converted}");
-    assert_eq!(entries[0]["id"], 2);
-    assert_eq!(entries[0]["error"]["code"], -32603, "{converted}");
-    assert_eq!(entries[1]["id"], "req-3");
-    assert_eq!(entries[1]["error"]["code"], -32603, "{converted}");
+    assert_bridge_batch_unreachable_entries(entries, &converted);
 }
 
 #[test]
@@ -1143,13 +1259,5 @@ fn stdio_bridge_successful_batch_response_passes_through_unchanged() {
     });
     assert_eq!(lines.len(), 2, "bridge lines: {lines:?}");
     let entries = lines[1].as_array().expect("successful batch array");
-    assert_eq!(
-        entries.len(),
-        2,
-        "notification omitted by daemon: {lines:?}"
-    );
-    assert_eq!(entries[0]["id"], 2);
-    assert_eq!(entries[0]["result"], serde_json::json!({}));
-    assert_eq!(entries[1]["id"], 3);
-    assert!(entries[1]["result"]["tools"].is_array(), "{lines:?}");
+    assert_successful_bridge_batch_entries(entries, &lines);
 }
