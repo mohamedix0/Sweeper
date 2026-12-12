@@ -21,6 +21,17 @@ pub(super) struct SizeMeasure {
 /// lengths, excluding every `.git` entry at any depth (shared object
 /// store / repository metadata), never following link points.
 pub(super) fn measure_size(root: &Path) -> SizeMeasure {
+    // A link-point root is never measured through: the traversal
+    // below only link-checks children, so reject the root itself as
+    // an incomplete measurement before queueing it.
+    if let Ok(meta) = std::fs::symlink_metadata(root) {
+        if meta.file_type().is_symlink() {
+            return SizeMeasure {
+                bytes: 0,
+                complete: false,
+            };
+        }
+    }
     let mut total: u64 = 0;
     let mut complete = true;
     let mut stack = vec![root.to_path_buf()];
@@ -113,5 +124,25 @@ mod tests {
         let measured = measure_size(dir.path());
         assert_eq!(measured.bytes, 5);
         assert!(measured.complete);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn measure_size_rejects_link_point_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target");
+        std::fs::create_dir_all(&target).expect("target");
+        std::fs::write(target.join("a.txt"), b"12345").expect("write a");
+        let link = dir.path().join("link");
+        sweeper_testkit::create_junction(&link, &target).expect("junction link point");
+        let measured = measure_size(&link);
+        assert_eq!(
+            measured.bytes, 0,
+            "link-point root must not be measured through"
+        );
+        assert!(
+            !measured.complete,
+            "link-point root must report an incomplete measurement"
+        );
     }
 }

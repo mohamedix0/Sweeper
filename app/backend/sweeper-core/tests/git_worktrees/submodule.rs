@@ -32,15 +32,19 @@ fn submodule_nested_worktree_classifies_separately() {
     git_with_test_identity(&outer, &["commit", "-q", "-m", "add submodule"]);
 
     let records = discover(&[&root]);
-    // The nested record's worktree path is the submodule gitdir
-    // under `.git/modules/` (its classified location), matched
-    // exactly — not the `sub-tests` root's inner-src record.
-    let sub = find_exact(&records, &outer.join(".git").join("modules").join("sub"));
+    // The nested record's worktree path is the submodule CHECKOUT
+    // (`outer/sub`), not its gitdir under `.git/modules/`, matched
+    // exactly — not the `sub-tests` root's inner-src record. Its
+    // size is the checkout content (tracked.txt, 5 bytes) with the
+    // `.git` pointer excluded, never the gitdir's objects/config.
+    let sub = find_exact(&records, &outer.join("sub"));
     assert_eq!(
         sub.classification,
         WorktreeClassification::SubmoduleNested,
         "a worktree whose gitdir lives under .git/modules must not be an ordinary linked worktree"
     );
+    assert_eq!(sub.size_bytes, 5, "checkout content only (.git excluded)");
+    assert!(sub.size_complete, "checkout measurement must be complete");
     assert_eq!(
         find_exact(&records, &outer).classification,
         WorktreeClassification::Main

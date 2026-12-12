@@ -61,7 +61,12 @@ pub(super) fn read_bounded_text(path: &Path, max: u64) -> Option<String> {
 pub(super) fn dot_git_gitdir(dot_git: &Path) -> Option<PathBuf> {
     let text = read_bounded_text(dot_git, MAX_METADATA_FILE_BYTES)?;
     let line = text.lines().next()?;
-    let target = line.strip_prefix("gitdir:")?.trim();
+    // Strip only the `gitdir:` syntax prefix and its single separator
+    // space: `lines()` already removed the CR/LF terminator, and any
+    // other trailing characters (including a U+00A0) belong to the
+    // exact target path `trim()` would corrupt.
+    let target = line.strip_prefix("gitdir:")?;
+    let target = target.strip_prefix(' ').unwrap_or(target);
     if target.is_empty() {
         return None;
     }
@@ -110,6 +115,26 @@ mod tests {
         assert!(
             broken_dotgit_record(&wt).is_none(),
             "4130-byte LF-padded pointer accepted by Git must not classify Broken"
+        );
+    }
+
+    #[test]
+    fn dotgit_target_with_trailing_nbsp_resolves_to_exact_path() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("real-gitdir\u{a0}");
+        std::fs::create_dir_all(&target).expect("target");
+        let wt = dir.path().join("wt");
+        std::fs::create_dir_all(&wt).expect("wt");
+        std::fs::write(wt.join(".git"), format!("gitdir: {}\n", target.display()))
+            .expect("write .git");
+        assert_eq!(
+            dot_git_gitdir(&wt.join(".git")),
+            Some(normalize_dots(&target)),
+            "trailing U+00A0 belongs to the target path and must survive parsing"
+        );
+        assert!(
+            broken_dotgit_record(&wt).is_none(),
+            "NBSP-suffixed existing target must not classify Broken"
         );
     }
 }

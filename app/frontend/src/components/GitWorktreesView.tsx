@@ -413,6 +413,8 @@ export function GitWorktreesView(props: {
         Read-only discovery of Git repositories and linked worktrees under the configured roots.
         Sizes exclude the shared Git object store; prunable residue is reported separately.
         Sizes marked partial were capped or unreadable during measurement.
+        Warnings such as discovery_truncated or discovery_incomplete mean the listed results
+        may be incomplete.
       </p>
       <RootsSection
         roots={state.roots}

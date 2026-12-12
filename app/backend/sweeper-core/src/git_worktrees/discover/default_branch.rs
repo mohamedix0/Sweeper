@@ -24,6 +24,9 @@ pub(super) fn fresh_head(runner: &GitRunner, cwd: &Path, safe: &[&Path]) -> Opti
 /// origin symref names a default at all: a default that `origin/HEAD`
 /// names but Git cannot resolve (unusable name, missing ref) is known
 /// evidence gone missing, never licence to guess an unrelated branch.
+/// The same rule governs the bare step: a bare `HEAD` symref naming a
+/// missing branch is `KnownUnresolvable`; the fallback is reached only
+/// when no bare symref evidence exists at all.
 /// `None` (indeterminate) means incomplete evidence: merge
 /// classifications stay `Uncertain`, never guessed safe.
 pub(super) fn default_head(
@@ -31,14 +34,23 @@ pub(super) fn default_head(
     candidate: &Path,
     safe: &[&Path],
     info: &RepoInfo,
+    repository_is_bare: bool,
 ) -> Option<String> {
     match origin_default_head(runner, candidate, safe) {
         OriginDefault::Resolved(head) => return Some(head),
         OriginDefault::KnownUnresolvable => return None,
         OriginDefault::Absent => {}
     }
-    if let Some(head) = bare_default_head(runner, candidate, safe, info) {
-        return Some(head);
+    match bare_default_head(
+        runner,
+        candidate,
+        safe,
+        repository_is_bare,
+        &info.common_dir,
+    ) {
+        OriginDefault::Resolved(head) => return Some(head),
+        OriginDefault::KnownUnresolvable => return None,
+        OriginDefault::Absent => {}
     }
     verified_main_or_master_head(runner, candidate, safe)
 }
@@ -60,19 +72,85 @@ pub(super) enum OriginDefault {
 }
 
 /// Bare repositories only: the branch named by the bare gitdir's `HEAD`
-/// symref, verified against Git. `None` for non-bare candidates (the
-/// symref step is skipped entirely) or when no branch verifies.
+/// symref, verified against Git. A symref that names a branch Git
+/// cannot resolve (e.g. `HEAD` -> missing `release`) is
+/// `KnownUnresolvable`: evidence of a default exists, so the
+/// `main`/`master` fallback must not substitute an unrelated branch.
+/// Only the absence of any bare symref evidence (`Absent`: non-bare
+/// candidate, missing HEAD, or a detached HEAD) reaches the fallback.
 fn bare_default_head(
     runner: &GitRunner,
     candidate: &Path,
     safe: &[&Path],
-    info: &RepoInfo,
-) -> Option<String> {
-    if !info.is_bare {
-        return None;
+    repository_is_bare: bool,
+    common_dir: &str,
+) -> OriginDefault {
+    if !repository_is_bare {
+        return OriginDefault::Absent;
     }
-    let branch = head_symref_branch(&info.common_dir)?;
-    verified_reference_head(runner, candidate, safe, &format!("refs/heads/{branch}"))
+    match bare_head_evidence(common_dir) {
+        BareHeadEvidence::Branch(name) => {
+            let reference = format!("refs/heads/{name}");
+            verified_reference_head(runner, candidate, safe, &reference)
+                .map_or(OriginDefault::KnownUnresolvable, OriginDefault::Resolved)
+        }
+        BareHeadEvidence::SymrefUnresolvable => OriginDefault::KnownUnresolvable,
+        BareHeadEvidence::NoSymref => OriginDefault::Absent,
+    }
+}
+
+/// What a bare gitdir's `HEAD` file evidences about the default branch.
+enum BareHeadEvidence {
+    /// `HEAD` symref names this (valid) local branch.
+    Branch(String),
+    /// A symref (or unusable HEAD file) exists but names no verifiable
+    /// branch: known evidence gone missing, never a fallback licence.
+    SymrefUnresolvable,
+    /// No symref evidence at all (missing HEAD or a detached HEAD).
+    NoSymref,
+}
+
+/// Classify a bare gitdir's `HEAD` file by the evidence it carries.
+fn bare_head_evidence(common_dir: &str) -> BareHeadEvidence {
+    let head = Path::new(common_dir).join("HEAD");
+    let Ok(meta) = std::fs::symlink_metadata(&head) else {
+        return BareHeadEvidence::NoSymref;
+    };
+    if head_file_unusable(&meta) {
+        return BareHeadEvidence::SymrefUnresolvable;
+    }
+    let Some(text) = read_bounded_text(&head, MAX_METADATA_FILE_BYTES) else {
+        return BareHeadEvidence::SymrefUnresolvable;
+    };
+    interpret_head_text(&text)
+}
+
+/// A HEAD file that is a link point, not a regular file, or past the
+/// metadata bound carries evidence we cannot honour as a symref.
+fn head_file_unusable(meta: &std::fs::Metadata) -> bool {
+    meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_METADATA_FILE_BYTES
+}
+
+/// Interpret a readable HEAD file's first line: a `ref:` symref naming
+/// a valid local branch is `Branch`, any other symref is
+/// `SymrefUnresolvable`, and a detached (non-`ref:`) HEAD is `NoSymref`.
+fn interpret_head_text(text: &str) -> BareHeadEvidence {
+    let line = text.lines().next().unwrap_or("");
+    let Some(target) = line.strip_prefix("ref:") else {
+        return BareHeadEvidence::NoSymref;
+    };
+    symref_target_evidence(target)
+}
+
+/// Evidence carried by a HEAD symref target (`refs/heads/<name>`).
+fn symref_target_evidence(target: &str) -> BareHeadEvidence {
+    // Strip only the separator spaces after `ref:`: a trailing
+    // U+00A0 is part of the exact branch name.
+    let target = target.trim_start_matches(' ');
+    match target.strip_prefix("refs/heads/") {
+        Some(name) if valid_default_branch_name(name) => BareHeadEvidence::Branch(name.to_string()),
+        _ => BareHeadEvidence::SymrefUnresolvable,
+    }
 }
 
 /// Verified local `main`, else verified local `master`, else `None`.
@@ -171,32 +249,6 @@ fn exact_first_line(bytes: &[u8]) -> Option<String> {
         .lines()
         .next()
         .map(str::to_string)
-}
-
-/// Branch named by a bare gitdir's `HEAD` symref (`ref: refs/heads/x`),
-/// read-only and size-capped; a detached or malformed HEAD is `None`.
-fn head_symref_branch(common_dir: &str) -> Option<String> {
-    let head = Path::new(common_dir).join("HEAD");
-    let meta = std::fs::symlink_metadata(&head).ok()?;
-    let is_link = meta.file_type().is_symlink();
-    let is_regular_file = meta.is_file();
-    let is_oversized = meta.len() > MAX_METADATA_FILE_BYTES;
-    if is_link {
-        return None;
-    }
-    if !is_regular_file {
-        return None;
-    }
-    if is_oversized {
-        return None;
-    }
-    let text = read_bounded_text(&head, MAX_METADATA_FILE_BYTES)?;
-    // Strip only the line terminator and the separator space after
-    // `ref:`: a trailing U+00A0 is part of the exact branch name.
-    let line = text.lines().next()?;
-    let target = line.strip_prefix("ref:")?.trim_start_matches(' ');
-    let name = target.strip_prefix("refs/heads/")?;
-    valid_default_branch_name(name).then(|| name.to_string())
 }
 
 /// Bytes `git-check-ref-format` forbids anywhere in a refname, besides
@@ -428,9 +480,9 @@ mod tests {
     fn bare_head_symref_preserves_trailing_nbsp_branch() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join("HEAD"), "ref: refs/heads/main\u{a0}\n").expect("HEAD");
-        assert_eq!(
-            head_symref_branch(&dir.path().to_string_lossy()),
-            Some("main\u{a0}".to_string())
-        );
+        assert!(matches!(
+            bare_head_evidence(&dir.path().to_string_lossy()),
+            BareHeadEvidence::Branch(ref name) if name == "main\u{a0}"
+        ));
     }
 }

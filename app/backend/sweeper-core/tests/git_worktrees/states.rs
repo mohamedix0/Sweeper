@@ -129,6 +129,112 @@ fn bare_repository_and_broken_gitdir_classify() {
 }
 
 #[test]
+fn prunable_with_checkout_present_measures_content_not_missing() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = fixture_root(tmp.path(), "roots");
+    let repo = init_repo(&root, "repo");
+    let linked = add_linked_worktree(
+        &root,
+        &repo,
+        &LinkedSpec {
+            dir_name: "linked-nodotgit",
+            branch: "f-nodotgit",
+            commit: CommitSpec {
+                name: "y.txt",
+                content: "y-content\n",
+                message: "y",
+            },
+        },
+    );
+    // Remove only the `.git` file: Git reports prunable (admin gitdir
+    // points at a now-missing location) but the checkout and its files
+    // still exist, so it is not a missing checkout with zero bytes.
+    std::fs::remove_file(linked.join(".git")).expect("remove linked .git file");
+
+    let records = discover(&[&root]);
+    let rec = find_exact(&records, &linked);
+    assert!(
+        !rec.reason_codes.iter().any(|c| c == "worktree_missing"),
+        "existing checkout must not be reported missing: {:?}",
+        rec.reason_codes
+    );
+    assert!(
+        rec.size_bytes > 0,
+        "existing checkout content must be measured, got {}",
+        rec.size_bytes
+    );
+}
+
+#[test]
+fn bare_enumeration_truncation_keeps_failure_reason_visible() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = fixture_root(tmp.path(), "roots");
+    let src = init_repo(&root, "src");
+    let bare = root.join("bare.git");
+    git(
+        &root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            src.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    // Many linked worktrees outside the discovery root make the
+    // porcelain enumeration exceed a small output cap while the
+    // 3-line rev-parse output still fits.
+    let outside = canonical_stripped(tmp.path()).join("outside");
+    std::fs::create_dir_all(&outside).expect("outside");
+    for i in 0..8 {
+        git(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                &format!("feat-bare-{i}"),
+                outside.join(format!("linked-{i}")).to_str().unwrap(),
+                "main",
+            ],
+        );
+    }
+    let config = sweeper_core::git_worktrees::GitInspectionConfig {
+        max_output_bytes: 512,
+        ..sweeper_core::git_worktrees::GitInspectionConfig::default()
+    };
+    let records = discover_with_config(&[&root], &config);
+    let rec = find_exact(&records, &bare);
+    assert_ne!(
+        rec.classification,
+        WorktreeClassification::Bare,
+        "failed enumeration must not collapse to a plain Bare record: {:?}",
+        rec.reason_codes
+    );
+    assert!(
+        rec.reason_codes.iter().any(|c| c == "evidence_incomplete"),
+        "truncation reason must be retained: {:?}",
+        rec.reason_codes
+    );
+    assert!(
+        rec.reason_codes.iter().any(|c| c == "bare_repository"),
+        "positively-known bare fact must be retained: {:?}",
+        rec.reason_codes
+    );
+    assert!(
+        !rec.size_complete,
+        "incompletely enumerated bare candidate must not read complete"
+    );
+}
+
+#[test]
 fn lock_reason_with_newline_classifies_locked_not_prunable() {
     if !allow_git() {
         return;

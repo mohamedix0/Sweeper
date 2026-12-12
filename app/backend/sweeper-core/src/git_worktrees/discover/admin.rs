@@ -23,16 +23,52 @@ pub(super) struct AdminDir {
     pub(super) size_complete: bool,
 }
 
-pub(super) fn scan_admin_dirs(common_dir: &str) -> Vec<AdminDir> {
+/// Result of scanning `<common-dir>/worktrees/`: the admin entries
+/// found plus whether the listing itself succeeded completely. A
+/// missing `worktrees` directory is a successful empty scan (a
+/// repository may have no linked worktrees); any other listing
+/// failure — or a directory entry that cannot be iterated or
+/// classified — makes the scan incomplete, so residue derived from
+/// it can never read as a proven complete zero.
+pub(super) struct AdminScan {
+    pub(super) dirs: Vec<AdminDir>,
+    pub(super) complete: bool,
+}
+
+pub(super) fn scan_admin_dirs(common_dir: &str) -> AdminScan {
     let base = Path::new(common_dir).join("worktrees");
-    let Ok(entries) = std::fs::read_dir(&base) else {
-        return Vec::new();
+    let entries = match std::fs::read_dir(&base) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return AdminScan {
+                dirs: Vec::new(),
+                complete: true,
+            };
+        }
+        Err(_) => {
+            return AdminScan {
+                dirs: Vec::new(),
+                complete: false,
+            };
+        }
     };
-    entries
-        .flatten()
-        .filter(|e| e.metadata().map(|m| m.is_dir()).unwrap_or(false))
-        .map(|e| admin_dir_of(e.path()))
-        .collect()
+    let mut dirs = Vec::new();
+    let mut complete = true;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => {
+                complete = false;
+                continue;
+            }
+        };
+        match entry.metadata() {
+            Ok(meta) if meta.is_dir() => dirs.push(admin_dir_of(entry.path())),
+            Ok(_) => {}
+            Err(_) => complete = false,
+        }
+    }
+    AdminScan { dirs, complete }
 }
 
 fn admin_dir_of(dir: PathBuf) -> AdminDir {
@@ -52,7 +88,9 @@ fn admin_dir_of(dir: PathBuf) -> AdminDir {
 /// absolute pointers are unchanged.
 fn admin_target_worktree(dir: &Path) -> Option<String> {
     let text = read_bounded_text(&dir.join("gitdir"), MAX_METADATA_FILE_BYTES)?;
-    let gitfile = text.lines().next()?.trim();
+    // First line exact: `lines()` removed only the CR/LF terminator;
+    // trailing Unicode whitespace is part of the target path.
+    let gitfile = text.lines().next()?;
     if gitfile.is_empty() {
         return None;
     }
@@ -82,9 +120,16 @@ pub(super) struct PrunableResidue {
 /// traversal completeness. With no match, an admin entry whose
 /// target is unknown (oversized/unreadable `gitdir` pointer) could
 /// be this entry's admin directory: the residue is then an
-/// incomplete zero, never a complete one. With neither match nor
-/// unknown entry, the residue is a proven complete zero.
-pub(super) fn residue_for_prunable(entry_path: &str, admins: &[AdminDir]) -> PrunableResidue {
+/// incomplete zero, never a complete one. An incomplete admin scan
+/// (`scan_complete == false`: listing or entry access failed) is
+/// likewise an incomplete zero — residue was not measured at all.
+/// Only a complete scan with neither match nor unknown entry proves
+/// a complete zero.
+pub(super) fn residue_for_prunable(
+    entry_path: &str,
+    admins: &[AdminDir],
+    scan_complete: bool,
+) -> PrunableResidue {
     let normalized = norm(entry_path);
     if let Some(admin) = admins
         .iter()
@@ -98,42 +143,77 @@ pub(super) fn residue_for_prunable(entry_path: &str, admins: &[AdminDir]) -> Pru
     let has_unknown = admins.iter().any(|a| a.target_worktree.is_none());
     PrunableResidue {
         bytes: 0,
-        complete: !has_unknown,
+        complete: scan_complete && !has_unknown,
     }
 }
 
-/// Orphaned admin directories (no porcelain worktree claims them) are
-/// prunable residue reported as their own records.
-pub(super) fn push_orphan_admin_records(
+/// Report orphaned admin directories (no porcelain worktree claims
+/// them) as prunable residue records, but every admin target that the
+/// snapshot did not claim is first reconciled with `recheck_claimed`
+/// (a fresh worktree-list claim set): a target claimed by the fresh
+/// list is live, not residue, and a failed recheck (`None`) reports no
+/// orphan at all — stale-snapshot evidence never declares prunable.
+/// The recheck runs at most once, and only when an unclaimed
+/// candidate exists.
+pub(super) fn push_orphan_admin_records_rechecked(
     entries: &[PorcelainWorktree],
     admins: &[AdminDir],
     repository_path: &str,
     records: &mut Vec<WorktreeRecord>,
+    recheck_claimed: impl FnOnce() -> Option<HashSet<String>>,
 ) {
     let claimed: HashSet<String> = entries.iter().map(|e| norm(&e.path)).collect();
-    for admin in admins {
-        // An admin entry whose target could not be read (oversized or
-        // unreadable `gitdir`) is unknown evidence: its bytes are never
-        // proven prunable residue. Only a successfully resolved target
-        // that no listed worktree claims is orphaned residue.
-        let Some(target) = admin.target_worktree.as_deref() else {
-            continue;
-        };
-        if claimed.contains(target) {
-            continue;
-        }
-        records.push(WorktreeRecord {
-            repository_path: repository_path.to_string(),
-            worktree_path: target.to_string(),
-            branch: None,
-            classification: WorktreeClassification::Prunable,
-            reason_codes: vec!["orphaned_admin_metadata".to_string()],
-            size_bytes: 0,
-            prunable_residue_bytes: admin.size_bytes,
-            size_complete: true,
-            prunable_residue_complete: admin.size_complete,
-        });
+    let orphans: Vec<&AdminDir> = admins
+        .iter()
+        .filter(|admin| is_unclaimed(admin, &claimed))
+        .collect();
+    if orphans.is_empty() {
+        return;
     }
+    let Some(fresh_claimed) = recheck_claimed() else {
+        return;
+    };
+    for admin in orphans {
+        push_orphan_record(admin, &fresh_claimed, repository_path, records);
+    }
+}
+
+/// Whether an admin entry is an orphan candidate under `claimed`: its
+/// target resolved successfully and no listed worktree claims it. An
+/// entry whose target could not be read (oversized or unreadable
+/// `gitdir`) is unknown evidence, never proven residue.
+fn is_unclaimed(admin: &AdminDir, claimed: &HashSet<String>) -> bool {
+    match admin.target_worktree.as_deref() {
+        Some(target) => !claimed.contains(target),
+        None => false,
+    }
+}
+
+/// Report one orphan admin entry as prunable residue unless the fresh
+/// claim set covers its target.
+fn push_orphan_record(
+    admin: &AdminDir,
+    fresh_claimed: &HashSet<String>,
+    repository_path: &str,
+    records: &mut Vec<WorktreeRecord>,
+) {
+    let Some(target) = admin.target_worktree.as_deref() else {
+        return;
+    };
+    if fresh_claimed.contains(target) {
+        return;
+    }
+    records.push(WorktreeRecord {
+        repository_path: repository_path.to_string(),
+        worktree_path: target.to_string(),
+        branch: None,
+        classification: WorktreeClassification::Prunable,
+        reason_codes: vec!["orphaned_admin_metadata".to_string()],
+        size_bytes: 0,
+        prunable_residue_bytes: admin.size_bytes,
+        size_complete: true,
+        prunable_residue_complete: admin.size_complete,
+    });
 }
 
 #[cfg(test)]
@@ -178,6 +258,92 @@ mod tests {
         );
     }
 
+    fn admin_with_target(target: &Path, bytes: u64) -> AdminDir {
+        AdminDir {
+            target_worktree: Some(norm(&target.to_string_lossy())),
+            size_bytes: bytes,
+            size_complete: true,
+        }
+    }
+
+    #[test]
+    fn admin_target_claimed_on_recheck_is_not_prunable_residue() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wt = dir.path().join("wt");
+        let admins = [admin_with_target(&wt, 10)];
+        let mut records = Vec::new();
+        let claimed = HashSet::from([norm(&wt.to_string_lossy())]);
+        push_orphan_admin_records_rechecked(&[], &admins, "repo", &mut records, || Some(claimed));
+        assert!(
+            records.is_empty(),
+            "worktree added after the list snapshot must not be reported prunable: {records:?}"
+        );
+    }
+
+    #[test]
+    fn admin_target_still_unclaimed_on_recheck_is_prunable_residue() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wt = dir.path().join("wt");
+        let admins = [admin_with_target(&wt, 10)];
+        let mut records = Vec::new();
+        push_orphan_admin_records_rechecked(&[], &admins, "repo", &mut records, || {
+            Some(HashSet::new())
+        });
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].classification, WorktreeClassification::Prunable);
+        assert_eq!(
+            records[0].reason_codes,
+            vec!["orphaned_admin_metadata".to_string()]
+        );
+    }
+
+    #[test]
+    fn admin_recheck_failure_reports_no_prunable_orphan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let wt = dir.path().join("wt");
+        let admins = [admin_with_target(&wt, 10)];
+        let mut records = Vec::new();
+        push_orphan_admin_records_rechecked(&[], &admins, "repo", &mut records, || None);
+        assert!(
+            records.is_empty(),
+            "failed recheck must not declare prunable from the stale snapshot: {records:?}"
+        );
+    }
+
+    #[test]
+    fn admin_scan_access_failure_marks_prunable_residue_incomplete() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // `worktrees` as a regular file: the admin directory cannot
+        // be listed, so residue was never measured — a complete zero
+        // would hide that from the GUI's partial marker.
+        std::fs::write(dir.path().join("worktrees"), b"not a directory").expect("worktrees file");
+        let scan = scan_admin_dirs(&dir.path().to_string_lossy());
+        assert!(
+            !scan.complete,
+            "admin-directory access failure must report an incomplete scan"
+        );
+        let residue = residue_for_prunable("some/missing/worktree", &scan.dirs, scan.complete);
+        assert_eq!(residue.bytes, 0);
+        assert!(
+            !residue.complete,
+            "unmeasured residue after a failed admin scan must not read complete"
+        );
+    }
+
+    #[test]
+    fn admin_scan_missing_worktrees_dir_is_complete_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let scan = scan_admin_dirs(&dir.path().to_string_lossy());
+        assert!(scan.complete, "no worktrees dir is a proven empty scan");
+        assert!(scan.dirs.is_empty());
+        let residue = residue_for_prunable("some/missing/worktree", &scan.dirs, scan.complete);
+        assert_eq!(residue.bytes, 0);
+        assert!(
+            residue.complete,
+            "successful empty scan keeps a complete zero"
+        );
+    }
+
     #[test]
 
     fn oversized_admin_gitdir_is_not_counted_as_prunable_residue() {
@@ -196,9 +362,11 @@ mod tests {
         // For a Git-reported prunable entry the same unknown admin
         // could account for the missing match: residue is an
         // incomplete zero, separate from checkout completeness.
-        let residue = residue_for_prunable(&dir.path().to_string_lossy(), &admins);
+        let residue = residue_for_prunable(&dir.path().to_string_lossy(), &admins, true);
         let mut records = Vec::new();
-        push_orphan_admin_records(&[], &admins, "repo", &mut records);
+        push_orphan_admin_records_rechecked(&[], &admins, "repo", &mut records, || {
+            Some(HashSet::new())
+        });
         assert!(
             records.is_empty(),
             "unknown admin target must not be reported as proven prunable residue: {records:?}"
@@ -208,7 +376,7 @@ mod tests {
             !residue.complete,
             "unknown-target admin must mark residue incomplete"
         );
-        let bare_residue = residue_for_prunable(&dir.path().to_string_lossy(), &[]);
+        let bare_residue = residue_for_prunable(&dir.path().to_string_lossy(), &[], true);
         assert_eq!(bare_residue.bytes, 0);
         assert!(
             bare_residue.complete,

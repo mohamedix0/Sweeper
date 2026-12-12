@@ -23,21 +23,39 @@
 //!    a `.git` file beyond the bound is positively broken from its
 //!    metadata alone and is never read whole into memory.
 //! 2. `Bare` — `rev-parse` reports a bare repository; there is no checked
-//!    out working tree, so reclaimable size is always zero.
-//! 3. `Prunable` — `worktree list --porcelain` reports the checked-out
-//!    directory gone, or an administrative directory under
+//!    out working tree, so reclaimable size is always zero. When the
+//!    subsequent `worktree list` enumeration fails (timeout, output
+//!    cap, …), the failure record is kept instead — classification and
+//!    reason (e.g. `git_timeout`, `evidence_incomplete`) retained with
+//!    incomplete size — and the bare fact is appended as a reason;
+//!    a plain `Bare` record never replaces failed enumeration.
+//! 3. `Prunable` — `worktree list --porcelain` reports the entry
+//!    prunable, or an administrative directory under
 //!    `<common-dir>/worktrees/<id>` whose resolved target is orphaned
 //!    from every listed worktree (relative admin pointers resolve
 //!    against the admin directory). An admin entry whose target cannot
 //!    be read within the metadata bound is unknown evidence and is
 //!    never counted as proven prunable residue; for a Git-reported
 //!    prunable entry it instead marks the residue incomplete (see
-//!    `prunable_residue_complete`). Checked-out size is zero; the
-//!    stale administrative residue is reported separately in
-//!    `prunable_residue_bytes`.
+//!    `prunable_residue_complete`). Git-reported prunable does not by
+//!    itself mean the checkout directory is gone: when only its
+//!    `.git` file was removed the directory and files remain, so the
+//!    record is `prunable_checkout_present` with its content measured
+//!    (never `worktree_missing` with a zero), while a genuinely absent
+//!    checkout reports `worktree_missing` and a complete checked-out
+//!    zero. The stale administrative residue is reported separately in
+//!    `prunable_residue_bytes`. Orphaned-admin residue is re-verified
+//!    against a fresh worktree list before it is reported: a worktree
+//!    added between the list snapshot and the admin scan is live, not
+//!    residue, and a failed recheck reports no orphan at all.
 //! 4. `SubmoduleNested` — the worktree's gitdir lives under a
 //!    `.git/modules/<name>` directory; submodule checkouts are never
 //!    treated as ordinary expendable linked worktrees in this slice.
+//!    The record's `worktree_path` and size describe the submodule
+//!    checkout (resolved via the gitdir's `core.worktree` when
+//!    porcelain reports the gitdir itself), never the gitdir's own
+//!    `objects/`/`config` bytes; an unresolvable checkout reports an
+//!    incomplete zero size.
 //! 5. `Main` — the repository's main worktree (first porcelain entry).
 //!    Never an ordinary cleanable linked worktree in this slice; dirty
 //!    or locked facts are still reported as additional reason codes.
@@ -56,6 +74,10 @@
 //!    checkout — `refs/remotes/origin/HEAD`, else a bare repository's
 //!    `HEAD` symref, else verified local `main`/`master`; when it
 //!    cannot be established, merge classifications stay `Uncertain`.
+//!    A bare `HEAD` symref that names a missing branch (e.g.
+//!    `release`) is known-but-unresolvable default evidence: the
+//!    `main`/`master` fallback applies only when no bare symref
+//!    evidence exists at all, never as a substitute name.
 //!    HEAD is re-resolved before and after `status`, and all three
 //!    observations (porcelain, pre-status, post-status) must agree
 //!    before status is combined with merge evidence.
@@ -79,9 +101,21 @@
 //! checked-out `size_complete`: it is false when the matched admin
 //! residue traversal was partial, or when an admin entry with an
 //! unknown target (pointer unreadable or past the metadata bound)
-//! could be the missing checkout's admin directory — then the residue
-//! bytes are an unmeasured zero, never a complete zero, while the
-//! Git-reported `Prunable` classification is unchanged.
+//! could be the missing checkout's admin directory, or the admin
+//! directory listing itself failed (a missing `worktrees/` directory
+//! is instead a proven empty scan) — then the residue bytes are an
+//! unmeasured zero, never a complete zero, while the Git-reported
+//! `Prunable` classification is unchanged.
+//!
+//! Discovery completeness is reported separately from per-record
+//! completeness via path-free `WorktreeDiscovery.warnings` codes:
+//! `discovery_truncated` when a candidate or directory limit stopped
+//! the walk (later roots may be skipped), and
+//! `discovery_incomplete` when a directory could not be read or an
+//! entry could not be classified during the walk (readable roots
+//! still succeed, with the warning surfaced alongside partial
+//! results). Size measurement likewise refuses a link-point root
+//! outright (incomplete measurement, never traversal through it).
 
 pub mod runner;
 
@@ -186,8 +220,11 @@ pub struct WorktreeRecord {
 pub struct WorktreeDiscovery {
     /// Discovered worktree records, deterministically sorted.
     pub worktrees: Vec<WorktreeRecord>,
-    /// Path-free warning codes (e.g. `invalid_worktree_root`) for roots
-    /// that were skipped. Never contains local paths.
+    /// Path-free warning codes for roots that were skipped
+    /// (`invalid_worktree_root`) and for incomplete discovery
+    /// (`discovery_truncated` when a walk limit stopped the scan,
+    /// `discovery_incomplete` when a directory/entry could not be
+    /// read). Never contains local paths.
     pub warnings: Vec<String>,
 }
 

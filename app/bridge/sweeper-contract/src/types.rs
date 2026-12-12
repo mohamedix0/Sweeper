@@ -847,7 +847,10 @@ pub struct WorktreeDto {
 pub struct WorktreeDiscoveryDto {
     /// Discovered worktree records across all configured roots.
     pub worktrees: Vec<WorktreeDto>,
-    /// Path-free warning codes for skipped roots (e.g. `invalid_worktree_root`).
+    /// Path-free warning codes for skipped roots (e.g.
+    /// `invalid_worktree_root`) and incomplete discovery
+    /// (`discovery_truncated`, `discovery_incomplete`): results are
+    /// partial whenever either appears.
     pub warnings: Vec<String>,
 }
 

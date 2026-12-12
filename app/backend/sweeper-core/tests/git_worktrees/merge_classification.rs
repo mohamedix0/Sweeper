@@ -283,3 +283,55 @@ fn origin_head_with_illegal_branch_name_stays_uncertain() {
         rec.reason_codes
     );
 }
+
+#[test]
+fn bare_head_naming_missing_branch_never_falls_back_to_main() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = fixture_root(tmp.path(), "roots");
+    let src = init_repo(&root, "src");
+    let bare = root.join("bare.git");
+    git(
+        &root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            src.to_str().unwrap(),
+            bare.to_str().unwrap(),
+        ],
+    );
+    // Bare HEAD names `release`, which does not exist; local `main`
+    // does exist and must not be substituted for it. Remove any
+    // origin/HEAD symref so the bare-HEAD step is the one consulted.
+    let mut delete_origin_head =
+        git_command(&bare, &["symbolic-ref", "-d", "refs/remotes/origin/HEAD"]);
+    let _ = delete_origin_head.status();
+    let mut delete_origin_ref =
+        git_command(&bare, &["update-ref", "-d", "refs/remotes/origin/HEAD"]);
+    let _ = delete_origin_ref.status();
+    git(&bare, &["symbolic-ref", "HEAD", "refs/heads/release"]);
+    let linked = root.join("linked-bare");
+    git(
+        &bare,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat-baredefault",
+            linked.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let records = discover(&[&root]);
+    let rec = find_exact(&records, &linked);
+    assert_eq!(
+        rec.classification,
+        WorktreeClassification::Uncertain,
+        "clean linked ancestral to unrelated main must stay Uncertain when bare HEAD names missing release: {:?}",
+        rec.reason_codes
+    );
+}

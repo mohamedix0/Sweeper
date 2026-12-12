@@ -8,7 +8,7 @@ use std::path::Path;
 use super::super::parse::{output_lines, parse_worktree_porcelain};
 use super::super::runner::{GitOutput, GitRunner};
 use super::super::{WorktreeClassification, WorktreeRecord};
-use super::admin::{push_orphan_admin_records, scan_admin_dirs, AdminDir};
+use super::admin::{push_orphan_admin_records_rechecked, scan_admin_dirs, AdminDir};
 use super::classify::classify_entry;
 use super::default_branch::default_head;
 use super::metadata::broken_dotgit_record;
@@ -47,8 +47,13 @@ pub(super) fn inspect_candidate(
 /// A bare-only root must still enumerate the bare repository's linked
 /// worktrees (they may live outside every configured root): keep going
 /// through the porcelain enumeration, whose first entry is the bare
-/// record itself. If enumeration fails, the positively-known bare fact
-/// from `rev-parse` replaces the failure record.
+/// record itself. If enumeration fails (timeout, truncated output, …),
+/// the failure record is kept — its classification and reason code
+/// (e.g. `git_timeout`, `evidence_incomplete`) stay visible — and the
+/// positively-known bare fact from `rev-parse` is appended as a reason
+/// instead of collapsing the record to a plain `Bare`. A plain `Bare`
+/// fallback record is produced only after a successful enumeration
+/// that yielded no bare entry.
 fn inspect_bare_repository(
     runner: &GitRunner,
     candidate: &Path,
@@ -56,12 +61,18 @@ fn inspect_bare_repository(
     records: &mut Vec<WorktreeRecord>,
 ) {
     let start = records.len();
-    inspect_repository(runner, candidate, info, records);
+    let enumerated = inspect_repository(runner, candidate, info, records);
     let added_bare = records[start..]
         .iter()
         .any(|r| r.classification == WorktreeClassification::Bare);
     if !added_bare && records.len() > start {
-        records[start] = bare_record(candidate);
+        if enumerated {
+            records[start] = bare_record(candidate);
+        } else {
+            records[start]
+                .reason_codes
+                .push("bare_repository".to_string());
+        }
     }
 }
 
@@ -197,25 +208,32 @@ pub(super) fn output_failure(out: &GitOutput) -> Option<InspectFailure> {
 }
 
 /// Enumerate one repository's worktrees and classify each entry.
+/// Returns true only when the porcelain enumeration succeeded with at
+/// least one entry; failure paths push exactly one failure record.
 fn inspect_repository(
     runner: &GitRunner,
     candidate: &Path,
     info: &RepoInfo,
     records: &mut Vec<WorktreeRecord>,
-) {
+) -> bool {
     let safe: [&Path; 2] = [candidate, Path::new(&info.common_dir)];
     let out = runner.run(candidate, &safe, &["worktree", "list", "--porcelain", "-z"]);
     if let Some(failure) = output_failure(&out) {
         records.push(failure_record(candidate, failure));
-        return;
+        return false;
     }
     let entries = parse_worktree_porcelain(&out.stdout);
     if entries.is_empty() {
         records.push(failure_record(candidate, InspectFailure::Incomplete));
-        return;
+        return false;
     }
-    let admins = scan_admin_dirs(&info.common_dir);
-    let default_head = default_head(runner, candidate, &safe, info);
+    let scan = scan_admin_dirs(&info.common_dir);
+    // The repository is bare-headed when the candidate itself is bare
+    // OR when enumeration came from a linked checkout of a bare
+    // repository (porcelain main entry is the bare record): the bare
+    // HEAD symref rule must apply either way, never the fallback.
+    let repository_is_bare = info.is_bare || entries.first().is_some_and(|entry| entry.bare);
+    let default_head = default_head(runner, candidate, &safe, info, repository_is_bare);
     let repository_path = entries[0].path.clone();
     for (index, entry) in entries.iter().enumerate() {
         records.push(classify_entry(
@@ -225,13 +243,39 @@ fn inspect_repository(
                 safe: &safe,
                 default_head: default_head.as_deref(),
                 repository_path: &repository_path,
-                admins: &admins,
+                admins: &scan.dirs,
+                admin_scan_complete: scan.complete,
             },
             entry,
             index == 0,
         ));
     }
-    push_orphan_admin_records(&entries, &admins, &repository_path, records);
+    // Re-verify unclaimed admin targets against a fresh worktree
+    // list before reporting residue: a worktree added between the
+    // snapshot above and the admin scan is live, not prunable, and a
+    // failed recheck reports no orphan rather than guessing.
+    push_orphan_admin_records_rechecked(&entries, &scan.dirs, &repository_path, records, || {
+        fresh_claimed_worktrees(runner, candidate, &safe)
+    });
+    true
+}
+
+/// Fresh claim set from a new `worktree list --porcelain -z` run, or
+/// `None` when that run fails for any reason (incomplete evidence).
+fn fresh_claimed_worktrees(
+    runner: &GitRunner,
+    candidate: &Path,
+    safe: &[&Path],
+) -> Option<HashSet<String>> {
+    let out = runner.run(candidate, safe, &["worktree", "list", "--porcelain", "-z"]);
+    if output_failure(&out).is_some() {
+        return None;
+    }
+    let fresh = parse_worktree_porcelain(&out.stdout);
+    if fresh.is_empty() {
+        return None;
+    }
+    Some(fresh.iter().map(|e| norm(&e.path)).collect())
 }
 
 /// Shared per-repository context for entry classification.
@@ -241,4 +285,8 @@ pub(super) struct RepoCtx<'a> {
     pub(super) default_head: Option<&'a str>,
     pub(super) repository_path: &'a str,
     pub(super) admins: &'a [AdminDir],
+    /// False when the admin-directory listing failed or was partial:
+    /// prunable residue with no matched admin is then an incomplete
+    /// zero, never a proven complete one.
+    pub(super) admin_scan_complete: bool,
 }

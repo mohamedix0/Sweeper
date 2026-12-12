@@ -10,8 +10,9 @@ use super::super::{WorktreeClassification, WorktreeRecord};
 use super::admin::residue_for_prunable;
 use super::default_branch::fresh_head;
 use super::inspect::{output_failure, RepoCtx};
-use super::metadata::dot_git_gitdir;
+use super::metadata::{dot_git_gitdir, normalize_dots, read_bounded_text, MAX_METADATA_FILE_BYTES};
 use super::size::measure_size;
+use super::{display, norm};
 
 /// Evidence about merge state of one linked worktree HEAD.
 enum MergeEvidence {
@@ -51,8 +52,8 @@ pub(super) fn classify_entry(
     if entry.prunable.is_some() {
         return prunable_record(ctx, entry, base);
     }
-    if is_submodule_entry(entry, is_main, ctx.common_dir) {
-        return submodule_record(entry, base);
+    if let Some(gitdir) = submodule_gitdir(entry, is_main, ctx.common_dir) {
+        return submodule_record(entry, base, &gitdir);
     }
     classify_live_entry(
         runner,
@@ -65,15 +66,121 @@ pub(super) fn classify_entry(
     )
 }
 
-fn submodule_record(entry: &PorcelainWorktree, base: WorktreeRecord) -> WorktreeRecord {
-    let measured = measure_size(Path::new(&entry.path));
-    WorktreeRecord {
-        classification: WorktreeClassification::SubmoduleNested,
-        reason_codes: vec!["submodule_gitdir".to_string()],
-        size_bytes: measured.bytes,
-        size_complete: measured.complete,
-        ..base
+/// Record for a submodule entry: `worktree_path` and size describe
+/// the submodule CHECKOUT, never its gitdir. Porcelain reports the
+/// gitdir itself as the main entry's path for a submodule
+/// (`outer/.git/modules/sub`), whose `objects/`/`config` would
+/// otherwise be measured as checkout content; such an entry is
+/// resolved through the gitdir's recorded `core.worktree`. When the
+/// checkout cannot be resolved to an existing non-link directory,
+/// the size is an incomplete zero — gitdir bytes are never reported
+/// as checkout size.
+fn submodule_record(
+    entry: &PorcelainWorktree,
+    base: WorktreeRecord,
+    gitdir: &Path,
+) -> WorktreeRecord {
+    match submodule_checkout(entry, gitdir) {
+        Some(checkout) => {
+            let measured = measure_size(&checkout);
+            WorktreeRecord {
+                worktree_path: display(&checkout),
+                classification: WorktreeClassification::SubmoduleNested,
+                reason_codes: vec!["submodule_gitdir".to_string()],
+                size_bytes: measured.bytes,
+                size_complete: measured.complete,
+                ..base
+            }
+        }
+        None => WorktreeRecord {
+            classification: WorktreeClassification::SubmoduleNested,
+            reason_codes: vec!["submodule_gitdir".to_string()],
+            size_bytes: 0,
+            size_complete: false,
+            ..base
+        },
     }
+}
+
+/// The submodule checkout directory for an entry. Linked submodule
+/// worktrees report their real checkout in porcelain already; only
+/// the main entry (whose porcelain path IS the gitdir) needs
+/// resolution via the gitdir's `core.worktree` config, validated as
+/// an existing non-link directory.
+fn submodule_checkout(entry: &PorcelainWorktree, gitdir: &Path) -> Option<PathBuf> {
+    if norm(&entry.path) != norm(&gitdir.to_string_lossy()) {
+        return Some(PathBuf::from(&entry.path));
+    }
+    let worktree = core_worktree(gitdir)?;
+    let joined = if worktree.is_absolute() {
+        worktree
+    } else {
+        gitdir.join(worktree)
+    };
+    let resolved = normalize_dots(&joined);
+    let meta = std::fs::symlink_metadata(&resolved).ok()?;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        Some(resolved)
+    } else {
+        None
+    }
+}
+
+/// `core.worktree` from a gitdir's `config` file (bounded read), the
+/// last value winning; `None` when absent or unreadable.
+fn core_worktree(gitdir: &Path) -> Option<PathBuf> {
+    let text = read_bounded_text(&gitdir.join("config"), MAX_METADATA_FILE_BYTES)?;
+    let mut in_core = false;
+    let mut found: Option<PathBuf> = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_core = is_core_section_header(line);
+            continue;
+        }
+        if !in_core {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        if key.trim().eq_ignore_ascii_case("worktree") {
+            if let Some(parsed) = config_value(value) {
+                found = Some(PathBuf::from(parsed));
+            }
+        }
+    }
+    found
+}
+
+/// True for a `[core]` section header (no subsection).
+fn is_core_section_header(line: &str) -> bool {
+    let inner = line.trim_start_matches('[').trim();
+    let name: String = inner
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '.')
+        .collect();
+    let rest = inner[name.len()..].trim_start();
+    name.eq_ignore_ascii_case("core") && (rest.is_empty() || rest.starts_with(']'))
+}
+
+/// Config value with surrounding whitespace removed and one layer of
+/// double-quoting (with backslash escapes) undone.
+fn config_value(value: &str) -> Option<String> {
+    let value = value.trim();
+    if let Some(quoted) = value.strip_prefix('"') {
+        let mut out = String::new();
+        let mut chars = quoted.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => return Some(out),
+                '\\' => out.push(chars.next()?),
+                other => out.push(other),
+            }
+        }
+        return None;
+    }
+    Some(value.to_string())
 }
 
 fn prunable_record(
@@ -82,16 +189,42 @@ fn prunable_record(
     mut base: WorktreeRecord,
 ) -> WorktreeRecord {
     base.classification = WorktreeClassification::Prunable;
-    base.reason_codes = vec!["worktree_missing".to_string()];
-    base.size_bytes = 0;
-    // Checked-out zero is complete (the directory is gone); residue
-    // completeness is reported separately via the admin interface,
-    // so an unknown-target admin marks only the residue incomplete.
-    base.size_complete = true;
-    let residue = residue_for_prunable(&entry.path, ctx.admins);
+    // `prunable` alone does not mean the checkout is missing: Git
+    // also reports it when only the checkout's `.git` file was
+    // removed (the admin gitdir then points at a non-existent
+    // location) while the directory and its files remain. A present
+    // checkout is measured like any other content (a link-point
+    // root measures incomplete, never through the link); only a
+    // genuinely absent checkout reports `worktree_missing` with a
+    // complete zero. Residue accounting is unchanged either way.
+    if checkout_present(&entry.path) {
+        let measured = measure_size(Path::new(&entry.path));
+        base.reason_codes = vec!["prunable_checkout_present".to_string()];
+        base.size_bytes = measured.bytes;
+        base.size_complete = measured.complete;
+    } else {
+        base.reason_codes = vec!["worktree_missing".to_string()];
+        base.size_bytes = 0;
+        // Checked-out zero is complete (the directory is gone);
+        // residue completeness is reported separately via the admin
+        // interface, so an unknown-target admin marks only the
+        // residue incomplete.
+        base.size_complete = true;
+    }
+    let residue = residue_for_prunable(&entry.path, ctx.admins, ctx.admin_scan_complete);
     base.prunable_residue_bytes = residue.bytes;
     base.prunable_residue_complete = residue.complete;
     base
+}
+
+/// Whether the porcelain checkout path itself still exists (lexical
+/// metadata only: a directory, or a link point whose own measurement
+/// will refuse traversal). Anything else is a missing checkout.
+fn checkout_present(path: &str) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta.is_dir() || meta.file_type().is_symlink(),
+        Err(_) => false,
+    }
 }
 
 /// One checked-out porcelain entry awaiting live classification.
@@ -336,19 +469,16 @@ fn status_dirty(runner: &GitRunner, cwd: &Path, safe: &[&Path]) -> Option<bool> 
     Some(!out.stdout.iter().all(|b| *b == 0))
 }
 
-/// Whether this entry's gitdir lives under `.git/modules/`. The main
+/// This entry's gitdir when it lives under `.git/modules/`. The main
 /// entry's gitdir is the common dir itself; linked entries resolve
 /// their `.git` file.
-fn is_submodule_entry(entry: &PorcelainWorktree, is_main: bool, common_dir: &str) -> bool {
+fn submodule_gitdir(entry: &PorcelainWorktree, is_main: bool, common_dir: &str) -> Option<PathBuf> {
     let gitdir = if is_main {
         PathBuf::from(common_dir)
     } else {
-        match dot_git_gitdir(&Path::new(&entry.path).join(".git")) {
-            Some(p) => p,
-            None => return false,
-        }
+        dot_git_gitdir(&Path::new(&entry.path).join(".git"))?
     };
-    gitdir_is_submodule(&gitdir)
+    gitdir_is_submodule(&gitdir).then_some(gitdir)
 }
 
 /// True when a gitdir path contains a `.git` segment immediately
@@ -376,6 +506,30 @@ mod tests {
             before_status,
             after_status,
         }
+    }
+
+    #[test]
+    fn core_worktree_reads_last_core_value_and_ignores_other_sections() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(
+            dir.path().join("config"),
+            "[core]\n\tbare = false\n\tworktree = ../../../sub\n\
+             [remote \"origin\"]\n\turl = x\n[core]\n\tWorkTree = \"../last\"\n",
+        )
+        .expect("config");
+        assert_eq!(
+            core_worktree(dir.path()),
+            Some(PathBuf::from("../last")),
+            "quoted, case-insensitive key; last core value wins"
+        );
+    }
+
+    #[test]
+    fn core_worktree_absent_when_config_missing_or_no_core_worktree() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert_eq!(core_worktree(dir.path()), None);
+        std::fs::write(dir.path().join("config"), "[core]\n\tbare = true\n").expect("config");
+        assert_eq!(core_worktree(dir.path()), None);
     }
 
     #[test]
