@@ -141,7 +141,10 @@ fn apply_porcelain_token(record: &mut PorcelainWorktree, token: PorcelainToken<'
         // Strip `refs/heads/`; any other ref form is kept whole
         // (display only — branch names never reach Git as arguments).
         PorcelainToken::Branch(reference) => {
-            let reference = reference.trim();
+            // Strip only CR/LF terminators: Git accepts and reports
+            // branch names with trailing Unicode whitespace (e.g.
+            // NBSP), and `trim()` would silently alter the name.
+            let reference = reference.trim_end_matches(['\r', '\n']);
             record.branch = if reference.is_empty() {
                 None
             } else {
@@ -256,6 +259,18 @@ mod tests {
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].path, "/repos/trail ");
         assert_eq!(records[1].path, "/repos/nbsp\u{a0}");
+    }
+
+    #[test]
+    fn branch_name_preserves_trailing_nbsp() {
+        let raw = "worktree /repos/main\0HEAD 9f1b022bec8d140b98bc86312332749f2f5a9c89\0branch refs/heads/feat\u{a0}\0\0";
+        let records = parse_worktree_porcelain(raw.as_bytes());
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].branch.as_deref(), Some("feat\u{a0}"));
+        // Plain (non -z) output: only the CR terminator is stripped.
+        let plain = "worktree /repos/main\nHEAD 9f1b022bec8d140b98bc86312332749f2f5a9c89\nbranch refs/heads/feat\u{a0}\r\n";
+        let records = parse_worktree_porcelain(plain.as_bytes());
+        assert_eq!(records[0].branch.as_deref(), Some("feat\u{a0}"));
     }
 
     #[test]

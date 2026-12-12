@@ -10,6 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use sweeper_core::git_worktrees::runner::GitRunner;
 use sweeper_core::git_worktrees::{
     discover_worktrees_in_roots, validate_worktree_root, GitInspectionConfig,
     WorktreeClassification,
@@ -1220,5 +1221,255 @@ fn invalid_filter_driver_name_never_executes_and_classifies_uncertain() {
         find(&records, "linked-badfilter").classification,
         WorktreeClassification::Uncertain,
         "refused status evidence must classify Uncertain"
+    );
+}
+
+#[test]
+fn oversized_dotgit_file_classifies_broken_promptly() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(root.join("huge")).expect("mkdir");
+    let dot_git = root.join("huge").join(".git");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&dot_git)
+        .expect("create .git file");
+    file.set_len(3 * 1024 * 1024 * 1024).expect("sparse grow");
+    drop(file);
+
+    let started = std::time::Instant::now();
+    let records = discover(&[&root]);
+    assert_eq!(
+        find(&records, "huge").classification,
+        WorktreeClassification::Broken
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "oversized .git must not be read whole: {:?}",
+        started.elapsed()
+    );
+}
+
+/// Outer repo with an initialized submodule, plus a merged linked
+/// worktree whose submodule is initialized.
+fn arrange_merged_linked_with_submodule(root: &Path, nested_filter: bool) -> PathBuf {
+    let inner = init_repo(root, "inner-src");
+    if nested_filter {
+        commit_file(
+            &inner,
+            &CommitSpec {
+                name: ".gitattributes",
+                content: "*.txt filter=nested\n",
+                message: "attributes",
+            },
+        );
+    }
+    let outer = init_repo(root, "outer");
+    git(
+        &outer,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            inner.to_str().unwrap(),
+            "sub",
+        ],
+    );
+    git(
+        &outer,
+        &[
+            "-c",
+            "user.email=tests@example.invalid",
+            "-c",
+            "user.name=Sweeper Tests",
+            "commit",
+            "-q",
+            "-m",
+            "add submodule",
+        ],
+    );
+    git(&outer, &["checkout", "-q", "-b", "feat"]);
+    commit_file(
+        &outer,
+        &CommitSpec {
+            name: "feat.txt",
+            content: "feat\n",
+            message: "feat work",
+        },
+    );
+    git(&outer, &["checkout", "-q", "main"]);
+    git(
+        &outer,
+        &[
+            "-c",
+            "user.email=tests@example.invalid",
+            "-c",
+            "user.name=Sweeper Tests",
+            "merge",
+            "-q",
+            "--no-ff",
+            "feat",
+            "-m",
+            "merge feat",
+        ],
+    );
+    let linked = root.join("linked-merged");
+    git(
+        &outer,
+        &["worktree", "add", "-q", linked.to_str().unwrap(), "feat"],
+    );
+    git(
+        &linked,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "update",
+            "--init",
+            "-q",
+        ],
+    );
+    linked
+}
+
+#[test]
+fn submodule_ignore_all_config_never_hides_dirty_submodule() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    let linked = arrange_merged_linked_with_submodule(&root, false);
+    git(&linked, &["config", "submodule.sub.ignore", "all"]);
+    write_file(&linked.join("sub").join("tracked.txt"), "changed\n");
+
+    let records = discover(&[&root]);
+    assert_eq!(
+        find(&records, "linked-merged").classification,
+        WorktreeClassification::Dirty,
+        "ignore=all must not hide a modified submodule from status"
+    );
+}
+
+#[test]
+fn submodule_local_filter_driver_never_executes_during_discovery() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    let linked = arrange_merged_linked_with_submodule(&root, true);
+    let canary = canonical_stripped(tmp.path()).join("nested-filter-canary.txt");
+    let tee_cmd = format!("tee {}", canary.to_string_lossy().replace('\\', "/"));
+    git(
+        &linked.join("sub"),
+        &["config", "filter.nested.clean", &tee_cmd],
+    );
+    write_file(&linked.join("sub").join("tracked.txt"), "xxxx\n");
+
+    let records = discover(&[&root]);
+    assert!(
+        !canary.exists(),
+        "submodule-local filter drivers must be neutralized before recursive status"
+    );
+    assert_eq!(
+        find(&records, "linked-merged").classification,
+        WorktreeClassification::Dirty,
+        "dirty submodule must still be detected under neutralized drivers"
+    );
+}
+
+#[test]
+fn partial_clone_cherry_never_lazy_fetches_during_inspection() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let origin_root = canonical_stripped(tmp.path()).join("origins");
+    std::fs::create_dir_all(&origin_root).expect("origin root");
+    let origin = init_repo(&origin_root, "origin");
+    git(&origin, &["checkout", "-q", "-b", "feat"]);
+    commit_file(
+        &origin,
+        &CommitSpec {
+            name: "tracked.txt",
+            content: "feat\n",
+            message: "feat change",
+        },
+    );
+    git(&origin, &["checkout", "-q", "main"]);
+    git(
+        &origin,
+        &[
+            "-c",
+            "user.email=tests@example.invalid",
+            "-c",
+            "user.name=Sweeper Tests",
+            "cherry-pick",
+            "feat",
+        ],
+    );
+    // Amend so the cherry-picked commit's SHA differs from feat's even
+    // within the same second (identical SHA would make cherry empty).
+    git(
+        &origin,
+        &[
+            "-c",
+            "user.email=tests@example.invalid",
+            "-c",
+            "user.name=Sweeper Tests",
+            "commit",
+            "--amend",
+            "-q",
+            "-m",
+            "main change (cherry-picked)",
+        ],
+    );
+    git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+    let root = canonical_stripped(tmp.path()).join("roots");
+    std::fs::create_dir_all(&root).expect("root");
+    let partial = root.join("partial");
+    git(
+        &root,
+        &[
+            "clone",
+            "-q",
+            "--no-local",
+            "--filter=blob:none",
+            origin.to_str().unwrap(),
+            partial.to_str().unwrap(),
+        ],
+    );
+    // Any fetch attempt during inspection would run this canary as the
+    // remote's upload-pack instead of fetching: a `tee` identity that
+    // leaves the marker file whenever Git invokes it (same shape as the
+    // filter-driver canary tests).
+    let canary = canonical_stripped(tmp.path()).join("fetch-canary.txt");
+    let tee_cmd = format!("tee {}", canary.to_string_lossy().replace('\\', "/"));
+    git(&partial, &["config", "remote.origin.uploadpack", &tee_cmd]);
+
+    let runner = GitRunner::new(&GitInspectionConfig::default());
+    let out = runner.run(
+        &partial,
+        &[&partial],
+        &["cherry", "origin/main", "origin/feat"],
+    );
+    assert!(
+        !canary.exists(),
+        "inspection must never lazy-fetch promisor objects"
+    );
+    assert_ne!(
+        out.status,
+        Some(0),
+        "missing-object cherry evidence must fail closed (Uncertain upstream)"
     );
 }

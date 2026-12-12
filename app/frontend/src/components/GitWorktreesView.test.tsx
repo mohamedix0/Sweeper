@@ -204,6 +204,60 @@ describe('GitWorktreesView', () => {
     expect(screen.getByText(ROOT_PATH)).toBeInTheDocument();
   });
 
+  it('root save merges only roots into fresh settings, preserving newer non-root values', async () => {
+    const user = userEvent.setup();
+    const updated: Settings[] = [];
+    const getSettings = vi
+      .fn()
+      .mockResolvedValueOnce(baseSettings())
+      .mockResolvedValue(baseSettings({ enableTier3: true, minAgeHours: 99 }));
+    const client = stubClient({
+      getSettings,
+      updateSettings: vi.fn(async (s: Settings) => {
+        updated.push(s);
+        return s;
+      }),
+    });
+    render(<GitWorktreesView client={client} />);
+    await screen.findByText(ROOT_PATH);
+
+    await user.type(screen.getByLabelText(/new worktree root/i), 'D:\\sandbox\\code');
+    await user.click(screen.getByRole('button', { name: /add root/i }));
+
+    await waitFor(() => expect(updated.length).toBe(1));
+    expect(updated[0].enableTier3).toBe(true);
+    expect(updated[0].minAgeHours).toBe(99);
+    expect(updated[0].gitWorktreeRoots).toContain('D:\\sandbox\\code');
+  });
+
+  it('keeps a draft typed while a root save is pending', async () => {
+    const user = userEvent.setup();
+    let resolveValidate: ((v: { path: string; allowed: boolean; reason: string }) => void) | null =
+      null;
+    const validateWorktreeRoot = vi.fn(
+      () =>
+        new Promise<{ path: string; allowed: boolean; reason: string }>((resolve) => {
+          resolveValidate = resolve;
+        }),
+    );
+    const client = stubClient({ validateWorktreeRoot });
+    render(<GitWorktreesView client={client} />);
+    await screen.findByText(ROOT_PATH);
+
+    const input = screen.getByLabelText(/new worktree root/i);
+    await user.type(input, 'D:\\sandbox\\aaa');
+    await user.click(screen.getByRole('button', { name: /add root/i }));
+    await user.clear(input);
+    await user.type(input, 'D:\\sandbox\\bbb');
+
+    await act(async () => {
+      resolveValidate?.({ path: 'D:\\sandbox\\aaa', allowed: true, reason: 'ok' });
+    });
+
+    await waitFor(() => expect(screen.getByText('D:\\sandbox\\aaa')).toBeInTheDocument());
+    expect(input).toHaveValue('D:\\sandbox\\bbb');
+  });
+
   it('retains the draft and shows the warning when the saved root is dropped', async () => {
     const user = userEvent.setup();
     const client = stubClient({

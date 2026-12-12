@@ -16,7 +16,10 @@
 //!
 //! 1. `Broken` — a `.git` marker exists but points at a missing/unreadable
 //!    gitdir, or Git positively rejects the repository during `rev-parse`
-//!    (other than ownership ambiguity, which is `Uncertain`).
+//!    (other than ownership ambiguity, which is `Uncertain`). `.git`
+//!    pointer files are read with a 4 KiB bound (single-line metadata);
+//!    an oversized `.git` file is positively broken from its metadata
+//!    alone and is never read whole into memory.
 //! 2. `Bare` — `rev-parse` reports a bare repository; there is no checked
 //!    out working tree, so reclaimable size is always zero.
 //! 3. `Prunable` — `worktree list --porcelain` reports the checked-out
@@ -31,7 +34,9 @@
 //!    Never an ordinary cleanable linked worktree in this slice; dirty
 //!    or locked facts are still reported as additional reason codes.
 //! 6. `Locked` — porcelain reports the worktree locked (`git worktree lock`).
-//! 7. `Dirty` — `status --porcelain` reports tracked or untracked changes.
+//! 7. `Dirty` — `status --porcelain` reports tracked or untracked changes
+//!    (with `--ignore-submodules=none`, so ignore-all configuration
+//!    cannot hide dirty submodule content behind a clean status).
 //!    Status runs under the hardened neutral config (ADR 0006), so a
 //!    checkout whose line endings were produced solely by a machine-global
 //!    `core.autocrlf` may report dirty: that is the fail-safe direction

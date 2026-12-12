@@ -8,14 +8,21 @@
 //! credential helpers, attributes files), neutralizes repository-defined
 //! `filter.<name>.clean`/`smudge`/`process` drivers before any `status`
 //! run (a tracked `.gitattributes` can otherwise select a program from
-//! local config that status would execute while hashing), passes
+//! local config that status would execute while hashing; enumeration
+//! covers the superproject and every initialized submodule reachable
+//! through index gitlinks, and status is refused when enumeration
+//! cannot be proven complete), passes
 //! `safe.directory` explicitly for the exact paths being inspected, runs
 //! with `--no-optional-locks` so inspection cannot refresh the index, is
-//! bounded by a timeout (child killed on expiry) and by capped output
+//! bounded by a timeout (child killed on expiry; stream collection is
+//! deadline-bounded over channels with detached readers, so descendants
+//! holding a pipe cannot block the caller) and by capped output
 //! capture — output past the cap is flagged `truncated` so callers treat
 //! it as incomplete evidence, never as a complete prefix — and performs
 //! no network operation by construction: only plumbing read queries are
-//! ever issued (see `discover`).
+//! ever issued (see `discover`), and promisor lazy fetching is disabled
+//! (`GIT_NO_LAZY_FETCH=1`) so partial-clone missing objects fail closed
+//! instead of fetching.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -98,21 +105,53 @@ impl GitRunner {
         }
     }
 
-    /// Names of every `filter.<name>.clean|smudge|process` driver in the
-    /// effective (global/system-sanitized) config, read via
-    /// `git config --get-regexp` — a query that executes no driver.
-    /// `None` when the enumeration cannot be proven complete.
+    /// Names of every `filter.<name>.clean|smudge|process` driver in
+    /// the effective config of `cwd` AND of every initialized
+    /// submodule reachable from it (nested ones included): `status`
+    /// recurses into submodules and would otherwise execute a driver
+    /// defined only in a submodule's own config. Submodules are
+    /// enumerated from index gitlinks (`ls-files --stage`, which lists
+    /// exactly the entries status recurses into) and their configs are
+    /// read with `git config --get-regexp` — queries that execute no
+    /// driver. `None` when enumeration anywhere cannot be proven
+    /// complete (status is then refused, fail-closed).
     fn filter_driver_names(&self, cwd: &Path, safe_directory: &[&Path]) -> Option<Vec<String>> {
+        let mut names: Vec<String> = Vec::new();
+        let mut seen: Vec<PathBuf> = vec![cwd.to_path_buf()];
+        let mut queue: Vec<PathBuf> = vec![cwd.to_path_buf()];
+        while let Some(repo) = queue.pop() {
+            if seen.len() > MAX_SUBMODULE_REPOS {
+                return None;
+            }
+            let repo_safe: Vec<&Path> = safe_directory
+                .iter()
+                .copied()
+                .chain(std::iter::once(repo.as_path()))
+                .collect();
+            for name in self.driver_names_in(&repo, &repo_safe)? {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+            for rel in self.gitlink_paths(&repo, &repo_safe)? {
+                match submodule_candidate(&repo, &rel)? {
+                    Some(candidate) if !seen.iter().any(|s| same_location(s, &candidate)) => {
+                        seen.push(candidate.clone());
+                        queue.push(candidate);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Some(names)
+    }
+
+    /// Driver names defined in one repository's effective config.
+    fn driver_names_in(&self, cwd: &Path, safe_directory: &[&Path]) -> Option<Vec<String>> {
         let mut command = self.base_command(cwd, safe_directory);
         command.args(["config", "-z", "--get-regexp", FILTER_DRIVER_RE]);
         let out = self.await_bounded(command.spawn().ok()?);
-        if out.spawn_failed {
-            return None;
-        }
-        if out.timed_out {
-            return None;
-        }
-        if out.truncated {
+        if out.spawn_failed || out.timed_out || out.truncated {
             return None;
         }
         match out.status {
@@ -120,6 +159,19 @@ impl GitRunner {
             Some(1) => Some(Vec::new()), // exit 1: no matching config keys.
             _ => None,
         }
+    }
+
+    /// Index gitlink paths (`160000` entries) of one repository —
+    /// the submodules `status` may recurse into. `None` when the
+    /// listing cannot be proven complete.
+    fn gitlink_paths(&self, cwd: &Path, safe_directory: &[&Path]) -> Option<Vec<String>> {
+        let mut command = self.base_command(cwd, safe_directory);
+        command.args(["ls-files", "--stage", "-z", "--full-name"]);
+        let out = self.await_bounded(command.spawn().ok()?);
+        if out.spawn_failed || out.timed_out || out.truncated || out.status != Some(0) {
+            return None;
+        }
+        Some(parse_gitlink_paths(&out.stdout))
     }
 
     /// Assemble the hardened argv/environment shell shared by every run:
@@ -136,6 +188,11 @@ impl GitRunner {
             .env("GIT_CONFIG_SYSTEM", "NUL")
             .env("GIT_CONFIG_GLOBAL", "NUL")
             .env("GIT_TERMINAL_PROMPT", "0")
+            // Partial clones must never lazy-fetch promisor objects
+            // during read-only inspection (no network, no transport
+            // command execution): missing objects fail the query and
+            // classify Uncertain instead.
+            .env("GIT_NO_LAZY_FETCH", "1")
             .env("GIT_PAGER", "cat")
             .env("PAGER", "cat")
             .env("TERM", "dumb")
@@ -155,24 +212,25 @@ impl GitRunner {
 
     /// Wait for the child under the timeout, draining capped output on
     /// reader threads so a verbose child can never fill memory or block
-    /// on a full pipe while we poll.
+    /// on a full pipe while we poll. Collection is itself bounded by
+    /// the deadline: readers report over a channel collected with
+    /// `recv_timeout`, so a descendant inheriting a pipe (EOF never
+    /// arrives after the direct child is killed) cannot hold the
+    /// caller past the deadline — the reader is detached and releases
+    /// when its pipe finally closes.
     fn await_bounded(&self, mut child: Child) -> GitOutput {
-        let stdout_thread = child.stdout.take().map(|mut pipe| {
-            let cap = self.max_output_bytes;
-            std::thread::spawn(move || read_capped(&mut pipe, cap))
-        });
-        let stderr_thread = child.stderr.take().map(|mut pipe| {
-            let cap = self.max_output_bytes;
-            std::thread::spawn(move || read_capped(&mut pipe, cap))
-        });
+        let cap = self.max_output_bytes;
+        let stdout_rx = child.stdout.take().map(|pipe| reader_channel(pipe, cap));
+        let stderr_rx = child.stderr.take().map(|pipe| reader_channel(pipe, cap));
         let deadline = Instant::now() + self.timeout;
         let (status, timed_out) = self.wait_until(&mut child, deadline);
-        let (stdout, truncated) = join_capped(stdout_thread);
+        let (stdout, truncated, out_timed_out) = collect_bounded(stdout_rx, deadline);
+        let (stderr, _, err_timed_out) = collect_bounded(stderr_rx, deadline);
         GitOutput {
             status,
             stdout,
-            stderr: join_capped(stderr_thread).0,
-            timed_out,
+            stderr,
+            timed_out: timed_out || out_timed_out || err_timed_out,
             spawn_failed: false,
             truncated,
         }
@@ -223,10 +281,36 @@ fn read_capped(pipe: &mut impl Read, cap: usize) -> (Vec<u8>, bool) {
     (buf, truncated)
 }
 
-fn join_capped(handle: Option<std::thread::JoinHandle<(Vec<u8>, bool)>>) -> (Vec<u8>, bool) {
-    handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or((Vec::new(), false))
+/// Drain one pipe on a detached reader thread reporting over a
+/// channel, so collection can be bounded by a deadline instead of an
+/// unbounded join.
+fn reader_channel<R: Read + Send + 'static>(
+    mut pipe: R,
+    cap: usize,
+) -> std::sync::mpsc::Receiver<(Vec<u8>, bool)> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_capped(&mut pipe, cap));
+    });
+    rx
+}
+
+/// Receive one reader result by `deadline`. On expiry the reader
+/// thread is detached (its sender now fails harmlessly when the pipe
+/// eventually closes) and the result is empty + truncated + timed
+/// out: incomplete evidence, never a blocked caller.
+fn collect_bounded(
+    rx: Option<std::sync::mpsc::Receiver<(Vec<u8>, bool)>>,
+    deadline: Instant,
+) -> (Vec<u8>, bool, bool) {
+    let Some(rx) = rx else {
+        return (Vec::new(), false, false);
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok((bytes, truncated)) => (bytes, truncated, false),
+        Err(_) => (Vec::new(), true, true),
+    }
 }
 
 /// Neutralize repository-controlled config influence on the command
@@ -250,6 +334,67 @@ fn add_neutralized_config(cmd: &mut Command) {
 
 /// `--get-regexp` pattern matching every filter-driver config key.
 const FILTER_DRIVER_RE: &str = r"^filter\..*\.(clean|smudge|process)$";
+
+/// Bound on repositories (superproject + submodules) whose filter
+/// drivers are enumerated before `status` may run.
+const MAX_SUBMODULE_REPOS: usize = 256;
+
+/// Gitlink paths from `ls-files --stage -z --full-name` output
+/// (`<mode> <oid> <stage>\t<path>\0` entries; only mode `160000`).
+fn parse_gitlink_paths(stdout: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut paths = Vec::new();
+    for entry in text.split('\0').filter(|e| !e.is_empty()) {
+        let Some((meta, path)) = entry.split_once('\t') else {
+            continue;
+        };
+        if meta.split(' ').next() == Some("160000") {
+            paths.push(path.to_string());
+        }
+    }
+    paths
+}
+
+/// Resolve one gitlink path against its repository. Outer `None`
+/// refuses enumeration (absolute/`..`/symlink escape: unprovable);
+/// inner `None` skips an uninitialized submodule (no `.git`, hence no
+/// repository config `status` could execute a driver from).
+fn submodule_candidate(repo: &Path, rel: &str) -> Option<Option<PathBuf>> {
+    let relative = Path::new(rel);
+    if relative.is_absolute() {
+        return None;
+    }
+    let mut candidate = repo.to_path_buf();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => candidate.push(part),
+            _ => return None,
+        }
+        let meta = std::fs::symlink_metadata(&candidate);
+        match meta {
+            Err(_) => return Some(None),
+            Ok(m) if m.file_type().is_symlink() => return None,
+            Ok(_) => {}
+        }
+    }
+    let dot_git = candidate.join(".git");
+    match std::fs::symlink_metadata(&dot_git) {
+        Err(_) => Some(None),
+        Ok(m) if m.file_type().is_symlink() => None,
+        Ok(_) => Some(Some(candidate)),
+    }
+}
+
+/// Windows-semantics path equality used for seen-set dedup.
+fn same_location(a: &Path, b: &Path) -> bool {
+    fn norm(path: &Path) -> String {
+        path.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .replace('\\', "/")
+            .to_ascii_lowercase()
+    }
+    norm(a) == norm(b)
+}
 
 /// Append `-c filter.<name>.clean=` / `.smudge=` / `.process=` for every
 /// enumerated driver. The empty value is Git's identity driver: for
@@ -371,6 +516,49 @@ mod tests {
         assert_eq!(parse_filter_driver_names(dotted), None);
         let spaced = b"filter.has space.clean\nx\0";
         assert_eq!(parse_filter_driver_names(spaced), None);
+    }
+
+    #[test]
+    fn descendant_holding_stderr_does_not_escape_deadline() {
+        // A repository alias spawns a descendant (ping) inheriting the
+        // stderr pipe; killing the direct child at the deadline must
+        // still return promptly (detached readers, bounded collection).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let init = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(["init", "-q", "."])
+            .status()
+            .expect("git init");
+        assert!(init.success());
+        let cfg = std::process::Command::new("git")
+            .current_dir(dir.path())
+            .args(["config", "alias.sleepy", "!ping -n 6 127.0.0.1; exit 0"])
+            .status()
+            .expect("git config alias");
+        assert!(cfg.success());
+        let config = GitInspectionConfig {
+            timeout: Duration::from_millis(300),
+            ..GitInspectionConfig::default()
+        };
+        let runner = GitRunner::new(&config);
+        let started = Instant::now();
+        let out = runner.run(dir.path(), &[dir.path()], &["sleepy"]);
+        assert!(
+            out.timed_out,
+            "descendant test must exercise the timeout path"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "invocation must return at the deadline, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn gitlink_paths_keep_only_submodule_entries() {
+        let raw: &[u8] = b"100644 abc123 0\tfile.txt\x00160000 def456 0\tsub\0";
+        assert_eq!(parse_gitlink_paths(raw), vec!["sub".to_string()]);
+        assert!(parse_gitlink_paths(b"").is_empty());
     }
 
     #[test]

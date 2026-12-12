@@ -135,7 +135,12 @@ function usePersistRoots(props: {
         setRootError('Settings have not loaded yet; retry loading them before saving roots.');
         return null;
       }
-      const updated = await client.updateSettings({ ...settings, gitWorktreeRoots: nextRoots });
+      // Reload at save time and merge only the roots into the latest
+      // persisted snapshot: this view's load-time snapshot may predate a
+      // Settings save that committed after navigation, and writing it
+      // wholesale would silently revert those newer non-root values.
+      const fresh = await client.getSettings();
+      const updated = await client.updateSettings({ ...fresh, gitWorktreeRoots: nextRoots });
       setSettings(updated);
       // Publish upward (#13): App-held settings are the single source
       // the Settings view later saves from, so root edits must land
@@ -184,7 +189,9 @@ function useAddRoot(props: {
         setRootError(retainedError);
         return;
       }
-      setNewRoot('');
+      // Clear only when the draft is still the submitted value; a draft
+      // typed while validation/persistence was pending must survive.
+      setNewRoot((current) => (current === newRoot || current === candidate ? '' : current));
     } catch (e) {
       setRootError(formatContractError(e));
     } finally {

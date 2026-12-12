@@ -23,6 +23,12 @@ const MAX_SIZE_ENTRIES: usize = 1_000_000;
 /// Directory names never descended into while hunting for `.git`
 /// markers (build/vendor trees cannot be worktree roots of interest).
 const SKIP_DESCEND: [&str; 2] = ["node_modules", "target"];
+/// Maximum bytes read from a `.git` pointer file (or `HEAD`/`gitdir`
+/// metadata file): such files hold a single path/reference line, so
+/// 4 KiB is generous; anything larger is malformed evidence, never a
+/// reason to allocate the whole file (a multi-gigabyte regular `.git`
+/// file must classify promptly without a giant allocation).
+const MAX_METADATA_FILE_BYTES: u64 = 4096;
 
 /// Discover and classify every Git worktree reachable from `roots`.
 ///
@@ -270,12 +276,22 @@ fn broken_dotgit_record(candidate: &Path) -> Option<WorktreeRecord> {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
+    // An oversized `.git` file cannot be a valid gitdir pointer:
+    // positively broken evidence, decided from metadata alone so a
+    // multi-gigabyte file is never read into memory.
+    if meta.len() > MAX_METADATA_FILE_BYTES {
+        return Some(broken_record(candidate));
+    }
     let target = dot_git_gitdir(&dot_git)?;
     if target.exists() {
         return None;
     }
+    Some(broken_record(candidate))
+}
+
+fn broken_record(candidate: &Path) -> WorktreeRecord {
     let measured = measure_size(candidate);
-    Some(WorktreeRecord {
+    WorktreeRecord {
         repository_path: display(candidate),
         worktree_path: display(candidate),
         branch: None,
@@ -284,13 +300,28 @@ fn broken_dotgit_record(candidate: &Path) -> Option<WorktreeRecord> {
         size_bytes: measured.bytes,
         prunable_residue_bytes: 0,
         size_complete: measured.complete,
-    })
+    }
+}
+
+/// Read at most `max` bytes (+1 to detect overflow) as UTF-8 text.
+/// `None` when the file is unreadable, non-UTF-8, or exceeds `max`:
+/// metadata files are single-line records, so oversized input is
+/// malformed evidence, never an allocation sized by the file.
+fn read_bounded_text(path: &Path, max: u64) -> Option<String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.by_ref().take(max + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > max {
+        return None;
+    }
+    String::from_utf8(buf).ok()
 }
 
 /// Read and resolve a `.git` file's `gitdir: <path>` line (relative
 /// targets resolve against the directory containing the `.git` file).
 fn dot_git_gitdir(dot_git: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(dot_git).ok()?;
+    let text = read_bounded_text(dot_git, MAX_METADATA_FILE_BYTES)?;
     let line = text.lines().next()?;
     let target = line.strip_prefix("gitdir:")?.trim();
     if target.is_empty() {
@@ -896,7 +927,7 @@ fn head_symref_branch(common_dir: &str) -> Option<String> {
     if is_oversized {
         return None;
     }
-    let text = std::fs::read_to_string(&head).ok()?;
+    let text = read_bounded_text(&head, MAX_METADATA_FILE_BYTES)?;
     let target = text.trim().strip_prefix("ref:")?.trim();
     let name = target.strip_prefix("refs/heads/")?;
     valid_default_branch_name(name).then(|| name.to_string())
@@ -971,11 +1002,20 @@ fn verified_reference_head(
 
 /// `status --porcelain=v1 -z` dirtiness: `Some(true)` dirty,
 /// `Some(false)` clean, `None` when the query itself failed.
+/// `--ignore-submodules=none` overrides repository ignore-all config
+/// (`submodule.<name>.ignore=all` / `diff.ignoreSubmodules=all`) that
+/// would otherwise hide dirty submodule content behind a clean status.
 fn status_dirty(runner: &GitRunner, cwd: &Path, safe: &[&Path]) -> Option<bool> {
     let out = runner.run(
         cwd,
         safe,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+            "--ignore-submodules=none",
+        ],
     );
     if output_failure(&out).is_some() {
         return None;
@@ -1037,8 +1077,7 @@ fn scan_admin_dirs(common_dir: &str) -> Vec<AdminDir> {
 fn admin_dir_of(dir: PathBuf) -> AdminDir {
     // The `gitdir` file inside names "<worktree>/.git"; its parent is
     // the checked-out worktree that admin entry belongs to.
-    let target_worktree = std::fs::read_to_string(dir.join("gitdir"))
-        .ok()
+    let target_worktree = read_bounded_text(&dir.join("gitdir"), MAX_METADATA_FILE_BYTES)
         .and_then(|text| text.lines().next().map(|l| l.trim().to_string()))
         .and_then(|gitfile| {
             Path::new(&gitfile)
