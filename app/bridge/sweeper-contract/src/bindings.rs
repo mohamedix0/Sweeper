@@ -84,6 +84,10 @@ fn register_types(type_map: &mut TypeCollection) {
     let _ = <SkippedReasonDto as NamedType>::definition_named_data_type(type_map);
     let _ = <PairingDto as NamedType>::definition_named_data_type(type_map);
     let _ = <CreatePairingResponse as NamedType>::definition_named_data_type(type_map);
+    let _ = <AgentSettingsDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <AgentScheduleDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <SetupQuestionDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <AgentSetupBundleDto as NamedType>::definition_named_data_type(type_map);
     let _ = <PairingStatusDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanJobStatusDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanJobCategoryDto as NamedType>::definition_named_data_type(type_map);
@@ -315,6 +319,7 @@ fn daemon_pairing_commands(
     type_map: &mut TypeCollection,
 ) -> Result<Vec<String>, Box<dyn Error>> {
     let labels = ty::<Vec<String>>(cfg, type_map)?;
+    let optional_string = ty::<Option<String>>(cfg, type_map)?;
     Ok(vec![
         cmd_one::<CreatePairingResponse, String>(
             cfg,
@@ -348,7 +353,55 @@ fn daemon_pairing_commands(
             &[
                 ("pairing_id", "string".to_string()),
                 ("granted_roots", labels.clone()),
-                ("granted_projects", labels),
+                ("granted_projects", labels.clone()),
+            ],
+        )?,
+        // Agent settings setup (#199): the local operator inspects the
+        // consented envelopes/schedule, consents root envelopes, and
+        // answers the setup bundle here. Local GUI only — envelope and
+        // schedule consent stay unavailable to MCP callers.
+        cmd_noarg::<AgentSetupBundleDto>(
+            cfg,
+            type_map,
+            "getAgentSetupBundle",
+            "get_agent_setup_bundle",
+        )?,
+        cmd_one::<AgentSettingsDto, String>(
+            cfg,
+            type_map,
+            CmdOneSpec::new(
+                "getAgentSettings",
+                "get_agent_settings",
+                ("pairing_id", Some(ArgTy::Str)),
+            ),
+        )?,
+        cmd_result::<AgentSettingsDto>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "setConsentedAgentRoots",
+                invoke: "set_consented_agent_roots",
+            },
+            &[
+                ("pairing_id", "string".to_string()),
+                ("consented_scan_roots", labels.clone()),
+                ("consented_worktree_roots", labels.clone()),
+            ],
+        )?,
+        cmd_result::<AgentSettingsDto>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "configureAgentSchedule",
+                invoke: "configure_agent_schedule",
+            },
+            &[
+                ("pairing_id", "string".to_string()),
+                ("scheduling_enabled", "boolean".to_string()),
+                ("mode", optional_string.clone()),
+                ("interval_secs", optional_string.clone()),
+                ("trigger_path", optional_string.clone()),
+                ("trigger_threshold_bytes", optional_string),
             ],
         )?,
     ])

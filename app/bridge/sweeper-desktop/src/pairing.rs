@@ -308,16 +308,16 @@ pub struct SetAgentScheduleParams<'a> {
     pub now: u64,
 }
 
-/// Parameters for stamping one schedule evaluation query (#199). The
+/// Parameters for evaluating one schedule query (#199). The decision
+/// and its stamp commit atomically inside the store transaction
+/// (see [`PairingStore::evaluate_and_stamp_agent_schedule`]); the
 /// stamp is the only side effect a schedule read may have (ADR 0009).
 #[derive(Debug, Clone, Copy)]
-pub struct StampScheduleParams<'a> {
-    /// Pairing whose schedule was queried.
+pub struct EvaluateScheduleParams<'a> {
+    /// Pairing whose schedule is queried.
     pub pairing_id: &'a str,
     /// Evaluation instant (unix seconds).
-    pub evaluated_at_unix_secs: u64,
-    /// Whether the evaluation reported due (re-anchors intervals).
-    pub due: bool,
+    pub now: u64,
     /// Original connection deadline bounding the lock wait.
     pub lock_deadline: Option<Instant>,
 }
@@ -365,10 +365,26 @@ enum Backend {
     Unconfigured,
 }
 
+/// One agent-settings denial event retained after a failed audit
+/// persist (#199 CodeRabbit round): the caller-visible denial never
+/// changes because the audit could not persist, but the event is kept
+/// for retry on the next flush instead of being dropped permanently
+/// (mirrors the job-store retained-denial pattern in
+/// `jobs::coordination::access`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetainedDenial {
+    pairing_id: String,
+    event: String,
+    now: u64,
+}
+
 /// Path-backed (production), in-memory (tests), or unconfigured pairing store.
 #[derive(Debug)]
 pub struct PairingStore {
     backend: Backend,
+    /// Agent-settings denial events whose audit persist failed,
+    /// awaiting retry (bounded; see `retain_denial`).
+    retained_denials: Mutex<Vec<RetainedDenial>>,
 }
 
 impl PairingStore {
@@ -376,6 +392,7 @@ impl PairingStore {
     pub fn with_path(path: PathBuf) -> Self {
         Self {
             backend: Backend::File(path),
+            retained_denials: Mutex::new(Vec::new()),
         }
     }
 
@@ -383,6 +400,7 @@ impl PairingStore {
     pub fn new_in_memory() -> Self {
         Self {
             backend: Backend::Memory(Mutex::new(DaemonState::default())),
+            retained_denials: Mutex::new(Vec::new()),
         }
     }
 
@@ -390,6 +408,7 @@ impl PairingStore {
     pub fn unconfigured() -> Self {
         Self {
             backend: Backend::Unconfigured,
+            retained_denials: Mutex::new(Vec::new()),
         }
     }
 
@@ -429,10 +448,23 @@ impl PairingStore {
         match &self.backend {
             Backend::File(path) => {
                 let _lock = acquire_file_lock(path, exclusive, lock_deadline)?;
-                let mut state = load_json_from_path(path)?;
+                let mut state: DaemonState = load_json_from_path(path)?;
+                let audit_len_before = state.audit.len();
                 let (result, dirty) = f(&mut state);
                 if dirty {
-                    persist_json(path, &state)?;
+                    if let Err(error) = persist_json(path, &state) {
+                        // The transaction's in-memory audit events were
+                        // not persisted. Agent-settings denial events
+                        // among them are retained for retry (mirrors
+                        // the job-store dropped-transaction retention)
+                        // so a persist failure cannot silently erase a
+                        // required denial record; the caller-visible
+                        // result is unchanged.
+                        self.retain_denial_events(
+                            &state.audit[audit_len_before.min(state.audit.len())..],
+                        );
+                        return Err(error);
+                    }
                 }
                 result
             }
@@ -451,6 +483,118 @@ impl PairingStore {
             event: event.to_string(),
             pairing_id: pairing_id.to_string(),
         });
+    }
+
+    /// Retain one denial event for retry after storage recovers
+    /// (#199). The queue is bounded: on overflow the oldest retained
+    /// event is dropped (a persistently failing store must not grow
+    /// memory without bound under repeated denials).
+    fn retain_denial(&self, denial: RetainedDenial) {
+        const MAX_RETAINED_DENIALS: usize = 1024;
+        let mut retained = self
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if retained.len() >= MAX_RETAINED_DENIALS {
+            retained.remove(0);
+        }
+        retained.push(denial);
+    }
+
+    /// Retain the agent-settings denial events among `events` (the
+    /// events a failed-persist transaction appended but could not
+    /// persist). Callers that also retain on error use
+    /// `retain_denial_if_absent` so the same event is never queued
+    /// twice for one failed attempt.
+    fn retain_denial_events(&self, events: &[AuditEvent]) {
+        for event in events {
+            if event.event.starts_with("agent_roots_denied_")
+                || event.event == "trust_policy_write_denied"
+            {
+                self.retain_denial(RetainedDenial {
+                    pairing_id: event.pairing_id.clone(),
+                    event: event.event.clone(),
+                    now: event.ts_unix_secs,
+                });
+            }
+        }
+    }
+
+    /// Whether an identical denial is already queued (the
+    /// failed-transaction retention in `with_locked_state` may have
+    /// queued this very attempt already).
+    fn contains_retained_denial(&self, denial: &RetainedDenial) -> bool {
+        self.retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|queued| queued == denial)
+    }
+
+    /// Retain `denial` unless an identical event is already queued.
+    fn retain_denial_if_absent(&self, denial: &RetainedDenial) {
+        if !self.contains_retained_denial(denial) {
+            self.retain_denial(denial.clone());
+        }
+    }
+
+    /// Re-queue a denial batch (already-documented overflow applies).
+    fn retain_denial_batch(&self, batch: &[RetainedDenial]) {
+        for denial in batch {
+            self.retain_denial(denial.clone());
+        }
+    }
+
+    /// Retry every retained denial event in capture order, bounded by
+    /// the caller's deadline; returns how many were persisted. The
+    /// first failure (or deadline expiry) stops the flush and retains
+    /// the remainder for the next attempt.
+    pub(crate) fn flush_retained_denials(&self, lock_deadline: Option<Instant>) -> usize {
+        if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return 0;
+        }
+        let queued: Vec<RetainedDenial> = std::mem::take(
+            &mut *self
+                .retained_denials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let mut flushed = 0;
+        for (index, denial) in queued.iter().enumerate() {
+            if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                self.retain_denial_batch(&queued[index..]);
+                break;
+            }
+            match self.record_agent_settings_denial(RecordDenialParams {
+                pairing_id: &denial.pairing_id,
+                event: &denial.event,
+                now: denial.now,
+                lock_deadline,
+            }) {
+                Ok(()) => flushed += 1,
+                Err(_) => {
+                    // The failed transaction retention may have
+                    // re-queued this denial already; re-queue only
+                    // what is not already retained.
+                    if self.contains_retained_denial(denial) {
+                        self.retain_denial_batch(&queued[(index + 1)..]);
+                    } else {
+                        self.retain_denial_batch(&queued[index..]);
+                    }
+                    break;
+                }
+            }
+        }
+        flushed
+    }
+
+    /// Retained denial count (tests).
+    #[cfg(test)]
+    pub(crate) fn retained_denial_count(&self) -> usize {
+        self.retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// Create a named pairing and return its id plus the one-time code
@@ -623,6 +767,12 @@ impl PairingStore {
         pairing_id: &str,
         lock_deadline: Option<Instant>,
     ) -> Result<AgentSettingsSnapshot, PairingError> {
+        // Opportunistic recovery (#199): a later successful request
+        // retries denial events retained after an earlier audit
+        // persist failure, so none is permanently lost while storage
+        // has recovered. Bounded by the caller's deadline; failures
+        // simply stay queued for the next attempt.
+        self.flush_retained_denials(lock_deadline);
         self.with_locked_state(false, lock_deadline, |state| {
             let Some(pairing) = state.pairings.iter().find(|p| p.pairing_id == pairing_id) else {
                 return (Err(PairingError::NotFound), false);
@@ -734,6 +884,27 @@ impl PairingStore {
         })
     }
 
+    /// Record one agent-settings denial, surfacing a failed audit
+    /// write internally only (stderr, fixed text) and RETAINING the
+    /// event for retry instead of dropping it (#199): the
+    /// caller-visible denial never changes because the audit could
+    /// not persist, but the promised audit record is not permanently
+    /// lost — retained events flush on the next audit/flush once
+    /// storage recovers (mirrors `jobs` denial retention).
+    pub fn audit_agent_settings_denial(&self, params: RecordDenialParams<'_>) {
+        self.flush_retained_denials(params.lock_deadline);
+        if let Err(error) = self.record_agent_settings_denial(params) {
+            eprintln!("agent-settings denied-access audit persist failed: {error}");
+            // The failed-transaction retention may have queued this
+            // very event already; queue it only if absent.
+            self.retain_denial_if_absent(&RetainedDenial {
+                pairing_id: params.pairing_id.to_string(),
+                event: params.event.to_string(),
+                now: params.now,
+            });
+        }
+    }
+
     /// Audit event names recorded for one pairing, oldest first
     /// (diagnostics/tests; names only, never detail).
     #[cfg(test)]
@@ -789,23 +960,32 @@ impl PairingStore {
         })
     }
 
-    /// Stamp one schedule evaluation query (#199): sets
-    /// `last_evaluated_at_unix_secs`, the ONLY side effect a schedule
-    /// read may have — and, when the evaluation reported due, the
-    /// interval anchor (`last_due_at_unix_secs`). Non-due stamps never
-    /// move the anchor, so polling cannot postpone due-ness; nothing
-    /// fires between queries (pull-only). Not audited: evaluations
-    /// are reads a polling host may perform arbitrarily often.
-    pub fn stamp_agent_schedule_evaluated(
+    /// Evaluate one schedule query and commit its stamp atomically
+    /// (#199): the due verdict is computed from the CURRENT stored
+    /// schedule and, for enabled schedules, the evaluation stamp (and
+    /// the interval anchor when due) is persisted in the SAME locked
+    /// transaction. Two concurrent queries therefore cannot both
+    /// report `due: true` for one interval from stale snapshots: the
+    /// second transaction recomputes against the re-anchored state
+    /// and reports not-due. The trigger `probe` runs inside the
+    /// transaction (it only reads volume free space) so trigger
+    /// verdicts are likewise computed against current state.
+    /// `last_evaluated_at_unix_secs` is the ONLY side effect a
+    /// schedule read may have; non-due stamps never move the anchor,
+    /// so polling cannot postpone due-ness; nothing fires between
+    /// queries (pull-only). Not audited: evaluations are reads a
+    /// polling host may perform arbitrarily often.
+    pub fn evaluate_and_stamp_agent_schedule(
         &self,
-        params: StampScheduleParams<'_>,
-    ) -> Result<(), PairingError> {
-        let StampScheduleParams {
+        params: EvaluateScheduleParams<'_>,
+        probe: &dyn Fn(&crate::agent_schedule::TriggerCondition) -> Option<bool>,
+    ) -> Result<crate::agent_schedule::ScheduleEvaluation, PairingError> {
+        let EvaluateScheduleParams {
             pairing_id,
-            evaluated_at_unix_secs,
-            due,
+            now,
             lock_deadline,
         } = params;
+        self.flush_retained_denials(lock_deadline);
         self.with_locked_state(true, lock_deadline, |state| {
             let Some(pairing) = state
                 .pairings
@@ -814,11 +994,19 @@ impl PairingStore {
             else {
                 return (Err(PairingError::NotFound), false);
             };
-            pairing.schedule.last_evaluated_at_unix_secs = Some(evaluated_at_unix_secs);
-            if due {
-                pairing.schedule.last_due_at_unix_secs = Some(evaluated_at_unix_secs);
+            let evaluation =
+                crate::agent_schedule::evaluate_schedule(&pairing.schedule, now, probe);
+            let dirty = matches!(
+                pairing.schedule.consent,
+                crate::agent_schedule::ScheduleConsent::Enabled(_)
+            );
+            if dirty {
+                pairing.schedule.last_evaluated_at_unix_secs = Some(now);
+                if evaluation.due {
+                    pairing.schedule.last_due_at_unix_secs = Some(now);
+                }
             }
-            (Ok(()), true)
+            (Ok(evaluation), dirty)
         })
     }
 
@@ -2424,6 +2612,52 @@ mod tests {
             store.authenticate(&redeemed.credential, None).is_ok(),
             "authenticate without a caller deadline must succeed"
         );
+    }
+
+    #[test]
+    fn failed_denial_audit_is_retained_and_flushed_after_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = PairingStore::with_path(dir.path().join("daemon-state.json"));
+        let (summary, _code) = store.create("Host", || 1_000).expect("create pairing");
+
+        // An already-expired deadline fails the audit persist: the
+        // event must be retained (not discarded) and absent from the
+        // persisted trail until a later flush recovers it exactly once.
+        let expired = Instant::now() - Duration::from_secs(1);
+        store.audit_agent_settings_denial(RecordDenialParams {
+            pairing_id: &summary.pairing_id,
+            event: "agent_roots_denied_scope",
+            now: 1_200,
+            lock_deadline: Some(expired),
+        });
+        assert_eq!(
+            store.retained_denial_count(),
+            1,
+            "failed denial audit is retained for retry"
+        );
+        assert!(
+            store
+                .audit_event_names(&summary.pairing_id)
+                .iter()
+                .all(|event| event != "agent_roots_denied_scope"),
+            "unpersisted denial is not yet in the trail: {:?}",
+            store.audit_event_names(&summary.pairing_id)
+        );
+
+        let flushed = store.flush_retained_denials(None);
+        assert_eq!(flushed, 1, "retained denial flushes after recovery");
+        assert_eq!(store.retained_denial_count(), 0, "queue drains on flush");
+        let events = store.audit_event_names(&summary.pairing_id);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.as_str() == "agent_roots_denied_scope")
+                .count(),
+            1,
+            "recovered denial is audited exactly once: {events:?}"
+        );
+        // A second flush records nothing more (no duplicates).
+        assert_eq!(store.flush_retained_denials(None), 0);
     }
 
     #[test]

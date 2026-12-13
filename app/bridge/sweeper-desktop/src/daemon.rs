@@ -33,6 +33,7 @@ mod stdio_bridge;
 mod target_roots;
 mod worker;
 
+pub use agent_roots::{AgentRootKind, AgentSettingsError};
 pub use server::{serve, spawn_loopback};
 pub use service::{
     configured_settings_provider, production_scan_runner, production_system_anchor_provider,

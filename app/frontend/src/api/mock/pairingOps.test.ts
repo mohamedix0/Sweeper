@@ -86,4 +86,68 @@ describe('mock pairing controller', () => {
     const [listed] = await client.listPairings();
     expect(listed.status).toBe('Revoked');
   });
+
+  it('serves the backend setup bundle and defaults agent settings to declined', async () => {
+    const client = createMockController();
+    const created = await client.createPairing('Settings Host');
+
+    const bundle = await client.getAgentSetupBundle();
+    expect(bundle.questions.map((q) => q.id)).toEqual([
+      'scheduling_enabled',
+      'schedule_mode',
+      'schedule_value',
+    ]);
+    expect(bundle.proposedDefaultKind).toBe('interval');
+    expect(bundle.proposedDefaultIntervalSecs).toBe('604800');
+
+    const settings = await client.getAgentSettings(created.pairingId);
+    expect(settings.consentedScanRoots).toEqual([]);
+    expect(settings.schedule.consent).toBe('declined');
+    expect(settings.schedule.kind).toBeNull();
+  });
+
+  it('setConsentedAgentRoots trims, drops empties, and dedupes case-insensitively', async () => {
+    const client = createMockController();
+    const created = await client.createPairing('Envelope Host');
+
+    const settings = await client.setConsentedAgentRoots(
+      created.pairingId,
+      [' C:\\Dev\\Cache ', 'c:\\dev\\cache', ''],
+      ['C:\\Temp\\Repos'],
+    );
+    expect(settings.consentedScanRoots).toEqual(['C:\\Dev\\Cache']);
+    expect(settings.consentedWorktreeRoots).toEqual(['C:\\Temp\\Repos']);
+
+    const reread = await client.getAgentSettings(created.pairingId);
+    expect(reread.consentedScanRoots).toEqual(['C:\\Dev\\Cache']);
+  });
+
+  it('configureAgentSchedule mirrors backend resolution (weekly default, declined wins)', async () => {
+    const client = createMockController();
+    const created = await client.createPairing('Schedule Host');
+
+    const accepted = await client.configureAgentSchedule(
+      created.pairingId, true, null, null, null, null,
+    );
+    expect(accepted.schedule.consent).toBe('enabled');
+    expect(accepted.schedule.kind).toBe('interval');
+    expect(accepted.schedule.intervalSecs).toBe('604800');
+
+    const custom = await client.configureAgentSchedule(
+      created.pairingId, true, 'interval', '3600', null, null,
+    );
+    expect(custom.schedule.intervalSecs).toBe('3600');
+
+    await expect(
+      client.configureAgentSchedule(created.pairingId, true, 'interval', '0', null, null),
+    ).rejects.toMatchObject({ code: 'invalidInput' });
+    const intact = await client.getAgentSettings(created.pairingId);
+    expect(intact.schedule.intervalSecs).toBe('3600');
+
+    const declined = await client.configureAgentSchedule(
+      created.pairingId, false, 'trigger', null, null, null,
+    );
+    expect(declined.schedule.consent).toBe('declined');
+    expect(declined.schedule.kind).toBeNull();
+  });
 });

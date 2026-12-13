@@ -518,4 +518,74 @@ describe('PairingView', () => {
       expect(screen.getByRole('button', { name: /set grants for/i })).not.toBeDisabled(),
     );
   });
+
+  it('loads agent settings and saves consented roots and schedule through the GUI editor', async () => {
+    const user = userEvent.setup();
+    const declined = {
+      consent: 'declined',
+      kind: null,
+      intervalSecs: null,
+      triggerPath: null,
+      triggerThresholdBytes: null,
+      configuredAtUnixSecs: '0',
+      lastEvaluatedAtUnixSecs: null,
+      lastDueAtUnixSecs: null,
+    };
+    const stored = {
+      consentedScanRoots: ['C:\\Temp\\Cache'],
+      consentedWorktreeRoots: [] as string[],
+      scanRoots: [] as string[],
+      worktreeRoots: [] as string[],
+      rootsRevision: '0',
+      schedule: declined,
+    };
+    const getAgentSettings = vi.fn(async () => stored);
+    const getAgentSetupBundle = vi.fn(async () => ({
+      questions: [
+        { id: 'scheduling_enabled', prompt: 'Should Sweeper run periodic cleanup on a schedule?' },
+      ],
+      proposedDefaultKind: 'interval',
+      proposedDefaultIntervalSecs: '604800',
+    }));
+    const setConsentedAgentRoots = vi.fn(async () => stored);
+    const configureAgentSchedule = vi.fn(async () => ({
+      ...stored,
+      schedule: { ...declined, consent: 'enabled', kind: 'interval', intervalSecs: '3600' },
+    }));
+    const listPairings = vi.fn(async () => [makePairing({ expiresAtUnixSecs: futureExpiry() })]);
+    render(
+      <PairingView
+        client={clientWith({
+          listPairings,
+          getAgentSettings,
+          getAgentSetupBundle,
+          setConsentedAgentRoots,
+          configureAgentSchedule,
+        } as Partial<SweeperClient>)}
+      />,
+    );
+    // Stored envelope prefill + setup questions render from the bundle.
+    expect(await screen.findByLabelText(/consented scan roots/i)).toHaveValue('C:\\Temp\\Cache');
+    expect(screen.getByText(/Should Sweeper run periodic cleanup/)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/consented worktree roots/i), 'C:\\Temp\\Repos');
+    await user.click(screen.getByRole('button', { name: /set consented roots for/i }));
+    await waitFor(() =>
+      expect(setConsentedAgentRoots).toHaveBeenCalledWith(PAIRING_ID, ['C:\\Temp\\Cache'], ['C:\\Temp\\Repos']),
+    );
+
+    await user.click(screen.getByLabelText(/scheduling enabled/i));
+    await user.type(screen.getByLabelText(/interval seconds/i), '3600');
+    await user.click(screen.getByRole('button', { name: /configure schedule for/i }));
+    await waitFor(() =>
+      expect(configureAgentSchedule).toHaveBeenCalledWith(
+        PAIRING_ID,
+        true,
+        'interval',
+        '3600',
+        null,
+        null,
+      ),
+    );
+  });
 });

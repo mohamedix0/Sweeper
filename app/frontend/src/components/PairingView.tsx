@@ -7,7 +7,7 @@ import {
   type FormEvent,
   type SetStateAction,
 } from 'react';
-import { formatContractError, type CreatePairingResult, type Pairing, type SweeperClient } from '../api/client';
+import { formatContractError, type AgentSettings, type CreatePairingResult, type Pairing, type SweeperClient } from '../api/client';
 import { AgentScanJobs } from './AgentScanJobs';
 import { NotificationCenter } from './NotificationCenter';
 import { TrustPolicyMatrix } from './TrustPolicyMatrix';
@@ -157,6 +157,208 @@ function PairingGrantEditor(props: {
         aria-label={`Clear grants for ${pairing.name}`}
       >
         Clear grants
+      </button>
+      {error ? (
+        <span role="alert" className="notice error">
+          {error}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/** Per-pairing agent-settings editor (#199): inspect the stored
+ * consented envelopes + schedule, consent root envelopes, and answer
+ * the setup bundle (scheduling enabled?, interval-or-trigger?, and
+ * what value?). Local GUI authority only — MCP callers can neither
+ * consent envelopes nor configure schedule consent. The backend
+ * validates every consented root as a real directory. */
+function AgentSettingsEditor(props: {
+  pairing: Pairing;
+  client: SweeperClient;
+  disabled: boolean;
+  onSaved: () => Promise<void>;
+}) {
+  const { pairing, client, disabled, onSaved } = props;
+  const [scanRootsText, setScanRootsText] = useState('');
+  const [worktreeRootsText, setWorktreeRootsText] = useState('');
+  const [schedulingEnabled, setSchedulingEnabled] = useState(false);
+  const [mode, setMode] = useState<'interval' | 'trigger'>('interval');
+  const [intervalText, setIntervalText] = useState('');
+  const [triggerPathText, setTriggerPathText] = useState('');
+  const [thresholdText, setThresholdText] = useState('');
+  const [questions, setQuestions] = useState<string[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const editorDisabled = disabled || saving;
+
+  const applySettings = (settings: AgentSettings) => {
+    setScanRootsText(settings.consentedScanRoots.join(', '));
+    setWorktreeRootsText(settings.consentedWorktreeRoots.join(', '));
+    setSchedulingEnabled(settings.schedule.consent === 'enabled');
+    if (settings.schedule.kind === 'trigger') {
+      setMode('trigger');
+      setTriggerPathText(settings.schedule.triggerPath ?? '');
+      setThresholdText(settings.schedule.triggerThresholdBytes ?? '');
+    } else {
+      setMode('interval');
+      setIntervalText(settings.schedule.intervalSecs ?? '');
+    }
+  };
+
+  useEffect(() => {
+    // Partial test clients may omit the agent-settings surface; the
+    // editor then simply renders its (empty) form without loading.
+    if (typeof client.getAgentSettings !== 'function') return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const settings = await client.getAgentSettings(pairing.pairingId);
+        if (cancelled) return;
+        applySettings(settings);
+        if (typeof client.getAgentSetupBundle === 'function') {
+          const bundle = await client.getAgentSetupBundle();
+          if (!cancelled) setQuestions(bundle.questions.map((question) => question.prompt));
+        }
+      } catch (e) {
+        if (!cancelled) setError(formatContractError(e));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+    // Load once per pairing row; later saves refresh via onSaved.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pairing.pairingId]);
+
+  const saveRoots = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const settings = await client.setConsentedAgentRoots(
+        pairing.pairingId,
+        parseGrants(scanRootsText),
+        parseGrants(worktreeRootsText),
+      );
+      applySettings(settings);
+      await onSaved();
+    } catch (e) {
+      setError(formatContractError(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const saveSchedule = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      const settings = await client.configureAgentSchedule(
+        pairing.pairingId,
+        schedulingEnabled,
+        mode,
+        mode === 'interval' && intervalText.trim() !== '' ? intervalText.trim() : null,
+        mode === 'trigger' && triggerPathText.trim() !== '' ? triggerPathText.trim() : null,
+        mode === 'trigger' && thresholdText.trim() !== '' ? thresholdText.trim() : null,
+      );
+      applySettings(settings);
+      await onSaved();
+    } catch (e) {
+      setError(formatContractError(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <span className="agent-settings">
+      {' '}
+      <span>Agent settings</span>{' '}
+      {questions.length > 0 ? (
+        <ul aria-label="Agent setup questions">
+          {questions.map((prompt) => (
+            <li key={prompt}>{prompt}</li>
+          ))}
+        </ul>
+      ) : null}
+      <GrantTextField
+        id={`agent-scan-roots-${pairing.pairingId}`}
+        label="Consented scan roots"
+        value={scanRootsText}
+        disabled={editorDisabled}
+        placeholder="comma-separated directories"
+        onChange={setScanRootsText}
+      />{' '}
+      <GrantTextField
+        id={`agent-worktree-roots-${pairing.pairingId}`}
+        label="Consented worktree roots"
+        value={worktreeRootsText}
+        disabled={editorDisabled}
+        placeholder="comma-separated directories"
+        onChange={setWorktreeRootsText}
+      />{' '}
+      <button
+        type="button"
+        disabled={editorDisabled}
+        onClick={() => void saveRoots()}
+        aria-label={`Set consented roots for ${pairing.name}`}
+      >
+        Set consented roots
+      </button>{' '}
+      <label htmlFor={`agent-schedule-enabled-${pairing.pairingId}`}>Scheduling enabled</label>{' '}
+      <input
+        id={`agent-schedule-enabled-${pairing.pairingId}`}
+        type="checkbox"
+        checked={schedulingEnabled}
+        disabled={editorDisabled}
+        onChange={(event) => setSchedulingEnabled(event.target.checked)}
+      />{' '}
+      <label htmlFor={`agent-schedule-mode-${pairing.pairingId}`}>Schedule mode</label>{' '}
+      <select
+        id={`agent-schedule-mode-${pairing.pairingId}`}
+        value={mode}
+        disabled={editorDisabled}
+        onChange={(event) => setMode(event.target.value === 'trigger' ? 'trigger' : 'interval')}
+      >
+        <option value="interval">interval</option>
+        <option value="trigger">trigger</option>
+      </select>{' '}
+      {mode === 'interval' ? (
+        <GrantTextField
+          id={`agent-schedule-interval-${pairing.pairingId}`}
+          label="Interval seconds"
+          value={intervalText}
+          disabled={editorDisabled}
+          placeholder="604800"
+          onChange={setIntervalText}
+        />
+      ) : (
+        <>
+          <GrantTextField
+            id={`agent-trigger-path-${pairing.pairingId}`}
+            label="Trigger path"
+            value={triggerPathText}
+            disabled={editorDisabled}
+            placeholder="probe directory"
+            onChange={setTriggerPathText}
+          />{' '}
+          <GrantTextField
+            id={`agent-trigger-threshold-${pairing.pairingId}`}
+            label="Trigger threshold bytes"
+            value={thresholdText}
+            disabled={editorDisabled}
+            placeholder="0"
+            onChange={setThresholdText}
+          />
+        </>
+      )}{' '}
+      <button
+        type="button"
+        disabled={editorDisabled}
+        onClick={() => void saveSchedule()}
+        aria-label={`Configure schedule for ${pairing.name}`}
+      >
+        Configure schedule
       </button>
       {error ? (
         <span role="alert" className="notice error">
@@ -327,6 +529,9 @@ function PairingListItem(props: {
       <span>Scopes: {pairing.scopes.join(', ')}</span>{' '}
       {revoked ? null : (
         <PairingGrantEditor pairing={pairing} client={client} disabled={busy} onSaved={onRefresh} />
+      )}{' '}
+      {revoked ? null : (
+        <AgentSettingsEditor pairing={pairing} client={client} disabled={busy} onSaved={onRefresh} />
       )}{' '}
       {revoked ? null : (
         <button

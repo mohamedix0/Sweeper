@@ -184,6 +184,46 @@ fn accepted_answers_default_to_weekly_and_evaluate_pull_only() {
 }
 
 #[test]
+fn concurrent_interval_queries_report_due_exactly_once() {
+    // Regression (#199 CodeRabbit): two workers::{evaluate} interleaved
+    // between snapshot and stamp used to both report due for one
+    // interval. The decision+stamp now commit in one store
+    // transaction, so exactly one concurrent query wins the due edge.
+    let fx = schedule_fixture();
+    fx.service
+        .configure_schedule_from_setup(&fx.principal.pairing_id, &interval_answers(100))
+        .expect("interval applies");
+    fx.clock.advance_secs(100);
+
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+    let due_count = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..8 {
+            let barrier = std::sync::Arc::clone(&barrier);
+            let due_count = &due_count;
+            let fx = &fx;
+            scope.spawn(move || {
+                barrier.wait();
+                if fx.evaluate()["due"] == true {
+                    due_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            });
+        }
+    });
+    assert_eq!(
+        due_count.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "exactly one concurrent query reports due per interval"
+    );
+    assert_eq!(
+        fx.snapshot_schedule().last_due_at_unix_secs,
+        Some(10_100),
+        "the winning query re-anchors the interval"
+    );
+    assert_eq!(fx.evaluate()["due"], false, "re-query stays not-due");
+}
+
+#[test]
 fn custom_interval_and_trigger_specs_are_stored() {
     let fx = schedule_fixture();
     fx.service

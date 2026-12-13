@@ -4,13 +4,13 @@
 //! Sweeper desktop binary (Tauri 2 shell).
 
 use sweeper_contract::{
-    AnalyzerProgressEvent, CleanProgressEvent, CloseReadyResultDto, CloseRequestDto, ContractError,
-    CreatePairingResponse, ElevationStatusDto, ExecuteCleanResponse, ExplainItemResponse,
-    LogMetadataDto, LogReadResponse, PairingDto, PendingNotificationDto, PlanExecutionDto,
-    PreviewCleanResponse, PreviewConfirmationsDto, RelaunchResultDto, ScanJobDto,
-    ScanProgressEvent, ScanReportPageDto, ScanResultsDto, SettingsDto, StartAnalyzerResponse,
-    StartScanResponse, TierDto, TrustRuleDto, ValidateCustomPathResponse,
-    ValidateWorktreeRootResponse, WorktreeDiscoveryDto,
+    AgentSettingsDto, AgentSetupBundleDto, AnalyzerProgressEvent, CleanProgressEvent,
+    CloseReadyResultDto, CloseRequestDto, ContractError, CreatePairingResponse, ElevationStatusDto,
+    ExecuteCleanResponse, ExplainItemResponse, LogMetadataDto, LogReadResponse, PairingDto,
+    PendingNotificationDto, PlanExecutionDto, PreviewCleanResponse, PreviewConfirmationsDto,
+    RelaunchResultDto, ScanJobDto, ScanProgressEvent, ScanReportPageDto, ScanResultsDto,
+    SettingsDto, StartAnalyzerResponse, StartScanResponse, TierDto, TrustRuleDto,
+    ValidateCustomPathResponse, ValidateWorktreeRootResponse, WorktreeDiscoveryDto,
 };
 use sweeper_desktop::close_gate::{CloseApproval, CloseDecision, CloseRequest};
 use sweeper_desktop::{commands_impl, AppState, SystemClock};
@@ -212,6 +212,74 @@ async fn set_pairing_grants(
 ) -> Result<PairingDto, ContractError> {
     run_blocking(state, move |s| {
         commands_impl::set_pairing_grants(s, pairing_id, granted_roots, granted_projects)
+    })
+    .await
+}
+
+/// The scheduling setup bundle (questions + proposed default) (#199).
+#[tauri::command]
+async fn get_agent_setup_bundle(
+    state: tauri::State<'_, AppState<SystemClock>>,
+) -> Result<AgentSetupBundleDto, ContractError> {
+    run_blocking(state, commands_impl::get_agent_setup_bundle).await
+}
+
+/// Inspect one pairing's consented envelopes, active roots, and
+/// schedule (#199, local GUI only).
+#[tauri::command]
+async fn get_agent_settings(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    pairing_id: String,
+) -> Result<AgentSettingsDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::get_agent_settings(s, pairing_id)
+    })
+    .await
+}
+
+/// Consent one pairing's root envelopes (#199, local GUI only):
+/// validated real directories; envelope/schedule consent is never
+/// available to MCP callers.
+#[tauri::command]
+async fn set_consented_agent_roots(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    pairing_id: String,
+    consented_scan_roots: Vec<String>,
+    consented_worktree_roots: Vec<String>,
+) -> Result<AgentSettingsDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::set_consented_agent_roots(
+            s,
+            pairing_id,
+            consented_scan_roots,
+            consented_worktree_roots,
+        )
+    })
+    .await
+}
+
+/// Apply setup answers to one pairing's schedule (#199, local GUI
+/// only); numeric fields travel as decimal strings.
+#[tauri::command]
+async fn configure_agent_schedule(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    pairing_id: String,
+    scheduling_enabled: bool,
+    mode: Option<String>,
+    interval_secs: Option<String>,
+    trigger_path: Option<String>,
+    trigger_threshold_bytes: Option<String>,
+) -> Result<AgentSettingsDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::configure_agent_schedule(
+            s,
+            pairing_id,
+            scheduling_enabled,
+            mode,
+            interval_secs,
+            trigger_path,
+            trigger_threshold_bytes,
+        )
     })
     .await
 }
@@ -428,6 +496,10 @@ fn main() {
             create_pairing,
             list_pairings,
             set_pairing_grants,
+            get_agent_setup_bundle,
+            get_agent_settings,
+            set_consented_agent_roots,
+            configure_agent_schedule,
             revoke_pairing,
             list_scan_jobs,
             get_scan_job_report,

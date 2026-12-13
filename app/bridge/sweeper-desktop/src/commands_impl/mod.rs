@@ -46,7 +46,10 @@ pub use daemon_decisions::{
     resolve_pending_notification, update_trust_policy,
 };
 pub use daemon_jobs::{cancel_scan_job, get_scan_job_report, list_scan_jobs};
-pub use daemon_pairing::{create_pairing, list_pairings, revoke_pairing, set_pairing_grants};
+pub use daemon_pairing::{
+    configure_agent_schedule, create_pairing, get_agent_settings, get_agent_setup_bundle,
+    list_pairings, revoke_pairing, set_consented_agent_roots, set_pairing_grants,
+};
 pub use elevation::{get_elevation_status, relaunch_elevated};
 pub use git_worktrees::{discover_git_worktrees, validate_worktree_root};
 pub use scan::{cancel_scan, explain_item, get_scan_results, preview_clean, start_scan};

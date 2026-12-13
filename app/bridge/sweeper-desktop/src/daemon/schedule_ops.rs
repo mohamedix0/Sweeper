@@ -12,12 +12,11 @@ use std::time::Instant;
 use serde_json::{json, Value};
 
 use crate::agent_schedule::{
-    evaluate_schedule, ScheduleConsent, ScheduleSpec, SetupAnswers, StoredAgentSchedule,
-    TriggerCondition,
+    ScheduleConsent, ScheduleSpec, SetupAnswers, StoredAgentSchedule, TriggerCondition,
 };
 use crate::clock::Clock;
 use crate::pairing::{
-    AuthenticatedPrincipal, RecordDenialParams, SetAgentScheduleParams, StampScheduleParams,
+    AuthenticatedPrincipal, EvaluateScheduleParams, RecordDenialParams, SetAgentScheduleParams,
 };
 
 use super::agent_roots::AgentSettingsError;
@@ -68,22 +67,22 @@ impl<C: Clock> DaemonService<C> {
         principal: &AuthenticatedPrincipal,
         lock_deadline: Instant,
     ) -> Result<Value, AgentSettingsError> {
-        let snapshot = self
-            .store
-            .agent_settings_snapshot(&principal.pairing_id, Some(lock_deadline))
-            .map_err(|_| AgentSettingsError::Internal)?;
         let now = self.clock.now_unix_secs();
-        let evaluation = evaluate_schedule(&snapshot.schedule, now, &production_trigger_probe);
-        if matches!(snapshot.schedule.consent, ScheduleConsent::Enabled(_)) {
-            self.store
-                .stamp_agent_schedule_evaluated(StampScheduleParams {
+        // Atomic decision+stamp (#199): the store computes the verdict
+        // from current state and commits the stamp in one transaction,
+        // so overlapping queries cannot both report due for one
+        // interval from stale snapshots.
+        let evaluation = self
+            .store
+            .evaluate_and_stamp_agent_schedule(
+                EvaluateScheduleParams {
                     pairing_id: &principal.pairing_id,
-                    evaluated_at_unix_secs: now,
-                    due: evaluation.due,
+                    now,
                     lock_deadline: Some(lock_deadline),
-                })
-                .map_err(|_| AgentSettingsError::Internal)?;
-        }
+                },
+                &production_trigger_probe,
+            )
+            .map_err(|_| AgentSettingsError::Internal)?;
         Ok(json!({
             "consent": evaluation.consent.label(),
             "schedule": schedule_payload(&evaluation.consent),
@@ -104,7 +103,11 @@ impl<C: Clock> DaemonService<C> {
         principal: &AuthenticatedPrincipal,
         lock_deadline: Instant,
     ) -> AgentSettingsError {
-        let _ = self.store.record_agent_settings_denial(RecordDenialParams {
+        // A failed audit persist retains the denial for retry inside
+        // the store (`audit_agent_settings_denial`): the trust write
+        // stays denied either way, but its audit record is never
+        // silently lost.
+        self.store.audit_agent_settings_denial(RecordDenialParams {
             pairing_id: &principal.pairing_id,
             event: "trust_policy_write_denied",
             now: self.clock.now_unix_secs(),

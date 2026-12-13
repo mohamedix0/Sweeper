@@ -51,6 +51,19 @@ function makeClient(overrides: Partial<SweeperClient> = {}): SweeperClient {
       grantedProjects: [],
     }),
     revokePairing: async () => undefined,
+    getAgentSetupBundle: async () => ({ questions: [], proposedDefaultKind: 'interval', proposedDefaultIntervalSecs: '604800' }),
+    getAgentSettings: async () => ({
+      consentedScanRoots: [], consentedWorktreeRoots: [], scanRoots: [], worktreeRoots: [], rootsRevision: '0',
+      schedule: { consent: 'declined', kind: null, intervalSecs: null, triggerPath: null, triggerThresholdBytes: null, configuredAtUnixSecs: '0', lastEvaluatedAtUnixSecs: null, lastDueAtUnixSecs: null },
+    }),
+    setConsentedAgentRoots: async () => ({
+      consentedScanRoots: [], consentedWorktreeRoots: [], scanRoots: [], worktreeRoots: [], rootsRevision: '0',
+      schedule: { consent: 'declined', kind: null, intervalSecs: null, triggerPath: null, triggerThresholdBytes: null, configuredAtUnixSecs: '0', lastEvaluatedAtUnixSecs: null, lastDueAtUnixSecs: null },
+    }),
+    configureAgentSchedule: async () => ({
+      consentedScanRoots: [], consentedWorktreeRoots: [], scanRoots: [], worktreeRoots: [], rootsRevision: '0',
+      schedule: { consent: 'declined', kind: null, intervalSecs: null, triggerPath: null, triggerThresholdBytes: null, configuredAtUnixSecs: '0', lastEvaluatedAtUnixSecs: null, lastDueAtUnixSecs: null },
+    }),
     listScanJobs: async () => [],
     getScanJobReport: async (jobId) => ({ jobId, status: 'Queued', items: [], nextCursor: null, totalItemCount: '0' }),
     cancelScanJob: async () => { throw new Error('no scan jobs in this fixture'); },

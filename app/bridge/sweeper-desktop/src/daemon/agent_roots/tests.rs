@@ -375,6 +375,86 @@ fn root_update_requires_settings_scope() {
 }
 
 #[test]
+fn root_update_with_expired_deadline_times_out_and_retains_denial_audit() {
+    let fx = agent_root_fixture("timeout");
+    fx.consent_envelope();
+    let expired = Instant::now() - Duration::from_secs(1);
+    let err = fx
+        .service
+        .update_agent_roots(
+            &fx.principal,
+            AgentRootUpdateRequest {
+                kind: AgentRootKind::Scan,
+                roots: vec![AgentRootFixture::path_text(&fx.inner)],
+            },
+            expired,
+        )
+        .expect_err("an expired validation deadline denies fail-closed");
+    assert_eq!(err, AgentSettingsError::ValidationTimedOut);
+    // The denial audit could not persist under the expired deadline:
+    // it is retained for retry, never silently discarded, while the
+    // caller-visible denial above is unchanged.
+    assert_eq!(
+        fx.store.retained_denial_count(),
+        1,
+        "timeout denial audit is retained"
+    );
+    let flushed = fx.store.flush_retained_denials(None);
+    assert_eq!(
+        flushed, 1,
+        "retained denial flushes once storage is reachable"
+    );
+    assert!(
+        fx.audit_events()
+            .iter()
+            .any(|event| event == "agent_roots_denied_validation_timeout"),
+        "recovered timeout denial is audited: {:?}",
+        fx.audit_events()
+    );
+    let (roots, revision) = fx.snapshot_roots();
+    assert!(
+        roots.is_empty() && revision == 0,
+        "timed-out update persists nothing"
+    );
+}
+
+#[test]
+fn scope_denial_audit_failure_is_retained_not_discarded() {
+    let fx = agent_root_fixture("scope-retention");
+    fx.consent_envelope();
+    let expired = Instant::now() - Duration::from_secs(1);
+    let scoped_out = AuthenticatedPrincipal {
+        scopes: vec!["status".to_string()],
+        ..fx.principal.clone()
+    };
+    let err = fx
+        .service
+        .update_agent_roots(
+            &scoped_out,
+            AgentRootUpdateRequest {
+                kind: AgentRootKind::Scan,
+                roots: vec![AgentRootFixture::path_text(&fx.inner)],
+            },
+            expired,
+        )
+        .expect_err("scope denial is caller-visible regardless of audit outcome");
+    assert_eq!(err, AgentSettingsError::InsufficientScope);
+    assert_eq!(
+        fx.store.retained_denial_count(),
+        1,
+        "failed scope-denial audit is retained for retry"
+    );
+    assert_eq!(fx.store.flush_retained_denials(None), 1);
+    assert!(
+        fx.audit_events()
+            .iter()
+            .any(|event| event == "agent_roots_denied_scope"),
+        "recovered scope denial is audited exactly once: {:?}",
+        fx.audit_events()
+    );
+}
+
+#[test]
 fn store_apply_rejects_broadening_atomically() {
     // Defense in depth: even a caller bypassing service validation
     // cannot widen roots through the store envelope check.

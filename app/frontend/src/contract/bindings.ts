@@ -180,6 +180,38 @@ async setPairingGrants(args: { pairingId: string; grantedRoots: string[]; grante
     else return { status: "error", error: e  as any };
 }
 },
+async getAgentSetupBundle() : Promise<Result<{ questions: SetupQuestionDto[]; proposedDefaultKind: string; proposedDefaultIntervalSecs: string }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_agent_setup_bundle") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getAgentSettings(args: { pairingId: string }) : Promise<Result<{ consentedScanRoots: string[]; consentedWorktreeRoots: string[]; scanRoots: string[]; worktreeRoots: string[]; rootsRevision: string; schedule: AgentScheduleDto }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_agent_settings", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async setConsentedAgentRoots(args: { pairingId: string; consentedScanRoots: string[]; consentedWorktreeRoots: string[] }) : Promise<Result<{ consentedScanRoots: string[]; consentedWorktreeRoots: string[]; scanRoots: string[]; worktreeRoots: string[]; rootsRevision: string; schedule: AgentScheduleDto }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_consented_agent_roots", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async configureAgentSchedule(args: { pairingId: string; schedulingEnabled: boolean; mode: string | null; intervalSecs: string | null; triggerPath: string | null; triggerThresholdBytes: string | null }) : Promise<Result<{ consentedScanRoots: string[]; consentedWorktreeRoots: string[]; scanRoots: string[]; worktreeRoots: string[]; rootsRevision: string; schedule: AgentScheduleDto }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("configure_agent_schedule", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
 async listScanJobs() : Promise<Result<({ jobId: string; principalName: string; profile: string; status: ScanJobStatusDto; includesCScan: boolean; scopeLabels: string[]; createdAtUnixSecs: string; updatedAtUnixSecs: string; completedTargets: number; totalTargets: number; scannedItems: string; scannedBytes: string; cancelRequested: boolean; failureReason: string | null; totalItemCount: string; totalSkippedCount: string; totalSizeBytes: string; categories: ScanJobCategoryDto[]; planVersion?: string | null; conflicts?: ItemConflictDto[] })[], ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("list_scan_jobs") };
@@ -281,6 +313,44 @@ closeRequestedByHost: "CloseRequestedByHost"
 
 
 /** user-defined types **/
+
+/**
+ * One pairing's stored schedule (#199), as shown in the GUI agent
+ * settings editor. Consent/spec detail only — never a secret.
+ */
+export type AgentScheduleDto = { 
+/**
+ * `declined` (explicit none) or `enabled`.
+ */
+consent: string; 
+/**
+ * `interval` / `trigger` when enabled; otherwise none.
+ */
+kind: string | null; 
+/**
+ * Interval seconds when interval-based (decimal string).
+ */
+intervalSecs: string | null; 
+/**
+ * Free-space trigger probe path (user-configured) when trigger-based.
+ */
+triggerPath: string | null; 
+/**
+ * Free-space trigger threshold bytes when trigger-based.
+ */
+triggerThresholdBytes: string | null; 
+/**
+ * When the consent was configured (decimal string).
+ */
+configuredAtUnixSecs: string; 
+/**
+ * Last on-query evaluation stamp, when one exists.
+ */
+lastEvaluatedAtUnixSecs: string | null; 
+/**
+ * Last due-reporting evaluation stamp (interval anchor).
+ */
+lastDueAtUnixSecs: string | null }
 
 /**
  * Analyzer tree node DTO (recursive).
@@ -644,6 +714,19 @@ sizeBytes: string;
  * Machine-readable reason codes.
  */
 reasonCodes: string[] }
+
+/**
+ * One question of the host setup bundle (#199).
+ */
+export type SetupQuestionDto = { 
+/**
+ * Stable question identifier.
+ */
+id: string; 
+/**
+ * Human-readable prompt shown to the user.
+ */
+prompt: string }
 
 /**
  * Aggregated skipped-reason entry for clean summaries.

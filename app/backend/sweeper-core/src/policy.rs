@@ -354,6 +354,23 @@ pub fn validate_custom_path_lexical(input: &str) -> ValidationVerdict {
 /// depth >= 3, neither Subtree-Protected nor Protected Container Root,
 /// and contains no Subtree-Protected descendant.
 pub fn validate_custom_path(input: &str) -> ValidationVerdict {
+    validate_custom_path_with_deadline(input, None)
+}
+
+/// [`validate_custom_path`] with a bounded descendant walk: when the
+/// deadline passes during the subtree scan the verdict denies
+/// (fail-closed) instead of continuing to walk an arbitrarily large
+/// tree. Callers validating many agent-supplied roots per request pass
+/// their request deadline so total validation work stays bounded by
+/// the request, not by the size of the proposed trees. `None` keeps
+/// the original unbounded behavior for local single-path callers.
+pub fn validate_custom_path_with_deadline(
+    input: &str,
+    deadline: Option<std::time::Instant>,
+) -> ValidationVerdict {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        return ValidationVerdict::deny("validation deadline exceeded");
+    }
     let lexical = match ensure_safe_custom_path_syntax(input) {
         Ok(p) => p,
         Err(v) => return v,
@@ -374,7 +391,7 @@ pub fn validate_custom_path(input: &str) -> ValidationVerdict {
         return v;
     }
 
-    match contains_subtree_protected_descendant(&resolved) {
+    match contains_subtree_protected_descendant_with_deadline(&resolved, deadline) {
         Ok(true) => ValidationVerdict::deny("path contains a subtree-protected descendant"),
         Ok(false) => ValidationVerdict::allow(),
         Err(e) => ValidationVerdict::deny(format!("failed to inspect descendants: {e}")),
@@ -473,11 +490,33 @@ fn validate_resolved_tier3_root_policy(resolved: &CanonicalPath) -> Result<(), &
 /// Returns true if `root` contains any subtree-protected descendant.
 /// Walks without following link points; link points encountered are not traversed.
 fn contains_subtree_protected_descendant(root: &CanonicalPath) -> Result<bool, String> {
+    contains_subtree_protected_descendant_with_deadline(root, None)
+}
+
+/// Deadline-bounded form of [`contains_subtree_protected_descendant`]:
+/// the walk stops with an error (which callers deny fail-closed) once
+/// `deadline` passes. The clock is sampled periodically rather than
+/// per entry so the bound costs O(1) amortized work per entry.
+fn contains_subtree_protected_descendant_with_deadline(
+    root: &CanonicalPath,
+    deadline: Option<std::time::Instant>,
+) -> Result<bool, String> {
+    const DEADLINE_CHECK_INTERVAL: usize = 128;
     // Use iterative DFS over directory entries from winfs (read-only, does not follow link points).
     let mut stack: Vec<std::path::PathBuf> = vec![Path::new(root.as_str()).to_path_buf()];
+    let mut entries_seen: usize = 0;
     while let Some(dir) = stack.pop() {
+        if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+            return Err("validation deadline exceeded".to_string());
+        }
         let entries = sweeper_winfs::read_dir_entries(&dir).map_err(|e| e.to_string())?;
         for ent in entries {
+            entries_seen += 1;
+            if entries_seen.is_multiple_of(DEADLINE_CHECK_INTERVAL)
+                && deadline.is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                return Err("validation deadline exceeded".to_string());
+            }
             // Build a lexical path string for policy checks.
             let pstr = ent.path.to_string_lossy().to_string();
             if let Ok(cp) = CanonicalPath::parse_lexical(&pstr) {
@@ -1100,6 +1139,35 @@ mod tests {
         assert!(
             contains_subtree_protected_descendant(&cp).expect("scan ok"),
             "must detect protected descendant nested under normal directories"
+        );
+    }
+
+    #[test]
+    fn validate_custom_path_with_deadline_denies_past_deadline_and_bounds_walk() {
+        let sb = sweeper_testkit::Sandbox::new();
+        let root_dir = sb.create_dir("a/b/c").expect("root dir");
+        let input = root_dir.to_string_lossy().into_owned();
+        // An already-expired deadline denies before any walk (fail-closed).
+        let past = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        let expired = validate_custom_path_with_deadline(&input, Some(past));
+        assert!(!expired.allowed, "expired deadline must deny: {expired:?}");
+        assert!(
+            expired.reason.contains("deadline"),
+            "deadline reason: {}",
+            expired.reason
+        );
+        // A live deadline preserves the ordinary verdicts.
+        let future = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let clean = validate_custom_path_with_deadline(&input, Some(future));
+        assert!(
+            clean.allowed,
+            "clean tree allowed under deadline: {clean:?}"
+        );
+        fs::create_dir_all(root_dir.join(".git")).expect(".git descendant");
+        let dirty = validate_custom_path_with_deadline(&input, Some(future));
+        assert!(
+            !dirty.allowed,
+            "protected descendant still denied under deadline: {dirty:?}"
         );
     }
 

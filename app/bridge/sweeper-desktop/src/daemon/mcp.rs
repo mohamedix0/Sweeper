@@ -809,6 +809,7 @@ fn agent_settings_error_response(id: &Value, error: AgentSettingsError) -> (u16,
         AgentSettingsError::LinkPointRoot => jsonrpc_error(id, -32602, "root is a link point"),
         AgentSettingsError::TrustPolicyUserOnly
         | AgentSettingsError::InvalidSchedule(_)
+        | AgentSettingsError::ValidationTimedOut
         | AgentSettingsError::Internal => internal_error_body(id.clone()),
     }
 }

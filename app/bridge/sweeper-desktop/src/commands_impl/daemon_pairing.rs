@@ -4,11 +4,26 @@
 //! a revocation here takes effect on the daemon immediately. No command
 //! accepts a filesystem path.
 
-use sweeper_contract::{ContractError, CreatePairingResponse, PairingDto, U64String};
+use std::time::{Duration, Instant};
 
+use sweeper_contract::{
+    AgentScheduleDto, AgentSettingsDto, AgentSetupBundleDto, ContractError, CreatePairingResponse,
+    PairingDto, SetupQuestionDto, U64String,
+};
+
+use crate::agent_schedule::{
+    build_setup_bundle, ScheduleConsent, ScheduleMode, ScheduleSetupError, ScheduleSpec,
+    SetupAnswers, StoredAgentSchedule, TriggerCondition, WEEKLY_INTERVAL_SECS,
+};
 use crate::clock::Clock;
-use crate::pairing::PairingError;
+use crate::daemon::{AgentRootKind, AgentSettingsError, DaemonService};
+use crate::pairing::{AgentSettingsSnapshot, PairingError};
 use crate::AppState;
+
+/// Bound for GUI agent-settings validation walks (#199), mirroring
+/// the pairing store's GUI lock-acquire bound: a local operator's
+/// console action never walks proposed trees indefinitely.
+const AGENT_SETTINGS_VALIDATION_SECS: u64 = 10;
 
 fn map_error(err: PairingError) -> ContractError {
     // Every variant is mapped explicitly with its own fixed, sanitized
@@ -122,6 +137,241 @@ pub fn set_pairing_grants<C: Clock>(
             reason: "failed to publish pairing grants".into(),
         })?;
     Ok(dto)
+}
+
+/// Map an agent-settings service failure to its fixed GUI category:
+/// no catch-all may relabel one failure as another, and no path
+/// detail crosses IPC.
+fn map_agent_settings_error(err: AgentSettingsError) -> ContractError {
+    match err {
+        AgentSettingsError::InsufficientScope => ContractError::SessionInvalid {
+            reason: "authentication required".into(),
+        },
+        AgentSettingsError::InvalidRoot => ContractError::InvalidInput {
+            reason: "consented root is invalid".into(),
+        },
+        AgentSettingsError::ProtectedRoot => ContractError::InvalidInput {
+            reason: "consented root is a protected path".into(),
+        },
+        AgentSettingsError::LinkPointRoot => ContractError::InvalidInput {
+            reason: "consented root is a link point".into(),
+        },
+        AgentSettingsError::RootBroadeningDenied => ContractError::InvalidInput {
+            reason: "root update exceeds consented roots".into(),
+        },
+        AgentSettingsError::ValidationTimedOut => ContractError::InvalidInput {
+            reason: "root validation timed out".into(),
+        },
+        AgentSettingsError::TrustPolicyUserOnly => ContractError::InvalidInput {
+            reason: "trust policy is writable only by the local user".into(),
+        },
+        AgentSettingsError::InvalidSchedule(setup) => ContractError::InvalidInput {
+            reason: match setup {
+                ScheduleSetupError::InvalidInterval => {
+                    "schedule interval must be positive".to_string()
+                }
+                ScheduleSetupError::TriggerRequired => "trigger condition is required".to_string(),
+                ScheduleSetupError::InvalidTrigger => "trigger condition is invalid".to_string(),
+            },
+        },
+        AgentSettingsError::Internal => ContractError::Internal {
+            reason: "agent settings operation failed".into(),
+        },
+    }
+}
+
+fn schedule_dto(stored: &StoredAgentSchedule) -> AgentScheduleDto {
+    let (consent, kind, interval_secs, trigger_path, trigger_threshold_bytes) =
+        match &stored.consent {
+            ScheduleConsent::Declined => ("declined", None, None, None, None),
+            ScheduleConsent::Enabled(ScheduleSpec::Interval { interval_secs }) => (
+                "enabled",
+                Some("interval".to_string()),
+                Some(U64String(*interval_secs)),
+                None,
+                None,
+            ),
+            ScheduleConsent::Enabled(ScheduleSpec::Trigger { condition }) => {
+                let TriggerCondition::FreeSpaceBelow {
+                    path,
+                    threshold_bytes,
+                } = condition;
+                (
+                    "enabled",
+                    Some("trigger".to_string()),
+                    None,
+                    Some(path.clone()),
+                    Some(U64String(*threshold_bytes)),
+                )
+            }
+        };
+    AgentScheduleDto {
+        consent: consent.to_string(),
+        kind,
+        interval_secs,
+        trigger_path,
+        trigger_threshold_bytes,
+        configured_at_unix_secs: U64String(stored.configured_at_unix_secs),
+        last_evaluated_at_unix_secs: stored.last_evaluated_at_unix_secs.map(U64String),
+        last_due_at_unix_secs: stored.last_due_at_unix_secs.map(U64String),
+    }
+}
+
+fn settings_dto(snapshot: &AgentSettingsSnapshot) -> AgentSettingsDto {
+    AgentSettingsDto {
+        consented_scan_roots: snapshot.consented_scan_roots.clone(),
+        consented_worktree_roots: snapshot.consented_worktree_roots.clone(),
+        scan_roots: snapshot.scan_roots.clone(),
+        worktree_roots: snapshot.worktree_roots.clone(),
+        roots_revision: U64String(snapshot.roots_revision),
+        schedule: schedule_dto(&snapshot.schedule),
+    }
+}
+
+fn agent_settings<C: Clock>(
+    state: &AppState<C>,
+    pairing_id: &str,
+) -> Result<AgentSettingsDto, ContractError> {
+    let snapshot = state
+        .pairings
+        .agent_settings_snapshot(pairing_id, None)
+        .map_err(map_error)?;
+    Ok(settings_dto(&snapshot))
+}
+
+/// `get_agent_setup_bundle` implementation (#199): the scheduling
+/// questions + proposed default the local setup flow asks (pure
+/// bundle from `agent_schedule`, no state read).
+pub fn get_agent_setup_bundle<C: Clock>(
+    _state: &AppState<C>,
+) -> Result<AgentSetupBundleDto, ContractError> {
+    let bundle = build_setup_bundle();
+    let (kind, interval_secs) = match &bundle.proposed_default {
+        ScheduleSpec::Interval { interval_secs } => ("interval", *interval_secs),
+        ScheduleSpec::Trigger { .. } => ("trigger", WEEKLY_INTERVAL_SECS),
+    };
+    Ok(AgentSetupBundleDto {
+        questions: bundle
+            .questions
+            .into_iter()
+            .map(|question| SetupQuestionDto {
+                id: question.id,
+                prompt: question.prompt,
+            })
+            .collect(),
+        proposed_default_kind: kind.to_string(),
+        proposed_default_interval_secs: U64String(interval_secs),
+    })
+}
+
+/// `get_agent_settings` implementation (#199): inspect one pairing's
+/// consented envelopes, active roots/revision, and schedule.
+pub fn get_agent_settings<C: Clock>(
+    state: &AppState<C>,
+    pairing_id: String,
+) -> Result<AgentSettingsDto, ContractError> {
+    agent_settings(state, &pairing_id)
+}
+
+/// `set_consented_agent_roots` implementation (#199): the local user
+/// consents a root envelope through the same validation pipeline as
+/// agent updates (real directories, Protected Paths, Link Points;
+/// bounded by a GUI validation deadline). Local GUI only — no
+/// daemon/MCP surface writes the envelope.
+pub fn set_consented_agent_roots<C: Clock>(
+    state: &AppState<C>,
+    pairing_id: String,
+    consented_scan_roots: Vec<String>,
+    consented_worktree_roots: Vec<String>,
+) -> Result<AgentSettingsDto, ContractError> {
+    let deadline = Instant::now() + Duration::from_secs(AGENT_SETTINGS_VALIDATION_SECS);
+    let scan_roots = DaemonService::<C>::validate_consented_roots(
+        AgentRootKind::Scan,
+        &consented_scan_roots,
+        Some(deadline),
+    )
+    .map_err(map_agent_settings_error)?;
+    let worktree_roots = DaemonService::<C>::validate_consented_roots(
+        AgentRootKind::Worktree,
+        &consented_worktree_roots,
+        Some(deadline),
+    )
+    .map_err(map_agent_settings_error)?;
+    state
+        .pairings
+        .set_consented_agent_roots(crate::pairing::SetConsentedRootsParams {
+            pairing_id: &pairing_id,
+            scan_roots: &scan_roots,
+            worktree_roots: &worktree_roots,
+            now: state.clock.now_unix_secs(),
+        })
+        .map_err(map_error)?;
+    agent_settings(state, &pairing_id)
+}
+
+fn parse_optional_u64(value: &Option<String>, reason: &str) -> Result<Option<u64>, ContractError> {
+    match value {
+        None => Ok(None),
+        Some(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            trimmed
+                .parse::<u64>()
+                .map(Some)
+                .map_err(|_| ContractError::InvalidInput {
+                    reason: reason.to_string(),
+                })
+        }
+    }
+}
+
+/// `configure_agent_schedule` implementation (#199): apply the local
+/// user's setup answers (the GUI surface of
+/// `build_setup_bundle`/`ScheduleConsent::resolve`) through the typed
+/// service operation. Schedule consent is the user's decision: no
+/// MCP/agent surface reaches this command.
+pub fn configure_agent_schedule<C: Clock>(
+    state: &AppState<C>,
+    pairing_id: String,
+    scheduling_enabled: bool,
+    mode: Option<String>,
+    interval_secs: Option<String>,
+    trigger_path: Option<String>,
+    trigger_threshold_bytes: Option<String>,
+) -> Result<AgentSettingsDto, ContractError> {
+    let mode = match mode.as_deref() {
+        None => None,
+        Some("interval") => Some(ScheduleMode::Interval),
+        Some("trigger") => Some(ScheduleMode::Trigger),
+        Some(_) => {
+            return Err(ContractError::InvalidInput {
+                reason: "schedule mode is invalid".into(),
+            })
+        }
+    };
+    let interval_secs = parse_optional_u64(&interval_secs, "schedule interval is invalid")?;
+    let trigger_threshold_bytes =
+        parse_optional_u64(&trigger_threshold_bytes, "trigger threshold is invalid")?;
+    let trigger = match (trigger_path, trigger_threshold_bytes) {
+        (None, None) => None,
+        (path, threshold) => Some(TriggerCondition::FreeSpaceBelow {
+            path: path.unwrap_or_default(),
+            threshold_bytes: threshold.unwrap_or(0),
+        }),
+    };
+    let answers = SetupAnswers {
+        scheduling_enabled,
+        mode,
+        interval_secs,
+        trigger,
+    };
+    let service = DaemonService::new(state.pairings.clone(), state.clock.clone());
+    service
+        .configure_schedule_from_setup(&pairing_id, &answers)
+        .map_err(map_agent_settings_error)?;
+    agent_settings(state, &pairing_id)
 }
 
 /// `revoke_pairing` implementation. Terminal and idempotent for an

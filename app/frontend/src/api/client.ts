@@ -79,6 +79,20 @@ export type PlanExecutionResult = Extract<
   { status: 'ok' }
 >['data'];
 
+// Agent-settings DTOs (#199) come from the generated bindings: the GUI
+// inspects consented envelopes/schedule, consents root envelopes, and
+// answers the setup bundle locally; MCP callers can neither consent
+// envelopes nor configure schedule consent.
+export type AgentSettings = Extract<
+  Awaited<ReturnType<typeof commands.getAgentSettings>>,
+  { status: 'ok' }
+>['data'];
+
+export type AgentSetupBundle = Extract<
+  Awaited<ReturnType<typeof commands.getAgentSetupBundle>>,
+  { status: 'ok' }
+>['data'];
+
 // Read-only Git worktree discovery DTOs (#196) come from the generated
 // bindings: the GUI lists repository / worktree / branch / classification
 // / size and never submits a deletion path.
@@ -193,6 +207,17 @@ export interface SweeperClient {
   createPairing(name: string): Promise<CreatePairingResult>;
   listPairings(): Promise<Pairing[]>;
   setPairingGrants(pairingId: string, grantedRoots: string[], grantedProjects: string[]): Promise<Pairing>;
+  getAgentSetupBundle(): Promise<AgentSetupBundle>;
+  getAgentSettings(pairingId: string): Promise<AgentSettings>;
+  setConsentedAgentRoots(pairingId: string, consentedScanRoots: string[], consentedWorktreeRoots: string[]): Promise<AgentSettings>;
+  configureAgentSchedule(
+    pairingId: string,
+    schedulingEnabled: boolean,
+    mode: string | null,
+    intervalSecs: string | null,
+    triggerPath: string | null,
+    triggerThresholdBytes: string | null,
+  ): Promise<AgentSettings>;
   revokePairing(pairingId: string): Promise<void>;
   listScanJobs(): Promise<ScanJob[]>;
   getScanJobReport(jobId: string, limit: number, cursor: string | null): Promise<ScanReportPage>;
@@ -298,6 +323,12 @@ export function createTauriClient(): SweeperClient {
     listPairings: async () => unwrap(await commands.listPairings()),
     setPairingGrants: async (pairingId, grantedRoots, grantedProjects) =>
       unwrap(await commands.setPairingGrants({ pairingId, grantedRoots, grantedProjects })),
+    getAgentSetupBundle: async () => unwrap(await commands.getAgentSetupBundle()),
+    getAgentSettings: async (pairingId) => unwrap(await commands.getAgentSettings({ pairingId })),
+    setConsentedAgentRoots: async (pairingId, consentedScanRoots, consentedWorktreeRoots) =>
+      unwrap(await commands.setConsentedAgentRoots({ pairingId, consentedScanRoots, consentedWorktreeRoots })),
+    configureAgentSchedule: async (pairingId, schedulingEnabled, mode, intervalSecs, triggerPath, triggerThresholdBytes) =>
+      unwrap(await commands.configureAgentSchedule({ pairingId, schedulingEnabled, mode, intervalSecs, triggerPath, triggerThresholdBytes })),
     revokePairing: async (pairingId) => { unwrap(await commands.revokePairing({ pairingId })); },
     listScanJobs: async () => unwrap(await commands.listScanJobs()),
     getScanJobReport: async (jobId, limit, cursor) => unwrap(await commands.getScanJobReport({ jobId, limit, cursor })),

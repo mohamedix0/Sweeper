@@ -171,3 +171,91 @@ fn mcp_trust_write_attempt_is_denied_and_audited() {
     assert_eq!(payload["trust_policy_writable"], false);
     assert_eq!(payload["schedule"]["consent"], "declined");
 }
+
+/// Regression (#199 CodeRabbit): the local setup operations must be
+/// reachable through shipped GUI commands — the setup bundle, the
+/// consented-envelope writer, and schedule configuration — mirroring
+/// the #195 `set_pairing_grants` pattern. Envelope/schedule consent
+/// stays unavailable to MCP callers.
+#[test]
+fn gui_commands_wire_setup_bundle_envelope_and_schedule() {
+    let fx = make_fixture();
+    let credential = redeem_host(&fx);
+    let pairing_id = latest_pairing_id(&fx);
+    let envelope = fx._dir.path().join("gui-envelope");
+    let inner = envelope.join("inner");
+    std::fs::create_dir_all(&inner).expect("fixture dirs");
+
+    // The setup bundle is served to the GUI with the weekly default.
+    let bundle = commands_impl::get_agent_setup_bundle(&fx.state).expect("setup bundle");
+    let question_ids: Vec<&str> = bundle
+        .questions
+        .iter()
+        .map(|question| question.id.as_str())
+        .collect();
+    assert_eq!(
+        question_ids,
+        ["scheduling_enabled", "schedule_mode", "schedule_value"]
+    );
+    assert_eq!(bundle.proposed_default_kind, "interval");
+    assert_eq!(bundle.proposed_default_interval_secs.0, 604_800);
+
+    // The GUI consents a worktree envelope through validation; the
+    // DTO reflects it and an agent update inside it then succeeds.
+    let dto = commands_impl::set_consented_agent_roots(
+        &fx.state,
+        pairing_id.clone(),
+        Vec::new(),
+        vec![canonical_text(&envelope)],
+    )
+    .expect("GUI consents the envelope");
+    assert_eq!(dto.consented_worktree_roots.len(), 1);
+    assert!(dto.consented_worktree_roots[0].eq_ignore_ascii_case(&canonical_text(&envelope)));
+    assert_eq!(dto.schedule.consent, "declined");
+    let (status, body) = update_worktree_roots(&fx, &credential, vec![canonical_text(&inner)]);
+    assert_eq!(status, 200, "agent update inside GUI envelope: {body}");
+    assert_eq!(structured(&body)["roots_revision"], 1);
+
+    // A protected path cannot be consented through the GUI command.
+    let rejected = commands_impl::set_consented_agent_roots(
+        &fx.state,
+        pairing_id.clone(),
+        Vec::new(),
+        vec![format!("{}:\\Windows", 'C')],
+    );
+    assert!(rejected.is_err(), "protected envelope root must be denied");
+
+    // Schedule answers apply through the GUI command and read back.
+    let dto = commands_impl::configure_agent_schedule(
+        &fx.state,
+        pairing_id.clone(),
+        true,
+        Some("interval".to_string()),
+        Some("3600".to_string()),
+        None,
+        None,
+    )
+    .expect("GUI configures the schedule");
+    assert_eq!(dto.schedule.consent, "enabled");
+    assert_eq!(dto.schedule.kind.as_deref(), Some("interval"));
+    assert_eq!(dto.schedule.interval_secs.map(|value| value.0), Some(3_600));
+
+    // Invalid answers are rejected without disturbing stored state.
+    let rejected = commands_impl::configure_agent_schedule(
+        &fx.state,
+        pairing_id.clone(),
+        true,
+        Some("interval".to_string()),
+        Some("0".to_string()),
+        None,
+        None,
+    );
+    assert!(rejected.is_err(), "zero interval must be rejected");
+    let dto = commands_impl::get_agent_settings(&fx.state, pairing_id).expect("settings read back");
+    assert_eq!(
+        dto.schedule.interval_secs.map(|value| value.0),
+        Some(3_600),
+        "rejected configure leaves the stored schedule"
+    );
+    assert_eq!(dto.roots_revision.0, 1);
+}

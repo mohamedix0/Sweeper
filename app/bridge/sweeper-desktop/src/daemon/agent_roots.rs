@@ -48,6 +48,9 @@ pub enum AgentSettingsError {
     /// A proposed root broadens authority beyond the user-consented
     /// envelope.
     RootBroadeningDenied,
+    /// Validation exceeded the request deadline before completing
+    /// (bounded per-request work); the update is denied fail-closed.
+    ValidationTimedOut,
     /// The user-only trust policy was written at from an agent
     /// surface; only the local user path may write it.
     TrustPolicyUserOnly,
@@ -77,6 +80,8 @@ pub(crate) enum RootRejection {
     Protected,
     /// Link Point (final or intermediate component).
     LinkPoint,
+    /// The request deadline passed before validation completed.
+    TimedOut,
 }
 
 impl RootRejection {
@@ -86,6 +91,7 @@ impl RootRejection {
             Self::Invalid => AgentSettingsError::InvalidRoot,
             Self::Protected => AgentSettingsError::ProtectedRoot,
             Self::LinkPoint => AgentSettingsError::LinkPointRoot,
+            Self::TimedOut => AgentSettingsError::ValidationTimedOut,
         }
     }
 
@@ -95,6 +101,7 @@ impl RootRejection {
             Self::Invalid => "agent_roots_denied_invalid",
             Self::Protected => "agent_roots_denied_protected",
             Self::LinkPoint => "agent_roots_denied_link_point",
+            Self::TimedOut => "agent_roots_denied_validation_timeout",
         }
     }
 }
@@ -109,7 +116,11 @@ impl RootRejection {
 pub(crate) fn validate_agent_root(
     kind: AgentRootKind,
     input: &str,
+    deadline: Option<Instant>,
 ) -> Result<String, RootRejection> {
+    if deadline.is_some_and(|d| Instant::now() >= d) {
+        return Err(RootRejection::TimedOut);
+    }
     let trimmed = input.trim();
     // A bare drive root is a protected container identity; the lexical
     // parser rejects it as an empty segment, so classify it here.
@@ -122,7 +133,9 @@ pub(crate) fn validate_agent_root(
     }
     ensure_real_directory_no_link_components(trimmed, &lexical)?;
     let verdict = match kind {
-        AgentRootKind::Scan => policy::validate_custom_path(trimmed),
+        // Bounded descendant walk (#199): the request deadline caps
+        // total validation work across roots, not just between them.
+        AgentRootKind::Scan => policy::validate_custom_path_with_deadline(trimmed, deadline),
         AgentRootKind::Worktree => sweeper_core::git_worktrees::validate_worktree_root(trimmed),
     };
     if !verdict.allowed {
@@ -168,7 +181,9 @@ fn root_is_protected(kind: AgentRootKind, path: &CanonicalPath) -> bool {
 /// stable category phrases only.
 fn rejection_for_reason(reason: &str) -> RootRejection {
     let lowered = reason.to_ascii_lowercase();
-    if lowered.contains("link point") {
+    if lowered.contains("deadline") {
+        RootRejection::TimedOut
+    } else if lowered.contains("link point") {
         RootRejection::LinkPoint
     } else if lowered.contains("protected") {
         RootRejection::Protected
@@ -244,7 +259,7 @@ impl<C: Clock> DaemonService<C> {
             self.record_root_denial(principal, "agent_roots_denied_scope", lock_deadline);
             return Err(AgentSettingsError::InsufficientScope);
         }
-        let canonical = match validated_roots(&request) {
+        let canonical = match validated_roots(&request, lock_deadline) {
             Ok(roots) => roots,
             Err(rejection) => {
                 self.record_root_denial(principal, rejection.audit_event(), lock_deadline);
@@ -271,16 +286,18 @@ impl<C: Clock> DaemonService<C> {
         }
     }
 
-    /// Audit one root-update denial (best-effort: the deterministic
-    /// denial itself is the contract; an audit persistence failure
-    /// never masks it or turns it into an approval).
+    /// Audit one root-update denial. The deterministic denial itself
+    /// is the caller-visible contract either way; an audit
+    /// persistence failure never masks it or turns it into an
+    /// approval, and the store RETAINS the event for retry instead
+    /// of discarding it (`audit_agent_settings_denial`).
     fn record_root_denial(
         &self,
         principal: &AuthenticatedPrincipal,
         event: &str,
         lock_deadline: Instant,
     ) {
-        let _ = self.store.record_agent_settings_denial(RecordDenialParams {
+        self.store.audit_agent_settings_denial(RecordDenialParams {
             pairing_id: &principal.pairing_id,
             event,
             now: self.clock.now_unix_secs(),
@@ -294,23 +311,48 @@ impl<C: Clock> DaemonService<C> {
     pub fn validate_consented_roots(
         kind: AgentRootKind,
         roots: &[String],
+        deadline: Option<Instant>,
     ) -> Result<Vec<String>, AgentSettingsError> {
         let mut validated = Vec::with_capacity(roots.len());
-        for root in roots {
+        for root in dedupe_trimmed_roots(roots.iter().map(String::as_str)) {
             let canonical =
-                validate_agent_root(kind, root).map_err(RootRejection::service_error)?;
+                validate_agent_root(kind, root, deadline).map_err(RootRejection::service_error)?;
             validated.push(canonical);
         }
         Ok(dedupe_roots(validated))
     }
 }
 
+/// Trimmed roots deduplicated case-insensitively, preserving order:
+/// exact repeats are validated (walked) only once per request.
+fn dedupe_trimmed_roots<'a>(roots: impl Iterator<Item = &'a str>) -> Vec<&'a str> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut deduped = Vec::new();
+    for root in roots {
+        let trimmed = root.trim();
+        if seen.insert(trimmed.to_ascii_uppercase()) {
+            deduped.push(trimmed);
+        }
+    }
+    deduped
+}
+
 /// Validate every proposed root; the first rejection (in request
-/// order) decides the deterministic category.
-fn validated_roots(request: &AgentRootUpdateRequest) -> Result<Vec<String>, RootRejection> {
+/// order) decides the deterministic category. Total work is bounded
+/// by `deadline` (#199): identical trimmed inputs are deduplicated
+/// before validation, the deadline is re-checked between roots, and
+/// each scan-root descendant walk itself stops at the deadline
+/// (fail-closed [`RootRejection::TimedOut`]).
+fn validated_roots(
+    request: &AgentRootUpdateRequest,
+    deadline: Instant,
+) -> Result<Vec<String>, RootRejection> {
     let mut canonical = Vec::with_capacity(request.roots.len());
-    for root in &request.roots {
-        canonical.push(validate_agent_root(request.kind, root)?);
+    for root in dedupe_trimmed_roots(request.roots.iter().map(String::as_str)) {
+        if Instant::now() >= deadline {
+            return Err(RootRejection::TimedOut);
+        }
+        canonical.push(validate_agent_root(request.kind, root, Some(deadline))?);
     }
     Ok(dedupe_roots(canonical))
 }
