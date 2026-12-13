@@ -53,7 +53,7 @@ fn interrupt_active_jobs(state: &mut JobsState, now: u64) -> bool {
 
 /// Startup-sweep probe of a claim's owner instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OwnerCheck {
+pub(crate) enum OwnerCheck {
     /// Same live instance as recorded (or, for legacy token-less records,
     /// a live pid): never reclaim.
     SameInstance,
@@ -70,7 +70,7 @@ enum OwnerCheck {
 /// recorded; legacy token-less records keep the pre-instance
 /// crash-recovery semantics (dead pid reclaims, live pid is left, and an
 /// indeterminate probe is left too).
-fn owner_check(record: &super::decisions::ExecutionRecord) -> OwnerCheck {
+pub(crate) fn owner_check(record: &super::decisions::ExecutionRecord) -> OwnerCheck {
     use sweeper_core::elevation::{
         CreationToken, ProcessId, ProcessInstanceLiveness, ProcessLiveness,
     };
@@ -100,7 +100,10 @@ fn owner_check(record: &super::decisions::ExecutionRecord) -> OwnerCheck {
 /// Whether the sweep may reclaim a claim: only a confirmed-dead owner or
 /// a confirmed pid reuse. Legacy `owner_pid == 0` records count as dead
 /// (see [`owner_check`]); anything indeterminate is left in progress.
-fn claim_abandonable(record: &super::decisions::ExecutionRecord, check: OwnerCheck) -> bool {
+pub(crate) fn claim_abandonable(
+    record: &super::decisions::ExecutionRecord,
+    check: OwnerCheck,
+) -> bool {
     if record.owner_pid == 0 {
         return true;
     }
@@ -129,6 +132,92 @@ fn abandon_in_progress_executions(state: &mut JobsState) -> bool {
         }
     }
     dirty
+}
+
+/// Snapshot the handles whose terminal outcomes are retained in memory
+/// after a failed durable write (read inside the locked section).
+fn retained_job_handles(store: &JobStore) -> std::collections::HashSet<String> {
+    store
+        .pending_terminals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// The profile's scope labels as owned strings.
+fn profile_scope_labels(profile: &super::profile::ScanProfile) -> Vec<String> {
+    profile
+        .scope_labels
+        .iter()
+        .map(|label| label.to_string())
+        .collect()
+}
+
+/// Admit the caller as co-owner of a coalesced job (or return it unchanged
+/// for the owning principal): result and dirty flag match the caller's
+/// transaction contract.
+fn admit_co_owner(
+    state: &mut JobsState,
+    params: &CreateJobParams,
+    mut existing: StoredJob,
+) -> (Result<(StoredJob, bool), JobError>, bool) {
+    if existing.pairing_id == params.pairing_id {
+        return (Ok((existing, true)), false);
+    }
+    if !existing.shared_pairings.contains(&params.pairing_id) {
+        existing.shared_pairings.push(params.pairing_id.clone());
+    }
+    existing.updated_at_unix_secs = params.now_unix_secs;
+    super::audit::record_event(
+        state,
+        super::audit::AuditEventInput {
+            now: params.now_unix_secs,
+            event: "scan_job_coalesced",
+            job_id: &existing.job_id.clone(),
+            pairing_id: &params.pairing_id,
+            item_id: None,
+            outcome: Some("coalesced"),
+        },
+    );
+    let index = state
+        .jobs
+        .iter()
+        .position(|job| job.job_id == existing.job_id)
+        .expect("coalesce candidate present");
+    state.jobs[index] = existing.clone();
+    (Ok((existing, true)), true)
+}
+
+/// The fresh queued job record for one create request.
+fn fresh_stored_job(
+    state: &JobsState,
+    params: &CreateJobParams,
+    job_id: &str,
+    profile_name: String,
+) -> StoredJob {
+    StoredJob {
+        job_id: job_id.to_string(),
+        pairing_id: params.pairing_id.clone(),
+        principal_name: params.principal_name.clone(),
+        profile: profile_name,
+        status: JobStatus::Queued,
+        created_at_unix_secs: params.now_unix_secs,
+        updated_at_unix_secs: params.now_unix_secs,
+        progress: JobProgress::default(),
+        cancel_requested: false,
+        includes_c_scan: params.profile.includes_c_scan,
+        scope_labels: profile_scope_labels(&params.profile),
+        shared_pairings: Vec::new(),
+        project_labels: super::coordination::grants_for(state, &params.pairing_id).granted_projects,
+        config_fingerprint: params.fingerprint.clone(),
+        failure_reason: None,
+        categories: Vec::new(),
+        total_item_count: 0,
+        total_skipped_count: 0,
+        total_size_bytes: 0,
+    }
 }
 
 impl JobStore {
@@ -163,50 +252,41 @@ impl JobStore {
                 lock_deadline,
             },
             |state| {
+                // Round 3: re-check CURRENT profile coverage inside the
+                // create transaction, before coalescing or insertion. A
+                // grant change landing after the service-side check (and
+                // its mirror registration) must not admit a scan the
+                // caller can no longer see or cancel. Pairings with no
+                // registered mirror keep the legacy unrestricted default.
+                let caller_scope = super::coordination::grants_for(state, &params.pairing_id);
+                if !super::coordination::scope_covers_profile(&caller_scope, &params.profile) {
+                    return (Err(JobError::NotFound), false);
+                }
                 // Snapshot retained outcomes INSIDE the locked section so
                 // dedupe decides against the same instant as the persisted
                 // records (a retain landing after an outside snapshot
                 // could otherwise resurrect the dead handle).
-                let retained: std::collections::HashSet<String> = self
-                    .pending_terminals
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .keys()
-                    .cloned()
-                    .collect();
-                if let Some(existing) = state.jobs.iter().find(|job| {
-                    job.pairing_id == params.pairing_id
-                        && job.profile == profile_name
-                        && job.config_fingerprint == params.fingerprint
-                        && job.status.is_active()
-                        && !retained.contains(&job.job_id)
-                }) {
-                    return (Ok((existing.clone(), true)), false);
+                let retained = retained_job_handles(self);
+                // #195: coalescing is keyed by (scope labels, profile,
+                // configuration fingerprint) across principals whose
+                // granted scope covers the active job; the candidate is
+                // deterministic (oldest, then smallest handle) and a
+                // cross-principal hit admits the caller as co-owner.
+                let scope_labels = profile_scope_labels(&params.profile);
+                let candidate = self.coalesce_candidate(
+                    state,
+                    super::coordination::CoalesceQuery {
+                        caller_pairing: &params.pairing_id,
+                        profile_name: &profile_name,
+                        scope_labels: &scope_labels,
+                        fingerprint: &params.fingerprint,
+                        retained: &retained,
+                    },
+                );
+                if let Some(existing) = candidate {
+                    return admit_co_owner(state, &params, existing);
                 }
-                let job = StoredJob {
-                    job_id: job_id.clone(),
-                    pairing_id: params.pairing_id.clone(),
-                    principal_name: params.principal_name.clone(),
-                    profile: profile_name,
-                    status: JobStatus::Queued,
-                    created_at_unix_secs: params.now_unix_secs,
-                    updated_at_unix_secs: params.now_unix_secs,
-                    progress: JobProgress::default(),
-                    cancel_requested: false,
-                    includes_c_scan: params.profile.includes_c_scan,
-                    scope_labels: params
-                        .profile
-                        .scope_labels
-                        .iter()
-                        .map(|label| label.to_string())
-                        .collect(),
-                    config_fingerprint: params.fingerprint.clone(),
-                    failure_reason: None,
-                    categories: Vec::new(),
-                    total_item_count: 0,
-                    total_skipped_count: 0,
-                    total_size_bytes: 0,
-                };
+                let job = fresh_stored_job(state, &params, &job_id, profile_name);
                 record(state, params.now_unix_secs, "scan_job_started", &job);
                 state.jobs.push(job.clone());
                 (Ok((job, false)), true)
@@ -275,7 +355,7 @@ impl JobStore {
         if flush {
             let _ = self.flush_pending_terminals_bounded(lock_deadline);
         }
-        let (mut job, pending) = self.with_locked_state(
+        let locked = self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
                 lock_deadline,
@@ -284,12 +364,28 @@ impl JobStore {
                 // Snapshot the retained outcome INSIDE the locked section
                 // so the overlay matches the persisted record read here.
                 let pending = self.pending_terminal(job_id);
-                let found = find_owned(state, job_id, pairing_id)
-                    .cloned()
-                    .ok_or(JobError::NotFound);
-                (found.map(|job| (job, pending)), false)
+                // #195 round 2: classify any denial HERE, in the same
+                // locked section as the visibility check, so the audit
+                // below records the original denial instead of
+                // re-checking visibility in a second transaction.
+                let denial = pairing_id.and_then(|pairing| {
+                    super::coordination::capture_denial(state, job_id, pairing)
+                });
+                let found = find_owned(state, job_id, pairing_id).cloned();
+                (Ok((found, pending, denial)), false)
             },
-        )?;
+        );
+        let (found, pending, denial) = locked?;
+        let Some(mut job) = found else {
+            // Existing-but-invisible (or unknown) handle: still just
+            // `NotFound`; a captured denial is audited separately,
+            // bounded by the original deadline, and an audit failure
+            // never changes this answer.
+            if let Some(denial) = &denial {
+                self.audit_captured_denial(denial, lock_deadline);
+            }
+            return Err(JobError::NotFound);
+        };
         if let Some(pending) = pending {
             apply_pending_overlay(&mut job, &pending);
         }
@@ -400,6 +496,7 @@ mod tests {
         ExecutionRecord {
             job_id: "job-1".to_string(),
             pairing_id: "pairing-1".to_string(),
+            caller_pairing_id: "pairing-1".to_string(),
             idempotency_key: "exec-1".to_string(),
             plan_version: 1,
             state: ExecutionState::InProgress,
@@ -410,6 +507,8 @@ mod tests {
             owner_kind: "daemon".to_string(),
             removal_ran: false,
             outcomes_checkpointed: false,
+            lease_expires_at_unix_secs: 0,
+            lease_owner_pairing_id: "pairing-1".to_string(),
         }
     }
 

@@ -57,6 +57,21 @@ describe('mock pairing controller', () => {
     expect(await client.listPairings()).toHaveLength(1);
   });
 
+  it('setPairingGrants normalizes ASCII-only, like the backend', async () => {
+    const client = createMockController();
+    const created = await client.createPairing('Grants Host');
+
+    // `Ä` must survive (backend uses to_ascii_lowercase), while ASCII
+    // capitals fold; trimming, empty-drop, dedupe, and sort are kept.
+    const updated = await client.setPairingGrants(
+      created.pairingId,
+      [' FULL ', 'ÄBC', 'full', ''],
+      ['Proj-X', 'proj-x'],
+    );
+    expect(updated.grantedRoots).toEqual(['full', 'Äbc']);
+    expect(updated.grantedProjects).toEqual(['proj-x']);
+  });
+
   it('revokePairing of an unknown id rejects notFound', async () => {
     const client = createMockController();
     await client.createPairing('Known Host');

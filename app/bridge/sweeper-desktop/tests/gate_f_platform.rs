@@ -94,6 +94,7 @@ fn tauri_capability_command_surface_snapshot() {
             "resolve_close".to_string(),
             "resolve_pending_notification".to_string(),
             "revoke_pairing".to_string(),
+            "set_pairing_grants".to_string(),
             "start_analyzer".to_string(),
             "start_scan".to_string(),
             "update_settings".to_string(),

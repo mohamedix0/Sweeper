@@ -21,6 +21,7 @@
       "validate_custom_path",
       "create_pairing",
       "list_pairings",
+      "set_pairing_grants",
       "revoke_pairing",
       "list_scan_jobs",
       "get_scan_job_report",

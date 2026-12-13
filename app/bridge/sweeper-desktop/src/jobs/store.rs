@@ -55,6 +55,10 @@ pub(crate) struct JobsState {
     /// completed execution.
     #[serde(default)]
     pub(crate) plan_versions: Vec<super::decisions::PlanVersionRecord>,
+    /// Per-principal granted root/project scopes (#195). Absence means
+    /// unrestricted by label (legacy); owner/co-owner binding still applies.
+    #[serde(default)]
+    pub(crate) principal_scopes: Vec<super::coordination::PrincipalScope>,
 }
 
 /// Parameters for one locked-state transaction: lock mode and the
@@ -83,6 +87,11 @@ pub struct JobStore {
     /// behind shared references so metadata reads snapshot outcomes without
     /// deep-copying their report items under the lock.
     pub(crate) pending_terminals: Mutex<HashMap<String, std::sync::Arc<PendingTerminal>>>,
+    /// Access-denial audit events retained after a failed persist
+    /// (#195 round 3), in capture order, retried on the next flush
+    /// after storage recovers — a dropped transaction must never lose
+    /// a denial the caller already observed as `NotFound`.
+    pub(crate) retained_denials: Mutex<Vec<super::coordination::CapturedDenial>>,
     /// Test seam: the next N `finish` attempts fail transiently
     /// (`PersistFailed`) before the real write is attempted. Always zero in
     /// production wiring.
@@ -106,6 +115,7 @@ impl JobStore {
         Self {
             backend,
             pending_terminals: Mutex::new(HashMap::new()),
+            retained_denials: Mutex::new(Vec::new()),
             injected_finish_failures: AtomicU32::new(0),
             injected_complete_failures: AtomicU32::new(0),
             injected_abandon_failures: AtomicU32::new(0),
@@ -263,10 +273,30 @@ impl JobStore {
             .map_err(|_| JobError::PersistFailed)?;
         let mut state: JobsState =
             load_json_from_path(path).map_err(|_| JobError::PersistFailed)?;
+        let audit_len_before = state.audit.len();
         let (result, dirty) = f(&mut state);
         if dirty {
-            Self::persist_items(path, &state)?;
-            persist_json(path, &state).map_err(|_| JobError::PersistFailed)?;
+            let persisted = Self::persist_items(path, &state)
+                .and_then(|()| persist_json(path, &state).map_err(|_| JobError::PersistFailed));
+            if let Err(error) = persisted {
+                // #195 round 2: a `NotFound` denial is caller-visible
+                // REGARDLESS of whether its audit write persisted — an
+                // audit-save failure must never replace the denial
+                // with `PersistFailed` (unknown and denied handles stay
+                // indistinguishable). The failure is surfaced
+                // internally only; the mutation is dropped with the
+                // transaction, exactly as a failed persist drops it.
+                // Round 3: denial events appended by this dropped
+                // transaction are RETAINED for retry after storage
+                // recovers, so the audit trail still gains the event
+                // the caller observed (ADR 0008) instead of losing it.
+                if matches!(&result, Err(JobError::NotFound)) {
+                    self.retain_dropped_denial_events(&state, audit_len_before);
+                    eprintln!("denied-access audit persist failed: {error}");
+                    return result;
+                }
+                return Err(error);
+            }
         }
         result
     }
@@ -301,10 +331,11 @@ impl JobStore {
 }
 
 /// Whether `job` matches the lookup by handle and, when a principal is
-/// named, by owning pairing. `None` names the local GUI user, who may
-/// reach every job.
-fn job_matches(job: &StoredJob, job_id: &str, pairing_id: Option<&str>) -> bool {
-    job.job_id == job_id && pairing_id.is_none_or(|owner| job.pairing_id == owner)
+/// named, by `super::coordination::job_visible_to` (owner or coalesced
+/// co-owner whose granted scope covers the job, #195). `None` names the
+/// local GUI user, who may reach every job.
+fn job_matches(state: &JobsState, job: &StoredJob, job_id: &str, pairing_id: Option<&str>) -> bool {
+    job.job_id == job_id && super::coordination::job_visible_to(state, job, pairing_id)
 }
 
 /// Index of the job matching the lookup, shared by the immutable and
@@ -313,7 +344,7 @@ fn find_job_index(state: &JobsState, job_id: &str, pairing_id: Option<&str>) -> 
     state
         .jobs
         .iter()
-        .position(|job| job_matches(job, job_id, pairing_id))
+        .position(|job| job_matches(state, job, job_id, pairing_id))
 }
 
 pub(crate) fn find_owned<'a>(
@@ -1136,5 +1167,75 @@ mod tests {
             entry["status"], "running",
             "metadata must not commit completed without persisted items"
         );
+    }
+
+    /// Round 2 (#11): a cancel denial for an EXISTING job owned by
+    /// another pairing stays `NotFound` even when the denial audit
+    /// cannot persist (read-only metadata) — `PersistFailed` must
+    /// never replace the caller-visible denial, keeping denied and
+    /// unknown handles indistinguishable.
+    #[cfg(windows)]
+    #[test]
+    fn denied_cancel_stays_not_found_when_audit_persist_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let job = create_running_job(&store);
+        let original_permissions = persist_cancel_flag_readonly(&path, &job.job_id);
+
+        let denied = store.request_cancel(&job.job_id, Some("pairing-other"), 1001);
+        let unknown = store.request_cancel(
+            "0123456789abcdef0123456789abcdef",
+            Some("pairing-other"),
+            1001,
+        );
+        std::fs::set_permissions(&path, original_permissions)
+            .expect("restore jobs file permissions");
+        assert_eq!(denied.err(), Some(JobError::NotFound));
+        assert_eq!(unknown.err(), Some(JobError::NotFound));
+    }
+
+    /// Round 3 (#2645): a denial audit that cannot persist (read-only
+    /// metadata) is RETAINED, not lost: the caller still sees
+    /// `NotFound`, and once storage recovers the next flush persists
+    /// the retained event exactly once. Unknown handles retain
+    /// nothing.
+    #[cfg(windows)]
+    #[test]
+    fn failed_denial_audit_is_retained_and_flushed_after_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let job = create_running_job(&store);
+        let original_permissions = persist_cancel_flag_readonly(&path, &job.job_id);
+
+        let denied = store.request_cancel(&job.job_id, Some("pairing-other"), 1001);
+        let unknown = store.request_cancel(
+            "0123456789abcdef0123456789abcdef",
+            Some("pairing-other"),
+            1001,
+        );
+        std::fs::set_permissions(&path, original_permissions)
+            .expect("restore jobs file permissions");
+        assert_eq!(denied.err(), Some(JobError::NotFound));
+        assert_eq!(unknown.err(), Some(JobError::NotFound));
+        assert_eq!(
+            store.retained_denial_count(),
+            1,
+            "only the existing-job denial is retained"
+        );
+
+        assert_eq!(store.flush_pending_terminals(), 0);
+        assert_eq!(store.retained_denial_count(), 0, "retained denial flushed");
+        let denials = store
+            .audit_trail()
+            .expect("audit trail")
+            .iter()
+            .filter(|event| {
+                event.event == "cross_principal_access_denied"
+                    && event.pairing_id == "pairing-other"
+            })
+            .count();
+        assert_eq!(denials, 1, "retained denial audited exactly once");
     }
 }

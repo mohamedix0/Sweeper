@@ -24,6 +24,7 @@ export function makeJob(overrides: Partial<ScanJob> = {}): ScanJob {
     totalSizeBytes: '0',
     planVersion: '1',
     categories: [],
+    conflicts: [],
     ...overrides,
   };
 }

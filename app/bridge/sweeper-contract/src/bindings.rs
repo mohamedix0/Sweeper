@@ -88,6 +88,7 @@ fn register_types(type_map: &mut TypeCollection) {
     let _ = <ScanJobStatusDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanJobCategoryDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanJobDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ItemConflictDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanReportItemDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanReportPageDto as NamedType>::definition_named_data_type(type_map);
     let _ = <TrustRuleDto as NamedType>::definition_named_data_type(type_map);
@@ -144,6 +145,8 @@ fn scan_and_clean_commands(
     cfg: &specta_typescript::Typescript,
     type_map: &mut TypeCollection,
 ) -> Result<Vec<String>, Box<dyn Error>> {
+    let ids = ty::<Vec<String>>(cfg, type_map)?;
+    let confirmations = ty::<Option<PreviewConfirmationsDto>>(cfg, type_map)?;
     Ok(vec![
         cmd_one::<StartScanResponse, Option<Vec<TierDto>>>(
             cfg,
@@ -170,7 +173,19 @@ fn scan_and_clean_commands(
             },
             &[("session_id", "string".to_string())],
         )?,
-        cmd_preview_clean(cfg, type_map)?,
+        cmd_result::<PreviewCleanResponse>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "previewClean",
+                invoke: "preview_clean",
+            },
+            &[
+                ("session_id", "string".to_string()),
+                ("item_ids", ids),
+                ("confirmations", confirmations),
+            ],
+        )?,
         cmd_one::<ExecuteCleanResponse, String>(
             cfg,
             type_map,
@@ -299,6 +314,7 @@ fn daemon_pairing_commands(
     cfg: &specta_typescript::Typescript,
     type_map: &mut TypeCollection,
 ) -> Result<Vec<String>, Box<dyn Error>> {
+    let labels = ty::<Vec<String>>(cfg, type_map)?;
     Ok(vec![
         cmd_one::<CreatePairingResponse, String>(
             cfg,
@@ -319,6 +335,22 @@ fn daemon_pairing_commands(
             },
             &[("pairing_id", "string".to_string())],
         )?,
+        // GUI grant editing (#195 round 2): the local operator inspects
+        // grants via `listPairings` and replaces/clears them here. Empty
+        // lists are an explicit clear back to unrestricted-by-label.
+        cmd_result::<PairingDto>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "setPairingGrants",
+                invoke: "set_pairing_grants",
+            },
+            &[
+                ("pairing_id", "string".to_string()),
+                ("granted_roots", labels.clone()),
+                ("granted_projects", labels),
+            ],
+        )?,
     ])
 }
 
@@ -329,9 +361,22 @@ fn daemon_job_commands(
     cfg: &specta_typescript::Typescript,
     type_map: &mut TypeCollection,
 ) -> Result<Vec<String>, Box<dyn Error>> {
+    let cursor = ty::<Option<String>>(cfg, type_map)?;
     Ok(vec![
         cmd_noarg::<Vec<ScanJobDto>>(cfg, type_map, "listScanJobs", "list_scan_jobs")?,
-        cmd_get_scan_job_report(cfg, type_map)?,
+        cmd_result::<ScanReportPageDto>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "getScanJobReport",
+                invoke: "get_scan_job_report",
+            },
+            &[
+                ("job_id", "string".to_string()),
+                ("limit", "number".to_string()),
+                ("cursor", cursor),
+            ],
+        )?,
         cmd_one::<ScanJobDto, String>(
             cfg,
             type_map,
@@ -365,8 +410,31 @@ fn daemon_decision_commands(
             "listPendingNotifications",
             "list_pending_notifications",
         )?,
-        cmd_resolve_pending_notification(cfg, type_map)?,
-        cmd_execute_scan_job_plan(cfg, type_map)?,
+        cmd_result::<PendingNotificationDto>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "resolvePendingNotification",
+                invoke: "resolve_pending_notification",
+            },
+            &[
+                ("notification_id", "string".to_string()),
+                ("approve", "boolean".to_string()),
+            ],
+        )?,
+        cmd_result::<PlanExecutionDto>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "executeScanJobPlan",
+                invoke: "execute_scan_job_plan",
+            },
+            &[
+                ("job_id", "string".to_string()),
+                ("plan_version", "string".to_string()),
+                ("idempotency_key", "string".to_string()),
+            ],
+        )?,
     ])
 }
 
@@ -395,66 +463,6 @@ fn git_worktree_commands(
             ),
         )?,
     ])
-}
-
-fn cmd_resolve_pending_notification(
-    cfg: &specta_typescript::Typescript,
-    type_map: &mut TypeCollection,
-) -> Result<String, Box<dyn Error>> {
-    let err = contract_error_ty(cfg, type_map)?;
-    let ok = ty::<PendingNotificationDto>(cfg, type_map)?;
-    Ok(cmd_fn(
-        CmdSpec {
-            name: "resolvePendingNotification",
-            invoke: "resolve_pending_notification",
-        },
-        &[
-            ("notification_id", "string".to_string()),
-            ("approve", "boolean".to_string()),
-        ],
-        &format!("Result<{ok}, {err}>"),
-    ))
-}
-
-fn cmd_execute_scan_job_plan(
-    cfg: &specta_typescript::Typescript,
-    type_map: &mut TypeCollection,
-) -> Result<String, Box<dyn Error>> {
-    let err = contract_error_ty(cfg, type_map)?;
-    let ok = ty::<PlanExecutionDto>(cfg, type_map)?;
-    Ok(cmd_fn(
-        CmdSpec {
-            name: "executeScanJobPlan",
-            invoke: "execute_scan_job_plan",
-        },
-        &[
-            ("job_id", "string".to_string()),
-            ("plan_version", "string".to_string()),
-            ("idempotency_key", "string".to_string()),
-        ],
-        &format!("Result<{ok}, {err}>"),
-    ))
-}
-
-fn cmd_get_scan_job_report(
-    cfg: &specta_typescript::Typescript,
-    type_map: &mut TypeCollection,
-) -> Result<String, Box<dyn Error>> {
-    let cursor = ty::<Option<String>>(cfg, type_map)?;
-    let ok = ty::<ScanReportPageDto>(cfg, type_map)?;
-    let err = contract_error_ty(cfg, type_map)?;
-    Ok(cmd_fn(
-        CmdSpec {
-            name: "getScanJobReport",
-            invoke: "get_scan_job_report",
-        },
-        &[
-            ("job_id", "string".to_string()),
-            ("limit", "number".to_string()),
-            ("cursor", cursor),
-        ],
-        &format!("Result<{ok}, {err}>"),
-    ))
 }
 
 #[derive(Clone, Copy)]
@@ -534,17 +542,43 @@ fn arg_type<A: Type + 'static>(
     })
 }
 
-// Shared shape for commands that answer with no data: resolve the structured
-// error type once, then emit a `Result<null, ContractError>` command. Keeping
-// the spec and arguments at each call site preserves the wire format exactly.
+// Shared core for every command emitter: resolve the structured error
+// type once, then emit `Result<Ok, ContractError>` for the caller's
+// already-resolved success type. Keeping the spec and arguments at each
+// call site preserves the wire format exactly; multi-argument emitters
+// compute any non-literal argument types first and pass the resolved
+// argument list in.
+fn cmd_with_ok(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+    spec: CmdSpec<'_>,
+    args: &[(&str, String)],
+    ok: &str,
+) -> Result<String, Box<dyn Error>> {
+    let err = contract_error_ty(cfg, type_map)?;
+    Ok(cmd_fn(spec, args, &format!("Result<{ok}, {err}>")))
+}
+
+// Commands that answer with no data emit `Result<null, ContractError>`.
 fn cmd_null_result(
     cfg: &specta_typescript::Typescript,
     type_map: &mut TypeCollection,
     spec: CmdSpec<'_>,
     args: &[(&str, String)],
 ) -> Result<String, Box<dyn Error>> {
-    let err = contract_error_ty(cfg, type_map)?;
-    Ok(cmd_fn(spec, args, &format!("Result<null, {err}>")))
+    cmd_with_ok(cfg, type_map, spec, args, "null")
+}
+
+// Commands answering typed data resolve the success type, then share
+// the same core.
+fn cmd_result<R: Type + 'static>(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+    spec: CmdSpec<'_>,
+    args: &[(&str, String)],
+) -> Result<String, Box<dyn Error>> {
+    let ok = ty::<R>(cfg, type_map)?;
+    cmd_with_ok(cfg, type_map, spec, args, &ok)
 }
 
 fn cmd_noarg<R: Type + 'static>(
@@ -553,13 +587,7 @@ fn cmd_noarg<R: Type + 'static>(
     name: &'static str,
     invoke: &'static str,
 ) -> Result<String, Box<dyn Error>> {
-    let err = contract_error_ty(cfg, type_map)?;
-    let ok = ty::<R>(cfg, type_map)?;
-    Ok(cmd_fn(
-        CmdSpec { name, invoke },
-        &[],
-        &format!("Result<{ok}, {err}>"),
-    ))
+    cmd_result::<R>(cfg, type_map, CmdSpec { name, invoke }, &[])
 }
 
 fn cmd_one<R, A>(
@@ -571,40 +599,17 @@ where
     R: Type + 'static,
     A: Type + 'static,
 {
-    let err = contract_error_ty(cfg, type_map)?;
-    let ok = ty::<R>(cfg, type_map)?;
     let (arg_name, kind) = spec.arg;
     let args = vec![(arg_name, arg_type::<A>(cfg, type_map, kind)?)];
-    Ok(cmd_fn(
+    cmd_result::<R>(
+        cfg,
+        type_map,
         CmdSpec {
             name: spec.name,
             invoke: spec.invoke,
         },
         &args,
-        &format!("Result<{ok}, {err}>"),
-    ))
-}
-
-fn cmd_preview_clean(
-    cfg: &specta_typescript::Typescript,
-    type_map: &mut TypeCollection,
-) -> Result<String, Box<dyn Error>> {
-    let ids = ty::<Vec<String>>(cfg, type_map)?;
-    let conf = ty::<Option<PreviewConfirmationsDto>>(cfg, type_map)?;
-    let ok = ty::<PreviewCleanResponse>(cfg, type_map)?;
-    let err = contract_error_ty(cfg, type_map)?;
-    Ok(cmd_fn(
-        CmdSpec {
-            name: "previewClean",
-            invoke: "preview_clean",
-        },
-        &[
-            ("session_id", "string".to_string()),
-            ("item_ids", ids),
-            ("confirmations", conf),
-        ],
-        &format!("Result<{ok}, {err}>"),
-    ))
+    )
 }
 
 fn render_events(

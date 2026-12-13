@@ -135,7 +135,18 @@ impl JobStore {
                 // not be overridden by a cancel flag persisted here.
                 let pending = self.pending_terminal(job_id);
                 let Some(job) = find_mut_owned(state, job_id, pairing_id) else {
-                    return (Err(JobError::NotFound), false);
+                    // #195: denied handles are audited (still just NotFound).
+                    let denied = pairing_id.is_some_and(|pairing| {
+                        super::coordination::record_denial(
+                            state,
+                            super::coordination::DenialQuery {
+                                job_id,
+                                pairing_id: pairing,
+                                now,
+                            },
+                        )
+                    });
+                    return (Err(JobError::NotFound), denied);
                 };
                 // A retained terminal outcome is already terminal: cancelling
                 // is an idempotent no-op returning the overlaid job, and no

@@ -156,7 +156,7 @@ async createPairing(args: { name: string }) : Promise<Result<{ pairingId: string
     else return { status: "error", error: e  as any };
 }
 },
-async listPairings() : Promise<Result<({ pairingId: string; name: string; status: PairingStatusDto; createdAtUnixSecs: string; expiresAtUnixSecs: string | null; scopes: string[] })[], ContractError>> {
+async listPairings() : Promise<Result<({ pairingId: string; name: string; status: PairingStatusDto; createdAtUnixSecs: string; expiresAtUnixSecs: string | null; scopes: string[]; grantedRoots?: string[]; grantedProjects?: string[] })[], ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("list_pairings") };
 } catch (e) {
@@ -172,7 +172,15 @@ async revokePairing(args: { pairingId: string }) : Promise<Result<null, Contract
     else return { status: "error", error: e  as any };
 }
 },
-async listScanJobs() : Promise<Result<({ jobId: string; principalName: string; profile: string; status: ScanJobStatusDto; includesCScan: boolean; scopeLabels: string[]; createdAtUnixSecs: string; updatedAtUnixSecs: string; completedTargets: number; totalTargets: number; scannedItems: string; scannedBytes: string; cancelRequested: boolean; failureReason: string | null; totalItemCount: string; totalSkippedCount: string; totalSizeBytes: string; categories: ScanJobCategoryDto[]; planVersion?: string | null })[], ContractError>> {
+async setPairingGrants(args: { pairingId: string; grantedRoots: string[]; grantedProjects: string[] }) : Promise<Result<{ pairingId: string; name: string; status: PairingStatusDto; createdAtUnixSecs: string; expiresAtUnixSecs: string | null; scopes: string[]; grantedRoots?: string[]; grantedProjects?: string[] }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_pairing_grants", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listScanJobs() : Promise<Result<({ jobId: string; principalName: string; profile: string; status: ScanJobStatusDto; includesCScan: boolean; scopeLabels: string[]; createdAtUnixSecs: string; updatedAtUnixSecs: string; completedTargets: number; totalTargets: number; scannedItems: string; scannedBytes: string; cancelRequested: boolean; failureReason: string | null; totalItemCount: string; totalSkippedCount: string; totalSizeBytes: string; categories: ScanJobCategoryDto[]; planVersion?: string | null; conflicts?: ItemConflictDto[] })[], ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("list_scan_jobs") };
 } catch (e) {
@@ -188,7 +196,7 @@ async getScanJobReport(args: { jobId: string; limit: number; cursor: string | nu
     else return { status: "error", error: e  as any };
 }
 },
-async cancelScanJob(args: { jobId: string }) : Promise<Result<{ jobId: string; principalName: string; profile: string; status: ScanJobStatusDto; includesCScan: boolean; scopeLabels: string[]; createdAtUnixSecs: string; updatedAtUnixSecs: string; completedTargets: number; totalTargets: number; scannedItems: string; scannedBytes: string; cancelRequested: boolean; failureReason: string | null; totalItemCount: string; totalSkippedCount: string; totalSizeBytes: string; categories: ScanJobCategoryDto[]; planVersion?: string | null }, ContractError>> {
+async cancelScanJob(args: { jobId: string }) : Promise<Result<{ jobId: string; principalName: string; profile: string; status: ScanJobStatusDto; includesCScan: boolean; scopeLabels: string[]; createdAtUnixSecs: string; updatedAtUnixSecs: string; completedTargets: number; totalTargets: number; scannedItems: string; scannedBytes: string; cancelRequested: boolean; failureReason: string | null; totalItemCount: string; totalSkippedCount: string; totalSizeBytes: string; categories: ScanJobCategoryDto[]; planVersion?: string | null; conflicts?: ItemConflictDto[] }, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("cancel_scan_job", args) };
 } catch (e) {
@@ -414,6 +422,27 @@ reason: string } } |
  * Session identifier that was cancelled.
  */
 session_id: string } }
+
+/**
+ * One visible decision conflict on a scan job (#195). Never carries paths.
+ */
+export type ItemConflictDto = { 
+/**
+ * Item whose decisions disagree.
+ */
+itemId: string; 
+/**
+ * Effective decision after precedence (the winner).
+ */
+effective: string; 
+/**
+ * Distinct decision kinds present (`approve`/`reject`/`defer`/`hold`).
+ */
+kinds: string[]; 
+/**
+ * Distinct deciding pairings.
+ */
+pairings: string[] }
 
 /**
  * Lifecycle state of a named host pairing (daemon pairing tracer, #192).

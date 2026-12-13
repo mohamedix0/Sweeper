@@ -94,6 +94,9 @@ function clientWith(overrides: Partial<SweeperClient>): SweeperClient {
   return {
     listPairings: vi.fn(async () => [] as Pairing[]),
     createPairing: successfulCreatePairing(),
+    setPairingGrants: vi.fn(async (pairingId: string, grantedRoots: string[], grantedProjects: string[]) =>
+      makePairing({ pairingId, grantedRoots, grantedProjects }),
+    ),
     revokePairing: vi.fn(async () => undefined),
     ...overrides,
   } as unknown as SweeperClient;
@@ -443,5 +446,76 @@ describe('PairingView', () => {
     await user.click(refreshButton());
     await waitFor(() => expect(screen.getByText(REDEEMED_STATUS)).toBeInTheDocument());
     await waitFor(() => expect(screen.queryByText(ONE_TIME_CODE)).not.toBeInTheDocument());
+  });
+
+  it('shows stored grants and saves edited grant labels', async () => {
+    const user = userEvent.setup();
+    const setPairingGrants = vi.fn(
+      async (_pairingId: string, grantedRoots: string[], grantedProjects: string[]) =>
+        makePairing({ grantedRoots, grantedProjects }),
+    );
+    const listPairings = vi.fn(async () => [
+      makePairing({ grantedRoots: ['full'], grantedProjects: [], expiresAtUnixSecs: futureExpiry() }),
+    ]);
+    render(
+      <PairingView client={clientWith({ listPairings, setPairingGrants } as Partial<SweeperClient>)} />,
+    );
+    expect(await screen.findByText(/roots: full/)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/granted projects/i), 'proj-x');
+    await user.click(screen.getByRole('button', { name: /set grants for/i }));
+    await waitFor(() =>
+      expect(setPairingGrants).toHaveBeenCalledWith(PAIRING_ID, ['full'], ['proj-x']),
+    );
+  });
+
+  it('clears grants explicitly back to unrestricted by label', async () => {
+    const user = userEvent.setup();
+    const setPairingGrants = vi.fn(
+      async (_pairingId: string, grantedRoots: string[], grantedProjects: string[]) =>
+        makePairing({ grantedRoots, grantedProjects }),
+    );
+    const listPairings = vi.fn(async () => [
+      makePairing({ grantedRoots: ['full'], grantedProjects: ['proj-x'], expiresAtUnixSecs: futureExpiry() }),
+    ]);
+    render(
+      <PairingView client={clientWith({ listPairings, setPairingGrants } as Partial<SweeperClient>)} />,
+    );
+    expect(await screen.findByText(/projects: proj-x/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /clear grants for/i }));
+    await waitFor(() => expect(setPairingGrants).toHaveBeenCalledWith(PAIRING_ID, [], []));
+  });
+
+  it('disables grant editing while a save is pending so saves cannot overlap', async () => {
+    const user = userEvent.setup();
+    const pending = deferred<Pairing>();
+    const setPairingGrants = vi.fn(() => pending.promise);
+    const listPairings = vi.fn(async () => [
+      makePairing({ grantedRoots: ['full'], grantedProjects: [], expiresAtUnixSecs: futureExpiry() }),
+    ]);
+    render(
+      <PairingView client={clientWith({ listPairings, setPairingGrants } as Partial<SweeperClient>)} />,
+    );
+    expect(await screen.findByText(/roots: full/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /clear grants for/i }));
+    // While the save (and its reload) is in flight, every grant control
+    // is disabled: a second submission cannot overtake the first.
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /set grants for/i })).toBeDisabled(),
+    );
+    expect(screen.getByRole('button', { name: /clear grants for/i })).toBeDisabled();
+    expect(screen.getByLabelText(/granted roots/i)).toBeDisabled();
+    expect(screen.getByLabelText(/granted projects/i)).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: /set grants for/i }));
+    expect(setPairingGrants).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      pending.resolve(makePairing({ grantedRoots: [], grantedProjects: [] }));
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /set grants for/i })).not.toBeDisabled(),
+    );
   });
 });

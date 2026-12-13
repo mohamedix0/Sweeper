@@ -129,6 +129,9 @@ impl JobStore {
                 flushed += 1;
             }
         }
+        // Round 3: denial audits retained after a failed persist retry
+        // on this same recovered-store flush.
+        self.flush_retained_denials(lock_deadline);
         flushed
     }
 }

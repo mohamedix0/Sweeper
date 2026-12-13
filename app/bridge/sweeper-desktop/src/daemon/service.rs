@@ -19,10 +19,12 @@ use crate::clock::Clock;
 use crate::jobs::{
     config_fingerprint, decision_submission_json, effective_settings_with_system_anchor,
     execute_plan, job_json, minimized_item_json, plan_execution_json, production_clean_runner,
-    profile_by_name, trust_rule_json, CancelJobRequest, CleanRunner, CreateJobParams,
-    ExecutePlanParams, ItemDecisionInput, JobError, JobStore, PlanExecution, ReportPageQuery,
+    profile_by_name, scope_covers_profile, trust_rule_json, CancelJobRequest, CleanRunner,
+    ConflictsLookupQuery, CreateJobParams, ExecutePlanParams, ItemConflict, ItemDecisionInput,
+    JobError, JobStore, LeaseInfo, LeaseLookupQuery, PlanExecution, PrincipalScope,
+    ReportPageQuery, SetPrincipalScopeParams,
 };
-use crate::pairing::{AuthenticatedPrincipal, PairingError, PairingStore};
+use crate::pairing::{normalize_grant_labels, AuthenticatedPrincipal, PairingError, PairingStore};
 
 use super::settings_provider::clean_sanitized;
 use super::worker::{record_spawn_failure, run_scan_worker, CancelRegistryGuard, ScanWorker};
@@ -295,6 +297,8 @@ impl<C: Clock> DaemonService<C> {
             "principal_name": principal.principal_name,
             "pairing_id": principal.pairing_id,
             "scopes": principal.scopes,
+            "granted_roots": principal.granted_roots,
+            "granted_projects": principal.granted_projects,
             "protocol_version": protocol_version,
         })
     }
@@ -318,6 +322,19 @@ impl<C: Clock> DaemonService<C> {
         {
             return Err(JobStartError::InsufficientScope);
         }
+        // #195: a label-restricted principal may only start profiles its
+        // granted roots cover; register the granted scope with the job
+        // store so every later handle surface enforces it.
+        if !scope_covers_profile(&principal_scope_of(principal), &profile) {
+            return Err(JobStartError::InsufficientScope);
+        }
+        // #195 round 2: fail closed — a scope that cannot be mirrored
+        // (or a stale grant revision) must not start under the old one.
+        self.register_principal_scope(principal, lock_deadline)
+            .map_err(|error| match error {
+                JobError::NotFound => JobStartError::InsufficientScope,
+                _ => JobStartError::Internal,
+            })?;
         // Scan starts keep the loader's safe-defaults behavior on a
         // failed read (unchanged); only fresh EXECUTION refuses.
         let sampled = (self.settings_provider)();
@@ -340,7 +357,13 @@ impl<C: Clock> DaemonService<C> {
                 },
                 Some(lock_deadline),
             )
-            .map_err(|_| JobStartError::Internal)?;
+            .map_err(|error| match error {
+                // Round 3: the store re-checks current profile coverage
+                // inside the create transaction; a grant change since
+                // registration denies the start as insufficient scope.
+                JobError::NotFound => JobStartError::InsufficientScope,
+                _ => JobStartError::Internal,
+            })?;
         if !deduped {
             self.spawn_worker(job.job_id.clone(), settings);
         }
@@ -354,13 +377,32 @@ impl<C: Clock> DaemonService<C> {
         job_id: &str,
         lock_deadline: Instant,
     ) -> Result<Value, JobError> {
+        self.register_principal_scope(principal, lock_deadline)?;
         let job = self.jobs.get_with_deadline(
             job_id,
             Some(&principal.pairing_id),
             Some(lock_deadline),
         )?;
         let mut value = job_json(&job, false);
-        value["plan_version"] = json!(self.jobs.plan_version(&job.job_id).unwrap_or(0));
+        // #195 round 3: plan version and conflicts come from ONE locked
+        // snapshot, so they can never straddle a concurrent submission.
+        // Round 2: every store call carries the original deadline.
+        let (plan_version, conflicts) =
+            self.jobs
+                .job_conflicts_and_version_with_deadline(ConflictsLookupQuery {
+                    job_id: &job.job_id,
+                    pairing_id: Some(&principal.pairing_id),
+                    lock_deadline: Some(lock_deadline),
+                })?;
+        value["plan_version"] = json!(plan_version);
+        // #195: conflicts and live leases are visible on the job payload.
+        value["conflicts"] = conflicts_json(conflicts);
+        value["leases"] = leases_json(self.jobs.job_leases_with_deadline(LeaseLookupQuery {
+            job_id: &job.job_id,
+            pairing_id: Some(&principal.pairing_id),
+            now: self.clock.now_unix_secs(),
+            lock_deadline: Some(lock_deadline),
+        })?);
         Ok(value)
     }
 
@@ -373,6 +415,7 @@ impl<C: Clock> DaemonService<C> {
             offset,
             lock_deadline,
         } = request;
+        self.register_principal_scope(principal, lock_deadline)?;
         // Bounded read: the store loads only this job's items and slices
         // the requested page; ownership is enforced inside the store.
         let page = self.jobs.report_page_query(ReportPageQuery {
@@ -385,13 +428,31 @@ impl<C: Clock> DaemonService<C> {
         let total = page.total_item_count as usize;
         let items: Vec<Value> = page.items.iter().map(minimized_item_json).collect();
         let next_cursor = crate::jobs::next_report_cursor(offset, items.len(), limit, total);
+        // #195 round 3: plan version + conflicts from one locked
+        // snapshot (never a new conflict beside a stale version).
+        let (plan_version, conflicts) =
+            self.jobs
+                .job_conflicts_and_version_with_deadline(ConflictsLookupQuery {
+                    job_id: &page.job.job_id,
+                    pairing_id: Some(&principal.pairing_id),
+                    lock_deadline: Some(lock_deadline),
+                })?;
         Ok(json!({
             "job_id": page.job.job_id,
             "status": page.job.status.label(),
-            "plan_version": self.jobs.plan_version(&page.job.job_id).unwrap_or(0),
+            "plan_version": plan_version,
             "items": items,
             "next_cursor": next_cursor,
             "total_item_count": page.total_item_count.to_string(),
+            // #195: decision conflicts + live overlapping leases.
+            // Round 2: every store call carries the original deadline.
+            "conflicts": conflicts_json(conflicts),
+            "leases": leases_json(self.jobs.job_leases_with_deadline(LeaseLookupQuery {
+                job_id: &page.job.job_id,
+                pairing_id: Some(&principal.pairing_id),
+                now: self.clock.now_unix_secs(),
+                lock_deadline: Some(lock_deadline),
+            })?),
         }))
     }
 
@@ -403,6 +464,7 @@ impl<C: Clock> DaemonService<C> {
         job_id: &str,
         lock_deadline: Instant,
     ) -> Result<Value, JobError> {
+        self.register_principal_scope(principal, lock_deadline)?;
         let now = self.clock.now_unix_secs();
         let job = self.jobs.request_cancel_with_deadline(CancelJobRequest {
             job_id,
@@ -431,6 +493,8 @@ impl<C: Clock> DaemonService<C> {
             "principal_name": principal.principal_name,
             "pairing_id": principal.pairing_id,
             "scopes": principal.scopes,
+            "granted_roots": principal.granted_roots,
+            "granted_projects": principal.granted_projects,
             "trust_rules": mine,
         }))
     }
@@ -446,6 +510,7 @@ impl<C: Clock> DaemonService<C> {
         if !principal.scopes.iter().any(|scope| scope == "decisions") {
             return Err(DecisionServiceError::InsufficientScope);
         }
+        self.register_principal_scope(principal, request.lock_deadline)?;
         let result = self
             .jobs
             .submit_decisions(crate::jobs::SubmitDecisionsParams {
@@ -473,6 +538,7 @@ impl<C: Clock> DaemonService<C> {
         if !principal.scopes.iter().any(|scope| scope == "execute") {
             return Err(DecisionServiceError::InsufficientScope);
         }
+        self.register_principal_scope(principal, request.lock_deadline)?;
         let (settings, settings_read_failed) = self.effective_execution_settings();
         let execution: PlanExecution = execute_plan(
             &self.jobs,
@@ -505,6 +571,37 @@ impl<C: Clock> DaemonService<C> {
         let sampled = (self.settings_provider)();
         let read_failed = !sampled.warnings.is_empty();
         (sampled.settings, read_failed)
+    }
+
+    /// Mirror the authenticated principal's granted scope (#195) into the
+    /// job store when it changed, so store-level visibility, item
+    /// filtering, and decide checks enforce the CURRENT grants.
+    ///
+    /// Fail-closed (#195 round 2): both the read and the write carry the
+    /// request's original absolute deadline (never a fresh lock budget),
+    /// and ANY failure — read, write, or a stale grant revision rejected
+    /// by the mirror — propagates to the caller, which must not proceed
+    /// under the previously mirrored (possibly wider) scope. The job
+    /// store additionally rejects an older revision inside its locked
+    /// write, closing the read-then-write race between two requests.
+    fn register_principal_scope(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        lock_deadline: Instant,
+    ) -> Result<(), JobError> {
+        let scope = principal_scope_of(principal);
+        let current = self
+            .jobs
+            .principal_scope_with_deadline(&principal.pairing_id, Some(lock_deadline))?;
+        if current.as_ref() != Some(&scope) {
+            self.jobs
+                .set_principal_scope_with_deadline(SetPrincipalScopeParams {
+                    scope,
+                    now: self.clock.now_unix_secs(),
+                    lock_deadline: Some(lock_deadline),
+                })?;
+        }
+        Ok(())
     }
 
     fn signal_cancel(&self, job_id: &str) {
@@ -562,6 +659,62 @@ pub enum JobStartError {
     InsufficientScope,
     /// The job store could not persist the new job.
     Internal,
+}
+
+/// The job-store scope view of one authenticated principal (#195).
+fn principal_scope_of(principal: &AuthenticatedPrincipal) -> PrincipalScope {
+    PrincipalScope {
+        pairing_id: principal.pairing_id.clone(),
+        granted_roots: normalize_grant_labels(&principal.granted_roots),
+        granted_projects: normalize_grant_labels(&principal.granted_projects),
+        revision: principal.grants_revision,
+    }
+}
+
+/// Decision-conflict projection (#195): item, precedence winner, kinds,
+/// deciding pairings — never paths.
+fn conflicts_json(conflicts: Vec<ItemConflict>) -> Value {
+    Value::Array(
+        conflicts
+            .iter()
+            .map(|conflict| {
+                json!({
+                    "item_id": conflict.item_id,
+                    "effective": conflict.effective,
+                    "kinds": conflict.kinds,
+                    "pairings": conflict.pairings,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Live-lease projection (#195): overlap scope, holding job/pairing, expiry.
+/// Round 2: a lease on a job the caller cannot see is redacted to an
+/// anonymous overlap indicator — scope and expiry only, no durable
+/// handle or owner pairing id crosses the wire.
+fn leases_json(leases: Vec<LeaseInfo>) -> Value {
+    Value::Array(leases.iter().map(lease_json).collect())
+}
+
+/// One lease's wire shape, redacted when its job is invisible.
+fn lease_json(lease: &LeaseInfo) -> Value {
+    if lease.visible {
+        json!({
+            "scope": lease.scope.label(),
+            "job_id": lease.job_id,
+            "owner_pairing_id": lease.owner_pairing_id,
+            "expires_at_unix_secs": lease.expires_at_unix_secs.to_string(),
+        })
+    } else {
+        json!({
+            "scope": lease.scope.label(),
+            "job_id": Value::Null,
+            "owner_pairing_id": Value::Null,
+            "expires_at_unix_secs": lease.expires_at_unix_secs.to_string(),
+            "overlap": true,
+        })
+    }
 }
 
 /// Extract the credential from a `Bearer` authorization value: the scheme
@@ -788,6 +941,9 @@ mod tests {
             principal_name: "Host".to_string(),
             pairing_id: "pairing-1".to_string(),
             scopes: vec!["execute".to_string()],
+            granted_roots: Vec::new(),
+            granted_projects: Vec::new(),
+            grants_revision: 0,
         };
         // Warning-invalid (bad field type fell back to a default):
         // refuses before the runner. (A CONFIRMED-ABSENT file is the
@@ -975,6 +1131,46 @@ mod tests {
         assert_eq!(persisted.status, crate::jobs::JobStatus::Failed);
     }
 
+    /// One test-service component bundle: production runner/spawner and
+    /// default settings unless a scenario overrides a field.
+    struct TestServiceSpec {
+        jobs: Arc<JobStore>,
+        now: u64,
+        runner: ScanRunner,
+        settings_provider: SettingsProvider,
+        spawner: ThreadSpawner,
+        system_anchor_provider: SystemAnchorProvider,
+    }
+
+    impl TestServiceSpec {
+        fn standard(jobs: Arc<JobStore>, now: u64) -> Self {
+            Self {
+                jobs,
+                now,
+                runner: production_scan_runner(),
+                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
+                spawner: production_thread_spawner(),
+                system_anchor_provider: Arc::new(|| None),
+            }
+        }
+    }
+
+    /// Build a test daemon service from one bundle (fresh in-memory
+    /// pairing store, fixed clock at the bundle's instant).
+    fn test_service(spec: TestServiceSpec) -> DaemonService<crate::clock::FixedClock> {
+        DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(spec.now),
+            JobComponents {
+                jobs: spec.jobs,
+                runner: spec.runner,
+                settings_provider: spec.settings_provider,
+                spawner: spec.spawner,
+                system_anchor_provider: spec.system_anchor_provider,
+            },
+        )
+    }
+
     /// Arrange for the anchor-injection test: a capturing runner, the
     /// fake anchor provider, and the marker settings provider.
     fn anchor_service_with_captured_settings(
@@ -994,34 +1190,37 @@ mod tests {
             })
         });
         let anchor_provider: SystemAnchorProvider = Arc::new(move || Some(fake_anchor.clone()));
-        DaemonService::<crate::clock::FixedClock>::with_job_components(
-            Arc::new(PairingStore::new_in_memory()),
-            crate::clock::FixedClock::new(1000),
-            JobComponents {
-                jobs: Arc::new(JobStore::new_in_memory()),
-                runner,
-                settings_provider: Arc::new(|| {
-                    clean_sanitized(SweeperSettings {
-                        enable_tier1: false,
-                        enable_tier2: false,
-                        enable_tier3: false,
-                        custom_paths: vec!["configured-marker".to_string()],
-                        ..Default::default()
-                    })
-                }),
-                spawner: production_thread_spawner(),
-                system_anchor_provider: anchor_provider,
-            },
-        )
+        let mut spec = TestServiceSpec::standard(Arc::new(JobStore::new_in_memory()), 1000);
+        spec.runner = runner;
+        spec.settings_provider = Arc::new(|| {
+            clean_sanitized(SweeperSettings {
+                enable_tier1: false,
+                enable_tier2: false,
+                enable_tier3: false,
+                custom_paths: vec!["configured-marker".to_string()],
+                ..Default::default()
+            })
+        });
+        spec.system_anchor_provider = anchor_provider;
+        test_service(spec)
+    }
+
+    /// The shared test principal shape: one host identity whose only
+    /// variation between scenarios is its scope list.
+    fn test_principal(scopes: &[&str]) -> AuthenticatedPrincipal {
+        AuthenticatedPrincipal {
+            principal_name: "Host".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            scopes: scopes.iter().map(|scope| scope.to_string()).collect(),
+            granted_roots: Vec::new(),
+            granted_projects: Vec::new(),
+            grants_revision: 0,
+        }
     }
 
     /// Principal authorized for both profiles in the anchor test.
     fn anchor_test_principal() -> AuthenticatedPrincipal {
-        AuthenticatedPrincipal {
-            principal_name: "Host".to_string(),
-            pairing_id: "pairing-1".to_string(),
-            scopes: vec!["scan:full".to_string(), "scan:developer-caches".to_string()],
-        }
+        test_principal(&["scan:full", "scan:developer-caches"])
     }
 
     /// Poll until the runner has captured `count` settings snapshots.
@@ -1082,25 +1281,13 @@ mod tests {
     fn spawn_failure_service(jobs: &Arc<JobStore>) -> DaemonService<crate::clock::FixedClock> {
         let failing_spawner: ThreadSpawner =
             Arc::new(|_job| Err(std::io::Error::other("test spawn failure")));
-        DaemonService::<crate::clock::FixedClock>::with_job_components(
-            Arc::new(PairingStore::new_in_memory()),
-            crate::clock::FixedClock::new(1000),
-            JobComponents {
-                jobs: Arc::clone(jobs),
-                runner: production_scan_runner(),
-                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
-                spawner: failing_spawner,
-                system_anchor_provider: Arc::new(|| None),
-            },
-        )
+        let mut spec = TestServiceSpec::standard(Arc::clone(jobs), 1000);
+        spec.spawner = failing_spawner;
+        test_service(spec)
     }
 
     fn spawn_failure_principal() -> AuthenticatedPrincipal {
-        AuthenticatedPrincipal {
-            principal_name: "Host".to_string(),
-            pairing_id: "pairing-1".to_string(),
-            scopes: vec!["scan:full".to_string(), "status".to_string()],
-        }
+        test_principal(&["scan:full", "status"])
     }
 
     fn assert_cancel_registry_has_no_entry(
@@ -1676,25 +1863,11 @@ mod tests {
     // ---- #194 decisions/trust/execution service tests ----
 
     fn decision_service(jobs: &Arc<JobStore>) -> DaemonService<crate::clock::FixedClock> {
-        DaemonService::<crate::clock::FixedClock>::with_job_components(
-            Arc::new(PairingStore::new_in_memory()),
-            crate::clock::FixedClock::new(2000),
-            JobComponents {
-                jobs: Arc::clone(jobs),
-                runner: production_scan_runner(),
-                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
-                spawner: production_thread_spawner(),
-                system_anchor_provider: Arc::new(|| None),
-            },
-        )
+        test_service(TestServiceSpec::standard(Arc::clone(jobs), 2000))
     }
 
     fn decision_principal(scopes: &[&str]) -> AuthenticatedPrincipal {
-        AuthenticatedPrincipal {
-            principal_name: "Host".to_string(),
-            pairing_id: "pairing-1".to_string(),
-            scopes: scopes.iter().map(|scope| scope.to_string()).collect(),
-        }
+        test_principal(scopes)
     }
 
     fn completed_plan_job(jobs: &JobStore) -> String {
@@ -2031,5 +2204,94 @@ mod tests {
             .expect("permissions");
         assert_eq!(payload["trust_rules"].as_array().expect("rules").len(), 1);
         assert_eq!(payload["trust_rules"][0]["category"], "user-temp");
+    }
+
+    fn expired_deadline() -> Instant {
+        Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("instant arithmetic")
+    }
+
+    fn live_deadline() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(30)
+    }
+
+    /// Round 2 (#3): when the current grants cannot be registered
+    /// (expired original deadline), the request fails closed instead
+    /// of continuing under the previously mirrored scope.
+    #[test]
+    fn failed_scope_registration_fails_closed_before_job_access() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let service = decision_service(&jobs);
+        let job_id = completed_plan_job(&jobs);
+        let principal = decision_principal(&["status"]);
+        let err = service
+            .get_scan_job(&principal, &job_id, expired_deadline())
+            .unwrap_err();
+        assert_eq!(err, JobError::PersistFailed);
+        // Control: the same request under a live deadline succeeds.
+        let ok = service
+            .get_scan_job(&principal, &job_id, live_deadline())
+            .expect("live-deadline get");
+        assert_eq!(ok["job_id"], job_id);
+    }
+
+    /// Round 2 (#2): a principal authenticated under an older grant
+    /// revision is denied after a newer revision registers — it can
+    /// neither restore its wider grants nor be served under them.
+    #[test]
+    fn stale_grant_revision_principal_is_denied() {
+        let jobs = Arc::new(JobStore::new_in_memory());
+        let service = decision_service(&jobs);
+        let job_id = completed_plan_job(&jobs);
+        let mut narrow = decision_principal(&["status"]);
+        narrow.granted_roots = vec!["full".to_string()];
+        narrow.grants_revision = 2;
+        service
+            .get_scan_job(&narrow, &job_id, live_deadline())
+            .expect("narrow rev2 registers and reads");
+        let mut stale = decision_principal(&["status"]);
+        stale.grants_revision = 1;
+        let err = service
+            .get_scan_job(&stale, &job_id, live_deadline())
+            .unwrap_err();
+        assert_eq!(err, JobError::NotFound);
+        // The newer mirror is untouched by the stale attempt.
+        let mirrored = jobs
+            .principal_scope("pairing-1")
+            .expect("mirror")
+            .expect("registered");
+        assert_eq!(mirrored.revision, 2);
+        assert_eq!(mirrored.granted_roots, vec!["full".to_string()]);
+    }
+
+    /// Round 2 (#4): lease serialization redacts invisible jobs to an
+    /// anonymous overlap indicator; visible leases keep full details.
+    #[test]
+    fn leases_json_redacts_invisible_job_identifiers() {
+        let invisible = leases_json(vec![LeaseInfo {
+            scope: crate::jobs::LeaseScope::Item,
+            job_id: "hidden-job".to_string(),
+            owner_pairing_id: "pairing-hidden".to_string(),
+            expires_at_unix_secs: 9999,
+            visible: false,
+        }]);
+        let redacted = &invisible.as_array().expect("leases")[0];
+        assert!(redacted["job_id"].is_null());
+        assert!(redacted["owner_pairing_id"].is_null());
+        assert_eq!(redacted["overlap"], true);
+        assert_eq!(redacted["scope"], "item");
+
+        let visible = leases_json(vec![LeaseInfo {
+            scope: crate::jobs::LeaseScope::Plan,
+            job_id: "seen-job".to_string(),
+            owner_pairing_id: "pairing-seen".to_string(),
+            expires_at_unix_secs: 9999,
+            visible: true,
+        }]);
+        let shown = &visible.as_array().expect("leases")[0];
+        assert_eq!(shown["job_id"], "seen-job");
+        assert_eq!(shown["owner_pairing_id"], "pairing-seen");
+        assert!(shown.get("overlap").is_none());
     }
 }

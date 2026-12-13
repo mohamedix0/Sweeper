@@ -13,6 +13,28 @@ import type { ScanJob, ScanReportPage, SweeperClient } from '../api/client';
 import { clientWith, JOB_ID, makeJob, outcomesUnrecordedError, reportItem } from './AgentScanJobs.test-support';
 
 describe('AgentScanJobs', () => {
+  it('surfaces cross-principal decision conflicts on the job entry', async () => {
+    const conflicted = makeJob({
+      status: 'Completed',
+      conflicts: [
+        {
+          itemId: 'item-1',
+          effective: 'reject',
+          kinds: ['approve', 'reject'],
+          pairings: ['pairing-a', 'pairing-b'],
+        },
+      ],
+    });
+    render(
+      <AgentScanJobs
+        client={clientWith({ listScanJobs: vi.fn(async () => [conflicted]) })}
+      />,
+    );
+    expect(await screen.findByText(/1 decision conflict/)).toBeTruthy();
+    expect(screen.getByText(/item-1/)).toBeTruthy();
+    expect(screen.getByText(/reject wins/)).toBeTruthy();
+  });
+
   it('shows running job state and cancels it from the GUI', async () => {
     const user = userEvent.setup();
     const running = makeJob();

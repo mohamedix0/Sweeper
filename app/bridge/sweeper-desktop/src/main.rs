@@ -201,6 +201,21 @@ async fn list_pairings(
     run_blocking(state, commands_impl::list_pairings).await
 }
 
+/// Replace one pairing's granted root/project labels (#195 round 2,
+/// local GUI only); empty lists explicitly clear back to unrestricted.
+#[tauri::command]
+async fn set_pairing_grants(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    pairing_id: String,
+    granted_roots: Vec<String>,
+    granted_projects: Vec<String>,
+) -> Result<PairingDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::set_pairing_grants(s, pairing_id, granted_roots, granted_projects)
+    })
+    .await
+}
+
 /// Revoke a daemon pairing immediately; its credential is rejected (#192).
 #[tauri::command]
 async fn revoke_pairing(
@@ -412,6 +427,7 @@ fn main() {
             validate_custom_path,
             create_pairing,
             list_pairings,
+            set_pairing_grants,
             revoke_pairing,
             list_scan_jobs,
             get_scan_job_report,

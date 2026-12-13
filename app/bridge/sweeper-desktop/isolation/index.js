@@ -27,6 +27,7 @@ const ALLOWED_COMMANDS = new Set([
   'reset_pending_close',
   'create_pairing',
   'list_pairings',
+  'set_pairing_grants',
   'revoke_pairing',
   'list_scan_jobs',
   'get_scan_job_report',
@@ -101,6 +102,11 @@ const ARGUMENT_SHAPES = {
   reset_pending_close: {},
   create_pairing: { name: isString },
   list_pairings: {},
+  set_pairing_grants: {
+    pairingId: isString,
+    grantedRoots: isStringArray,
+    grantedProjects: isStringArray,
+  },
   revoke_pairing: { pairingId: isString },
   list_scan_jobs: {},
   get_scan_job_report: {

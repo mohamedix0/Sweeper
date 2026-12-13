@@ -561,6 +561,14 @@ pub struct PairingDto {
     pub expires_at_unix_secs: Option<U64String>,
     /// Effective scopes granted to the paired principal.
     pub scopes: Vec<String>,
+    /// Granted root labels (#195; empty = unrestricted by label). Shown
+    /// in the GUI grant editor so the operator can inspect what a
+    /// pairing may see before narrowing or clearing it.
+    #[serde(default)]
+    pub granted_roots: Vec<String>,
+    /// Granted project labels (#195; empty likewise).
+    #[serde(default)]
+    pub granted_projects: Vec<String>,
 }
 
 /// Result of creating a pairing: the one-time code is returned exactly once
@@ -665,6 +673,25 @@ pub struct ScanJobDto {
     /// version lookup): absence is never a usable execution token.
     #[serde(default)]
     pub plan_version: Option<U64String>,
+    /// Visible cross-principal decision conflicts on this job (#195):
+    /// items carrying both an approval and a reject/defer/hold. Empty
+    /// when no decisions disagree (or none were recorded yet).
+    #[serde(default)]
+    pub conflicts: Vec<ItemConflictDto>,
+}
+
+/// One visible decision conflict on a scan job (#195). Never carries paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemConflictDto {
+    /// Item whose decisions disagree.
+    pub item_id: String,
+    /// Effective decision after precedence (the winner).
+    pub effective: String,
+    /// Distinct decision kinds present (`approve`/`reject`/`defer`/`hold`).
+    pub kinds: Vec<String>,
+    /// Distinct deciding pairings.
+    pub pairings: Vec<String>,
 }
 
 /// One minimized report item (#193): stable opaque id, category, Risk,

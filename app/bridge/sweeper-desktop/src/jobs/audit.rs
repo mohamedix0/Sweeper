@@ -44,6 +44,15 @@ pub(crate) fn record(state: &mut JobsState, now: u64, event: &str, job: &StoredJ
     });
 }
 
+/// Wall-clock unix seconds for denial audits on read surfaces that carry
+/// no caller timestamp (#195).
+pub(crate) fn wall_now_unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
 /// Append one audit event (decision/execution paths, #194).
 pub(crate) fn record_event(state: &mut JobsState, input: AuditEventInput<'_>) {
     let AuditEventInput {

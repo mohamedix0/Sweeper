@@ -95,6 +95,81 @@ fn whitespace_name_rejected_revoked_lists_revoked_and_hashes_cleared() {
     assert_eq!(raw["pairings"][0]["code_hash"], serde_json::Value::Null);
 }
 
+/// Round 2 (#13): the local GUI grant editor — set grants through
+/// `set_pairing_grants`, inspect them via `list_pairings`, then
+/// explicitly clear both lists back to unrestricted-by-label. Unknown
+/// pairings are `NotFound`.
+#[test]
+fn gui_grant_editor_sets_inspects_and_clears_pairing_grants() {
+    let fx = make_fixture();
+    let created =
+        commands_impl::create_pairing(&fx.state, "Grants Host".to_string()).expect("create");
+
+    let updated = commands_impl::set_pairing_grants(
+        &fx.state,
+        created.pairing_id.clone(),
+        vec![" Full ".to_string(), "user-temp".to_string()],
+        vec!["proj-x".to_string()],
+    )
+    .expect("set grants");
+    assert_eq!(
+        updated.granted_roots,
+        vec!["full".to_string(), "user-temp".to_string()]
+    );
+    assert_eq!(updated.granted_projects, vec!["proj-x".to_string()]);
+    // Round 3: the same successful write publishes the narrowed scope
+    // (with its bumped revision) to the job-store mirror immediately —
+    // a request authenticated under the old grants must not keep
+    // operating under the stale wider mirror.
+    let mirrored = fx
+        .state
+        .jobs
+        .principal_scope(&created.pairing_id)
+        .expect("mirror read")
+        .expect("mirror published");
+    assert_eq!(mirrored.granted_roots, updated.granted_roots);
+    assert_eq!(mirrored.granted_projects, updated.granted_projects);
+    assert_eq!(mirrored.revision, 1);
+
+    let listed = commands_impl::list_pairings(&fx.state).expect("list after set");
+    assert_eq!(listed[0].granted_roots, updated.granted_roots);
+    assert_eq!(listed[0].granted_projects, updated.granted_projects);
+
+    let cleared = commands_impl::set_pairing_grants(
+        &fx.state,
+        created.pairing_id.clone(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect("explicit clear");
+    assert!(cleared.granted_roots.is_empty());
+    assert!(cleared.granted_projects.is_empty());
+    // The explicit clear publishes too (empty lists, next revision).
+    let mirrored_clear = fx
+        .state
+        .jobs
+        .principal_scope(&created.pairing_id)
+        .expect("mirror read after clear")
+        .expect("mirror published after clear");
+    assert!(mirrored_clear.granted_roots.is_empty());
+    assert!(mirrored_clear.granted_projects.is_empty());
+    assert_eq!(mirrored_clear.revision, 2);
+
+    let missing = commands_impl::set_pairing_grants(
+        &fx.state,
+        "no-such-pairing".to_string(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .expect_err("unknown pairing must be NotFound");
+    assert_eq!(
+        missing,
+        sweeper_contract::ContractError::NotFound {
+            reason: "pairing not found".into()
+        }
+    );
+}
+
 #[test]
 fn overly_long_name_rejected() {
     let fx = make_fixture();

@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type Dispatch,
+  type FormEvent,
+  type SetStateAction,
+} from 'react';
 import { formatContractError, type CreatePairingResult, type Pairing, type SweeperClient } from '../api/client';
 import { AgentScanJobs } from './AgentScanJobs';
 import { NotificationCenter } from './NotificationCenter';
@@ -10,27 +18,163 @@ import { TrustPolicyMatrix } from './TrustPolicyMatrix';
 // check remains the final authority.
 const MAX_PAIRING_NAME_CODE_POINTS = 128;
 
-function statusLabel(status: Pairing['status']): string {
-  switch (status) {
-    case 'PendingRedeem':
-      return 'PendingRedeem';
-    case 'Redeemed':
-      return 'Redeemed';
-    case 'Revoked':
-      return 'Revoked';
-    case 'Expired':
-      return 'Expired';
-  }
+function parseGrants(text: string): string[] {
+  return text
+    .split(',')
+    .map((label) => label.trim())
+    .filter((label) => label.length > 0);
 }
 
-export function PairingView(props: { client: SweeperClient }) {
-  const { client } = props;
-  const [pairings, setPairings] = useState<Pairing[]>([]);
-  const [name, setName] = useState('');
-  const [created, setCreated] = useState<CreatePairingResult | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+function grantsSummary(pairing: Pairing): string {
+  const roots = pairing.grantedRoots ?? [];
+  const projects = pairing.grantedProjects ?? [];
+  if (roots.length === 0 && projects.length === 0) return 'unrestricted by label';
+  return `roots: ${roots.join(', ') || 'all'}; projects: ${projects.join(', ') || 'all'}`;
+}
 
+const STATUS_LABELS: Record<Pairing['status'], string> = {
+  PendingRedeem: 'PendingRedeem',
+  Redeemed: 'Redeemed',
+  Revoked: 'Revoked',
+  Expired: 'Expired',
+};
+
+function statusLabel(status: Pairing['status']): string {
+  return STATUS_LABELS[status];
+}
+
+/** Whether a trimmed pairing name exceeds the backend code-point cap. */
+function isNameTooLong(trimmedName: string): boolean {
+  return Array.from(trimmedName).length > MAX_PAIRING_NAME_CODE_POINTS;
+}
+
+/** Clear the displayed one-time code only when it is the pairing's own. */
+function clearCreatedIfMatches(
+  current: CreatePairingResult | null,
+  pairingId: string,
+): CreatePairingResult | null {
+  return current && current.pairingId === pairingId ? null : current;
+}
+
+/** One labeled grant-text input of the per-pairing grant editor. */
+function GrantTextField(props: {
+  id: string;
+  label: string;
+  value: string;
+  disabled: boolean;
+  placeholder: string;
+  onChange: (value: string) => void;
+}) {
+  const { id, label, value, disabled, placeholder, onChange } = props;
+  return (
+    <>
+      <label htmlFor={id}>{label}</label>{' '}
+      <input
+        id={id}
+        type="text"
+        value={value}
+        disabled={disabled}
+        onChange={(event) => onChange(event.target.value)}
+        placeholder={placeholder}
+      />
+    </>
+  );
+}
+
+/** Per-pairing grant editor (#195 round 2): inspect the stored label
+ * grants, replace them, or explicitly clear both lists back to
+ * unrestricted-by-label. The backend normalizes on write.
+ *
+ * Round 3: a save (and its reload) disables the editor while pending
+ * (`finally`-released), so an earlier Clear can never land after and
+ * undo a later successful restriction. */
+function PairingGrantEditor(props: {
+  pairing: Pairing;
+  client: SweeperClient;
+  disabled: boolean;
+  onSaved: () => Promise<void>;
+}) {
+  const { pairing, client, disabled, onSaved } = props;
+  const [rootsText, setRootsText] = useState((pairing.grantedRoots ?? []).join(', '));
+  const [projectsText, setProjectsText] = useState((pairing.grantedProjects ?? []).join(', '));
+  const [error, setError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const editorDisabled = disabled || saving;
+
+  const save = async (clear: boolean) => {
+    setSaving(true);
+    setError(null);
+    try {
+      await client.setPairingGrants(
+        pairing.pairingId,
+        clear ? [] : parseGrants(rootsText),
+        clear ? [] : parseGrants(projectsText),
+      );
+      if (clear) {
+        setRootsText('');
+        setProjectsText('');
+      }
+      await onSaved();
+    } catch (e) {
+      setError(formatContractError(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return (
+    <span className="pairing-grants">
+      {' '}
+      <span>Grants: {grantsSummary(pairing)}</span>{' '}
+      <GrantTextField
+        id={`grants-roots-${pairing.pairingId}`}
+        label="Granted roots"
+        value={rootsText}
+        disabled={editorDisabled}
+        placeholder="e.g. full, user-temp"
+        onChange={setRootsText}
+      />{' '}
+      <GrantTextField
+        id={`grants-projects-${pairing.pairingId}`}
+        label="Granted projects"
+        value={projectsText}
+        disabled={editorDisabled}
+        placeholder="e.g. proj-x"
+        onChange={setProjectsText}
+      />{' '}
+      <button
+        type="button"
+        disabled={editorDisabled}
+        onClick={() => void save(false)}
+        aria-label={`Set grants for ${pairing.name}`}
+      >
+        Set grants
+      </button>{' '}
+      <button
+        type="button"
+        disabled={editorDisabled}
+        onClick={() => void save(true)}
+        aria-label={`Clear grants for ${pairing.name}`}
+      >
+        Clear grants
+      </button>
+      {error ? (
+        <span role="alert" className="notice error">
+          {error}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+/** Pairing list load with stale-response suppression: a newer reload
+ * that completes while an older one is in flight wins, and failures
+ * surface through the shared view error state. */
+function usePairingList(
+  client: SweeperClient,
+  setError: (message: string | null) => void,
+): { pairings: Pairing[]; reload: () => Promise<void> } {
+  const [pairings, setPairings] = useState<Pairing[]>([]);
   const reloadGeneration = useRef(0);
 
   const reload = useCallback(async () => {
@@ -47,49 +191,213 @@ export function PairingView(props: { client: SweeperClient }) {
       if (generation !== reloadGeneration.current) return;
       setError(formatContractError(e));
     }
-  }, [client]);
+  }, [client, setError]);
 
   useEffect(() => {
     void reload();
   }, [reload]);
 
-  // The one-time code must not linger on screen: clear it the moment the
-  // backend says this pairing is no longer pending (redeemed, revoked, or
-  // expired), and at the code's own expiry time.
+  return { pairings, reload };
+}
+
+/** The one-time code must not linger once the backend says its pairing
+ * is no longer pending (redeemed, revoked, or expired). */
+function useClearCreatedOnStatusChange(
+  created: CreatePairingResult | null,
+  pairings: Pairing[],
+  setCreated: Dispatch<SetStateAction<CreatePairingResult | null>>,
+) {
   useEffect(() => {
     if (!created) return;
     const match = pairings.find((p) => p.pairingId === created.pairingId);
     if (match && match.status !== 'PendingRedeem') {
       setCreated(null);
     }
-  }, [created, pairings]);
+  }, [created, pairings, setCreated]);
+}
 
+/** Clear the one-time code at its own expiry time (checked per second). */
+function useCreatedCodeExpiry(
+  created: CreatePairingResult | null,
+  setCreated: Dispatch<SetStateAction<CreatePairingResult | null>>,
+) {
   useEffect(() => {
     if (!created) return;
     const expiresMs = Number(created.expiresAtUnixSecs) * 1000;
     const createdId = created.pairingId;
     const clearIfExpired = () => {
       if (Date.now() >= expiresMs) {
-        setCreated((current) => (current && current.pairingId === createdId ? null : current));
+        setCreated((current) => clearCreatedIfMatches(current, createdId));
       }
     };
     clearIfExpired();
     const timer = setInterval(clearIfExpired, 1000);
     return () => clearInterval(timer);
-  }, [created]);
+  }, [created, setCreated]);
+}
+
+type CopyOutcome = 'copied' | 'unavailable' | 'failed';
+
+/** Write the one-time code to the clipboard, distinguishing an absent
+ * clipboard API from a failed write so the caller can word its error. */
+async function copyCodeToClipboard(code: string): Promise<CopyOutcome> {
+  const clipboard = navigator.clipboard;
+  if (!clipboard?.writeText) return 'unavailable';
+  try {
+    await clipboard.writeText(code);
+    return 'copied';
+  } catch {
+    return 'failed';
+  }
+}
+
+/** The create-pairing name form. */
+function CreatePairingForm(props: {
+  name: string;
+  submitDisabled: boolean;
+  onNameChange: (value: string) => void;
+  onSubmit: () => void;
+}) {
+  const handleSubmit = (event: FormEvent) => {
+    event.preventDefault();
+    props.onSubmit();
+  };
+  return (
+    <form onSubmit={handleSubmit}>
+      <label htmlFor="pairing-name">Pairing name</label>
+      <input
+        id="pairing-name"
+        type="text"
+        value={props.name}
+        onChange={(event) => props.onNameChange(event.target.value)}
+        placeholder="e.g. Coding agent host"
+      />
+      <button type="submit" disabled={props.submitDisabled}>
+        Create pairing
+      </button>
+    </form>
+  );
+}
+
+/** The shown-once one-time code notice with copy/dismiss actions. */
+function CreatedCodeNotice(props: {
+  created: CreatePairingResult;
+  onCopy: () => void;
+  onDismiss: () => void;
+}) {
+  const { created } = props;
+  return (
+    <div role="status" aria-label="Pairing code created" className="notice">
+      One-time code for <strong>{created.name}</strong> (shown once — copy it into the host
+      now; it expires soon): <code>{created.code}</code>{' '}
+      <button type="button" onClick={props.onCopy}>
+        Copy code
+      </button>{' '}
+      <button type="button" onClick={props.onDismiss}>
+        Dismiss
+      </button>
+    </div>
+  );
+}
+
+/** The shared view-level error alert (absent when there is no error). */
+function ErrorNotice(props: { error: string | null }) {
+  if (!props.error) return null;
+  return (
+    <div role="alert" className="notice error">
+      {props.error}
+    </div>
+  );
+}
+
+/** One existing pairing row: identity, status, scopes, grants, revoke. */
+function PairingListItem(props: {
+  pairing: Pairing;
+  busy: boolean;
+  client: SweeperClient;
+  onRefresh: () => Promise<void>;
+  onRevoke: (pairingId: string) => void;
+}) {
+  const { pairing, busy, client, onRefresh, onRevoke } = props;
+  const revoked = pairing.status === 'Revoked';
+  return (
+    <li>
+      <span>{pairing.name}</span>{' '}
+      <span data-status={pairing.status}>{statusLabel(pairing.status)}</span>{' '}
+      <span>Scopes: {pairing.scopes.join(', ')}</span>{' '}
+      {revoked ? null : (
+        <PairingGrantEditor pairing={pairing} client={client} disabled={busy} onSaved={onRefresh} />
+      )}{' '}
+      {revoked ? null : (
+        <button
+          type="button"
+          disabled={busy}
+          onClick={() => onRevoke(pairing.pairingId)}
+          aria-label={`Revoke ${pairing.name}`}
+        >
+          Revoke
+        </button>
+      )}
+    </li>
+  );
+}
+
+/** The existing-pairings section: refresh plus the pairing list (or
+ * the empty state). */
+function PairingList(props: {
+  pairings: Pairing[];
+  busy: boolean;
+  client: SweeperClient;
+  onRefresh: () => Promise<void>;
+  onRevoke: (pairingId: string) => void;
+}) {
+  const { pairings, busy, client, onRefresh, onRevoke } = props;
+  return (
+    <>
+      <h3>Existing pairings</h3>
+      <button type="button" disabled={busy} onClick={() => void onRefresh()}>
+        Refresh pairings
+      </button>
+      {pairings.length === 0 ? (
+        <p>No pairings yet.</p>
+      ) : (
+        <ul aria-label="Pairing list">
+          {pairings.map((pairing) => (
+            <PairingListItem
+              key={pairing.pairingId}
+              pairing={pairing}
+              busy={busy}
+              client={client}
+              onRefresh={onRefresh}
+              onRevoke={onRevoke}
+            />
+          ))}
+        </ul>
+      )}
+    </>
+  );
+}
+
+export function PairingView(props: { client: SweeperClient }) {
+  const { client } = props;
+  const [name, setName] = useState('');
+  const [created, setCreated] = useState<CreatePairingResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const { pairings, reload } = usePairingList(client, setError);
+  useClearCreatedOnStatusChange(created, pairings, setCreated);
+  useCreatedCodeExpiry(created, setCreated);
 
   const onCopyCode = async () => {
     if (!created) return;
     const copiedId = created.pairingId;
-    const copiedCode = created.code;
-    const clipboard = navigator.clipboard;
-    if (!clipboard?.writeText) {
+    const outcome = await copyCodeToClipboard(created.code);
+    if (outcome === 'unavailable') {
       setError('Clipboard is unavailable — copy the code manually.');
       return;
     }
-    try {
-      await clipboard.writeText(copiedCode);
-    } catch {
+    if (outcome === 'failed') {
       // Keep the one-time code on screen so the user can retry copying it
       // (or copy it manually) instead of having to create a new pairing.
       setError('Clipboard copy failed — copy the code manually.');
@@ -97,13 +405,13 @@ export function PairingView(props: { client: SweeperClient }) {
     }
     // Clear only the code that was copied: a newer pairing created while
     // the clipboard write was pending must keep its code visible.
-    setCreated((current) => (current && current.pairingId === copiedId ? null : current));
+    setCreated((current) => clearCreatedIfMatches(current, copiedId));
   };
 
   const onCreate = async () => {
     const trimmedName = name.trim();
     if (!trimmedName) return;
-    if (Array.from(trimmedName).length > MAX_PAIRING_NAME_CODE_POINTS) {
+    if (isNameTooLong(trimmedName)) {
       setError('pairing name is too long');
       return;
     }
@@ -131,7 +439,7 @@ export function PairingView(props: { client: SweeperClient }) {
       await client.revokePairing(pairingId);
       // Revocation succeeded: clear the matching one-time code at the
       // confirmed transition, even if the follow-up list request fails.
-      setCreated((current) => (current && current.pairingId === pairingId ? null : current));
+      setCreated((current) => clearCreatedIfMatches(current, pairingId));
       await reload();
     } catch (e) {
       setError(formatContractError(e));
@@ -141,7 +449,7 @@ export function PairingView(props: { client: SweeperClient }) {
   };
 
   const trimmedName = name.trim();
-  const nameTooLong = Array.from(trimmedName).length > MAX_PAIRING_NAME_CODE_POINTS;
+  const nameTooLong = isNameTooLong(trimmedName);
 
   return (
     <section aria-label="Agent pairings" className="pairing-view">
@@ -152,71 +460,24 @@ export function PairingView(props: { client: SweeperClient }) {
         effect immediately.
       </p>
 
-      <form
-        onSubmit={(event) => {
-          event.preventDefault();
-          void onCreate();
-        }}
-      >
-        <label htmlFor="pairing-name">Pairing name</label>
-        <input
-          id="pairing-name"
-          type="text"
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-          placeholder="e.g. Coding agent host"
-        />
-        <button type="submit" disabled={busy || trimmedName === '' || nameTooLong}>
-          Create pairing
-        </button>
-      </form>
+      <CreatePairingForm
+        name={name}
+        submitDisabled={busy || trimmedName === '' || nameTooLong}
+        onNameChange={setName}
+        onSubmit={() => void onCreate()}
+      />
 
       {created ? (
-        <div role="status" aria-label="Pairing code created" className="notice">
-          One-time code for <strong>{created.name}</strong> (shown once — copy it into the host
-          now; it expires soon): <code>{created.code}</code>{' '}
-          <button type="button" onClick={() => void onCopyCode()}>
-            Copy code
-          </button>{' '}
-          <button type="button" onClick={() => setCreated(null)}>
-            Dismiss
-          </button>
-        </div>
+        <CreatedCodeNotice
+          created={created}
+          onCopy={() => void onCopyCode()}
+          onDismiss={() => setCreated(null)}
+        />
       ) : null}
 
-      {error ? (
-        <div role="alert" className="notice error">
-          {error}
-        </div>
-      ) : null}
+      <ErrorNotice error={error} />
 
-      <h3>Existing pairings</h3>
-      <button type="button" disabled={busy} onClick={() => void reload()}>
-        Refresh pairings
-      </button>
-      {pairings.length === 0 ? (
-        <p>No pairings yet.</p>
-      ) : (
-        <ul aria-label="Pairing list">
-          {pairings.map((pairing) => (
-            <li key={pairing.pairingId}>
-              <span>{pairing.name}</span>{' '}
-              <span data-status={pairing.status}>{statusLabel(pairing.status)}</span>{' '}
-              <span>Scopes: {pairing.scopes.join(', ')}</span>{' '}
-              {pairing.status !== 'Revoked' ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void onRevoke(pairing.pairingId)}
-                  aria-label={`Revoke ${pairing.name}`}
-                >
-                  Revoke
-                </button>
-              ) : null}
-            </li>
-          ))}
-        </ul>
-      )}
+      <PairingList pairings={pairings} busy={busy} client={client} onRefresh={reload} onRevoke={(id) => void onRevoke(id)} />
 
       <AgentScanJobs client={client} />
       <TrustPolicyMatrix client={client} />

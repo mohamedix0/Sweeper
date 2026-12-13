@@ -5,8 +5,8 @@
 //! daemon worker at its next safe boundary. No command accepts a path.
 
 use sweeper_contract::{
-    ContractError, ScanJobCategoryDto, ScanJobDto, ScanJobStatusDto, ScanReportItemDto,
-    ScanReportPageDto, U64String,
+    ContractError, ItemConflictDto, ScanJobCategoryDto, ScanJobDto, ScanJobStatusDto,
+    ScanReportItemDto, ScanReportPageDto, U64String,
 };
 
 use crate::clock::Clock;
@@ -108,8 +108,30 @@ fn durable_plan_version_token(store: &crate::jobs::JobStore, job: &StoredJob) ->
     }
 }
 
-/// Job DTO with the job's current plan version (#194).
-fn job_dto_with_version(job: &StoredJob, plan_version: Option<U64String>) -> ScanJobDto {
+/// Visible decision conflicts for one job as GUI DTOs (#195). A failed
+/// lookup projects as no conflicts rather than failing the whole list;
+/// the durable decisions remain untouched either way.
+fn conflict_dtos(store: &crate::jobs::JobStore, job_id: &str) -> Vec<ItemConflictDto> {
+    store
+        .job_conflicts(job_id, None)
+        .unwrap_or_default()
+        .iter()
+        .map(|conflict| ItemConflictDto {
+            item_id: conflict.item_id.clone(),
+            effective: conflict.effective.clone(),
+            kinds: conflict.kinds.clone(),
+            pairings: conflict.pairings.clone(),
+        })
+        .collect()
+}
+
+/// Job DTO with the job's current plan version (#194) and visible
+/// decision conflicts (#195).
+fn job_dto_with_version(
+    job: &StoredJob,
+    plan_version: Option<U64String>,
+    conflicts: Vec<ItemConflictDto>,
+) -> ScanJobDto {
     ScanJobDto {
         job_id: job.job_id.clone(),
         principal_name: job.principal_name.clone(),
@@ -129,6 +151,7 @@ fn job_dto_with_version(job: &StoredJob, plan_version: Option<U64String>) -> Sca
         total_skipped_count: U64String(job.total_skipped_count),
         total_size_bytes: U64String(job.total_size_bytes),
         plan_version,
+        conflicts,
         categories: job
             .categories
             .iter()
@@ -154,7 +177,8 @@ pub fn list_scan_jobs<C: Clock>(state: &AppState<C>) -> Result<Vec<ScanJobDto>, 
             jobs.iter()
                 .map(|job| {
                     let version = durable_plan_version_token(&state.jobs, job);
-                    job_dto_with_version(job, version)
+                    let conflicts = conflict_dtos(&state.jobs, &job.job_id);
+                    job_dto_with_version(job, version, conflicts)
                 })
                 .collect()
         })
@@ -241,7 +265,8 @@ pub fn cancel_scan_job<C: Clock>(
         .request_cancel(&job_id, None, now)
         .map_err(map_error)?;
     let version = durable_plan_version_token(&state.jobs, &job);
-    Ok(job_dto_with_version(&job, version))
+    let conflicts = conflict_dtos(&state.jobs, &job.job_id);
+    Ok(job_dto_with_version(&job, version, conflicts))
 }
 
 #[cfg(test)]
@@ -402,6 +427,8 @@ mod tests {
             cancel_requested: false,
             includes_c_scan: true,
             scope_labels: Vec::new(),
+            shared_pairings: Vec::new(),
+            project_labels: Vec::new(),
             config_fingerprint: "fp".to_string(),
             failure_reason: None,
             categories: cases
@@ -472,7 +499,7 @@ mod tests {
     fn every_risk_variant_maps_identically_on_gui_and_mcp_paths() {
         let cases = risk_cases();
         let job = job_with_all_risk_categories(&cases);
-        let gui = job_dto_with_version(&job, Some(U64String(0)));
+        let gui = job_dto_with_version(&job, Some(U64String(0)), Vec::new());
         let mcp = crate::jobs::job_json(&job, false);
         for (index, case) in cases.iter().enumerate() {
             let ctx = RiskAssertions {

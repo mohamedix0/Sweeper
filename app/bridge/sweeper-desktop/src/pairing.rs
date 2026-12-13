@@ -75,6 +75,19 @@ struct StoredPairing {
     /// Present only after redemption; hash of the bearer credential.
     credential_hash: Option<String>,
     scopes: Vec<String>,
+    /// Granted root labels #195 (empty = unrestricted by label, the
+    /// pre-#195 legacy meaning; owner-binding always applies).
+    #[serde(default)]
+    granted_roots: Vec<String>,
+    /// Granted project labels #195 (empty likewise).
+    #[serde(default)]
+    granted_projects: Vec<String>,
+    /// Monotonic grant revision (#195 round 2): bumped on every
+    /// `set_grants` write so an older authenticated request can never
+    /// restore wider grants over a newer registered scope. Legacy
+    /// records without the field read as revision 0.
+    #[serde(default)]
+    grants_revision: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +116,12 @@ pub struct RedeemedPairing {
     pub credential: String,
     /// Effective scopes.
     pub scopes: Vec<String>,
+    /// Granted root labels (#195; empty = unrestricted by label).
+    pub granted_roots: Vec<String>,
+    /// Granted project labels (#195; empty = unrestricted by label).
+    pub granted_projects: Vec<String>,
+    /// Monotonic grant revision at redemption (#195 round 2).
+    pub grants_revision: u64,
 }
 
 /// Authenticated principal resolved from a bearer credential.
@@ -114,6 +133,26 @@ pub struct AuthenticatedPrincipal {
     pub pairing_id: String,
     /// Effective scopes.
     pub scopes: Vec<String>,
+    /// Granted root labels (#195; empty = unrestricted by label).
+    pub granted_roots: Vec<String>,
+    /// Granted project labels (#195; empty = unrestricted by label).
+    pub granted_projects: Vec<String>,
+    /// Monotonic grant revision carried by this authentication (#195
+    /// round 2): the job-store mirror rejects older revisions.
+    pub grants_revision: u64,
+}
+
+/// Parameters for replacing one pairing's granted root/project labels.
+#[derive(Debug, Clone, Copy)]
+pub struct SetGrantsParams<'a> {
+    /// Pairing whose grants are replaced.
+    pub pairing_id: &'a str,
+    /// Replacement granted root labels (normalized before storing).
+    pub granted_roots: &'a [String],
+    /// Replacement granted project labels (normalized before storing).
+    pub granted_projects: &'a [String],
+    /// Audit timestamp (unix seconds).
+    pub now: u64,
 }
 
 /// Errors from pairing operations. Messages are human-safe categories only:
@@ -278,6 +317,9 @@ impl PairingStore {
                 expires_at_unix_secs,
                 credential_hash: None,
                 scopes: TRACER_SCOPES.iter().map(|s| s.to_string()).collect(),
+                granted_roots: Vec::new(),
+                granted_projects: Vec::new(),
+                grants_revision: 0,
             });
             Self::record(state, now, "pairing_created", &pairing_id);
             (
@@ -335,6 +377,68 @@ impl PairingStore {
         })
     }
 
+    /// Replace one pairing's granted root/project labels (#195). Labels are
+    /// normalized (trimmed, lowercased, deduped, sorted); an empty list
+    /// keeps the legacy unrestricted-by-label meaning. Written by GUI
+    /// commands; the daemon only reads the result via authentication.
+    pub fn set_grants(&self, params: SetGrantsParams<'_>) -> Result<PairingDto, PairingError> {
+        let SetGrantsParams {
+            pairing_id,
+            granted_roots,
+            granted_projects,
+            now,
+        } = params;
+        let roots = normalize_grant_labels(granted_roots);
+        let projects = normalize_grant_labels(granted_projects);
+        self.with_locked_state(true, None, |state| {
+            let Some(index) = state
+                .pairings
+                .iter()
+                .position(|p| p.pairing_id == pairing_id)
+            else {
+                return (Err(PairingError::NotFound), false);
+            };
+            let dto = {
+                let pairing = &mut state.pairings[index];
+                pairing.granted_roots = roots;
+                pairing.granted_projects = projects;
+                // Monotonic revision (#195 round 2): every grants write —
+                // including an explicit clear to empty lists — advances
+                // the revision so a request authenticated under an older
+                // snapshot is rejected at the job-store mirror instead of
+                // restoring the wider (or just older) grants.
+                pairing.grants_revision = pairing.grants_revision.saturating_add(1);
+                to_dto(pairing, now)
+            };
+            Self::record(state, now, "pairing_grants_updated", pairing_id);
+            (Ok(dto), true)
+        })
+    }
+
+    /// Current stored grants and revision for one pairing (#195 round
+    /// 3): the GUI grant command publishes exactly this snapshot to the
+    /// job-store mirror before reporting success, so an in-flight
+    /// request authenticated under the previous grants can never
+    /// continue under the stale wider mirror.
+    pub fn grants_snapshot(
+        &self,
+        pairing_id: &str,
+    ) -> Result<(Vec<String>, Vec<String>, u64), PairingError> {
+        self.with_locked_state(false, None, |state| {
+            let Some(pairing) = state.pairings.iter().find(|p| p.pairing_id == pairing_id) else {
+                return (Err(PairingError::NotFound), false);
+            };
+            (
+                Ok((
+                    pairing.granted_roots.clone(),
+                    pairing.granted_projects.clone(),
+                    pairing.grants_revision,
+                )),
+                false,
+            )
+        })
+    }
+
     /// Redeem a one-time code exactly once. Replayed, expired, revoked, and
     /// unknown codes are all rejected with the same error so the endpoint
     /// is not an oracle for which codes exist. An expired-code attempt
@@ -388,6 +492,9 @@ impl PairingStore {
                 pairing_id: pairing.pairing_id.clone(),
                 credential,
                 scopes: pairing.scopes.clone(),
+                granted_roots: pairing.granted_roots.clone(),
+                granted_projects: pairing.granted_projects.clone(),
+                grants_revision: pairing.grants_revision,
             };
             Self::record(state, now, "pairing_redeemed", &redeemed.pairing_id);
             (Ok(redeemed), true)
@@ -419,6 +526,9 @@ impl PairingStore {
                     principal_name: p.name.clone(),
                     pairing_id: p.pairing_id.clone(),
                     scopes: p.scopes.clone(),
+                    granted_roots: p.granted_roots.clone(),
+                    granted_projects: p.granted_projects.clone(),
+                    grants_revision: p.grants_revision,
                 });
             (found.ok_or(PairingError::Unauthorized), false)
         })
@@ -452,6 +562,8 @@ fn to_dto(pairing: &StoredPairing, now: u64) -> PairingDto {
         created_at_unix_secs: U64String(pairing.created_at_unix_secs),
         expires_at_unix_secs: expires,
         scopes: pairing.scopes.clone(),
+        granted_roots: pairing.granted_roots.clone(),
+        granted_projects: pairing.granted_projects.clone(),
     }
 }
 
@@ -994,6 +1106,19 @@ pub(crate) fn random_hex(bytes: usize) -> Result<String, PairingError> {
     Ok(hex::encode(buf))
 }
 
+/// Normalize grant labels (#195): trim, ASCII-lowercase, drop empties,
+/// dedupe, sort — so grants compare deterministically everywhere.
+pub(crate) fn normalize_grant_labels(labels: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = labels
+        .iter()
+        .map(|label| label.trim().to_ascii_lowercase())
+        .filter(|label| !label.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
 pub(crate) fn hash_hex(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
@@ -1106,6 +1231,41 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(result.err(), Some(PairingError::CodeInvalid));
         assert!(sampled.load(Ordering::SeqCst), "clock sampled by redeem");
+    }
+
+    #[test]
+    fn granted_roots_and_projects_round_trip_through_authentication() {
+        let store = PairingStore::new_in_memory();
+        let (summary, code) = store.create("Host", || 1_000).expect("create pairing");
+        let redeemed = store.redeem(&code, || 1_100, None).expect("redeem");
+        assert!(
+            redeemed.granted_roots.is_empty(),
+            "legacy default is unrestricted"
+        );
+        store
+            .set_grants(SetGrantsParams {
+                pairing_id: &summary.pairing_id,
+                granted_roots: &[" Full ".to_string(), "USER-TEMP".to_string()],
+                granted_projects: &["Proj-X".to_string()],
+                now: 1_200,
+            })
+            .expect("set grants");
+        let authenticated = store
+            .authenticate(&redeemed.credential, None)
+            .expect("authenticate");
+        assert_eq!(authenticated.granted_roots, vec!["full", "user-temp"]);
+        assert_eq!(authenticated.granted_projects, vec!["proj-x"]);
+        assert_eq!(
+            store
+                .set_grants(SetGrantsParams {
+                    pairing_id: "no-such-pairing",
+                    granted_roots: &["full".to_string()],
+                    granted_projects: &[],
+                    now: 1_300,
+                })
+                .err(),
+            Some(PairingError::NotFound)
+        );
     }
 
     /// Planted-temp arrangement shared by the temp-recovery and
