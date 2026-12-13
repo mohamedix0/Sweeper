@@ -4,7 +4,7 @@
 //! specified in ADR 0008; this module is the single implementation home so
 //! transport layers (MCP, daemon service, GUI) never re-derive them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -121,6 +121,21 @@ pub fn item_in_scope(scope: &PrincipalScope, item: &StoredReportItem) -> bool {
     namespace_ok(&scope.granted_roots) && namespace_ok(&scope.granted_projects)
 }
 
+/// Inputs identifying a scan-coalescing candidate (#195).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct CoalesceQuery<'a> {
+    /// Starting principal.
+    pub caller_pairing: &'a str,
+    /// Profile name of the candidate scan.
+    pub profile_name: &'a str,
+    /// Candidate scope labels.
+    pub scope_labels: &'a [String],
+    /// Candidate configuration fingerprint.
+    pub fingerprint: &'a str,
+    /// Jobs retained after a failed terminal write (never coalesced).
+    pub retained: &'a HashSet<String>,
+}
+
 /// Deterministic scan-coalescing key (#195): profile + sorted scope labels
 /// + configuration fingerprint. Order-insensitive in the labels.
 pub fn scan_coalesce_key(profile: &str, scope_labels: &[String], fingerprint: &str) -> String {
@@ -177,6 +192,28 @@ pub struct LeaseInfo {
     pub owner_pairing_id: String,
     /// Lease expiry (unix seconds; `0` = legacy non-expiring).
     pub expires_at_unix_secs: u64,
+}
+
+/// The candidate plan and contender evaluated for live leases (#195).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LeaseQuery<'a> {
+    /// Candidate plan seeking execution.
+    pub candidate: &'a StoredJob,
+    /// Candidate plan's report items.
+    pub candidate_items: &'a [StoredReportItem],
+    /// Evaluation instant (unix seconds).
+    pub now: u64,
+    /// Pairing contending for the leased work.
+    pub contender_pairing: &'a str,
+}
+
+impl LeaseQuery<'_> {
+    fn contest(&self) -> LeaseContest<'_> {
+        LeaseContest {
+            now: self.now,
+            contender_pairing: self.contender_pairing,
+        }
+    }
 }
 
 /// One visible cross-principal decision conflict (#195).
@@ -237,15 +274,26 @@ fn denial_event(state: &JobsState, job: &StoredJob, pairing_id: &str) -> Option<
     })
 }
 
+/// The handle and caller probed by [`record_denial`], plus the audit
+/// timestamp for the recorded event.
+pub(crate) struct DenialQuery<'a> {
+    /// Job handle being probed.
+    pub job_id: &'a str,
+    /// Caller pairing denied access.
+    pub pairing_id: &'a str,
+    /// Audit timestamp (unix seconds).
+    pub now: u64,
+}
+
 /// Record (inside the caller's transaction) one access-denial audit event
 /// when the job exists but is not visible to the caller. Returns whether
 /// an event was recorded (the caller marks the transaction dirty then).
-pub(crate) fn record_denial(
-    state: &mut JobsState,
-    job_id: &str,
-    pairing_id: &str,
-    now: u64,
-) -> bool {
+pub(crate) fn record_denial(state: &mut JobsState, query: DenialQuery<'_>) -> bool {
+    let DenialQuery {
+        job_id,
+        pairing_id,
+        now,
+    } = query;
     let Some(job) = state.jobs.iter().find(|job| job.job_id == job_id) else {
         return false;
     };
@@ -296,33 +344,42 @@ fn lease_owner_of(record: &ExecutionRecord) -> &str {
 /// instance is still this live process AND contends for itself — the
 /// dead-owner sweep governs that case (ADR 0007). A different
 /// principal, or a restarted process, may reclaim on expiry.
-fn lease_reclaimable(record: &ExecutionRecord, now: u64, contender_pairing: &str) -> bool {
+/// The contender and instant evaluated against lease expiry.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LeaseContest<'a> {
+    /// Evaluation instant (unix seconds).
+    pub now: u64,
+    /// Pairing contending for the leased work.
+    pub contender_pairing: &'a str,
+}
+
+fn lease_reclaimable(record: &ExecutionRecord, contest: LeaseContest<'_>) -> bool {
+    let LeaseContest {
+        now,
+        contender_pairing,
+    } = contest;
     let expired = record.state == ExecutionState::InProgress
         && record.lease_expires_at_unix_secs != 0
         && now >= record.lease_expires_at_unix_secs;
     expired && (!owner_is_current_instance(record) || lease_owner_of(record) != contender_pairing)
 }
 
-/// Whether a lease still blocks `contender_pairing`: unexpired, or
+/// Whether a lease still blocks the contesting pairing: unexpired, or
 /// expired-but-not-reclaimable by this contender.
-fn lease_blocks(record: &ExecutionRecord, now: u64, contender_pairing: &str) -> bool {
-    record.state == ExecutionState::InProgress && !lease_reclaimable(record, now, contender_pairing)
+fn lease_blocks(record: &ExecutionRecord, contest: LeaseContest<'_>) -> bool {
+    record.state == ExecutionState::InProgress && !lease_reclaimable(record, contest)
 }
 
 /// Abandon every reclaimable expired lease; `true` when any moved.
-pub(crate) fn reclaim_expired_leases(
-    state: &mut JobsState,
-    now: u64,
-    contender_pairing: &str,
-) -> bool {
+pub(crate) fn reclaim_expired_leases(state: &mut JobsState, contest: LeaseContest<'_>) -> bool {
     let expired: Vec<(String, String)> = state
         .executions
         .iter()
-        .filter(|record| lease_reclaimable(record, now, contender_pairing))
+        .filter(|record| lease_reclaimable(record, contest))
         .map(|record| (record.job_id.clone(), record.pairing_id.clone()))
         .collect();
     for record in &mut state.executions {
-        if lease_reclaimable(record, now, contender_pairing) {
+        if lease_reclaimable(record, contest) {
             record.state = ExecutionState::Abandoned;
         }
     }
@@ -330,7 +387,7 @@ pub(crate) fn reclaim_expired_leases(
         record_event(
             state,
             AuditEventInput {
-                now,
+                now: contest.now,
                 event: "execution_lease_expired",
                 job_id,
                 pairing_id,
@@ -472,24 +529,35 @@ impl JobStore {
                 lock_deadline: None,
             },
             |state| {
-                let recorded = record_denial(state, job_id, pairing_id, now);
+                let recorded = record_denial(
+                    state,
+                    DenialQuery {
+                        job_id,
+                        pairing_id,
+                        now,
+                    },
+                );
                 (Ok(()), recorded)
             },
         );
     }
 
     /// The deterministic coalesce candidate for a new scan start (#195):
-    /// an active, non-retained job with the same coalesce key whose scope
-    /// the caller covers, oldest (then smallest handle) first.
+    /// an active, non-retained, non-cancelling job with the same coalesce
+    /// key whose scope the caller covers, oldest (then smallest handle)
+    /// first.
     pub(crate) fn coalesce_candidate(
         &self,
         state: &JobsState,
-        caller_pairing: &str,
-        profile_name: &str,
-        scope_labels: &[String],
-        fingerprint: &str,
-        retained: &HashSet<String>,
+        query: CoalesceQuery<'_>,
     ) -> Option<StoredJob> {
+        let CoalesceQuery {
+            caller_pairing,
+            profile_name,
+            scope_labels,
+            fingerprint,
+            retained,
+        } = query;
         let key = scan_coalesce_key(profile_name, scope_labels, fingerprint);
         let caller_scope = grants_for(state, caller_pairing);
         let mut candidates: Vec<&StoredJob> = state
@@ -497,6 +565,7 @@ impl JobStore {
             .iter()
             .filter(|job| {
                 job.status.is_active()
+                    && !job.cancel_requested
                     && !retained.contains(&job.job_id)
                     && scan_coalesce_key(&job.profile, &job.scope_labels, &job.config_fingerprint)
                         == key
@@ -532,8 +601,16 @@ impl JobStore {
                     .load_all_items_from_state(state, job_id)
                     .unwrap_or_default();
                 let contender = pairing_id.unwrap_or("");
-                let leases = self.live_leases_locked(state, &job, &items, now, contender);
-                (Ok(leases), false)
+                let leases = self.live_leases_locked(
+                    state,
+                    LeaseQuery {
+                        candidate: &job,
+                        candidate_items: &items,
+                        now,
+                        contender_pairing: contender,
+                    },
+                );
+                (leases, false)
             },
         )?;
         Ok(result)
@@ -544,14 +621,13 @@ impl JobStore {
     pub(crate) fn live_leases_locked(
         &self,
         state: &JobsState,
-        candidate: &StoredJob,
-        candidate_items: &[StoredReportItem],
-        now: u64,
-        contender_pairing: &str,
-    ) -> Vec<LeaseInfo> {
+        query: LeaseQuery<'_>,
+    ) -> Result<Vec<LeaseInfo>, JobError> {
+        let candidate = query.candidate;
+        let candidate_items = query.candidate_items;
         let mut leases: Vec<LeaseInfo> = Vec::new();
         for record in &state.executions {
-            if !lease_blocks(record, now, contender_pairing) {
+            if !lease_blocks(record, query.contest()) {
                 continue;
             }
             let Some(other) = state.jobs.iter().find(|job| job.job_id == record.job_id) else {
@@ -561,8 +637,9 @@ impl JobStore {
             let other_items = if other.job_id == candidate.job_id {
                 candidate_items.to_vec()
             } else {
-                self.load_all_items_from_state(state, &other.job_id)
-                    .unwrap_or_default()
+                // Fail closed: an unreadable active report must never be
+                // classified as item-less and let a colliding claim in.
+                self.load_all_items_from_state(state, &other.job_id)?
             };
             let Some(scope) = classify_overlap(candidate, candidate_items, other, &other_items)
             else {
@@ -583,7 +660,7 @@ impl JobStore {
             (left.scope.rank(), &left.job_id).cmp(&(right.scope.rank(), &right.job_id))
         });
         leases.dedup_by(|left, right| left.scope == right.scope && left.job_id == right.job_id);
-        leases
+        Ok(leases)
     }
 
     /// The highest-priority live lease blocking a fresh claim on
@@ -591,18 +668,20 @@ impl JobStore {
     pub(crate) fn blocking_lease(
         &self,
         state: &JobsState,
-        candidate: &StoredJob,
-        candidate_items: &[StoredReportItem],
-        now: u64,
-        contender_pairing: &str,
-    ) -> Option<(LeaseInfo, ClaimOwnerKind)> {
-        let leases =
-            self.live_leases_locked(state, candidate, candidate_items, now, contender_pairing);
-        let first = leases.first()?;
-        let record = state.executions.iter().find(|record| {
-            record.job_id == first.job_id && lease_blocks(record, now, contender_pairing)
-        })?;
-        Some((first.clone(), lease_owner_kind(record)))
+        query: LeaseQuery<'_>,
+    ) -> Result<Option<(LeaseInfo, ClaimOwnerKind)>, JobError> {
+        let leases = self.live_leases_locked(state, query)?;
+        let Some(first) = leases.first() else {
+            return Ok(None);
+        };
+        let Some(record) = state
+            .executions
+            .iter()
+            .find(|record| record.job_id == first.job_id && lease_blocks(record, query.contest()))
+        else {
+            return Ok(None);
+        };
+        Ok(Some((first.clone(), lease_owner_kind(record))))
     }
 
     /// Visible decision conflicts for one job (#195): items carrying both
@@ -632,7 +711,15 @@ impl JobStore {
                     return (Ok(Vec::new()), false);
                 }
                 let caller_scope = pairing_id.map(|pairing| grants_for(state, pairing));
-                let conflicts = build_conflicts(&job, &records, caller_scope.as_ref(), self, state);
+                let conflicts = build_conflicts(
+                    self,
+                    state,
+                    ConflictQuery {
+                        job: &job,
+                        records: &records,
+                        caller_scope: caller_scope.as_ref(),
+                    },
+                );
                 (conflicts, false)
             },
         )?;
@@ -691,46 +778,79 @@ fn conflict_for_item(item_id: &str, records: &[StoredItemDecision]) -> Option<It
     })
 }
 
+/// The job, its decision records, and the caller's scope considered by
+/// [`build_conflicts`].
+#[derive(Debug, Clone, Copy)]
+struct ConflictQuery<'a> {
+    job: &'a StoredJob,
+    records: &'a [StoredItemDecision],
+    caller_scope: Option<&'a PrincipalScope>,
+}
+
+/// Load the job's items only when the caller scope restricts visibility.
+fn restricted_items(
+    store: &JobStore,
+    state: &JobsState,
+    query: ConflictQuery<'_>,
+    restricted: bool,
+) -> Result<Vec<StoredReportItem>, JobError> {
+    if restricted {
+        store.load_all_items_from_state(state, &query.job.job_id)
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+/// Whether `item_id` is visible under the caller scope (`items` is empty
+/// for unrestricted callers, who see every item).
+fn item_visible(
+    query: ConflictQuery<'_>,
+    restricted: bool,
+    items: &[StoredReportItem],
+    item_id: &str,
+) -> bool {
+    if !restricted {
+        return true;
+    }
+    let scope = query.caller_scope.expect("checked restricted");
+    items
+        .iter()
+        .find(|item| item.item_id == item_id)
+        .is_some_and(|item| item_in_scope(scope, item))
+}
+
+/// Owned decision records grouped by item id (one pass over `records`).
+fn records_by_item(records: &[StoredItemDecision]) -> HashMap<&str, Vec<StoredItemDecision>> {
+    let mut grouped: HashMap<&str, Vec<StoredItemDecision>> = HashMap::new();
+    for record in records {
+        grouped
+            .entry(record.item_id.as_str())
+            .or_default()
+            .push(record.clone());
+    }
+    grouped
+}
+
 /// Build the conflict list for one job, restricting to in-scope items for
 /// a restricted caller (items are loaded only when a scope restricts).
 fn build_conflicts(
-    job: &StoredJob,
-    records: &[StoredItemDecision],
-    caller_scope: Option<&PrincipalScope>,
     store: &JobStore,
     state: &JobsState,
+    query: ConflictQuery<'_>,
 ) -> Result<Vec<ItemConflict>, JobError> {
-    let restricted = caller_scope.is_some_and(|scope| !scope.is_unrestricted());
-    let items = if restricted {
-        store.load_all_items_from_state(state, &job.job_id)?
-    } else {
-        Vec::new()
-    };
-    let in_scope = |item_id: &str| {
-        !restricted
-            || items
-                .iter()
-                .find(|item| item.item_id == item_id)
-                .is_some_and(|item| item_in_scope(caller_scope.expect("checked"), item))
-    };
-    let mut item_ids: Vec<&str> = Vec::new();
-    for record in records {
-        if !item_ids.contains(&record.item_id.as_str()) {
-            item_ids.push(&record.item_id);
-        }
-    }
+    let restricted = query
+        .caller_scope
+        .is_some_and(|scope| !scope.is_unrestricted());
+    let items = restricted_items(store, state, query, restricted)?;
+    let grouped = records_by_item(query.records);
+    let mut item_ids: Vec<&str> = grouped.keys().copied().collect();
     item_ids.sort();
     let mut conflicts = Vec::new();
     for item_id in item_ids {
-        if !in_scope(item_id) {
+        if !item_visible(query, restricted, &items, item_id) {
             continue;
         }
-        let mine: Vec<&StoredItemDecision> = records
-            .iter()
-            .filter(|record| record.item_id == item_id)
-            .collect();
-        let owned: Vec<StoredItemDecision> = mine.iter().map(|record| (*record).clone()).collect();
-        if let Some(conflict) = conflict_for_item(item_id, &owned) {
+        if let Some(conflict) = conflict_for_item(item_id, &grouped[item_id]) {
             conflicts.push(conflict);
         }
     }
@@ -738,561 +858,5 @@ fn build_conflicts(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::decisions::{ClaimExecutionParams, DecisionKind, ItemDecisionInput};
-    use super::super::model::{JobError, JobOutcome, JobProgress, StoredReportItem};
-    use super::super::profile::profile_by_name;
-    use super::super::store::JobStore;
-    use super::{
-        item_in_scope, scan_coalesce_key, scope_covers_job, LeaseScope, PrincipalScope,
-        EXECUTION_LEASE_TTL_SECS,
-    };
-    use crate::jobs::{config_fingerprint, CreateJobParams, FinishJobParams, ReportPageQuery};
-    use sweeper_core::settings::SweeperSettings;
-    use sweeper_core::Risk;
-
-    fn scope(pairing: &str, roots: &[&str], projects: &[&str]) -> PrincipalScope {
-        PrincipalScope {
-            pairing_id: pairing.to_string(),
-            granted_roots: roots.iter().map(|s| s.to_string()).collect(),
-            granted_projects: projects.iter().map(|s| s.to_string()).collect(),
-        }
-    }
-
-    fn item(id: &str, category: &str, path: &str, root: &str) -> StoredReportItem {
-        StoredReportItem {
-            item_id: id.to_string(),
-            category: category.to_string(),
-            label: "Label".to_string(),
-            risk: Risk::Safe,
-            size_bytes: 10,
-            reason_codes: vec!["eligible".to_string()],
-            eligible: true,
-            local_path: path.to_string(),
-            target_root: root.to_string(),
-            mtime_unix_secs: None,
-            file_identity: None,
-        }
-    }
-
-    fn fingerprint() -> String {
-        config_fingerprint("full", &SweeperSettings::default())
-    }
-
-    fn create_active(store: &JobStore, pairing: &str, fingerprint: &str, now: u64) -> String {
-        let (job, _) = store
-            .create_or_existing(CreateJobParams {
-                pairing_id: pairing.to_string(),
-                principal_name: "Host".to_string(),
-                profile: profile_by_name("full").expect("full profile"),
-                fingerprint: fingerprint.to_string(),
-                now_unix_secs: now,
-            })
-            .expect("create job");
-        store.mark_running(&job.job_id, now).expect("mark running");
-        job.job_id
-    }
-
-    fn finish_completed(store: &JobStore, job_id: &str, items: Vec<StoredReportItem>) {
-        store
-            .finish(FinishJobParams {
-                job_id,
-                outcome: JobOutcome::Completed {
-                    categories: Vec::new(),
-                    items,
-                },
-                progress: JobProgress::default(),
-                now_unix_secs: 1001,
-            })
-            .expect("finish job");
-    }
-
-    fn completed_job(
-        store: &JobStore,
-        pairing: &str,
-        fingerprint: &str,
-        items: Vec<StoredReportItem>,
-    ) -> String {
-        let job_id = create_active(store, pairing, fingerprint, 1000);
-        finish_completed(store, &job_id, items);
-        job_id
-    }
-
-    fn submit(
-        store: &JobStore,
-        job_id: &str,
-        pairing: &str,
-        version: u64,
-        key: &str,
-        decisions: Vec<ItemDecisionInput>,
-    ) -> Result<crate::jobs::DecisionSubmissionResult, JobError> {
-        store.submit_decisions(crate::jobs::SubmitDecisionsParams {
-            job_id,
-            pairing_id: pairing,
-            principal_name: "Host",
-            expected_plan_version: version,
-            idempotency_key: key,
-            decisions,
-            now_unix_secs: 2000,
-            lock_deadline: None,
-        })
-    }
-
-    fn decide(id: &str, kind: DecisionKind) -> ItemDecisionInput {
-        ItemDecisionInput {
-            item_id: id.to_string(),
-            decision: kind,
-        }
-    }
-
-    fn claim(
-        store: &JobStore,
-        job_id: &str,
-        pairing: &str,
-        key: &str,
-        now: u64,
-    ) -> Result<crate::jobs::ExecutionClaim, JobError> {
-        store.claim_execution(ClaimExecutionParams {
-            job_id,
-            pairing_id: Some(pairing),
-            expected_plan_version: 1,
-            idempotency_key: key,
-            now_unix_secs: now,
-            lock_deadline: None,
-            settings_read_failed: false,
-        })
-    }
-
-    fn audit_events(store: &JobStore, event: &str, pairing: &str) -> usize {
-        store
-            .audit_trail()
-            .expect("audit trail")
-            .iter()
-            .filter(|record| record.event == event && record.pairing_id == pairing)
-            .count()
-    }
-
-    #[test]
-    fn scope_coverage_empty_is_unrestricted_and_wildcard_covers_all() {
-        let store = JobStore::new_in_memory();
-        let job_id = create_active(&store, "pairing-a", &fingerprint(), 1000);
-        let job = store.get(&job_id, None).expect("job");
-        assert!(scope_covers_job(&scope("pairing-a", &[], &[]), &job));
-        assert!(scope_covers_job(&scope("pairing-a", &["*"], &[]), &job));
-        assert!(scope_covers_job(&scope("pairing-a", &["full"], &[]), &job));
-        assert!(!scope_covers_job(
-            &scope("pairing-a", &["developer-caches"], &[]),
-            &job
-        ));
-        let temp = item("i", "user-temp", "a.tmp", "root-a");
-        assert!(item_in_scope(&scope("p", &[], &[]), &temp));
-        assert!(item_in_scope(&scope("p", &["root-a"], &[]), &temp));
-        assert!(!item_in_scope(&scope("p", &["root-b"], &[]), &temp));
-    }
-
-    #[test]
-    fn coalesce_key_is_deterministic_and_scope_sensitive() {
-        let labels = vec!["C:".to_string(), "configured-locations".to_string()];
-        let mut reversed = labels.clone();
-        reversed.reverse();
-        assert_eq!(
-            scan_coalesce_key("full", &labels, "fp"),
-            scan_coalesce_key("full", &reversed, "fp"),
-            "scope label order must not split the key"
-        );
-        assert_ne!(
-            scan_coalesce_key("full", &labels, "fp"),
-            scan_coalesce_key("full", &labels, "other-fp")
-        );
-        assert_ne!(
-            scan_coalesce_key("full", &labels, "fp"),
-            scan_coalesce_key("developer-caches", &labels, "fp")
-        );
-    }
-
-    #[test]
-    fn cross_principal_coalesce_shares_active_job_and_completed_job_is_not_coalesced() {
-        let store = JobStore::new_in_memory();
-        store
-            .set_principal_scope(scope("pairing-a", &["*"], &[]), 900)
-            .expect("scope a");
-        store
-            .set_principal_scope(scope("pairing-b", &["*"], &[]), 900)
-            .expect("scope b");
-        let first = create_active(&store, "pairing-a", &fingerprint(), 1000);
-        let (again, deduped) = store
-            .create_or_existing(CreateJobParams {
-                pairing_id: "pairing-b".to_string(),
-                principal_name: "Host B".to_string(),
-                profile: profile_by_name("full").expect("full profile"),
-                fingerprint: fingerprint(),
-                now_unix_secs: 1002,
-            })
-            .expect("coalesced start");
-        assert!(
-            deduped,
-            "identical active scan must coalesce across principals"
-        );
-        assert_eq!(again.job_id, first);
-        // The co-principal can now read the shared job.
-        store
-            .get(&first, Some("pairing-b"))
-            .expect("co-owner reads shared job");
-
-        finish_completed(
-            &store,
-            &first,
-            vec![item("i1", "user-temp", "a.tmp", "root-a")],
-        );
-        let (fresh, deduped_after) = store
-            .create_or_existing(CreateJobParams {
-                pairing_id: "pairing-b".to_string(),
-                principal_name: "Host B".to_string(),
-                profile: profile_by_name("full").expect("full profile"),
-                fingerprint: fingerprint(),
-                now_unix_secs: 1003,
-            })
-            .expect("post-completion start");
-        assert!(!deduped_after, "completed scans are never coalesced");
-        assert_ne!(fresh.job_id, first);
-    }
-
-    #[test]
-    fn differing_fingerprint_and_disjoint_scope_do_not_coalesce() {
-        let store = JobStore::new_in_memory();
-        store
-            .set_principal_scope(scope("pairing-a", &["*"], &[]), 900)
-            .expect("scope a");
-        store
-            .set_principal_scope(scope("pairing-b", &["*"], &[]), 900)
-            .expect("scope b");
-        store
-            .set_principal_scope(scope("pairing-c", &["developer-caches"], &[]), 900)
-            .expect("scope c");
-        let first = create_active(&store, "pairing-a", &fingerprint(), 1000);
-        let (other_fp, deduped) = store
-            .create_or_existing(CreateJobParams {
-                pairing_id: "pairing-b".to_string(),
-                principal_name: "Host B".to_string(),
-                profile: profile_by_name("full").expect("full profile"),
-                fingerprint: "different-fingerprint".to_string(),
-                now_unix_secs: 1001,
-            })
-            .expect("different fingerprint start");
-        assert!(!deduped);
-        assert_ne!(other_fp.job_id, first);
-        let (disjoint, deduped_disjoint) = store
-            .create_or_existing(CreateJobParams {
-                pairing_id: "pairing-c".to_string(),
-                principal_name: "Host C".to_string(),
-                profile: profile_by_name("full").expect("full profile"),
-                fingerprint: fingerprint(),
-                now_unix_secs: 1002,
-            })
-            .expect("disjoint scope start");
-        assert!(!deduped_disjoint, "out-of-scope starts must not coalesce");
-        assert_ne!(disjoint.job_id, first);
-    }
-
-    #[test]
-    fn out_of_scope_and_cross_principal_handles_are_denied_and_audited() {
-        let store = JobStore::new_in_memory();
-        let job_id = completed_job(
-            &store,
-            "pairing-a",
-            &fingerprint(),
-            vec![item("i1", "user-temp", "a.tmp", "root-a")],
-        );
-        // pairing-c is neither owner nor co-owner: every handle surface denies.
-        assert_eq!(
-            store.get(&job_id, Some("pairing-c")).err(),
-            Some(JobError::NotFound)
-        );
-        assert_eq!(
-            store
-                .report_page_query(ReportPageQuery {
-                    job_id: &job_id,
-                    pairing_id: Some("pairing-c"),
-                    offset: 0,
-                    limit: 50,
-                    lock_deadline: None,
-                })
-                .err(),
-            Some(JobError::NotFound)
-        );
-        assert_eq!(
-            submit(
-                &store,
-                &job_id,
-                "pairing-c",
-                1,
-                "k-c",
-                vec![decide("i1", DecisionKind::Reject)],
-            )
-            .err(),
-            Some(JobError::NotFound)
-        );
-        assert_eq!(
-            claim(&store, &job_id, "pairing-c", "exec-c", 1500).err(),
-            Some(JobError::NotFound)
-        );
-        assert_eq!(
-            audit_events(&store, "cross_principal_access_denied", "pairing-c"),
-            4
-        );
-
-        // The owner whose grants no longer cover the job scope is denied too.
-        store
-            .set_principal_scope(scope("pairing-a", &["developer-caches"], &[]), 1600)
-            .expect("restrict owner");
-        assert_eq!(
-            store.get(&job_id, Some("pairing-a")).err(),
-            Some(JobError::NotFound)
-        );
-        assert_eq!(audit_events(&store, "scope_access_denied", "pairing-a"), 1);
-        // The local GUI user (no principal) still sees the job.
-        store.get(&job_id, None).expect("local user reads any job");
-    }
-
-    /// Arrange: pairing-a starts a scan, pairing-b (grants `full` +
-    /// `user-temp`) coalesces onto it as co-owner, and the job completes
-    /// with one in-scope and one out-of-scope item for B.
-    fn coalesced_two_item_job(store: &JobStore) -> String {
-        store
-            .set_principal_scope(scope("pairing-a", &["*"], &[]), 900)
-            .expect("scope a");
-        store
-            .set_principal_scope(scope("pairing-b", &["full", "user-temp"], &[]), 900)
-            .expect("scope b");
-        let job_id = create_active(store, "pairing-a", &fingerprint(), 1000);
-        store
-            .create_or_existing(CreateJobParams {
-                pairing_id: "pairing-b".to_string(),
-                principal_name: "Host B".to_string(),
-                profile: profile_by_name("full").expect("full profile"),
-                fingerprint: fingerprint(),
-                now_unix_secs: 1002,
-            })
-            .expect("coalesce as co-owner");
-        finish_completed(
-            store,
-            &job_id,
-            vec![
-                item("i1", "user-temp", "a.tmp", "root-a"),
-                item("i2", "gradle-cache", "b.tmp", "root-b"),
-            ],
-        );
-        job_id
-    }
-
-    #[test]
-    fn co_owner_decides_only_in_scope_items_and_reject_wins_across_principals() {
-        let store = JobStore::new_in_memory();
-        let job_id = coalesced_two_item_job(&store);
-        // B's report is filtered to its granted category.
-        let page = store
-            .report_page_query(ReportPageQuery {
-                job_id: &job_id,
-                pairing_id: Some("pairing-b"),
-                offset: 0,
-                limit: 50,
-                lock_deadline: None,
-            })
-            .expect("co-owner report");
-        assert_eq!(page.items.len(), 1);
-        assert_eq!(page.items[0].item_id, "i1");
-        assert_eq!(page.total_item_count, 1);
-        // A approves i1; B rejects i1 (in scope) -> reject wins.
-        let approved = submit(
-            &store,
-            &job_id,
-            "pairing-a",
-            1,
-            "k-a",
-            vec![decide("i1", DecisionKind::Approve)],
-        )
-        .expect("owner approve");
-        assert_eq!(approved.outcomes[0].effective, "approve");
-        let rejected = submit(
-            &store,
-            &job_id,
-            "pairing-b",
-            2,
-            "k-b",
-            vec![decide("i1", DecisionKind::Reject)],
-        )
-        .expect("co-owner reject");
-        assert_eq!(rejected.outcomes[0].effective, "reject");
-        // B deciding the out-of-scope item is denied and audited.
-        let denied = submit(
-            &store,
-            &job_id,
-            "pairing-b",
-            3,
-            "k-b2",
-            vec![decide("i2", DecisionKind::Approve)],
-        );
-        assert_eq!(denied.err(), Some(JobError::InvalidInput));
-        assert_eq!(
-            audit_events(&store, "decision_denied_out_of_scope", "pairing-b"),
-            1
-        );
-        // The conflict is visible to both principals and the local user.
-        let conflicts = store.job_conflicts(&job_id, None).expect("conflicts");
-        assert_eq!(conflicts.len(), 1);
-        assert_eq!(conflicts[0].item_id, "i1");
-        assert_eq!(conflicts[0].effective, "reject");
-        assert!(conflicts[0].kinds.iter().any(|k| k == "approve"));
-        assert!(conflicts[0].kinds.iter().any(|k| k == "reject"));
-        assert_eq!(conflicts[0].pairings.len(), 2);
-    }
-
-    #[test]
-    fn precedence_matrix_reject_defer_and_local_hold_win_over_approval() {
-        use crate::jobs::{effective_decision, DecisionSource, StoredItemDecision};
-        let record =
-            |pairing: &str, source: DecisionSource, kind: DecisionKind| StoredItemDecision {
-                job_id: "job".to_string(),
-                item_id: "item-1".to_string(),
-                pairing_id: pairing.to_string(),
-                source,
-                decision: kind,
-                idempotency_key: "k".to_string(),
-                submitted_at_unix_secs: 1,
-            };
-        let approve_a = record("pairing-a", DecisionSource::Agent, DecisionKind::Approve);
-        let reject_b = record("pairing-b", DecisionSource::Agent, DecisionKind::Reject);
-        let defer_b = record("pairing-b", DecisionSource::Agent, DecisionKind::Defer);
-        let local_hold = record(
-            "local-user",
-            DecisionSource::LocalUser,
-            DecisionKind::Reject,
-        );
-        let local_approve = record(
-            "local-user",
-            DecisionSource::LocalUser,
-            DecisionKind::Approve,
-        );
-        assert_eq!(
-            effective_decision(&[approve_a.clone(), reject_b]).label(),
-            "reject"
-        );
-        assert_eq!(
-            effective_decision(&[approve_a.clone(), defer_b]).label(),
-            "defer"
-        );
-        assert_eq!(
-            effective_decision(&[approve_a.clone(), local_hold.clone()]).label(),
-            "reject",
-            "local hold wins over agent approval"
-        );
-        assert_eq!(
-            effective_decision(&[local_approve.clone(), local_hold]).label(),
-            "reject",
-            "local hold wins even over a local approval"
-        );
-        // Documented ADR 0007 exception: a local approval beats an agent defer.
-        // (Rebuilt here because defer_b was moved above.)
-        let defer_b2 = record("pairing-b", DecisionSource::Agent, DecisionKind::Defer);
-        assert_eq!(
-            effective_decision(&[defer_b2, local_approve]).label(),
-            "approve_local"
-        );
-    }
-
-    #[test]
-    fn lease_expires_and_expired_lease_is_reclaimable_by_another_plan() {
-        let store = JobStore::new_in_memory();
-        let job1 = completed_job(
-            &store,
-            "pairing-a",
-            &fingerprint(),
-            vec![item("i1", "user-temp", "a.tmp", "shared-root")],
-        );
-        let job2 = completed_job(
-            &store,
-            "pairing-b",
-            "fp-other",
-            vec![item("i2", "user-temp", "b.tmp", "shared-root")],
-        );
-        claim(&store, &job1, "pairing-a", "exec-1", 1000).expect("first claim");
-        let blocked = claim(&store, &job2, "pairing-b", "exec-2", 1001);
-        assert!(
-            matches!(blocked, Err(JobError::ExecutionInProgress { .. })),
-            "overlapping worktree lease must block: {blocked:?}"
-        );
-        assert_eq!(
-            audit_events(&store, "execution_lease_denied", "pairing-b"),
-            1
-        );
-        let leases = store
-            .job_leases(&job2, Some("pairing-b"), 1001)
-            .expect("leases");
-        assert_eq!(leases.len(), 1);
-        assert_eq!(leases[0].scope, LeaseScope::Worktree);
-        assert_eq!(leases[0].owner_pairing_id, "pairing-a");
-        assert_eq!(
-            leases[0].expires_at_unix_secs,
-            1000 + EXECUTION_LEASE_TTL_SECS
-        );
-        // After expiry the first lease no longer blocks.
-        let late = 1000 + EXECUTION_LEASE_TTL_SECS + 1;
-        claim(&store, &job2, "pairing-b", "exec-2", late).expect("expired lease reclaimed");
-    }
-
-    #[test]
-    fn lease_scopes_cover_item_and_repository_overlaps() {
-        let store = JobStore::new_in_memory();
-        store
-            .set_principal_scope(scope("pairing-a", &["*"], &["proj-x"]), 900)
-            .expect("scope a");
-        let job1 = completed_job(
-            &store,
-            "pairing-a",
-            &fingerprint(),
-            vec![item("i1", "user-temp", "a.tmp", "root-1")],
-        );
-        claim(&store, &job1, "pairing-a", "exec-1", 1000).expect("first claim");
-        // Same item path under a different root: Item scope blocks.
-        store
-            .set_principal_scope(scope("pairing-b", &["*"], &[]), 900)
-            .expect("scope b");
-        let item_job = completed_job(
-            &store,
-            "pairing-b",
-            "fp-item",
-            vec![item("i2", "user-temp", "a.tmp", "root-2")],
-        );
-        assert!(
-            matches!(
-                claim(&store, &item_job, "pairing-b", "exec-2", 1001),
-                Err(JobError::ExecutionInProgress { .. })
-            ),
-            "same item path must block"
-        );
-        let item_leases = store
-            .job_leases(&item_job, Some("pairing-b"), 1001)
-            .expect("item leases");
-        assert_eq!(item_leases[0].scope, LeaseScope::Item);
-        // Shared project label: Repository scope blocks even with disjoint roots.
-        store
-            .set_principal_scope(scope("pairing-c", &["*"], &["proj-x"]), 900)
-            .expect("scope c");
-        let repo_job = completed_job(
-            &store,
-            "pairing-c",
-            "fp-repo",
-            vec![item("i3", "user-temp", "c.tmp", "root-3")],
-        );
-        // pairing-c's job snapshot carries proj-x; claim must be denied.
-        let denied = claim(&store, &repo_job, "pairing-c", "exec-3", 1001);
-        assert!(
-            matches!(denied, Err(JobError::ExecutionInProgress { .. })),
-            "shared project must block: {denied:?}"
-        );
-        let repo_leases = store
-            .job_leases(&repo_job, Some("pairing-c"), 1001)
-            .expect("repo leases");
-        assert_eq!(repo_leases[0].scope, LeaseScope::Repository);
-    }
-}
+#[path = "coordination_tests.rs"]
+mod tests;

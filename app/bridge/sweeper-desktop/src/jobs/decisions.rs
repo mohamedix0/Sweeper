@@ -924,7 +924,15 @@ fn insert_fresh_claim(
         execution_record_matches_claim(record, params.job_id, owner, params.idempotency_key)
             && record.state == ExecutionState::Abandoned
     }) {
-        stamp_fresh_claim(record, params, owner, owner_kind, expires);
+        stamp_fresh_claim(
+            record,
+            params,
+            FreshClaimStamp {
+                owner,
+                owner_kind,
+                expires,
+            },
+        );
     } else {
         let record = ExecutionRecord {
             job_id: params.job_id.to_string(),
@@ -950,14 +958,24 @@ fn insert_fresh_claim(
     }
 }
 
+/// Owner identity and lease expiry stamped onto a fresh claim record.
+struct FreshClaimStamp<'a> {
+    owner: &'a str,
+    owner_kind: String,
+    expires: u64,
+}
+
 /// Stamp one record as the fresh in-progress claim for this key.
 fn stamp_fresh_claim(
     record: &mut ExecutionRecord,
     params: &ClaimExecutionParams<'_>,
-    owner: &str,
-    owner_kind: String,
-    expires: u64,
+    stamp: FreshClaimStamp<'_>,
 ) {
+    let FreshClaimStamp {
+        owner,
+        owner_kind,
+        expires,
+    } = stamp;
     record.state = ExecutionState::InProgress;
     record.plan_version = params.expected_plan_version;
     record.results.clear();
@@ -1165,6 +1183,15 @@ pub(crate) fn ensure_no_execution_in_progress(state: &JobsState) -> Result<(), J
     Ok(())
 }
 
+/// The claim request, candidate plan, and contender evaluated for a
+/// generalized-lease block on a fresh claim (#195).
+struct LeaseBlockQuery<'a, 'b> {
+    params: &'a ClaimExecutionParams<'b>,
+    job: &'a StoredJob,
+    owner: &'a str,
+    contender: &'a str,
+}
+
 impl JobStore {
     /// Current plan version of a job (1 for a completed job with no recorded
     /// decisions yet, 0 while incomplete). Unknown jobs are `NotFound`.
@@ -1219,9 +1246,11 @@ impl JobStore {
             // NotFound and are audited before returning.
             let denied = super::coordination::record_denial(
                 state,
-                params.job_id,
-                params.pairing_id,
-                params.now_unix_secs,
+                super::coordination::DenialQuery {
+                    job_id: params.job_id,
+                    pairing_id: params.pairing_id,
+                    now: params.now_unix_secs,
+                },
             );
             return (Err(JobError::NotFound), denied);
         };
@@ -1232,39 +1261,60 @@ impl JobStore {
             Ok(None) => {}
             Err(error) => return (Err(error), false),
         }
-        // #195: an expired execution lease no longer blocks mutation.
-        let reclaimed = super::coordination::reclaim_expired_leases(
-            state,
-            params.now_unix_secs,
-            params.pairing_id,
-        );
-        // Mid-run mutation block: a fresh submission must not land while
-        // an execution is in flight (replays above mutate nothing).
-        if let Err(error) = ensure_no_execution_in_progress(state) {
-            return (Err(error), reclaimed);
-        }
-        if let Err(error) =
-            require_completed_current_version(state, &job, params.expected_plan_version)
-        {
-            return (Err(error), reclaimed);
-        }
-        let items = match self.load_all_items_from_state(state, params.job_id) {
-            Ok(items) => items,
-            Err(error) => return (Err(error), reclaimed),
+        // Fresh-submission gates (lease reclaim, mid-run block, version,
+        // item validation, caller scope) run in `prepare_submission`.
+        let (items, reclaimed) = match self.prepare_submission(state, params, &job) {
+            Ok(prepared) => prepared,
+            Err((error, dirty)) => return (Err(error), dirty),
         };
-        if let Err(error) = validate_decision_items(&items, &params.decisions) {
-            return (Err(error), reclaimed);
-        }
-        // #195: a co-owner may decide only items inside its granted scope.
-        if let Err(error) = deny_out_of_scope_decisions(state, params, &items) {
-            return (Err(error), true);
-        }
         let outcomes = match apply_submission(state, params, &job, &items) {
             Ok(outcomes) => outcomes,
             Err(error) => return (Err(error), reclaimed),
         };
         let result = finish_submission(state, params, &job, outcomes);
         (Ok(result), true)
+    }
+
+    /// Validate a fresh submission and load its items: reclaim expired
+    /// leases, block mid-run mutation, require the current completed
+    /// version, validate the decided items, and enforce the caller
+    /// scope. On error, the dirty flag matches the locked contract
+    /// (lease reclaim, or the scope-denial audit, already mutated state).
+    fn prepare_submission(
+        &self,
+        state: &mut JobsState,
+        params: &SubmitDecisionsParams<'_>,
+        job: &StoredJob,
+    ) -> Result<(Vec<StoredReportItem>, bool), (JobError, bool)> {
+        // #195: an expired execution lease no longer blocks mutation.
+        let reclaimed = super::coordination::reclaim_expired_leases(
+            state,
+            super::coordination::LeaseContest {
+                now: params.now_unix_secs,
+                contender_pairing: params.pairing_id,
+            },
+        );
+        // Mid-run mutation block: a fresh submission must not land while
+        // an execution is in flight (replays above mutate nothing).
+        if let Err(error) = ensure_no_execution_in_progress(state) {
+            return Err((error, reclaimed));
+        }
+        if let Err(error) =
+            require_completed_current_version(state, job, params.expected_plan_version)
+        {
+            return Err((error, reclaimed));
+        }
+        let items = self
+            .load_all_items_from_state(state, params.job_id)
+            .map_err(|error| (error, reclaimed))?;
+        if let Err(error) = validate_decision_items(&items, &params.decisions) {
+            return Err((error, reclaimed));
+        }
+        // #195: a co-owner may decide only items inside its granted scope.
+        if let Err(error) = deny_out_of_scope_decisions(state, params, &items) {
+            return Err((error, true));
+        }
+        Ok((items, reclaimed))
     }
 
     /// Claim one execution of a plan (idempotent): a recorded completed
@@ -1294,19 +1344,25 @@ impl JobStore {
     fn lease_block(
         &self,
         state: &mut JobsState,
-        params: &ClaimExecutionParams<'_>,
-        job: &StoredJob,
-        owner: &str,
-        contender: &str,
+        query: LeaseBlockQuery<'_, '_>,
     ) -> Result<Option<JobError>, JobError> {
-        let candidate_items = self.load_all_items_from_state(state, params.job_id)?;
-        let Some((lease, owner_kind)) = self.blocking_lease(
-            state,
+        let LeaseBlockQuery {
+            params,
             job,
-            &candidate_items,
-            params.now_unix_secs,
+            owner,
             contender,
-        ) else {
+        } = query;
+        let candidate_items = self.load_all_items_from_state(state, params.job_id)?;
+        let blocking = self.blocking_lease(
+            state,
+            super::coordination::LeaseQuery {
+                candidate: job,
+                candidate_items: &candidate_items,
+                now: params.now_unix_secs,
+                contender_pairing: contender,
+            },
+        )?;
+        let Some((lease, owner_kind)) = blocking else {
             return Ok(None);
         };
         if lease.scope == super::coordination::LeaseScope::Plan {
@@ -1327,9 +1383,11 @@ impl JobStore {
             let denied = params.pairing_id.is_some_and(|pairing| {
                 super::coordination::record_denial(
                     state,
-                    params.job_id,
-                    pairing,
-                    params.now_unix_secs,
+                    super::coordination::DenialQuery {
+                        job_id: params.job_id,
+                        pairing_id: pairing,
+                        now: params.now_unix_secs,
+                    },
                 )
             });
             return (Err(JobError::NotFound), denied);
@@ -1342,8 +1400,13 @@ impl JobStore {
         }
         // #195: reclaim expired leases before any live-lease check.
         let contender = params.pairing_id.unwrap_or(&owner);
-        let reclaimed =
-            super::coordination::reclaim_expired_leases(state, params.now_unix_secs, contender);
+        let reclaimed = super::coordination::reclaim_expired_leases(
+            state,
+            super::coordination::LeaseContest {
+                now: params.now_unix_secs,
+                contender_pairing: contender,
+            },
+        );
         // Round-13 (#4): the version check precedes the settings gate
         // for a FRESH request, so a stale caller learns the current
         // version (and can re-read/resubmit) even while settings are
@@ -1366,7 +1429,15 @@ impl JobStore {
         // #195: generalized lease — another plan's live lease over the
         // same item, repository (project), or worktree (target root)
         // blocks this claim deterministically.
-        match self.lease_block(state, params, &job, &owner, contender) {
+        match self.lease_block(
+            state,
+            LeaseBlockQuery {
+                params,
+                job: &job,
+                owner: &owner,
+                contender,
+            },
+        ) {
             Ok(Some(error)) => return (Err(error), true),
             Ok(None) => {}
             Err(error) => return (Err(error), reclaimed),

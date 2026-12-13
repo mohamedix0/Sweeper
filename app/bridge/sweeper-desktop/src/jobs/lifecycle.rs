@@ -131,6 +131,92 @@ fn abandon_in_progress_executions(state: &mut JobsState) -> bool {
     dirty
 }
 
+/// Snapshot the handles whose terminal outcomes are retained in memory
+/// after a failed durable write (read inside the locked section).
+fn retained_job_handles(store: &JobStore) -> std::collections::HashSet<String> {
+    store
+        .pending_terminals
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .cloned()
+        .collect()
+}
+
+/// The profile's scope labels as owned strings.
+fn profile_scope_labels(profile: &super::profile::ScanProfile) -> Vec<String> {
+    profile
+        .scope_labels
+        .iter()
+        .map(|label| label.to_string())
+        .collect()
+}
+
+/// Admit the caller as co-owner of a coalesced job (or return it unchanged
+/// for the owning principal): result and dirty flag match the caller's
+/// transaction contract.
+fn admit_co_owner(
+    state: &mut JobsState,
+    params: &CreateJobParams,
+    mut existing: StoredJob,
+) -> (Result<(StoredJob, bool), JobError>, bool) {
+    if existing.pairing_id == params.pairing_id {
+        return (Ok((existing, true)), false);
+    }
+    if !existing.shared_pairings.contains(&params.pairing_id) {
+        existing.shared_pairings.push(params.pairing_id.clone());
+    }
+    existing.updated_at_unix_secs = params.now_unix_secs;
+    super::audit::record_event(
+        state,
+        super::audit::AuditEventInput {
+            now: params.now_unix_secs,
+            event: "scan_job_coalesced",
+            job_id: &existing.job_id.clone(),
+            pairing_id: &params.pairing_id,
+            item_id: None,
+            outcome: Some("coalesced"),
+        },
+    );
+    let index = state
+        .jobs
+        .iter()
+        .position(|job| job.job_id == existing.job_id)
+        .expect("coalesce candidate present");
+    state.jobs[index] = existing.clone();
+    (Ok((existing, true)), true)
+}
+
+/// The fresh queued job record for one create request.
+fn fresh_stored_job(
+    state: &JobsState,
+    params: &CreateJobParams,
+    job_id: &str,
+    profile_name: String,
+) -> StoredJob {
+    StoredJob {
+        job_id: job_id.to_string(),
+        pairing_id: params.pairing_id.clone(),
+        principal_name: params.principal_name.clone(),
+        profile: profile_name,
+        status: JobStatus::Queued,
+        created_at_unix_secs: params.now_unix_secs,
+        updated_at_unix_secs: params.now_unix_secs,
+        progress: JobProgress::default(),
+        cancel_requested: false,
+        includes_c_scan: params.profile.includes_c_scan,
+        scope_labels: profile_scope_labels(&params.profile),
+        shared_pairings: Vec::new(),
+        project_labels: super::coordination::grants_for(state, &params.pairing_id).granted_projects,
+        config_fingerprint: params.fingerprint.clone(),
+        failure_reason: None,
+        categories: Vec::new(),
+        total_item_count: 0,
+        total_skipped_count: 0,
+        total_size_bytes: 0,
+    }
+}
+
 impl JobStore {
     /// Create a job, or return the equivalent active job (same principal,
     /// profile, and configuration fingerprint) with `deduped == true`. A
@@ -167,85 +253,27 @@ impl JobStore {
                 // dedupe decides against the same instant as the persisted
                 // records (a retain landing after an outside snapshot
                 // could otherwise resurrect the dead handle).
-                let retained: std::collections::HashSet<String> = self
-                    .pending_terminals
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .keys()
-                    .cloned()
-                    .collect();
+                let retained = retained_job_handles(self);
                 // #195: coalescing is keyed by (scope labels, profile,
                 // configuration fingerprint) across principals whose
                 // granted scope covers the active job; the candidate is
                 // deterministic (oldest, then smallest handle) and a
                 // cross-principal hit admits the caller as co-owner.
-                let scope_labels: Vec<String> = params
-                    .profile
-                    .scope_labels
-                    .iter()
-                    .map(|label| label.to_string())
-                    .collect();
-                if let Some(mut existing) = self.coalesce_candidate(
+                let scope_labels = profile_scope_labels(&params.profile);
+                let candidate = self.coalesce_candidate(
                     state,
-                    &params.pairing_id,
-                    &profile_name,
-                    &scope_labels,
-                    &params.fingerprint,
-                    &retained,
-                ) {
-                    if existing.pairing_id == params.pairing_id {
-                        return (Ok((existing, true)), false);
-                    }
-                    if !existing.shared_pairings.contains(&params.pairing_id) {
-                        existing.shared_pairings.push(params.pairing_id.clone());
-                    }
-                    existing.updated_at_unix_secs = params.now_unix_secs;
-                    super::audit::record_event(
-                        state,
-                        super::audit::AuditEventInput {
-                            now: params.now_unix_secs,
-                            event: "scan_job_coalesced",
-                            job_id: &existing.job_id.clone(),
-                            pairing_id: &params.pairing_id,
-                            item_id: None,
-                            outcome: Some("coalesced"),
-                        },
-                    );
-                    let index = state
-                        .jobs
-                        .iter()
-                        .position(|job| job.job_id == existing.job_id)
-                        .expect("coalesce candidate present");
-                    state.jobs[index] = existing.clone();
-                    return (Ok((existing, true)), true);
+                    super::coordination::CoalesceQuery {
+                        caller_pairing: &params.pairing_id,
+                        profile_name: &profile_name,
+                        scope_labels: &scope_labels,
+                        fingerprint: &params.fingerprint,
+                        retained: &retained,
+                    },
+                );
+                if let Some(existing) = candidate {
+                    return admit_co_owner(state, &params, existing);
                 }
-                let job = StoredJob {
-                    job_id: job_id.clone(),
-                    pairing_id: params.pairing_id.clone(),
-                    principal_name: params.principal_name.clone(),
-                    profile: profile_name,
-                    status: JobStatus::Queued,
-                    created_at_unix_secs: params.now_unix_secs,
-                    updated_at_unix_secs: params.now_unix_secs,
-                    progress: JobProgress::default(),
-                    cancel_requested: false,
-                    includes_c_scan: params.profile.includes_c_scan,
-                    scope_labels: params
-                        .profile
-                        .scope_labels
-                        .iter()
-                        .map(|label| label.to_string())
-                        .collect(),
-                    shared_pairings: Vec::new(),
-                    project_labels: super::coordination::grants_for(state, &params.pairing_id)
-                        .granted_projects,
-                    config_fingerprint: params.fingerprint.clone(),
-                    failure_reason: None,
-                    categories: Vec::new(),
-                    total_item_count: 0,
-                    total_skipped_count: 0,
-                    total_size_bytes: 0,
-                };
+                let job = fresh_stored_job(state, &params, &job_id, profile_name);
                 record(state, params.now_unix_secs, "scan_job_started", &job);
                 state.jobs.push(job.clone());
                 (Ok((job, false)), true)

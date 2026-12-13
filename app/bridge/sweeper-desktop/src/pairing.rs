@@ -131,6 +131,19 @@ pub struct AuthenticatedPrincipal {
     pub granted_projects: Vec<String>,
 }
 
+/// Parameters for replacing one pairing's granted root/project labels.
+#[derive(Debug, Clone, Copy)]
+pub struct SetGrantsParams<'a> {
+    /// Pairing whose grants are replaced.
+    pub pairing_id: &'a str,
+    /// Replacement granted root labels (normalized before storing).
+    pub granted_roots: &'a [String],
+    /// Replacement granted project labels (normalized before storing).
+    pub granted_projects: &'a [String],
+    /// Audit timestamp (unix seconds).
+    pub now: u64,
+}
+
 /// Errors from pairing operations. Messages are human-safe categories only:
 /// they never embed secrets, hashes, or filesystem paths.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -356,13 +369,13 @@ impl PairingStore {
     /// normalized (trimmed, lowercased, deduped, sorted); an empty list
     /// keeps the legacy unrestricted-by-label meaning. Written by GUI
     /// commands; the daemon only reads the result via authentication.
-    pub fn set_grants(
-        &self,
-        pairing_id: &str,
-        granted_roots: &[String],
-        granted_projects: &[String],
-        now: u64,
-    ) -> Result<(), PairingError> {
+    pub fn set_grants(&self, params: SetGrantsParams<'_>) -> Result<(), PairingError> {
+        let SetGrantsParams {
+            pairing_id,
+            granted_roots,
+            granted_projects,
+            now,
+        } = params;
         let roots = normalize_grant_labels(granted_roots);
         let projects = normalize_grant_labels(granted_projects);
         self.with_locked_state(true, None, |state| {
@@ -1180,12 +1193,12 @@ mod tests {
             "legacy default is unrestricted"
         );
         store
-            .set_grants(
-                &summary.pairing_id,
-                &[" Full ".to_string(), "USER-TEMP".to_string()],
-                &["Proj-X".to_string()],
-                1_200,
-            )
+            .set_grants(SetGrantsParams {
+                pairing_id: &summary.pairing_id,
+                granted_roots: &[" Full ".to_string(), "USER-TEMP".to_string()],
+                granted_projects: &["Proj-X".to_string()],
+                now: 1_200,
+            })
             .expect("set grants");
         let authenticated = store
             .authenticate(&redeemed.credential, None)
@@ -1194,7 +1207,12 @@ mod tests {
         assert_eq!(authenticated.granted_projects, vec!["proj-x"]);
         assert_eq!(
             store
-                .set_grants("no-such-pairing", &["full".to_string()], &[], 1_300)
+                .set_grants(SetGrantsParams {
+                    pairing_id: "no-such-pairing",
+                    granted_roots: &["full".to_string()],
+                    granted_projects: &[],
+                    now: 1_300,
+                })
                 .err(),
             Some(PairingError::NotFound)
         );

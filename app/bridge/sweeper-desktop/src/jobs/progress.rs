@@ -137,7 +137,14 @@ impl JobStore {
                 let Some(job) = find_mut_owned(state, job_id, pairing_id) else {
                     // #195: denied handles are audited (still just NotFound).
                     let denied = pairing_id.is_some_and(|pairing| {
-                        super::coordination::record_denial(state, job_id, pairing, now)
+                        super::coordination::record_denial(
+                            state,
+                            super::coordination::DenialQuery {
+                                job_id,
+                                pairing_id: pairing,
+                                now,
+                            },
+                        )
                     });
                     return (Err(JobError::NotFound), denied);
                 };
