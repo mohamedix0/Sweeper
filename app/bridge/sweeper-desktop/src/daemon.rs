@@ -26,6 +26,7 @@ mod mcp;
 mod server;
 mod service;
 mod settings_provider;
+mod stdio_bridge;
 mod target_roots;
 mod worker;
 
@@ -36,9 +37,49 @@ pub use service::{
     ExecutePlanRequest, JobComponents, JobStartError, ScanReportPageRequest, ScanRunner,
     SettingsProvider, SubmitDecisionsRequest, SystemAnchorProvider, ThreadSpawner,
 };
+pub use stdio_bridge::{run_stdio_bridge, BridgeConfig};
 
-/// The single MCP protocol revision the tracer negotiates.
+/// MCP protocol revisions the daemon negotiates (#200): hosts on any of
+/// these revisions (2024-11-05, 2025-03-26, 2025-11-25) share the same
+/// tool surface and durable job store; results are shaped per revision
+/// (see `mcp::tool_result_for`).
+pub const SUPPORTED_PROTOCOL_VERSIONS: [&str; 3] = ["2024-11-05", "2025-03-26", "2025-11-25"];
+/// The latest MCP protocol revision: answered when an `initialize`
+/// request asks for an unsupported (or no) revision, per MCP negotiation
+/// rules.
 pub const SUPPORTED_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// The supported revision equal to `requested`, when there is one.
+pub(crate) fn supported_protocol_version(requested: Option<&str>) -> Option<&'static str> {
+    requested.and_then(|value| {
+        SUPPORTED_PROTOCOL_VERSIONS
+            .iter()
+            .copied()
+            .find(|supported| *supported == value)
+    })
+}
+
+/// The revision a request is answered with: the supported header
+/// revision when present. An `initialize` with no supported header
+/// revision falls back to the latest supported revision (its
+/// `protocolVersion` parameter then negotiates as before); any other
+/// headerless request takes the MCP backwards-compatibility assumption
+/// `2025-03-26`, since this stateless transport tracks no session to
+/// stick to. A present-but-unsupported header never reaches here: the
+/// HTTP layer rejects it with 400 before dispatch.
+pub(crate) fn protocol_version_for_request(
+    requested: Option<&str>,
+    is_initialize: bool,
+) -> &'static str {
+    if let Some(version) = supported_protocol_version(requested) {
+        return version;
+    }
+    if is_initialize {
+        SUPPORTED_PROTOCOL_VERSION
+    } else {
+        "2025-03-26"
+    }
+}
 /// MCP tool name for the tracer status operation.
 pub const STATUS_TOOL: &str = "sweeper_status";
 /// MCP tool name to start an authorized cleanup profile scan (#193).

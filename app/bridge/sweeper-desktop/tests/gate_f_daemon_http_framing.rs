@@ -14,6 +14,13 @@ fn chunked_initialize_and_redeem_requests_are_decoded() {
     let fx = make_fixture();
     let created =
         commands_impl::create_pairing(&fx.state, "Chunked Host".to_string()).expect("create");
+    // A second pairing supplies the credential initialize now requires
+    // (#200), leaving the first code for the chunked redeem below.
+    let auth_created =
+        commands_impl::create_pairing(&fx.state, "Chunked Auth".to_string()).expect("create auth");
+    let (status, redeemed) = redeem_code(fx.addr, &auth_created.code);
+    assert_eq!(status, 200, "auth redeem body: {redeemed}");
+    let credential = redeemed["credential"].as_str().expect("credential");
 
     let init_body = serde_json::json!({
         "jsonrpc": "2.0", "id": 1, "method": "initialize",
@@ -21,8 +28,8 @@ fn chunked_initialize_and_redeem_requests_are_decoded() {
     })
     .to_string();
     let init_request = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\
-         Connection: close\r\n\r\n{}",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {credential}\r\n\
+         Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n{}",
         chunked_body(&init_body, 10)
     );
     let (status, raw) = http_raw_request(fx.addr, init_request.as_bytes(), false);

@@ -6,9 +6,14 @@
 //! `sweeper_execute_plan`, `sweeper_get_effective_permissions`) — the
 //! status operation plus the durable profile-scan job operations and the
 //! #194 decision/execution operations over the shared job store. There is
-//! intentionally no MCP write operation for the trust policy. Authorization
-//! is delegated to [`super::service::DaemonService::authenticate`];
-//! client self-descriptions (`clientInfo`) are never consulted.
+//! intentionally no MCP write operation for the trust policy. Since
+//! #200 every MCP request (initialize, ping, tools/list, notifications,
+//! and tool calls alike) is authenticated once at this seam via
+//! [`super::service::DaemonService::authenticate`]; client
+//! self-descriptions (`clientInfo`) are never consulted. Protocol
+//! revisions 2024-11-05, 2025-03-26, and 2025-11-25 share this surface;
+//! tool results are shaped per revision (`structuredContent` only from
+//! 2025-03-26 onward).
 
 use std::time::Instant;
 
@@ -23,15 +28,17 @@ use super::service::{
     SubmitDecisionsRequest,
 };
 use super::{
-    CANCEL_JOB_TOOL, EFFECTIVE_PERMISSIONS_TOOL, EXECUTE_PLAN_TOOL, GET_JOB_TOOL, GET_REPORT_TOOL,
-    KNOWN_TOOLS, START_SCAN_TOOL, STATUS_TOOL, SUBMIT_DECISIONS_TOOL, SUPPORTED_PROTOCOL_VERSION,
+    supported_protocol_version, CANCEL_JOB_TOOL, EFFECTIVE_PERMISSIONS_TOOL, EXECUTE_PLAN_TOOL,
+    GET_JOB_TOOL, GET_REPORT_TOOL, KNOWN_TOOLS, START_SCAN_TOOL, STATUS_TOOL,
+    SUBMIT_DECISIONS_TOOL,
 };
 
 struct StatusToolCall<'a> {
     request: &'a Value,
-    authorization: Option<&'a str>,
+    principal: AuthenticatedPrincipal,
     id: &'a Value,
     lock_deadline: Instant,
+    protocol_version: &'static str,
 }
 
 /// The shared `job_id` + `plan_version` + `idempotency_key` argument
@@ -42,12 +49,94 @@ struct PlanCallArguments<'a> {
     idempotency_key: &'a str,
 }
 
+/// Per-request transport context for [`DaemonService::handle_mcp`]: the
+/// bearer credential presented for this request, the protocol revision
+/// negotiated from the transport headers, and the connection lock
+/// deadline. Bundled so the seam stays a two-argument call.
+pub(crate) struct McpRequestContext<'a> {
+    pub authorization: Option<&'a str>,
+    pub protocol_version: &'static str,
+    pub lock_deadline: Instant,
+}
+
 impl<C: Clock> DaemonService<C> {
     pub(crate) fn handle_mcp(
         &self,
         request: &Value,
-        authorization: Option<&str>,
-        lock_deadline: Instant,
+        context: McpRequestContext<'_>,
+    ) -> (u16, Value) {
+        // JSON-RPC batches are a 2025-03-26 feature (batching was removed
+        // from later MCP revisions): only that revision's arrays are
+        // dispatched element-wise; other arrays keep single-message
+        // handling exactly as before.
+        if request.is_array() && context.protocol_version == "2025-03-26" {
+            return self.handle_batch(request, &context);
+        }
+        self.handle_single(request, &context)
+    }
+
+    fn handle_single(&self, request: &Value, context: &McpRequestContext<'_>) -> (u16, Value) {
+        let id = request.get("id").cloned().unwrap_or(Value::Null);
+        // Every MCP request is authenticated before any dispatch (#200):
+        // initialize, ping, tools/list, notifications, and every tool
+        // call alike. The one authentication at this seam resolves the
+        // principal once and passes it down; client self-descriptions
+        // (`clientInfo`) are never consulted.
+        let principal = match self.authenticate(context.authorization, context.lock_deadline) {
+            Ok(principal) => principal,
+            Err(error) => return authentication_failure(request, &id, error),
+        };
+        self.dispatch_message(request, &principal, context)
+    }
+
+    /// Dispatch a 2025-03-26 JSON-RPC batch: authenticate once for the
+    /// whole batch, answer each request element in order, omit
+    /// notification elements, and map invalid elements to per-element
+    /// errors. An empty batch is one `-32600` error; a batch of only
+    /// notifications is the empty 202.
+    fn handle_batch(&self, request: &Value, context: &McpRequestContext<'_>) -> (u16, Value) {
+        let principal = match self.authenticate(context.authorization, context.lock_deadline) {
+            Ok(principal) => principal,
+            Err(error) => return authentication_failure(request, &Value::Null, error),
+        };
+        let items = request.as_array().expect("batch array");
+        if items.is_empty() {
+            return jsonrpc_error(&Value::Null, -32600, "invalid request");
+        }
+        let responses: Vec<Value> = items
+            .iter()
+            .filter_map(|item| self.batch_element_response(item, &principal, context))
+            .collect();
+        if responses.is_empty() {
+            return (202, Value::Null);
+        }
+        (200, Value::Array(responses))
+    }
+
+    fn batch_element_response(
+        &self,
+        item: &Value,
+        principal: &AuthenticatedPrincipal,
+        context: &McpRequestContext<'_>,
+    ) -> Option<Value> {
+        // Envelope validation precedes notification classification and
+        // dispatch: a malformed member is always a per-element `-32600`,
+        // never silently omitted as a notification or routed to a tool.
+        // The single-message path keeps its pre-existing semantics.
+        if let Some(error) = batch_envelope_error(item) {
+            return Some(error);
+        }
+        if is_idless_notification(item) {
+            return None;
+        }
+        Some(self.dispatch_message(item, principal, context).1)
+    }
+
+    fn dispatch_message(
+        &self,
+        request: &Value,
+        principal: &AuthenticatedPrincipal,
+        context: &McpRequestContext<'_>,
     ) -> (u16, Value) {
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let method = request.get("method").and_then(Value::as_str).unwrap_or("");
@@ -56,11 +145,11 @@ impl<C: Clock> DaemonService<C> {
         // with an empty 202 before request dispatch. The tracer handles
         // requests synchronously, so `notifications/cancelled` needs no
         // bookkeeping and is accepted like `notifications/initialized`.
-        if request.get("id").is_none() && method.starts_with("notifications/") {
+        if is_idless_notification(request) {
             return (202, Value::Null);
         }
         match method {
-            "initialize" => jsonrpc_ok(&id, initialize_result()),
+            "initialize" => jsonrpc_ok(&id, initialize_result(request, context.protocol_version)),
             // An id-bearing `notifications/initialized` is a request, not a
             // notification (handled above): it falls through to the
             // method-not-found arm below, echoing the request id. Only the
@@ -69,9 +158,10 @@ impl<C: Clock> DaemonService<C> {
             "tools/list" => jsonrpc_ok(&id, tools_list_result()),
             "tools/call" => self.dispatch_tool_call(StatusToolCall {
                 request,
-                authorization,
+                principal: principal.clone(),
                 id: &id,
-                lock_deadline,
+                lock_deadline: context.lock_deadline,
+                protocol_version: context.protocol_version,
             }),
             _ => jsonrpc_error(&id, -32601, "method not found"),
         }
@@ -112,20 +202,6 @@ impl<C: Clock> DaemonService<C> {
         }
     }
 
-    /// Authenticate a tool call, mapping failures to the shared JSON-RPC
-    /// auth shapes (401 for a missing/bad credential, 500 for a store
-    /// failure, never any detail).
-    fn authenticate_tool(
-        &self,
-        call: &StatusToolCall<'_>,
-    ) -> Result<AuthenticatedPrincipal, (u16, Value)> {
-        match self.authenticate(call.authorization, call.lock_deadline) {
-            Ok(principal) => Ok(principal),
-            Err((500, _)) => Err(internal_error_body(call.id.clone())),
-            Err((status, _)) => Err((status, unauthorized_body(call.id.clone()))),
-        }
-    }
-
     fn require_scope(
         principal: &AuthenticatedPrincipal,
         scope: &str,
@@ -140,30 +216,28 @@ impl<C: Clock> DaemonService<C> {
         }
     }
 
-    /// Authenticate a tool call and require one scope, mapping failures
-    /// to the shared JSON-RPC auth shapes.
-    fn authenticate_with_scope(
-        &self,
-        call: &StatusToolCall<'_>,
+    /// Require one scope on the already-authenticated principal of a tool
+    /// call (authentication happened once at the `handle_mcp` seam).
+    fn scoped_principal<'a>(
+        call: &'a StatusToolCall<'_>,
         scope: &str,
-    ) -> Result<AuthenticatedPrincipal, (u16, Value)> {
-        let principal = self.authenticate_tool(call)?;
-        Self::require_scope(&principal, scope, call.id)?;
-        Ok(principal)
+    ) -> Result<&'a AuthenticatedPrincipal, (u16, Value)> {
+        Self::require_scope(&call.principal, scope, call.id)?;
+        Ok(&call.principal)
     }
 
     fn call_status_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
-        match self.authenticate_with_scope(&call, "status") {
-            Ok(principal) => jsonrpc_ok(call.id, self.status_tool_result(&principal)),
+        match Self::scoped_principal(&call, "status") {
+            Ok(principal) => jsonrpc_ok(
+                call.id,
+                self.status_tool_result(principal, call.protocol_version),
+            ),
             Err(error) => error,
         }
     }
 
     fn call_start_scan_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
-        let principal = match self.authenticate_tool(&call) {
-            Ok(principal) => principal,
-            Err(error) => return error,
-        };
+        let principal = &call.principal;
         let arguments = tool_arguments(call.request);
         // A host names a profile, never a path: the argument object may
         // contain ONLY the supported `profile` key. Any other key — a
@@ -177,10 +251,13 @@ impl<C: Clock> DaemonService<C> {
             .get("profile")
             .and_then(Value::as_str)
             .unwrap_or("");
-        match self.start_profile_scan(&principal, profile, call.lock_deadline) {
+        match self.start_profile_scan(principal, profile, call.lock_deadline) {
             Ok(started) => jsonrpc_ok(
                 call.id,
-                tool_result(job_json(&started.job, started.deduped)),
+                tool_result_for(
+                    call.protocol_version,
+                    job_json(&started.job, started.deduped),
+                ),
             ),
             Err(JobStartError::InvalidProfile) => jsonrpc_error(call.id, -32602, "invalid profile"),
             Err(JobStartError::InsufficientScope) => insufficient_scope_body(call.id.clone()),
@@ -201,10 +278,7 @@ impl<C: Clock> DaemonService<C> {
     }
 
     fn call_get_report_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
-        let principal = match self.authenticate_tool(&call) {
-            Ok(principal) => principal,
-            Err(error) => return error,
-        };
+        let principal = &call.principal;
         let arguments = tool_arguments(call.request);
         let Some(job_id) = job_id_argument(&arguments) else {
             return jsonrpc_error(call.id, -32602, "invalid job_id");
@@ -214,21 +288,21 @@ impl<C: Clock> DaemonService<C> {
             Err(message) => return jsonrpc_error(call.id, -32602, message),
         };
         match self.scan_report_page(ScanReportPageRequest {
-            principal: &principal,
+            principal,
             job_id,
             limit,
             offset,
             lock_deadline: call.lock_deadline,
         }) {
-            Ok(page) => jsonrpc_ok(call.id, tool_result(page)),
+            Ok(page) => jsonrpc_ok(call.id, tool_result_for(call.protocol_version, page)),
             Err(error) => job_error_response(call.id, error),
         }
     }
 
     fn call_permissions_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
-        match self.authenticate_with_scope(&call, "status") {
-            Ok(principal) => match self.effective_permissions(&principal) {
-                Ok(payload) => jsonrpc_ok(call.id, tool_result(payload)),
+        match Self::scoped_principal(&call, "status") {
+            Ok(principal) => match self.effective_permissions(principal) {
+                Ok(payload) => jsonrpc_ok(call.id, tool_result_for(call.protocol_version, payload)),
                 Err(_) => internal_error_body(call.id.clone()),
             },
             Err(error) => error,
@@ -236,10 +310,7 @@ impl<C: Clock> DaemonService<C> {
     }
 
     fn call_submit_decisions_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
-        let principal = match self.authenticate_tool(&call) {
-            Ok(principal) => principal,
-            Err(error) => return error,
-        };
+        let principal = &call.principal;
         let arguments = tool_arguments(call.request);
         let parsed = match plan_call_arguments(
             &call,
@@ -254,7 +325,7 @@ impl<C: Clock> DaemonService<C> {
             return jsonrpc_error(call.id, -32602, "invalid decisions");
         };
         match self.submit_decisions(
-            &principal,
+            principal,
             SubmitDecisionsRequest {
                 job_id: parsed.job_id,
                 expected_plan_version: parsed.plan_version,
@@ -263,16 +334,13 @@ impl<C: Clock> DaemonService<C> {
                 lock_deadline: call.lock_deadline,
             },
         ) {
-            Ok(payload) => jsonrpc_ok(call.id, tool_result(payload)),
+            Ok(payload) => jsonrpc_ok(call.id, tool_result_for(call.protocol_version, payload)),
             Err(error) => decision_error_response(call.id, error),
         }
     }
 
     fn call_execute_plan_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
-        let principal = match self.authenticate_tool(&call) {
-            Ok(principal) => principal,
-            Err(error) => return error,
-        };
+        let principal = &call.principal;
         let arguments = tool_arguments(call.request);
         let parsed = match plan_call_arguments(
             &call,
@@ -284,7 +352,7 @@ impl<C: Clock> DaemonService<C> {
             Err(error) => return error,
         };
         match self.execute_plan(
-            &principal,
+            principal,
             ExecutePlanRequest {
                 job_id: parsed.job_id,
                 expected_plan_version: parsed.plan_version,
@@ -292,7 +360,7 @@ impl<C: Clock> DaemonService<C> {
                 lock_deadline: call.lock_deadline,
             },
         ) {
-            Ok(payload) => jsonrpc_ok(call.id, tool_result(payload)),
+            Ok(payload) => jsonrpc_ok(call.id, tool_result_for(call.protocol_version, payload)),
             Err(error) => execute_error_response(call.id, error),
         }
     }
@@ -303,28 +371,83 @@ impl<C: Clock> DaemonService<C> {
     where
         F: FnOnce(&Self, &AuthenticatedPrincipal, &str, Instant) -> Result<Value, JobError>,
     {
-        let principal = match self.authenticate_tool(&call) {
-            Ok(principal) => principal,
-            Err(error) => return error,
-        };
+        let principal = &call.principal;
         let arguments = tool_arguments(call.request);
         let Some(job_id) = job_id_argument(&arguments) else {
             return jsonrpc_error(call.id, -32602, "invalid job_id");
         };
-        match operation(self, &principal, job_id, call.lock_deadline) {
-            Ok(payload) => jsonrpc_ok(call.id, tool_result(payload)),
+        match operation(self, principal, job_id, call.lock_deadline) {
+            Ok(payload) => jsonrpc_ok(call.id, tool_result_for(call.protocol_version, payload)),
             Err(error) => job_error_response(call.id, error),
         }
     }
 
-    fn status_tool_result(&self, principal: &AuthenticatedPrincipal) -> Value {
-        tool_result(self.call_status(principal))
+    fn status_tool_result(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        protocol_version: &'static str,
+    ) -> Value {
+        tool_result_for(
+            protocol_version,
+            self.call_status_for_protocol(principal, protocol_version),
+        )
     }
 }
 
-fn initialize_result() -> Value {
+/// Validate one batch member's JSON-RPC envelope: an object with
+/// `jsonrpc` exactly `"2.0"`, a string `method`, and — when an `id` member
+/// is present — a correlatable id (string or integer, the codebase's
+/// `valid_request_id` rule). Returns the per-element `-32600` body for an
+/// invalid envelope, echoing the id only when it is validly extractable.
+fn batch_envelope_error(item: &Value) -> Option<Value> {
+    let echo = if valid_request_id(item) {
+        item.get("id").cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let valid = item.is_object()
+        && item.get("jsonrpc").and_then(Value::as_str) == Some("2.0")
+        && item.get("method").and_then(Value::as_str).is_some()
+        && (item.get("id").is_none() || valid_request_id(item));
+    (!valid).then(|| jsonrpc_error(&echo, -32600, "invalid request").1)
+}
+
+/// Whether the message is an MCP notification: no `id` member and a
+/// `notifications/*` method. Id-bearing notification methods are
+/// requests, not notifications, and are dispatched as such.
+fn is_idless_notification(request: &Value) -> bool {
+    request.get("id").is_none()
+        && request
+            .get("method")
+            .and_then(Value::as_str)
+            .is_some_and(|method| method.starts_with("notifications/"))
+}
+
+/// Map a failed seam authentication to its deterministic shape: an
+/// id-bearing request gets the JSON-RPC auth body (401
+/// `authentication required`, or the fixed 500 internal error for a
+/// store failure); an id-less notification has no id to echo, so the
+/// transport-level error body is returned unchanged.
+fn authentication_failure(request: &Value, id: &Value, error: (u16, Value)) -> (u16, Value) {
+    if request.get("id").is_none() {
+        return error;
+    }
+    match error.0 {
+        500 => internal_error_body(id.clone()),
+        status => (status, unauthorized_body(id.clone())),
+    }
+}
+
+/// The revision an `initialize` request negotiates: its requested
+/// `protocolVersion` when supported, else the header-negotiated fallback
+/// (itself the latest supported revision when no header was sent).
+fn initialize_result(request: &Value, fallback: &'static str) -> Value {
+    let requested = request
+        .pointer("/params/protocolVersion")
+        .and_then(Value::as_str);
+    let version = supported_protocol_version(requested).unwrap_or(fallback);
     json!({
-        "protocolVersion": SUPPORTED_PROTOCOL_VERSION,
+        "protocolVersion": version,
         "capabilities": { "tools": {} },
         "serverInfo": { "name": "sweeper-daemon", "version": "0.1.0" },
     })
@@ -672,7 +795,15 @@ fn internal_error_body(id: Value) -> (u16, Value) {
     error_response_body(id, 500, -32603, "internal error")
 }
 
-fn tool_result(structured: Value) -> Value {
+fn tool_result_for(protocol_version: &str, structured: Value) -> Value {
+    // `structuredContent` arrived in MCP 2025-03-26; a 2024-11-05 host
+    // receives the same payload as text content only.
+    if protocol_version == "2024-11-05" {
+        return json!({
+            "content": [{ "type": "text", "text": structured.to_string() }],
+            "isError": false,
+        });
+    }
     json!({
         "content": [{ "type": "text", "text": structured.to_string() }],
         "structuredContent": structured,
@@ -683,7 +814,7 @@ fn tool_result(structured: Value) -> Value {
 /// Whether the request envelope carries a correlatable JSON-RPC id: present
 /// and either a string or an integer (negative integers included; unsigned
 /// values beyond `i64` still count as integers).
-fn valid_request_id(request: &Value) -> bool {
+pub(crate) fn valid_request_id(request: &Value) -> bool {
     match request.get("id") {
         Some(Value::String(_)) => true,
         Some(id) => id.as_i64().is_some() || id.as_u64().is_some(),
@@ -713,6 +844,62 @@ fn unauthorized_body(id: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_result_shape_varies_by_protocol_revision() {
+        let legacy = tool_result_for("2024-11-05", json!({ "ok": true }));
+        assert!(
+            legacy.get("structuredContent").is_none(),
+            "2024-11-05: {legacy}"
+        );
+        assert_eq!(legacy["content"][0]["text"], "{\"ok\":true}");
+        for revision in ["2025-03-26", "2025-11-25"] {
+            let modern = tool_result_for(revision, json!({ "ok": true }));
+            assert_eq!(
+                modern["structuredContent"],
+                json!({ "ok": true }),
+                "{revision}"
+            );
+            assert_eq!(modern["content"][0]["text"], "{\"ok\":true}");
+        }
+    }
+
+    #[test]
+    fn initialize_negotiates_supported_revision_else_fallback() {
+        for revision in ["2024-11-05", "2025-03-26", "2025-11-25"] {
+            let request = json!({ "params": { "protocolVersion": revision } });
+            assert_eq!(
+                initialize_result(&request, "2025-11-25")["protocolVersion"],
+                revision,
+                "supported {revision} must echo"
+            );
+        }
+        let unsupported = json!({ "params": { "protocolVersion": "1999-01-01" } });
+        assert_eq!(
+            initialize_result(&unsupported, "2025-03-26")["protocolVersion"],
+            "2025-03-26",
+            "unsupported falls back to the header-negotiated revision"
+        );
+        assert_eq!(
+            initialize_result(&json!({}), "2025-11-25")["protocolVersion"],
+            "2025-11-25",
+            "absent falls back"
+        );
+    }
+
+    #[test]
+    fn authentication_failure_shape_depends_on_request_id_presence() {
+        let unauthorized = (401, json!({ "error": "authentication required" }));
+        let with_id = json!({ "id": 3 });
+        let (status, body) = authentication_failure(&with_id, &json!(3), unauthorized.clone());
+        assert_eq!(status, 401);
+        assert_eq!(body["error"]["code"], -32001);
+        assert_eq!(body["id"], 3);
+        // Id-less notifications keep the transport-level shape unchanged.
+        let (status, body) = authentication_failure(&json!({}), &Value::Null, unauthorized);
+        assert_eq!(status, 401);
+        assert_eq!(body, json!({ "error": "authentication required" }));
+    }
 
     #[test]
     fn request_id_must_be_present_string_or_integer() {

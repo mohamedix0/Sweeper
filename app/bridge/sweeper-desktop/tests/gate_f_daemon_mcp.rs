@@ -126,18 +126,35 @@ fn redeem_list_host(fx: &Fixture) -> String {
 fn tools_list_returns_status_scan_job_and_decision_tools() {
     let fx = make_fixture();
 
-    // Unauthenticated discovery exposes exactly the status + #193 job tools
-    // plus the #194 decision/execution/permissions tools (no trust write).
-    let body = fetch_tools_list(fx.addr, None, "tools/list");
-    let tools = body["result"]["tools"].as_array().expect("tools array");
-    let names = assert_listed_tool_names(tools, &body);
-    assert_no_dangerous_capability_advertised(tools, &names);
+    // Unauthenticated discovery is rejected (#200: every MCP request is
+    // authenticated, tools/list included).
+    let (status, body) = call_mcp_method(
+        fx.addr,
+        McpRequestParams {
+            credential: None,
+            extra_headers: &[],
+            id: 12,
+            method: "tools/list",
+            params: serde_json::json!({}),
+        },
+    );
+    assert_eq!(
+        status, 401,
+        "unauthenticated tools/list must be 401: {body}"
+    );
+    assert_eq!(
+        body["error"]["code"], -32001,
+        "unauthenticated tools/list: {body}"
+    );
 
-    // Authenticated discovery exposes the same tool surface.
+    // Authenticated discovery exposes exactly the status + #193 job tools
+    // plus the #194 decision/execution/permissions tools (no trust write).
     let credential = redeem_list_host(&fx);
     let body = fetch_tools_list(fx.addr, Some(&credential), "authenticated tools/list");
     let tools = body["result"]["tools"].as_array().expect("tools array");
     assert_eq!(tools.len(), 8, "exactly eight tools may be listed: {body}");
+    let names = assert_listed_tool_names(tools, &body);
+    assert_no_dangerous_capability_advertised(tools, &names);
 }
 
 #[test]
@@ -162,14 +179,16 @@ fn dangerous_and_unknown_tool_names_are_rejected_pre_and_post_auth() {
         "unknown_tool",
     ];
     for tool in dangerous {
-        // Pre-auth: the unknown-tool rejection fires before authentication.
+        // Pre-auth (#200): authentication gates every request before
+        // dispatch, so an unauthenticated call never reaches the
+        // unknown-tool check.
         let (status, body) = call_tool(fx.addr, None, &[], tool);
-        assert_eq!(status, 200, "pre-auth {tool} body: {body}");
+        assert_eq!(status, 401, "pre-auth {tool} body: {body}");
         assert_eq!(
-            body["error"]["code"], -32602,
-            "pre-auth {tool} must be an unknown-tool error: {body}"
+            body["error"]["code"], -32001,
+            "pre-auth {tool} must be an authentication error: {body}"
         );
-        assert_eq!(body["error"]["message"], "unknown tool");
+        assert_eq!(body["error"]["message"], "authentication required");
 
         // Post-auth: a valid credential does not widen the tool surface.
         let (status, body) = call_tool(fx.addr, Some(&credential), &[], tool);
@@ -189,12 +208,23 @@ fn dangerous_and_unknown_tool_names_are_rejected_pre_and_post_auth() {
 #[test]
 fn get_on_mcp_returns_405_with_allow_post() {
     let fx = make_fixture();
+    let credential = redeem_list_host(&fx);
 
+    // Unauthenticated GET /mcp is rejected before the method decision.
     let request = "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
     let raw = http_raw_full_response(fx.addr, request.as_bytes(), false);
     assert!(
+        raw.starts_with("HTTP/1.1 401"),
+        "unauthenticated GET /mcp must be 401: {raw}"
+    );
+
+    let request = format!(
+        "GET /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {credential}\r\nConnection: close\r\n\r\n"
+    );
+    let raw = http_raw_full_response(fx.addr, request.as_bytes(), false);
+    assert!(
         raw.starts_with("HTTP/1.1 405 Method Not Allowed"),
-        "GET /mcp must be 405 (no SSE stream offered): {raw}"
+        "authenticated GET /mcp must be 405 (no SSE stream offered): {raw}"
     );
     assert!(
         raw.contains("\r\nAllow: POST\r\n"),
@@ -209,7 +239,7 @@ fn get_on_mcp_returns_405_with_allow_post() {
         raw.starts_with("HTTP/1.1 404"),
         "GET on an unknown endpoint must stay 404: {raw}"
     );
-    let (status, body) = call_initialize(fx.addr, "2025-11-25");
+    let (status, body) = call_initialize(fx.addr, "2025-11-25", Some(&credential));
     assert_eq!(status, 200, "POST /mcp must still dispatch: {body}");
 }
 
@@ -231,11 +261,29 @@ fn malformed_json_on_mcp_returns_parse_error_not_method_not_found() {
         assert_eq!(body.get("id"), Some(&serde_json::Value::Null));
     }
 
-    // Valid JSON on the existing routing path still reaches method dispatch.
+    // Valid JSON without a credential is authenticated first (#200).
+    let credential = redeem_list_host(&fx);
     let (status, body) = call_mcp_method(
         fx.addr,
         McpRequestParams {
             credential: None,
+            extra_headers: &[],
+            id: 12,
+            method: "no/such-method",
+            params: serde_json::json!({}),
+        },
+    );
+    assert_eq!(status, 401, "unauthenticated unknown method body: {body}");
+    assert_eq!(
+        body["error"]["code"], -32001,
+        "unauthenticated unknown method: {body}"
+    );
+
+    // Valid JSON on the existing routing path still reaches method dispatch.
+    let (status, body) = call_mcp_method(
+        fx.addr,
+        McpRequestParams {
+            credential: Some(&credential),
             extra_headers: &[],
             id: 12,
             method: "no/such-method",
@@ -253,20 +301,33 @@ fn malformed_json_on_mcp_returns_parse_error_not_method_not_found() {
 #[test]
 fn notifications_without_id_return_202_empty() {
     let fx = make_fixture();
+    let credential = redeem_list_host(&fx);
+    let auth = format!("Bearer {credential}");
 
-    // A cancelled notification carries no id: it must be accepted with an
-    // empty 202, never answered with a JSON-RPC error body.
+    // A cancelled notification carries no id: unauthenticated it is
+    // rejected (#200); authenticated it must be accepted with an empty
+    // 202, never answered with a JSON-RPC error body.
     let body = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "notifications/cancelled",
         "params": { "requestId": "req-1" }
     })
     .to_string();
+    let (status, parsed) = http_post(fx.addr, "/mcp", &body, &[]);
+    assert_eq!(
+        status, 401,
+        "unauthenticated notification must be 401: {parsed}"
+    );
+    assert_eq!(
+        parsed,
+        serde_json::json!({ "error": "authentication required" })
+    );
+
     let (status, raw_body) = http_post_raw(HttpPostParams {
         addr: fx.addr,
         path: "/mcp",
         body: &body,
-        headers: &[],
+        headers: &[("Authorization", &auth)],
         host: Some("127.0.0.1"),
     });
     assert_eq!(status, 202, "cancelled notification must be accepted");
@@ -277,7 +338,7 @@ fn notifications_without_id_return_202_empty() {
     let (status, body) = call_mcp_method(
         fx.addr,
         McpRequestParams {
-            credential: None,
+            credential: Some(&credential),
             extra_headers: &[],
             id: 12,
             method: "no/such-method",

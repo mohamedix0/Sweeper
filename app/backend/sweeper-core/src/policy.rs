@@ -597,6 +597,19 @@ mod tests {
     }
 
     #[test]
+    fn nested_recovery_or_svi_segment_alone_protects() {
+        // Non-root segments miss the fixed root patterns, so each operand of
+        // the Recovery/SVI `||` must independently protect the subtree.
+        for p in [
+            r"C:\Temp\Recovery\item",
+            r"C:\Temp\System Volume Information\item",
+        ] {
+            assert!(is_subtree_protected(&canon(p)), "expected protected: {p}");
+        }
+        assert!(!is_subtree_protected(&canon(r"C:\Temp\other\item")));
+    }
+
+    #[test]
     fn ancestor_of_subtree_protected_checks() {
         assert!(is_ancestor_of_subtree_protected(&root(r"C:\")));
         assert!(is_ancestor_of_subtree_protected(&canon(r"C:\Windows")));

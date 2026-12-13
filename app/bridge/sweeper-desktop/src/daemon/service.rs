@@ -281,11 +281,21 @@ impl<C: Clock> DaemonService<C> {
     /// Returns the structured status payload: principal name and effective
     /// scopes only — never codes, credentials, or hashes.
     pub fn call_status(&self, principal: &AuthenticatedPrincipal) -> Value {
+        self.call_status_for_protocol(principal, SUPPORTED_PROTOCOL_VERSION)
+    }
+
+    /// [`DaemonService::call_status`] reporting the negotiated MCP
+    /// protocol revision for this request (#200).
+    pub fn call_status_for_protocol(
+        &self,
+        principal: &AuthenticatedPrincipal,
+        protocol_version: &str,
+    ) -> Value {
         json!({
             "principal_name": principal.principal_name,
             "pairing_id": principal.pairing_id,
             "scopes": principal.scopes,
-            "protocol_version": SUPPORTED_PROTOCOL_VERSION,
+            "protocol_version": protocol_version,
         })
     }
 

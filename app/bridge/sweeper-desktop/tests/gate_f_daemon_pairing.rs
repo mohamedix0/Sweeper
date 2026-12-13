@@ -168,7 +168,9 @@ fn happy_path_status_asserts_protocol_version_pairing_id_and_exact_scopes() {
     let (status, result) = call_tool(fx.addr, Some(credential), &[], "sweeper_status");
     assert_eq!(status, 200, "status body: {result}");
     let structured = &result["result"]["structuredContent"];
-    assert_eq!(structured["protocol_version"], "2025-11-25");
+    // Headerless status: the stateless HTTP transport assumes the MCP
+    // backwards-compatibility revision 2025-03-26 (see ADR 0005).
+    assert_eq!(structured["protocol_version"], "2025-03-26");
     assert_eq!(structured["pairing_id"], created.pairing_id);
     assert_eq!(
         structured["scopes"],
