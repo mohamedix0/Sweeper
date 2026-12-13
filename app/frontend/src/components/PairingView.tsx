@@ -25,6 +25,23 @@ function parseGrants(text: string): string[] {
     .filter((label) => label.length > 0);
 }
 
+/**
+ * Directory lists are newline-separated — never comma-joined: a real
+ * directory name may contain a comma (e.g. `C:\Temp\Cache,Old`), and
+ * Windows directory names cannot contain newlines, so this format
+ * round-trips every storable path exactly.
+ */
+function parseDirectoryList(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((root) => root.trim())
+    .filter((root) => root.length > 0);
+}
+
+function formatDirectoryList(roots: string[]): string {
+  return roots.join('\n');
+}
+
 function grantsSummary(pairing: Pairing): string {
   const roots = pairing.grantedRoots ?? [];
   const projects = pairing.grantedProjects ?? [];
@@ -56,27 +73,41 @@ function clearCreatedIfMatches(
   return current && current.pairingId === pairingId ? null : current;
 }
 
-/** One labeled grant-text input of the per-pairing grant editor. */
+/** One labeled grant-text input of the per-pairing grant editor.
+ * `multiline` renders a textarea (the lossless directory-list
+ * fields; single-line inputs strip newlines from their value). */
 function GrantTextField(props: {
   id: string;
   label: string;
   value: string;
   disabled: boolean;
   placeholder: string;
+  multiline?: boolean;
   onChange: (value: string) => void;
 }) {
-  const { id, label, value, disabled, placeholder, onChange } = props;
+  const { id, label, value, disabled, placeholder, multiline, onChange } = props;
   return (
     <>
       <label htmlFor={id}>{label}</label>{' '}
-      <input
-        id={id}
-        type="text"
-        value={value}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.value)}
-        placeholder={placeholder}
-      />
+      {multiline ? (
+        <textarea
+          id={id}
+          rows={3}
+          value={value}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.value)}
+          placeholder={placeholder}
+        />
+      ) : (
+        <input
+          id={id}
+          type="text"
+          value={value}
+          disabled={disabled}
+          onChange={(event) => onChange(event.target.value)}
+          placeholder={placeholder}
+        />
+      )}
     </>
   );
 }
@@ -190,11 +221,22 @@ function AgentSettingsEditor(props: {
   const [questions, setQuestions] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const editorDisabled = disabled || saving;
+  // Edits stay disabled until the stored settings have loaded: saving
+  // from the still-empty initial fields would silently replace stored
+  // envelopes. Partial test clients without the settings surface keep
+  // the legacy always-ready empty form.
+  const [settingsState, setSettingsState] = useState<'pending' | 'ready' | 'failed'>(
+    typeof client.getAgentSettings === 'function' ? 'pending' : 'ready',
+  );
+  const [loadAttempt, setLoadAttempt] = useState(0);
+  const editorDisabled = disabled || saving || settingsState !== 'ready';
 
-  const applySettings = (settings: AgentSettings) => {
-    setScanRootsText(settings.consentedScanRoots.join(', '));
-    setWorktreeRootsText(settings.consentedWorktreeRoots.join(', '));
+  const applyRoots = (settings: AgentSettings) => {
+    setScanRootsText(formatDirectoryList(settings.consentedScanRoots));
+    setWorktreeRootsText(formatDirectoryList(settings.consentedWorktreeRoots));
+  };
+
+  const applySchedule = (settings: AgentSettings) => {
     setSchedulingEnabled(settings.schedule.consent === 'enabled');
     if (settings.schedule.kind === 'trigger') {
       setMode('trigger');
@@ -206,30 +248,47 @@ function AgentSettingsEditor(props: {
     }
   };
 
+  // Full apply is for the initial load only. Saves apply just their
+  // own section, so an unsaved draft in the other section survives.
+  const applySettings = (settings: AgentSettings) => {
+    applyRoots(settings);
+    applySchedule(settings);
+  };
+
   useEffect(() => {
     // Partial test clients may omit the agent-settings surface; the
     // editor then simply renders its (empty) form without loading.
     if (typeof client.getAgentSettings !== 'function') return;
     let cancelled = false;
+    setSettingsState('pending');
     void (async () => {
       try {
         const settings = await client.getAgentSettings(pairing.pairingId);
         if (cancelled) return;
         applySettings(settings);
+        setSettingsState('ready');
         if (typeof client.getAgentSetupBundle === 'function') {
-          const bundle = await client.getAgentSetupBundle();
-          if (!cancelled) setQuestions(bundle.questions.map((question) => question.prompt));
+          try {
+            const bundle = await client.getAgentSetupBundle();
+            if (!cancelled) setQuestions(bundle.questions.map((question) => question.prompt));
+          } catch (e) {
+            if (!cancelled) setError(formatContractError(e));
+          }
         }
       } catch (e) {
-        if (!cancelled) setError(formatContractError(e));
+        if (!cancelled) {
+          // Keep edits disabled on failure; the retry control reloads.
+          setSettingsState('failed');
+          setError(formatContractError(e));
+        }
       }
     })();
     return () => {
       cancelled = true;
     };
-    // Load once per pairing row; later saves refresh via onSaved.
+    // Load once per pairing row (and per retry); saves refresh fields.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [pairing.pairingId]);
+  }, [pairing.pairingId, loadAttempt]);
 
   const saveRoots = async () => {
     setSaving(true);
@@ -237,10 +296,10 @@ function AgentSettingsEditor(props: {
     try {
       const settings = await client.setConsentedAgentRoots(
         pairing.pairingId,
-        parseGrants(scanRootsText),
-        parseGrants(worktreeRootsText),
+        parseDirectoryList(scanRootsText),
+        parseDirectoryList(worktreeRootsText),
       );
-      applySettings(settings);
+      applyRoots(settings);
       await onSaved();
     } catch (e) {
       setError(formatContractError(e));
@@ -261,7 +320,7 @@ function AgentSettingsEditor(props: {
         triggerPath: mode === 'trigger' && triggerPathText.trim() !== '' ? triggerPathText.trim() : null,
         triggerThresholdBytes: mode === 'trigger' && thresholdText.trim() !== '' ? thresholdText.trim() : null,
       });
-      applySettings(settings);
+      applySchedule(settings);
       await onSaved();
     } catch (e) {
       setError(formatContractError(e));
@@ -274,6 +333,21 @@ function AgentSettingsEditor(props: {
     <span className="agent-settings">
       {' '}
       <span>Agent settings</span>{' '}
+      {settingsState === 'failed' ? (
+        <>
+          <button
+            type="button"
+            disabled={saving}
+            onClick={() => {
+              setError(null);
+              setLoadAttempt((attempt) => attempt + 1);
+            }}
+            aria-label={`Retry loading agent settings for ${pairing.name}`}
+          >
+            Retry agent settings
+          </button>{' '}
+        </>
+      ) : null}
       {questions.length > 0 ? (
         <ul aria-label="Agent setup questions">
           {questions.map((prompt) => (
@@ -286,7 +360,8 @@ function AgentSettingsEditor(props: {
         label="Consented scan roots"
         value={scanRootsText}
         disabled={editorDisabled}
-        placeholder="comma-separated directories"
+        placeholder="one directory per line"
+        multiline
         onChange={setScanRootsText}
       />{' '}
       <GrantTextField
@@ -294,7 +369,8 @@ function AgentSettingsEditor(props: {
         label="Consented worktree roots"
         value={worktreeRootsText}
         disabled={editorDisabled}
-        placeholder="comma-separated directories"
+        placeholder="one directory per line"
+        multiline
         onChange={setWorktreeRootsText}
       />{' '}
       <button

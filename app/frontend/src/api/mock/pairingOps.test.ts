@@ -152,4 +152,53 @@ describe('mock pairing controller', () => {
     expect(declined.schedule.consent).toBe('declined');
     expect(declined.schedule.kind).toBeNull();
   });
+
+  it('configureAgentSchedule parses bounded canonical numerics like the backend', async () => {
+    const client = createMockController();
+    const created = await client.createPairing('Bounds Host');
+    await client.configureAgentSchedule({
+      pairingId: created.pairingId, schedulingEnabled: true, mode: 'interval', intervalSecs: '3600', triggerPath: null, triggerThresholdBytes: null,
+    });
+
+    // `00` is numerically zero (not a positive interval), and values
+    // beyond u64 are rejected — both leave the prior schedule intact.
+    for (const bad of ['00', '18446744073709551616']) {
+      await expect(
+        client.configureAgentSchedule({
+          pairingId: created.pairingId, schedulingEnabled: true, mode: 'interval', intervalSecs: bad, triggerPath: null, triggerThresholdBytes: null,
+        }),
+      ).rejects.toMatchObject({ code: 'invalidInput' });
+      const intact = await client.getAgentSettings(created.pairingId);
+      expect(intact.schedule.intervalSecs).toBe('3600');
+    }
+
+    // Leading zeros canonicalize; the u64 maximum itself is accepted.
+    const padded = await client.configureAgentSchedule({
+      pairingId: created.pairingId, schedulingEnabled: true, mode: 'interval', intervalSecs: '0003600', triggerPath: null, triggerThresholdBytes: null,
+    });
+    expect(padded.schedule.intervalSecs).toBe('3600');
+    const maxed = await client.configureAgentSchedule({
+      pairingId: created.pairingId, schedulingEnabled: true, mode: 'interval', intervalSecs: '18446744073709551615', triggerPath: null, triggerThresholdBytes: null,
+    });
+    expect(maxed.schedule.intervalSecs).toBe('18446744073709551615');
+
+    // Trigger thresholds canonicalize the same way (`00` reads as 0).
+    const triggered = await client.configureAgentSchedule({
+      pairingId: created.pairingId, schedulingEnabled: true, mode: 'trigger', intervalSecs: null, triggerPath: 'C:\\Temp', triggerThresholdBytes: '0005',
+    });
+    expect(triggered.schedule.triggerThresholdBytes).toBe('5');
+  });
+
+  it('configureAgentSchedule declines without parsing malformed values', async () => {
+    const client = createMockController();
+    const created = await client.createPairing('Decline Host');
+
+    // Declining always wins: bogus mode/interval/threshold text still
+    // in the form must not block recording the decline.
+    const declined = await client.configureAgentSchedule({
+      pairingId: created.pairingId, schedulingEnabled: false, mode: 'bogus', intervalSecs: 'bad', triggerPath: 'bad', triggerThresholdBytes: 'bad',
+    });
+    expect(declined.schedule.consent).toBe('declined');
+    expect(declined.schedule.kind).toBeNull();
+  });
 });

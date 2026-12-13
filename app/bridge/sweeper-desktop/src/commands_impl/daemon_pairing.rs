@@ -368,14 +368,26 @@ pub fn configure_agent_schedule<C: Clock>(
         trigger_path,
         trigger_threshold_bytes,
     } = params;
-    let mode = schedule_mode(&mode)?;
-    let interval_secs = parse_optional_u64(&interval_secs, "schedule interval is invalid")?;
-    let threshold = parse_optional_u64(&trigger_threshold_bytes, "trigger threshold is invalid")?;
-    let answers = SetupAnswers {
-        scheduling_enabled,
-        mode,
-        interval_secs,
-        trigger: schedule_trigger(trigger_path, threshold),
+    // Declining always wins (see `ScheduleConsent::resolve`): when the
+    // user clears scheduling, malformed mode/interval/threshold text
+    // still sitting in the form must not block recording the decline,
+    // so schedule values are parsed only for an enabled schedule.
+    let answers = if scheduling_enabled {
+        let threshold =
+            parse_optional_u64(&trigger_threshold_bytes, "trigger threshold is invalid")?;
+        SetupAnswers {
+            scheduling_enabled,
+            mode: schedule_mode(&mode)?,
+            interval_secs: parse_optional_u64(&interval_secs, "schedule interval is invalid")?,
+            trigger: schedule_trigger(trigger_path, threshold),
+        }
+    } else {
+        SetupAnswers {
+            scheduling_enabled,
+            mode: None,
+            interval_secs: None,
+            trigger: None,
+        }
     };
     let service = DaemonService::new(state.pairings.clone(), state.clock.clone());
     service

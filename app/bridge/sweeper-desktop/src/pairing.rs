@@ -20,6 +20,7 @@
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -373,9 +374,27 @@ enum Backend {
 /// `jobs::coordination::access`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RetainedDenial {
+    /// Identity of the single denial attempt that produced this event.
+    /// Two distinct attempts may share pairing, event, and timestamp;
+    /// deduplication is by this id only, never by those fields, so a
+    /// second identical denial is retained alongside the first.
+    attempt_id: u64,
     pairing_id: String,
     event: String,
     now: u64,
+}
+
+/// Outcome of the schedule stamp transaction (see
+/// `PairingStore::evaluate_and_stamp_agent_schedule`).
+#[derive(Debug)]
+enum ScheduleStampOutcome {
+    /// Verdict decided against current state and stamped atomically.
+    Done(crate::agent_schedule::ScheduleEvaluation),
+    /// The schedule was reconfigured to a different trigger while its
+    /// probe ran outside the lock; re-read and re-probe unlocked.
+    Retry,
+    /// The pairing vanished between snapshot and stamp.
+    NotFound,
 }
 
 /// Path-backed (production), in-memory (tests), or unconfigured pairing store.
@@ -385,6 +404,10 @@ pub struct PairingStore {
     /// Agent-settings denial events whose audit persist failed,
     /// awaiting retry (bounded; see `retain_denial`).
     retained_denials: Mutex<Vec<RetainedDenial>>,
+    /// Monotonic source of denial-attempt identities (see
+    /// `RetainedDenial::attempt_id`); starts at 1 so 0 never names a
+    /// real attempt.
+    next_denial_attempt_id: AtomicU64,
 }
 
 impl PairingStore {
@@ -393,6 +416,7 @@ impl PairingStore {
         Self {
             backend: Backend::File(path),
             retained_denials: Mutex::new(Vec::new()),
+            next_denial_attempt_id: AtomicU64::new(1),
         }
     }
 
@@ -401,6 +425,7 @@ impl PairingStore {
         Self {
             backend: Backend::Memory(Mutex::new(DaemonState::default())),
             retained_denials: Mutex::new(Vec::new()),
+            next_denial_attempt_id: AtomicU64::new(1),
         }
     }
 
@@ -409,6 +434,7 @@ impl PairingStore {
         Self {
             backend: Backend::Unconfigured,
             retained_denials: Mutex::new(Vec::new()),
+            next_denial_attempt_id: AtomicU64::new(1),
         }
     }
 
@@ -445,6 +471,24 @@ impl PairingStore {
         lock_deadline: Option<Instant>,
         f: impl FnOnce(&mut DaemonState) -> (Result<T, PairingError>, bool),
     ) -> Result<T, PairingError> {
+        self.with_locked_state_attempt(exclusive, lock_deadline, None, f)
+    }
+
+    /// [`Self::with_locked_state`] with an explicit denial-attempt
+    /// identity: when a denial recorded by this transaction cannot be
+    /// persisted, its retained copy carries `denial_attempt_id` (the
+    /// owning attempt), so the caller can tell "already retained for
+    /// THIS attempt" from an identical earlier-fielded entry belonging
+    /// to a different attempt. `None` assigns a fresh identity per
+    /// retained event (transactions that record a denial as a side
+    /// effect of a larger operation).
+    fn with_locked_state_attempt<T>(
+        &self,
+        exclusive: bool,
+        lock_deadline: Option<Instant>,
+        denial_attempt_id: Option<u64>,
+        f: impl FnOnce(&mut DaemonState) -> (Result<T, PairingError>, bool),
+    ) -> Result<T, PairingError> {
         match &self.backend {
             Backend::File(path) => {
                 let _lock = acquire_file_lock(path, exclusive, lock_deadline)?;
@@ -462,6 +506,7 @@ impl PairingStore {
                         // result is unchanged.
                         self.retain_denial_events(
                             &state.audit[audit_len_before.min(state.audit.len())..],
+                            denial_attempt_id,
                         );
                         return Err(error);
                     }
@@ -501,17 +546,26 @@ impl PairingStore {
         retained.push(denial);
     }
 
+    /// Next fresh denial-attempt identity.
+    fn next_denial_attempt_id(&self) -> u64 {
+        self.next_denial_attempt_id.fetch_add(1, Ordering::Relaxed)
+    }
+
     /// Retain the agent-settings denial events among `events` (the
     /// events a failed-persist transaction appended but could not
-    /// persist). Callers that also retain on error use
-    /// `retain_denial_if_absent` so the same event is never queued
-    /// twice for one failed attempt.
-    fn retain_denial_events(&self, events: &[AuditEvent]) {
+    /// persist). `attempt_id` is the owning attempt when the caller
+    /// recorded the denial itself (see `with_locked_state_attempt`);
+    /// callers that also retain on error use
+    /// `retain_denial_if_absent` so the same attempt is still never
+    /// queued twice — while distinct attempts (distinct ids) are
+    /// always both queued, even with identical audit fields.
+    fn retain_denial_events(&self, events: &[AuditEvent], attempt_id: Option<u64>) {
         for event in events {
             if event.event.starts_with("agent_roots_denied_")
                 || event.event == "trust_policy_write_denied"
             {
                 self.retain_denial(RetainedDenial {
+                    attempt_id: attempt_id.unwrap_or_else(|| self.next_denial_attempt_id()),
                     pairing_id: event.pairing_id.clone(),
                     event: event.event.clone(),
                     now: event.ts_unix_secs,
@@ -520,18 +574,19 @@ impl PairingStore {
         }
     }
 
-    /// Whether an identical denial is already queued (the
+    /// Whether THIS denial attempt is already queued (the
     /// failed-transaction retention in `with_locked_state` may have
-    /// queued this very attempt already).
+    /// queued this very attempt already). Identity is the attempt id
+    /// only — never pairing/event/timestamp fields.
     fn contains_retained_denial(&self, denial: &RetainedDenial) -> bool {
         self.retained_denials
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .iter()
-            .any(|queued| queued == denial)
+            .any(|queued| queued.attempt_id == denial.attempt_id)
     }
 
-    /// Retain `denial` unless an identical event is already queued.
+    /// Retain `denial` unless this attempt is already queued.
     fn retain_denial_if_absent(&self, denial: &RetainedDenial) {
         if !self.contains_retained_denial(denial) {
             self.retain_denial(denial.clone());
@@ -565,12 +620,15 @@ impl PairingStore {
                 self.retain_denial_batch(&queued[index..]);
                 break;
             }
-            match self.record_agent_settings_denial(RecordDenialParams {
-                pairing_id: &denial.pairing_id,
-                event: &denial.event,
-                now: denial.now,
-                lock_deadline,
-            }) {
+            match self.record_denial_attempt(
+                RecordDenialParams {
+                    pairing_id: &denial.pairing_id,
+                    event: &denial.event,
+                    now: denial.now,
+                    lock_deadline,
+                },
+                denial.attempt_id,
+            ) {
                 Ok(()) => flushed += 1,
                 Err(_) => {
                     // The failed transaction retention may have
@@ -872,13 +930,25 @@ impl PairingStore {
         &self,
         params: RecordDenialParams<'_>,
     ) -> Result<(), PairingError> {
+        self.record_denial_attempt(params, self.next_denial_attempt_id())
+    }
+
+    /// [`Self::record_agent_settings_denial`] for one known denial
+    /// attempt: if the transaction records the event but cannot
+    /// persist it, the retained copy carries `attempt_id`, letting the
+    /// caller deduplicate by attempt instead of by audit fields.
+    fn record_denial_attempt(
+        &self,
+        params: RecordDenialParams<'_>,
+        attempt_id: u64,
+    ) -> Result<(), PairingError> {
         let RecordDenialParams {
             pairing_id,
             event,
             now,
             lock_deadline,
         } = params;
-        self.with_locked_state(true, lock_deadline, |state| {
+        self.with_locked_state_attempt(true, lock_deadline, Some(attempt_id), |state| {
             Self::record(state, now, event, pairing_id);
             (Ok(()), true)
         })
@@ -893,11 +963,17 @@ impl PairingStore {
     /// storage recovers (mirrors `jobs` denial retention).
     pub fn audit_agent_settings_denial(&self, params: RecordDenialParams<'_>) {
         self.flush_retained_denials(params.lock_deadline);
-        if let Err(error) = self.record_agent_settings_denial(params) {
+        // One identity for THIS attempt, generated before recording:
+        // a failed-transaction retention inside the record call queues
+        // under this id, and a failure before the transaction (e.g. an
+        // expired lock deadline) queues below under the same id — so
+        // dedupe sees exactly this attempt, while a later distinct
+        // attempt with identical fields keeps its own entry.
+        let attempt_id = self.next_denial_attempt_id();
+        if let Err(error) = self.record_denial_attempt(params, attempt_id) {
             eprintln!("agent-settings denied-access audit persist failed: {error}");
-            // The failed-transaction retention may have queued this
-            // very event already; queue it only if absent.
             self.retain_denial_if_absent(&RetainedDenial {
+                attempt_id,
                 pairing_id: params.pairing_id.to_string(),
                 event: params.event.to_string(),
                 now: params.now,
@@ -967,14 +1043,19 @@ impl PairingStore {
     /// transaction. Two concurrent queries therefore cannot both
     /// report `due: true` for one interval from stale snapshots: the
     /// second transaction recomputes against the re-anchored state
-    /// and reports not-due. The trigger `probe` runs inside the
-    /// transaction (it only reads volume free space) so trigger
-    /// verdicts are likewise computed against current state.
-    /// `last_evaluated_at_unix_secs` is the ONLY side effect a
-    /// schedule read may have; non-due stamps never move the anchor,
-    /// so polling cannot postpone due-ness; nothing fires between
-    /// queries (pull-only). Not audited: evaluations are reads a
-    /// polling host may perform arbitrarily often.
+    /// and reports not-due.
+    ///
+    /// The trigger `probe` (volume free-space I/O, potentially slow on
+    /// an unavailable share) NEVER runs under the pairing lock: the
+    /// schedule is snapshotted under a shared lock, probed unlocked,
+    /// then compare-and-stamped under the exclusive lock, which
+    /// revalidates the verdict against current state (see
+    /// `stamp_schedule_decision`). `last_evaluated_at_unix_secs` is
+    /// the ONLY side effect a schedule read may have; non-due stamps
+    /// never move the anchor, so polling cannot postpone due-ness;
+    /// nothing fires between queries (pull-only). Not audited:
+    /// evaluations are reads a polling host may perform arbitrarily
+    /// often.
     pub fn evaluate_and_stamp_agent_schedule(
         &self,
         params: EvaluateScheduleParams<'_>,
@@ -986,28 +1067,128 @@ impl PairingStore {
             lock_deadline,
         } = params;
         self.flush_retained_denials(lock_deadline);
+        // Bounded re-reads only for the rare case where the schedule
+        // is reconfigured to a DIFFERENT trigger while its probe is
+        // in flight (the probed verdict then names the old condition).
+        const MAX_STAMP_ATTEMPTS: usize = 4;
+        for _ in 0..MAX_STAMP_ATTEMPTS {
+            let snapshot = self.schedule_snapshot(pairing_id, lock_deadline)?;
+            let probed = Self::probed_trigger_verdict(&snapshot, probe);
+            match self.stamp_schedule_evaluation(
+                pairing_id,
+                &snapshot,
+                probed,
+                now,
+                lock_deadline,
+            )? {
+                ScheduleStampOutcome::Done(evaluation) => return Ok(evaluation),
+                ScheduleStampOutcome::NotFound => return Err(PairingError::NotFound),
+                ScheduleStampOutcome::Retry => {}
+            }
+        }
+        // Reconfigured under every probe: report the freshest verdict
+        // WITHOUT stamping rather than ever probing under the lock.
+        // (Trigger due-ness is not once-only, so an unstamped trigger
+        // verdict loses nothing; interval verdicts never reach here —
+        // they always decide inside the stamp transaction.)
+        let snapshot = self.schedule_snapshot(pairing_id, lock_deadline)?;
+        let probed = Self::probed_trigger_verdict(&snapshot, probe);
+        Ok(crate::agent_schedule::evaluate_schedule(
+            &snapshot,
+            now,
+            &|_| probed,
+        ))
+    }
+
+    /// Current stored schedule for one pairing (shared lock; the
+    /// snapshot half of evaluate-and-stamp).
+    fn schedule_snapshot(
+        &self,
+        pairing_id: &str,
+        lock_deadline: Option<Instant>,
+    ) -> Result<crate::agent_schedule::StoredAgentSchedule, PairingError> {
+        self.with_locked_state(false, lock_deadline, |state| {
+            let Some(pairing) = state.pairings.iter().find(|p| p.pairing_id == pairing_id) else {
+                return (Err(PairingError::NotFound), false);
+            };
+            (Ok(pairing.schedule.clone()), false)
+        })
+    }
+
+    /// Probe the snapshot's trigger condition, if it has one. Called
+    /// ONLY outside the pairing lock (volume I/O may block).
+    fn probed_trigger_verdict(
+        snapshot: &crate::agent_schedule::StoredAgentSchedule,
+        probe: &dyn Fn(&crate::agent_schedule::TriggerCondition) -> Option<bool>,
+    ) -> Option<bool> {
+        match &snapshot.consent {
+            crate::agent_schedule::ScheduleConsent::Enabled(
+                crate::agent_schedule::ScheduleSpec::Trigger { condition },
+            ) => probe(condition),
+            _ => None,
+        }
+    }
+
+    /// Stamp transaction half of evaluate-and-stamp: decide against
+    /// CURRENT state and persist the stamp in the same transaction.
+    fn stamp_schedule_evaluation(
+        &self,
+        pairing_id: &str,
+        snapshot: &crate::agent_schedule::StoredAgentSchedule,
+        probed: Option<bool>,
+        now: u64,
+        lock_deadline: Option<Instant>,
+    ) -> Result<ScheduleStampOutcome, PairingError> {
         self.with_locked_state(true, lock_deadline, |state| {
             let Some(pairing) = state
                 .pairings
                 .iter_mut()
                 .find(|p| p.pairing_id == pairing_id)
             else {
-                return (Err(PairingError::NotFound), false);
+                return (Ok(ScheduleStampOutcome::NotFound), false);
             };
-            let evaluation =
-                crate::agent_schedule::evaluate_schedule(&pairing.schedule, now, probe);
-            let dirty = matches!(
-                pairing.schedule.consent,
-                crate::agent_schedule::ScheduleConsent::Enabled(_)
-            );
-            if dirty {
-                pairing.schedule.last_evaluated_at_unix_secs = Some(now);
-                if evaluation.due {
-                    pairing.schedule.last_due_at_unix_secs = Some(now);
-                }
-            }
-            (Ok(evaluation), dirty)
+            let (outcome, dirty) =
+                Self::stamp_schedule_decision(&mut pairing.schedule, snapshot, probed, now);
+            (Ok(outcome), dirty)
         })
+    }
+
+    /// Decide the verdict against `current` and stamp `current` when
+    /// enabled. The unlocked probe verdict `probed` may be reused
+    /// only when it still describes `current`: interval/declined
+    /// verdicts never consult a probe, and a trigger verdict carries
+    /// over only for the identical condition. A different current
+    /// trigger means the schedule was reconfigured mid-probe: return
+    /// `Retry` (no stamp) so the caller re-reads and re-probes
+    /// outside the lock.
+    fn stamp_schedule_decision(
+        current: &mut crate::agent_schedule::StoredAgentSchedule,
+        snapshot: &crate::agent_schedule::StoredAgentSchedule,
+        probed: Option<bool>,
+        now: u64,
+    ) -> (ScheduleStampOutcome, bool) {
+        use crate::agent_schedule::{ScheduleConsent, ScheduleSpec};
+        let verdict_applies = match (&current.consent, &snapshot.consent) {
+            (ScheduleConsent::Declined, _) => true,
+            (ScheduleConsent::Enabled(ScheduleSpec::Interval { .. }), _) => true,
+            (
+                ScheduleConsent::Enabled(ScheduleSpec::Trigger { condition: cur }),
+                ScheduleConsent::Enabled(ScheduleSpec::Trigger { condition: snap }),
+            ) => cur == snap,
+            _ => false,
+        };
+        if !verdict_applies {
+            return (ScheduleStampOutcome::Retry, false);
+        }
+        let evaluation = crate::agent_schedule::evaluate_schedule(current, now, &|_| probed);
+        let dirty = matches!(current.consent, ScheduleConsent::Enabled(_));
+        if dirty {
+            current.last_evaluated_at_unix_secs = Some(now);
+            if evaluation.due {
+                current.last_due_at_unix_secs = Some(now);
+            }
+        }
+        (ScheduleStampOutcome::Done(evaluation), dirty)
     }
 
     /// Redeem a one-time code exactly once. Replayed, expired, revoked, and
@@ -2658,6 +2839,162 @@ mod tests {
         );
         // A second flush records nothing more (no duplicates).
         assert_eq!(store.flush_retained_denials(None), 0);
+    }
+
+    #[test]
+    fn identical_denials_from_distinct_attempts_are_both_retained() {
+        // Regression: two separate denials in the same second (e.g. an
+        // MCP batch sharing one deadline) must not dedupe into one
+        // retained event — dedupe is by attempt identity, not fields.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = PairingStore::with_path(dir.path().join("daemon-state.json"));
+        let (summary, _code) = store.create("Host", || 1_000).expect("create pairing");
+        let expired = Instant::now() - Duration::from_secs(1);
+        for _ in 0..2 {
+            store.audit_agent_settings_denial(RecordDenialParams {
+                pairing_id: &summary.pairing_id,
+                event: "agent_roots_denied_scope",
+                now: 1_200,
+                lock_deadline: Some(expired),
+            });
+        }
+        assert_eq!(
+            store.retained_denial_count(),
+            2,
+            "both distinct attempts are retained despite identical fields"
+        );
+        assert_eq!(store.flush_retained_denials(None), 2);
+        let events = store.audit_event_names(&summary.pairing_id);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.as_str() == "agent_roots_denied_scope")
+                .count(),
+            2,
+            "recovery records both attempts exactly once: {events:?}"
+        );
+    }
+
+    /// Trigger-enabled store with one redeemed pairing (schedule tests).
+    fn trigger_schedule_store() -> (std::sync::Arc<PairingStore>, String, String) {
+        let store = std::sync::Arc::new(PairingStore::new_in_memory());
+        let (summary, code) = store.create("Host", || 1_000).expect("create pairing");
+        let redeemed = store.redeem(&code, || 1_100, None).expect("redeem pairing");
+        let consent = crate::agent_schedule::ScheduleConsent::Enabled(
+            crate::agent_schedule::ScheduleSpec::Trigger {
+                condition: crate::agent_schedule::TriggerCondition::FreeSpaceBelow {
+                    path: "C:\\".to_string(),
+                    threshold_bytes: 100,
+                },
+            },
+        );
+        store
+            .set_agent_schedule(SetAgentScheduleParams {
+                pairing_id: &summary.pairing_id,
+                consent: &consent,
+                now: 1_000,
+            })
+            .expect("set trigger schedule");
+        (store, summary.pairing_id, redeemed.credential)
+    }
+
+    #[test]
+    fn schedule_probe_runs_outside_the_pairing_lock() {
+        // Regression: the volume probe must not run under the exclusive
+        // pairing lock — while it waits, other pairing operations
+        // (authentication here) must still be able to take the lock.
+        let (store, pairing_id, credential) = trigger_schedule_store();
+        let probe_store = std::sync::Arc::clone(&store);
+        let probe = move |_: &crate::agent_schedule::TriggerCondition| {
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let auth_store = std::sync::Arc::clone(&probe_store);
+            let auth_credential = credential.clone();
+            std::thread::spawn(move || {
+                let _ = done_tx.send(auth_store.authenticate(&auth_credential, None).is_ok());
+            });
+            // False (not a hang) if the probe ran under the lock: the
+            // authentication thread then cannot acquire it in time.
+            done_rx.recv_timeout(Duration::from_secs(5)).ok()
+        };
+        let evaluation = store
+            .evaluate_and_stamp_agent_schedule(
+                EvaluateScheduleParams {
+                    pairing_id: &pairing_id,
+                    now: 1_200,
+                    lock_deadline: None,
+                },
+                &probe,
+            )
+            .expect("evaluate trigger schedule");
+        assert!(evaluation.due, "probe authenticated concurrently and held");
+        assert_eq!(evaluation.condition_met, Some(true));
+        let snapshot = store
+            .agent_settings_snapshot(&pairing_id, None)
+            .expect("snapshot");
+        assert_eq!(snapshot.schedule.last_evaluated_at_unix_secs, Some(1_200));
+    }
+
+    #[test]
+    fn schedule_reconfigured_during_probe_is_revalidated_at_stamp() {
+        // The schedule changes to a DIFFERENT trigger while the first
+        // probe is in flight: its stale verdict must be discarded, the
+        // new condition re-probed outside the lock, and only that
+        // verdict stamped.
+        let (store, pairing_id, _credential) = trigger_schedule_store();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probe_store = std::sync::Arc::clone(&store);
+        let probe_pairing_id = pairing_id.clone();
+        let probe_calls = std::sync::Arc::clone(&calls);
+        let probe = move |_: &crate::agent_schedule::TriggerCondition| {
+            let call = probe_calls.fetch_add(1, Ordering::SeqCst);
+            let (done_tx, done_rx) = std::sync::mpsc::channel();
+            let reconfiguring_store = std::sync::Arc::clone(&probe_store);
+            let reconfiguring_id = probe_pairing_id.clone();
+            std::thread::spawn(move || {
+                let consent = crate::agent_schedule::ScheduleConsent::Enabled(
+                    crate::agent_schedule::ScheduleSpec::Trigger {
+                        condition: crate::agent_schedule::TriggerCondition::FreeSpaceBelow {
+                            path: "C:\\".to_string(),
+                            threshold_bytes: 999,
+                        },
+                    },
+                );
+                let _ = reconfiguring_store.set_agent_schedule(SetAgentScheduleParams {
+                    pairing_id: &reconfiguring_id,
+                    consent: &consent,
+                    now: 1_000,
+                });
+                let _ = done_tx.send(());
+            });
+            let reconfigured = done_rx.recv_timeout(Duration::from_secs(5)).is_ok();
+            // First (stale) probe claims due; the re-probe disagrees.
+            Some(reconfigured && call == 0)
+        };
+        let evaluation = store
+            .evaluate_and_stamp_agent_schedule(
+                EvaluateScheduleParams {
+                    pairing_id: &pairing_id,
+                    now: 1_200,
+                    lock_deadline: None,
+                },
+                &probe,
+            )
+            .expect("evaluate reconfigured schedule");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "new condition was re-probed"
+        );
+        assert_eq!(evaluation.condition_met, Some(false));
+        assert!(
+            !evaluation.due,
+            "stale first-probe verdict must not stamp due"
+        );
+        let snapshot = store
+            .agent_settings_snapshot(&pairing_id, None)
+            .expect("snapshot");
+        assert_eq!(snapshot.schedule.last_evaluated_at_unix_secs, Some(1_200));
+        assert_eq!(snapshot.schedule.last_due_at_unix_secs, None);
     }
 
     #[test]

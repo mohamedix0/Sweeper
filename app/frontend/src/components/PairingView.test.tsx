@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { PairingView } from './PairingView';
-import type { Pairing, SweeperClient } from '../api/client';
+import type { AgentSettings, Pairing, SweeperClient } from '../api/client';
 
 const TEST_HOST_NAME = 'Test Host';
 const LISTED_HOST_NAME = 'Listed Host';
@@ -43,6 +43,27 @@ function makePairing(overrides: Partial<Pairing> = {}): Pairing {
     createdAtUnixSecs: '1800000000',
     expiresAtUnixSecs: '1800000600',
     scopes: ['status'],
+    ...overrides,
+  };
+}
+
+function agentSettingsFixture(overrides: Partial<AgentSettings> = {}): AgentSettings {
+  return {
+    consentedScanRoots: [],
+    consentedWorktreeRoots: [],
+    scanRoots: [],
+    worktreeRoots: [],
+    rootsRevision: '0',
+    schedule: {
+      consent: 'declined',
+      kind: null,
+      intervalSecs: null,
+      triggerPath: null,
+      triggerThresholdBytes: null,
+      configuredAtUnixSecs: '0',
+      lastEvaluatedAtUnixSecs: null,
+      lastDueAtUnixSecs: null,
+    },
     ...overrides,
   };
 }
@@ -587,5 +608,128 @@ describe('PairingView', () => {
         triggerThresholdBytes: null,
       }),
     );
+  });
+
+  it('keeps agent-settings editing disabled until settings load', async () => {
+    const pending = deferred<AgentSettings>();
+    const getAgentSettings = vi.fn(() => pending.promise);
+    const listPairings = vi.fn(async () => [makePairing({ expiresAtUnixSecs: futureExpiry() })]);
+    render(
+      <PairingView client={clientWith({ listPairings, getAgentSettings } as Partial<SweeperClient>)} />,
+    );
+    expect(await screen.findByLabelText(/consented scan roots/i)).toBeDisabled();
+    expect(screen.getByRole('button', { name: /set consented roots for/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /configure schedule for/i })).toBeDisabled();
+    expect(screen.getByLabelText(/scheduling enabled/i)).toBeDisabled();
+
+    await act(async () => {
+      pending.resolve(agentSettingsFixture({ consentedScanRoots: ['C:\\Temp\\Cache'] }));
+    });
+    await waitFor(() =>
+      expect(screen.getByLabelText(/consented scan roots/i)).not.toBeDisabled(),
+    );
+    expect(screen.getByLabelText(/consented scan roots/i)).toHaveValue('C:\\Temp\\Cache');
+  });
+
+  it('keeps editing disabled after a failed load and retries', async () => {
+    let attempts = 0;
+    const stored = agentSettingsFixture({ consentedScanRoots: ['C:\\Temp\\Cache'] });
+    const getAgentSettings = vi.fn(async () => {
+      attempts += 1;
+      if (attempts === 1) throw { code: 'internal', details: { reason: LIST_FAILURE_REASON } };
+      return stored;
+    });
+    const listPairings = vi.fn(async () => [makePairing({ expiresAtUnixSecs: futureExpiry() })]);
+    const user = userEvent.setup();
+    render(
+      <PairingView client={clientWith({ listPairings, getAgentSettings } as Partial<SweeperClient>)} />,
+    );
+    expect(await screen.findByRole('button', { name: /retry loading agent settings/i })).toBeEnabled();
+    expect(screen.getByLabelText(/consented scan roots/i)).toBeDisabled();
+
+    await user.click(screen.getByRole('button', { name: /retry loading agent settings/i }));
+    await waitFor(() =>
+      expect(screen.getByLabelText(/consented scan roots/i)).not.toBeDisabled(),
+    );
+    expect(screen.getByLabelText(/consented scan roots/i)).toHaveValue('C:\\Temp\\Cache');
+    expect(attempts).toBe(2);
+  });
+
+  it('round-trips directory paths containing commas losslessly', async () => {
+    const user = userEvent.setup();
+    const stored = agentSettingsFixture({
+      consentedScanRoots: ['C:\\Temp\\Cache,Old', 'C:\\Temp\\Other'],
+    });
+    const getAgentSettings = vi.fn(async () => stored);
+    const setConsentedAgentRoots = vi.fn(async () => stored);
+    const listPairings = vi.fn(async () => [makePairing({ expiresAtUnixSecs: futureExpiry() })]);
+    render(
+      <PairingView
+        client={clientWith({ listPairings, getAgentSettings, setConsentedAgentRoots } as Partial<SweeperClient>)}
+      />,
+    );
+    expect(await screen.findByLabelText(/consented scan roots/i)).toHaveValue(
+      'C:\\Temp\\Cache,Old\nC:\\Temp\\Other',
+    );
+
+    // Saving unchanged must send each comma path as ONE root.
+    await user.click(screen.getByRole('button', { name: /set consented roots for/i }));
+    await waitFor(() =>
+      expect(setConsentedAgentRoots).toHaveBeenCalledWith(
+        PAIRING_ID,
+        ['C:\\Temp\\Cache,Old', 'C:\\Temp\\Other'],
+        [],
+      ),
+    );
+  });
+
+  it('preserves the schedule draft when saving roots', async () => {
+    const user = userEvent.setup();
+    const stored = agentSettingsFixture({
+      schedule: {
+        consent: 'enabled',
+        kind: 'interval',
+        intervalSecs: '3600',
+        triggerPath: null,
+        triggerThresholdBytes: null,
+        configuredAtUnixSecs: '0',
+        lastEvaluatedAtUnixSecs: null,
+        lastDueAtUnixSecs: null,
+      },
+    });
+    const getAgentSettings = vi.fn(async () => stored);
+    const setConsentedAgentRoots = vi.fn(async () => stored);
+    const listPairings = vi.fn(async () => [makePairing({ expiresAtUnixSecs: futureExpiry() })]);
+    render(
+      <PairingView
+        client={clientWith({ listPairings, getAgentSettings, setConsentedAgentRoots } as Partial<SweeperClient>)}
+      />,
+    );
+    const interval = await screen.findByLabelText(/interval seconds/i);
+    await user.clear(interval);
+    await user.type(interval, '7200');
+
+    await user.click(screen.getByRole('button', { name: /set consented roots for/i }));
+    await waitFor(() => expect(setConsentedAgentRoots).toHaveBeenCalled());
+    expect(screen.getByLabelText(/interval seconds/i)).toHaveValue('7200');
+  });
+
+  it('preserves the roots draft when saving the schedule', async () => {
+    const user = userEvent.setup();
+    const stored = agentSettingsFixture();
+    const getAgentSettings = vi.fn(async () => stored);
+    const configureAgentSchedule = vi.fn(async () => stored);
+    const listPairings = vi.fn(async () => [makePairing({ expiresAtUnixSecs: futureExpiry() })]);
+    render(
+      <PairingView
+        client={clientWith({ listPairings, getAgentSettings, configureAgentSchedule } as Partial<SweeperClient>)}
+      />,
+    );
+    const scanRoots = await screen.findByLabelText(/consented scan roots/i);
+    await user.type(scanRoots, 'C:\\Temp\\DraftCache');
+
+    await user.click(screen.getByRole('button', { name: /configure schedule for/i }));
+    await waitFor(() => expect(configureAgentSchedule).toHaveBeenCalled());
+    expect(screen.getByLabelText(/consented scan roots/i)).toHaveValue('C:\\Temp\\DraftCache');
   });
 });

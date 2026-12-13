@@ -29,10 +29,10 @@ function toAgentSettings(pairing: MockPairing): AgentSettings {
 }
 
 /** Trim, drop empties, dedupe case-insensitively (first spelling wins). */
-function normalizeRoots(roots: string[]): string[] {
+function normalizeRoots(input: { roots: string[] }): string[] {
   const seen = new Set<string>();
   const normalized: string[] = [];
-  for (const root of roots) {
+  for (const root of input.roots) {
     const trimmed = root.trim();
     if (!trimmed) continue;
     const key = trimmed.toUpperCase();
@@ -43,10 +43,22 @@ function normalizeRoots(roots: string[]): string[] {
   return normalized;
 }
 
+/** Largest value the backend's `u64` fields can carry. */
+const MAX_U64 = 18446744073709551615n;
+
+/**
+ * Parse a decimal field the way the backend's `u64` parser does:
+ * digits only, value within `u64` range, returned as the canonical
+ * decimal string (leading zeros stripped, so `00` is `0` and `007`
+ * is `7`). Callers check numeric positivity on the canonical form.
+ */
 function parseDecimalSeconds(input: { value: string | null; reason: string }): string | null {
   if (input.value === null || input.value.trim() === '') return null;
-  if (!/^\d+$/.test(input.value.trim())) err({ code: 'invalidInput', reason: input.reason });
-  return input.value.trim();
+  const trimmed = input.value.trim();
+  if (!/^\d+$/.test(trimmed)) err({ code: 'invalidInput', reason: input.reason });
+  const parsed = BigInt(trimmed);
+  if (parsed > MAX_U64) err({ code: 'invalidInput', reason: input.reason });
+  return parsed.toString();
 }
 
 /** ASCII-only lowercase, mirroring the backend's `to_ascii_lowercase`
@@ -176,43 +188,97 @@ function resolveAgentSchedule(input: {
   });
 }
 
+/** Backend grant-label normalization: trim, ASCII-lowercase, dedupe, sort. */
+function normalizeGrantLabels(input: { labels: string[] }): string[] {
+  return [
+    ...new Set(input.labels.map((label) => toAsciiLowercase({ text: label.trim() })).filter(Boolean)),
+  ].sort();
+}
+
+function createPairingRecord(input: { ctx: MockCtx; name: string }) {
+  const { ctx } = input;
+  const trimmed = input.name.trim();
+  if (!trimmed) err({ code: 'invalidInput', reason: 'pairing name is required' });
+  if ([...trimmed].length > 128)
+    err({ code: 'invalidInput', reason: 'pairing name is too long' });
+  const nowSecs = Math.floor(ctx.state.nowMs / 1000);
+  const seq = ctx.pairings.length + 1;
+  const pairing: MockPairing = {
+    pairingId: `pairing-${seq}`,
+    name: trimmed,
+    status: 'PendingRedeem',
+    createdAtUnixSecs: String(nowSecs),
+    expiresAtUnixSecs: String(nowSecs + CODE_TTL_SECS),
+    scopes: ['status', 'scan:full', 'scan:developer-caches', 'decisions', 'execute', 'settings'],
+    code: `mock-code-${seq}`,
+  };
+  ctx.pairings.push(pairing);
+  return {
+    pairingId: pairing.pairingId,
+    name: pairing.name,
+    code: pairing.code,
+    expiresAtUnixSecs: String(nowSecs + CODE_TTL_SECS),
+  };
+}
+
+function applyPairingGrants(input: {
+  ctx: MockCtx;
+  pairingId: string;
+  grantedRoots: string[];
+  grantedProjects: string[];
+}): Pairing {
+  const pairing = requirePairing({ ctx: input.ctx, pairingId: input.pairingId });
+  pairing.grantedRoots = normalizeGrantLabels({ labels: input.grantedRoots });
+  pairing.grantedProjects = normalizeGrantLabels({ labels: input.grantedProjects });
+  return toPairing({ pairing, nowSecs: Math.floor(input.ctx.state.nowMs / 1000) });
+}
+
+function applyConsentedRoots(input: {
+  ctx: MockCtx;
+  pairingId: string;
+  consentedScanRoots: string[];
+  consentedWorktreeRoots: string[];
+}): AgentSettings {
+  const pairing = requirePairing({ ctx: input.ctx, pairingId: input.pairingId });
+  pairing.consentedScanRoots = normalizeRoots({ roots: input.consentedScanRoots });
+  pairing.consentedWorktreeRoots = normalizeRoots({ roots: input.consentedWorktreeRoots });
+  return toAgentSettings(pairing);
+}
+
+/**
+ * Persistence half of schedule configuration, kept apart from the
+ * pure `resolveAgentSchedule`: lookup, resolve, assign — the
+ * resolution (validation included) happens before any mutation, so
+ * a rejected config leaves the stored schedule untouched.
+ */
+function applyScheduleConfiguration(input: {
+  ctx: MockCtx;
+  params: ConfigureAgentScheduleParams;
+}): AgentSettings {
+  const pairing = requirePairing({ ctx: input.ctx, pairingId: input.params.pairingId });
+  pairing.agentSchedule = resolveAgentSchedule({
+    params: input.params,
+    configuredAtUnixSecs: String(Math.floor(input.ctx.state.nowMs / 1000)),
+  });
+  return toAgentSettings(pairing);
+}
+
+function revokePairingRecord(input: { ctx: MockCtx; pairingId: string }): void {
+  const pairing = requirePairing({ ctx: input.ctx, pairingId: input.pairingId });
+  pairing.status = 'Revoked';
+}
+
 export function buildPairingApi(ctx: MockCtx) {
   return {
     async createPairing(name: string) {
-      const trimmed = name.trim();
-      if (!trimmed) err({ code: 'invalidInput', reason: 'pairing name is required' });
-      if ([...trimmed].length > 128)
-        err({ code: 'invalidInput', reason: 'pairing name is too long' });
-      const nowSecs = Math.floor(ctx.state.nowMs / 1000);
-      const seq = ctx.pairings.length + 1;
-      const pairing: MockPairing = {
-        pairingId: `pairing-${seq}`,
-        name: trimmed,
-        status: 'PendingRedeem',
-        createdAtUnixSecs: String(nowSecs),
-        expiresAtUnixSecs: String(nowSecs + CODE_TTL_SECS),
-        scopes: ['status', 'scan:full', 'scan:developer-caches', 'decisions', 'execute', 'settings'],
-        code: `mock-code-${seq}`,
-      };
-      ctx.pairings.push(pairing);
-      return {
-        pairingId: pairing.pairingId,
-        name: pairing.name,
-        code: pairing.code,
-        expiresAtUnixSecs: String(nowSecs + CODE_TTL_SECS),
-      };
+      return createPairingRecord({ ctx, name });
     },
     async listPairings() {
       const nowSecs = Math.floor(ctx.state.nowMs / 1000);
       return ctx.pairings.map((pairing) => toPairing({ pairing, nowSecs }));
     },
     async setPairingGrants(pairingId: string, grantedRoots: string[], grantedProjects: string[]) {
-      const pairing = requirePairing({ ctx, pairingId });
-      const normalize = (labels: string[]) =>
-        [...new Set(labels.map((label) => toAsciiLowercase({ text: label.trim() })).filter(Boolean))].sort();
-      pairing.grantedRoots = normalize(grantedRoots);
-      pairing.grantedProjects = normalize(grantedProjects);
-      return toPairing({ pairing, nowSecs: Math.floor(ctx.state.nowMs / 1000) });
+      return applyPairingGrants({ ctx, pairingId, grantedRoots, grantedProjects });
     },
     async getAgentSetupBundle() {
       // Mirrors the backend `build_setup_bundle` (#199) verbatim.
@@ -230,22 +296,13 @@ export function buildPairingApi(ctx: MockCtx) {
       return toAgentSettings(requirePairing({ ctx, pairingId }));
     },
     async setConsentedAgentRoots(pairingId: string, consentedScanRoots: string[], consentedWorktreeRoots: string[]) {
-      const pairing = requirePairing({ ctx, pairingId });
-      pairing.consentedScanRoots = normalizeRoots(consentedScanRoots);
-      pairing.consentedWorktreeRoots = normalizeRoots(consentedWorktreeRoots);
-      return toAgentSettings(pairing);
+      return applyConsentedRoots({ ctx, pairingId, consentedScanRoots, consentedWorktreeRoots });
     },
     async configureAgentSchedule(params: ConfigureAgentScheduleParams) {
-      const pairing = requirePairing({ ctx, pairingId: params.pairingId });
-      pairing.agentSchedule = resolveAgentSchedule({
-        params,
-        configuredAtUnixSecs: String(Math.floor(ctx.state.nowMs / 1000)),
-      });
-      return toAgentSettings(pairing);
+      return applyScheduleConfiguration({ ctx, params });
     },
     async revokePairing(pairingId: string) {
-      const pairing = requirePairing({ ctx, pairingId });
-      pairing.status = 'Revoked';
+      revokePairingRecord({ ctx, pairingId });
     },
   };
 }

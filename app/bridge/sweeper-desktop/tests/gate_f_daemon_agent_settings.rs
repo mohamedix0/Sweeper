@@ -264,6 +264,28 @@ fn assert_invalid_schedule_rejected(fx: &Fixture, pairing_id: &str) {
     assert_eq!(dto.roots_revision.0, 1);
 }
 
+/// Declining scheduling must win even when the form still carries
+/// malformed schedule values (they are not parsed for a decline).
+fn assert_declined_ignores_malformed_values(fx: &Fixture, pairing_id: &str) {
+    let dto = commands_impl::configure_agent_schedule(
+        &fx.state,
+        ConfigureAgentScheduleParams {
+            pairing_id: pairing_id.to_string(),
+            scheduling_enabled: false,
+            mode: Some("bogus".to_string()),
+            interval_secs: Some("bad".to_string()),
+            trigger_path: Some("bad".to_string()),
+            trigger_threshold_bytes: Some("bad".to_string()),
+        },
+    )
+    .expect("declining ignores malformed schedule values");
+    assert_eq!(dto.schedule.consent, "declined");
+    assert_eq!(dto.schedule.kind, None);
+    let readback = commands_impl::get_agent_settings(&fx.state, pairing_id.to_string())
+        .expect("settings read back");
+    assert_eq!(readback.schedule.consent, "declined");
+}
+
 /// Regression (#199 CodeRabbit): the local setup operations must be
 /// reachable through shipped GUI commands — the setup bundle, the
 /// consented-envelope writer, and schedule configuration — mirroring
@@ -284,4 +306,5 @@ fn gui_commands_wire_setup_bundle_envelope_and_schedule() {
     assert_protected_envelope_denied(&fx, &pairing_id);
     configure_schedule_via_gui(&fx, &pairing_id);
     assert_invalid_schedule_rejected(&fx, &pairing_id);
+    assert_declined_ignores_malformed_values(&fx, &pairing_id);
 }

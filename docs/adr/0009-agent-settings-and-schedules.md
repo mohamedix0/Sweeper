@@ -93,7 +93,16 @@ their pairing, grant, and trust-policy rules are unchanged.
   due); evaluations are deliberately not audited (polling hosts may
   query arbitrarily often). A disconnected principal's schedule is
   inert: nothing wakes it, and the MCP surface exposes no
-  wake/push operation at all.
+  wake/push operation at all. The trigger probe itself is volume
+  I/O and never runs under the pairing store lock: evaluation
+  snapshots the schedule under a shared lock, probes unlocked, then
+  compare-and-stamps under the exclusive lock, revalidating the
+  verdict against current state in that same transaction (so two
+  concurrent interval queries still cannot both report due). If the
+  schedule was reconfigured to a different trigger mid-probe, the
+  stale verdict is discarded and the new condition is re-probed
+  unlocked (bounded retries); after the bound, the freshest verdict
+  is returned unstamped rather than probing under the lock.
 
 ## Consequences
 
