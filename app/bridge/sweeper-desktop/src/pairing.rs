@@ -17,6 +17,7 @@
 //! is an empty store; an unreadable or unparseable file fails closed with
 //! [`PairingError::PersistFailed`] and is never overwritten.
 
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -361,13 +362,27 @@ struct RetainedDenial {
     now: u64,
 }
 
+/// Queued retained denials plus the attempt ids a flush currently
+/// owns. Both live under the one `retained_denials` lock so claiming a
+/// batch (queue → in-flight) and every retention check are atomic: an
+/// attempt a flush took stays discoverable as owned until that flush
+/// persists it or re-queues it, so the original caller's late
+/// retain-if-absent (and a failed flush transaction's retention) can
+/// never queue a second copy of an in-flight attempt.
+#[derive(Debug, Default)]
+struct RetainedDenialState {
+    queued: Vec<RetainedDenial>,
+    in_flight: HashSet<u64>,
+}
+
 /// Path-backed (production), in-memory (tests), or unconfigured pairing store.
 #[derive(Debug)]
 pub struct PairingStore {
     backend: Backend,
     /// Agent-settings denial events whose audit persist failed,
-    /// awaiting retry (bounded; see `retain_denial`).
-    retained_denials: Mutex<Vec<RetainedDenial>>,
+    /// awaiting retry (bounded; see `retain_denial_if_absent`), plus
+    /// the ids a flush in progress owns (see `RetainedDenialState`).
+    retained_denials: Mutex<RetainedDenialState>,
     /// Monotonic source of denial-attempt identities (see
     /// `RetainedDenial::attempt_id`); starts at 1 so 0 never names a
     /// real attempt.
@@ -389,7 +404,7 @@ impl PairingStore {
     pub fn with_path(path: PathBuf) -> Self {
         Self {
             backend: Backend::File(path),
-            retained_denials: Mutex::new(Vec::new()),
+            retained_denials: Mutex::new(RetainedDenialState::default()),
             next_denial_attempt_id: AtomicU64::new(1),
         }
     }
@@ -398,7 +413,7 @@ impl PairingStore {
     pub fn new_in_memory() -> Self {
         Self {
             backend: Backend::Memory(Mutex::new(DaemonState::default())),
-            retained_denials: Mutex::new(Vec::new()),
+            retained_denials: Mutex::new(RetainedDenialState::default()),
             next_denial_attempt_id: AtomicU64::new(1),
         }
     }
@@ -407,7 +422,7 @@ impl PairingStore {
     pub fn unconfigured() -> Self {
         Self {
             backend: Backend::Unconfigured,
-            retained_denials: Mutex::new(Vec::new()),
+            retained_denials: Mutex::new(RetainedDenialState::default()),
             next_denial_attempt_id: AtomicU64::new(1),
         }
     }
@@ -514,20 +529,17 @@ impl PairingStore {
         });
     }
 
-    /// Retain one denial event for retry after storage recovers
-    /// (#199). The queue is bounded: on overflow the oldest retained
-    /// event is dropped (a persistently failing store must not grow
-    /// memory without bound under repeated denials).
-    fn retain_denial(&self, denial: RetainedDenial) {
+    /// Push one denial onto the bounded queue: on overflow the oldest
+    /// queued event is dropped (a persistently failing store must not
+    /// grow memory without bound under repeated denials). Caller holds
+    /// the `retained_denials` lock and has already decided this attempt
+    /// is neither queued nor in flight.
+    fn push_queued(retained: &mut RetainedDenialState, denial: RetainedDenial) {
         const MAX_RETAINED_DENIALS: usize = 1024;
-        let mut retained = self
-            .retained_denials
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if retained.len() >= MAX_RETAINED_DENIALS {
-            retained.remove(0);
+        if retained.queued.len() >= MAX_RETAINED_DENIALS {
+            retained.queued.remove(0);
         }
-        retained.push(denial);
+        retained.queued.push(denial);
     }
 
     /// Next fresh denial-attempt identity.
@@ -548,7 +560,7 @@ impl PairingStore {
             if event.event.starts_with("agent_roots_denied_")
                 || event.event == "trust_policy_write_denied"
             {
-                self.retain_denial(RetainedDenial {
+                self.retain_denial_if_absent(&RetainedDenial {
                     attempt_id: attempt_id.unwrap_or_else(|| self.next_denial_attempt_id()),
                     pairing_id: event.pairing_id.clone(),
                     event: event.event.clone(),
@@ -558,30 +570,60 @@ impl PairingStore {
         }
     }
 
-    /// Whether THIS denial attempt is already queued (the
-    /// failed-transaction retention in `with_locked_state` may have
-    /// queued this very attempt already). Identity is the attempt id
-    /// only — never pairing/event/timestamp fields.
-    fn contains_retained_denial(&self, denial: &RetainedDenial) -> bool {
+    /// Retain `denial` unless THIS attempt is already queued or owned
+    /// by a flush in progress. The failed-transaction retention in
+    /// `with_locked_state_attempt` may have queued this very attempt
+    /// already, and a concurrent flush may have claimed it out of the
+    /// queue — either way exactly one copy must survive. The check
+    /// and the push happen under one lock hold so no flush claim can
+    /// slip between them. Identity is the attempt id only — never
+    /// pairing/event/timestamp fields.
+    fn retain_denial_if_absent(&self, denial: &RetainedDenial) {
+        let mut retained = self
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if retained.in_flight.contains(&denial.attempt_id)
+            || retained
+                .queued
+                .iter()
+                .any(|queued| queued.attempt_id == denial.attempt_id)
+        {
+            return;
+        }
+        Self::push_queued(&mut retained, denial.clone());
+    }
+
+    /// Release flush ownership of `batch` and re-queue whatever is not
+    /// already queued (bounded overflow applies). Used when a flush
+    /// stops early (failure or deadline): its in-flight copies are the
+    /// only ones, because retention skipped owned attempts, so this
+    /// restores exactly one queued copy per attempt.
+    fn requeue_in_flight_denials(&self, batch: &[RetainedDenial]) {
+        let mut retained = self
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for denial in batch {
+            retained.in_flight.remove(&denial.attempt_id);
+            if retained
+                .queued
+                .iter()
+                .any(|queued| queued.attempt_id == denial.attempt_id)
+            {
+                continue;
+            }
+            Self::push_queued(&mut retained, denial.clone());
+        }
+    }
+
+    /// Drop flush ownership of one persisted attempt.
+    fn release_in_flight_denial(&self, attempt_id: u64) {
         self.retained_denials
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .any(|queued| queued.attempt_id == denial.attempt_id)
-    }
-
-    /// Retain `denial` unless this attempt is already queued.
-    fn retain_denial_if_absent(&self, denial: &RetainedDenial) {
-        if !self.contains_retained_denial(denial) {
-            self.retain_denial(denial.clone());
-        }
-    }
-
-    /// Re-queue a denial batch (already-documented overflow applies).
-    fn retain_denial_batch(&self, batch: &[RetainedDenial]) {
-        for denial in batch {
-            self.retain_denial(denial.clone());
-        }
+            .in_flight
+            .remove(&attempt_id);
     }
 
     /// Retry every retained denial event in capture order, bounded by
@@ -592,16 +634,27 @@ impl PairingStore {
         if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
             return 0;
         }
-        let queued: Vec<RetainedDenial> = std::mem::take(
-            &mut *self
+        // Claim the whole queue under the retained-denials lock: this
+        // flush becomes the sole owner of these attempts (recorded in
+        // `in_flight`) until it persists or re-queues each one, so a
+        // concurrent flush can only claim attempts queued after this
+        // claim, and a late retain-if-absent for an owned attempt is
+        // skipped instead of queueing a duplicate copy.
+        let queued: Vec<RetainedDenial> = {
+            let mut retained = self
                 .retained_denials
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-        );
+                .unwrap_or_else(|e| e.into_inner());
+            let batch = std::mem::take(&mut retained.queued);
+            for denial in &batch {
+                retained.in_flight.insert(denial.attempt_id);
+            }
+            batch
+        };
         let mut flushed = 0;
         for (index, denial) in queued.iter().enumerate() {
             if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-                self.retain_denial_batch(&queued[index..]);
+                self.requeue_in_flight_denials(&queued[index..]);
                 break;
             }
             match self.record_denial_attempt(
@@ -613,16 +666,15 @@ impl PairingStore {
                 },
                 denial.attempt_id,
             ) {
-                Ok(()) => flushed += 1,
+                Ok(()) => {
+                    self.release_in_flight_denial(denial.attempt_id);
+                    flushed += 1;
+                }
                 Err(_) => {
-                    // The failed transaction retention may have
-                    // re-queued this denial already; re-queue only
-                    // what is not already retained.
-                    if self.contains_retained_denial(denial) {
-                        self.retain_denial_batch(&queued[(index + 1)..]);
-                    } else {
-                        self.retain_denial_batch(&queued[index..]);
-                    }
+                    // The failed transaction's retention skipped this
+                    // owned attempt, so re-queueing current + remainder
+                    // here restores exactly one copy of each.
+                    self.requeue_in_flight_denials(&queued[index..]);
                     break;
                 }
             }
@@ -630,12 +682,14 @@ impl PairingStore {
         flushed
     }
 
-    /// Retained denial count (tests).
+    /// Queued retained denial count, excluding attempts a flush in
+    /// progress owns (tests).
     #[cfg(test)]
     pub(crate) fn retained_denial_count(&self) -> usize {
         self.retained_denials
             .lock()
             .unwrap_or_else(|e| e.into_inner())
+            .queued
             .len()
     }
 
@@ -2672,6 +2726,124 @@ mod tests {
             2,
             "recovery records both attempts exactly once: {events:?}"
         );
+    }
+
+    #[test]
+    fn concurrent_flush_persists_each_retained_denial_exactly_once() {
+        // Regression (#199 CodeRabbit round): a flush claims its batch
+        // into in-flight ownership, so (a) a concurrent flush claims
+        // none of the same attempts, (b) the original caller's late
+        // retain-if-absent for an attempt the flush already took does
+        // not queue a second copy, and (c) concurrent flushes over
+        // several retained denials persist each attempt exactly once.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("daemon-state.json");
+        let store = std::sync::Arc::new(PairingStore::with_path(state_path.clone()));
+        let (summary, _code) = store.create("Host", || 1_000).expect("create pairing");
+        let pairing_id = summary.pairing_id.clone();
+        let expired = Instant::now() - Duration::from_secs(1);
+        let audit_denial = |now: u64| {
+            store.audit_agent_settings_denial(RecordDenialParams {
+                pairing_id: &pairing_id,
+                event: "agent_roots_denied_scope",
+                now,
+                lock_deadline: Some(expired),
+            });
+        };
+        let scope_denials = |store: &PairingStore| {
+            store
+                .audit_event_names(&pairing_id)
+                .iter()
+                .filter(|event| event.as_str() == "agent_roots_denied_scope")
+                .count()
+        };
+
+        // Phase 1: hold the file lock so the flush claims the queued
+        // attempt (in-flight) and then blocks before persisting it.
+        audit_denial(1_200);
+        assert_eq!(store.retained_denial_count(), 1, "denial retained");
+        let denial = store
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queued[0]
+            .clone();
+        let holder = locked_holder_for(&state_path);
+        let flusher_store = std::sync::Arc::clone(&store);
+        let flusher = std::thread::spawn(move || flusher_store.flush_retained_denials(None));
+        let claim_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let claimed = store
+                .retained_denials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight
+                .contains(&denial.attempt_id);
+            if claimed {
+                break;
+            }
+            assert!(
+                Instant::now() < claim_deadline,
+                "flush must claim the retained attempt while blocked on the file lock"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // A concurrent flush sees nothing to claim (the attempt is
+        // owned by the blocked flusher), and the original caller's
+        // late retain-if-absent must not queue a duplicate.
+        assert_eq!(
+            store.flush_retained_denials(None),
+            0,
+            "concurrent flush claims no owned attempt"
+        );
+        store.retain_denial_if_absent(&denial);
+        assert_eq!(
+            store.retained_denial_count(),
+            0,
+            "in-flight owned attempt is not re-queued by its original caller"
+        );
+        drop(holder);
+        assert_eq!(
+            flusher.join().expect("flusher thread joins"),
+            1,
+            "the owning flush persists the attempt once"
+        );
+        assert_eq!(scope_denials(&store), 1, "recovered denial audited once");
+        assert_eq!(store.flush_retained_denials(None), 0);
+        assert_eq!(
+            scope_denials(&store),
+            1,
+            "no second copy is persisted by a later flush"
+        );
+
+        // Phase 2: four flushes race over six retained attempts,
+        // released together; each attempt persists exactly once.
+        for _ in 0..6 {
+            audit_denial(1_300);
+        }
+        assert_eq!(store.retained_denial_count(), 6, "six attempts retained");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let store = std::sync::Arc::clone(&store);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                store.flush_retained_denials(None)
+            }));
+        }
+        let total: usize = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("flush thread joins"))
+            .sum();
+        assert_eq!(total, 6, "concurrent flushes persist each attempt once");
+        assert_eq!(store.retained_denial_count(), 0, "queue drains");
+        assert_eq!(
+            scope_denials(&store),
+            7,
+            "phase-1 attempt plus six phase-2 attempts, each exactly once"
+        );
+        assert_eq!(store.flush_retained_denials(None), 0);
     }
 
     #[test]

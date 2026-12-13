@@ -101,8 +101,13 @@ their pairing, grant, and trust-policy rules are unchanged.
   concurrent interval queries still cannot both report due). If the
   schedule was reconfigured to a different trigger mid-probe, the
   stale verdict is discarded and the new condition is re-probed
-  unlocked (bounded retries); after the bound, the freshest verdict
-  is returned unstamped rather than probing under the lock.
+  unlocked (bounded retries: four stamp attempts, no fifth probe).
+  If every attempt mismatches, `evaluate_and_stamp_agent_schedule`
+  fails closed with `PairingError::PersistFailed`: the query fails
+  and no verdict — stamped or unstamped — is returned, so the caller
+  must retry the whole query rather than probing under the lock or
+  acting on a verdict for a schedule that may have been reconfigured
+  or disabled after its snapshot.
 
 ## Consequences
 
