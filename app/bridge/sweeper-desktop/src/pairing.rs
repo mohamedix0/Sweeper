@@ -32,16 +32,18 @@ use sweeper_contract::{PairingDto, PairingStatusDto, U64String};
 pub const PAIRING_CODE_TTL_SECS: u64 = 600;
 
 /// Scopes granted to a newly created pairing: `status` (#192), the
-/// profile-scan scopes (#193), and the decision/execution scopes (#194).
-/// Scopes are stored server-side per pairing, so pairings created before
-/// #193/#194 keep exactly their stored scopes and stay unauthorized for
-/// the newer operations until re-paired.
-pub const TRACER_SCOPES: [&str; 5] = [
+/// profile-scan scopes (#193), the decision/execution scopes (#194),
+/// and the agent-settings scope (#199). Scopes are stored server-side
+/// per pairing, so pairings created before #193/#194/#199 keep exactly
+/// their stored scopes and stay unauthorized for the newer operations
+/// until re-paired.
+pub const TRACER_SCOPES: [&str; 6] = [
     "status",
     "scan:full",
     "scan:developer-caches",
     "decisions",
     "execute",
+    "settings",
 ];
 
 /// Maximum pairing-name length in characters (after trimming).
@@ -88,6 +90,32 @@ struct StoredPairing {
     /// records without the field read as revision 0.
     #[serde(default)]
     grants_revision: u64,
+    /// User-consented scan-root envelope (#199): the local user (GUI/
+    /// setup) consents these real directories; an agent may only
+    /// narrow within them via the typed root update. Empty = no root
+    /// authority was ever consented.
+    #[serde(default)]
+    consented_scan_roots: Vec<String>,
+    /// User-consented worktree-root envelope (#199), same authority
+    /// shape as `consented_scan_roots`.
+    #[serde(default)]
+    consented_worktree_roots: Vec<String>,
+    /// Agent-active scan roots (#199): the agent's current selection
+    /// within the consented envelope.
+    #[serde(default)]
+    agent_scan_roots: Vec<String>,
+    /// Agent-active worktree roots (#199), same shape as
+    /// `agent_scan_roots`.
+    #[serde(default)]
+    agent_worktree_roots: Vec<String>,
+    /// Monotonic revision of the agent-active root lists (#199):
+    /// bumped on every applied root update.
+    #[serde(default)]
+    agent_roots_revision: u64,
+    /// The pairing's schedule consent and evaluation stamps (#199).
+    /// Defaults to the explicit declined (none) state.
+    #[serde(default)]
+    schedule: crate::agent_schedule::StoredAgentSchedule,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +183,145 @@ pub struct SetGrantsParams<'a> {
     pub now: u64,
 }
 
+/// Which agent-managed root list an update addresses (#199).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentRootKind {
+    /// Scan roots (Custom Path semantics in `sweeper-core`).
+    Scan,
+    /// Git worktree discovery roots (read-only search roots).
+    Worktree,
+}
+
+impl AgentRootKind {
+    /// Stable wire label for the kind.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Scan => "scan",
+            Self::Worktree => "worktree",
+        }
+    }
+
+    /// The (consented, active) root lists of one pairing for this kind.
+    fn lists<'a>(&self, pairing: &'a StoredPairing) -> (&'a [String], &'a [String]) {
+        match self {
+            Self::Scan => (&pairing.consented_scan_roots, &pairing.agent_scan_roots),
+            Self::Worktree => (
+                &pairing.consented_worktree_roots,
+                &pairing.agent_worktree_roots,
+            ),
+        }
+    }
+
+    fn lists_mut<'a>(
+        &self,
+        pairing: &'a mut StoredPairing,
+    ) -> (&'a mut Vec<String>, &'a mut Vec<String>) {
+        match self {
+            Self::Scan => (
+                &mut pairing.consented_scan_roots,
+                &mut pairing.agent_scan_roots,
+            ),
+            Self::Worktree => (
+                &mut pairing.consented_worktree_roots,
+                &mut pairing.agent_worktree_roots,
+            ),
+        }
+    }
+}
+
+/// Effective agent-settings state for one pairing (#199): the
+/// user-consented root envelope, the agent-active roots, their
+/// revision, and the stored schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSettingsSnapshot {
+    /// Consented scan-root envelope.
+    pub consented_scan_roots: Vec<String>,
+    /// Consented worktree-root envelope.
+    pub consented_worktree_roots: Vec<String>,
+    /// Agent-active scan roots.
+    pub scan_roots: Vec<String>,
+    /// Agent-active worktree roots.
+    pub worktree_roots: Vec<String>,
+    /// Monotonic agent-roots revision.
+    pub roots_revision: u64,
+    /// Stored schedule (consent + stamps).
+    pub schedule: crate::agent_schedule::StoredAgentSchedule,
+}
+
+/// Parameters for replacing one pairing's consented root envelope
+/// (#199). Local-user authority only (GUI/setup path): the daemon
+/// agent surface never writes the envelope.
+#[derive(Debug, Clone, Copy)]
+pub struct SetConsentedRootsParams<'a> {
+    /// Pairing whose envelope is replaced.
+    pub pairing_id: &'a str,
+    /// Consented scan roots (already validated as real directories).
+    pub scan_roots: &'a [String],
+    /// Consented worktree roots (already validated).
+    pub worktree_roots: &'a [String],
+    /// Audit timestamp (unix seconds).
+    pub now: u64,
+}
+
+/// Parameters for one agent root update (#199): replace one kind's
+/// active root list. The store re-checks envelope coverage inside the
+/// locked transaction, so no caller can widen roots by bypassing the
+/// service-layer validation.
+#[derive(Debug, Clone, Copy)]
+pub struct ApplyAgentRootsParams<'a> {
+    /// Owning pairing (always the authenticated principal's own id).
+    pub pairing_id: &'a str,
+    /// Which root list to replace.
+    pub kind: AgentRootKind,
+    /// Replacement roots (canonical, service-validated).
+    pub roots: &'a [String],
+    /// Audit timestamp (unix seconds).
+    pub now: u64,
+    /// Original connection deadline bounding the lock wait.
+    pub lock_deadline: Option<Instant>,
+}
+
+/// Parameters for recording one agent-settings denial (#199). Denial
+/// events carry only the fixed category name — never paths.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordDenialParams<'a> {
+    /// Pairing the denial belongs to.
+    pub pairing_id: &'a str,
+    /// Fixed audit event name (e.g. `agent_roots_denied_scope`).
+    pub event: &'a str,
+    /// Audit timestamp (unix seconds).
+    pub now: u64,
+    /// Original connection deadline bounding the lock wait.
+    pub lock_deadline: Option<Instant>,
+}
+
+/// Parameters for writing one pairing's schedule consent (#199).
+/// Local-user/setup authority only (the setup answers are the user's);
+/// the agent surface evaluates but never consents.
+#[derive(Debug, Clone, Copy)]
+pub struct SetAgentScheduleParams<'a> {
+    /// Pairing whose schedule is replaced.
+    pub pairing_id: &'a str,
+    /// Resolved consent from the setup answers.
+    pub consent: &'a crate::agent_schedule::ScheduleConsent,
+    /// Audit/configuration timestamp (unix seconds).
+    pub now: u64,
+}
+
+/// Parameters for stamping one schedule evaluation query (#199). The
+/// stamp is the only side effect a schedule read may have (ADR 0009).
+#[derive(Debug, Clone, Copy)]
+pub struct StampScheduleParams<'a> {
+    /// Pairing whose schedule was queried.
+    pub pairing_id: &'a str,
+    /// Evaluation instant (unix seconds).
+    pub evaluated_at_unix_secs: u64,
+    /// Whether the evaluation reported due (re-anchors intervals).
+    pub due: bool,
+    /// Original connection deadline bounding the lock wait.
+    pub lock_deadline: Option<Instant>,
+}
+
 /// Errors from pairing operations. Messages are human-safe categories only:
 /// they never embed secrets, hashes, or filesystem paths.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -174,6 +341,10 @@ pub enum PairingError {
     /// The supplied name exceeds [`MAX_PAIRING_NAME_CHARS`] after trimming.
     #[error("pairing name is too long")]
     NameTooLong,
+    /// An agent root update would broaden roots beyond the
+    /// user-consented envelope (#199).
+    #[error("root update exceeds consented roots")]
+    RootBroadeningDenied,
     /// Persistence failed (sanitized; no path or OS detail).
     #[error("failed to persist pairing state")]
     PersistFailed,
@@ -320,6 +491,12 @@ impl PairingStore {
                 granted_roots: Vec::new(),
                 granted_projects: Vec::new(),
                 grants_revision: 0,
+                consented_scan_roots: Vec::new(),
+                consented_worktree_roots: Vec::new(),
+                agent_scan_roots: Vec::new(),
+                agent_worktree_roots: Vec::new(),
+                agent_roots_revision: 0,
+                schedule: crate::agent_schedule::StoredAgentSchedule::default(),
             });
             Self::record(state, now, "pairing_created", &pairing_id);
             (
@@ -436,6 +613,212 @@ impl PairingStore {
                 )),
                 false,
             )
+        })
+    }
+
+    /// Current agent-settings snapshot for one pairing (#199): consented
+    /// envelope, active roots + revision, and the stored schedule.
+    pub fn agent_settings_snapshot(
+        &self,
+        pairing_id: &str,
+        lock_deadline: Option<Instant>,
+    ) -> Result<AgentSettingsSnapshot, PairingError> {
+        self.with_locked_state(false, lock_deadline, |state| {
+            let Some(pairing) = state.pairings.iter().find(|p| p.pairing_id == pairing_id) else {
+                return (Err(PairingError::NotFound), false);
+            };
+            (
+                Ok(AgentSettingsSnapshot {
+                    consented_scan_roots: pairing.consented_scan_roots.clone(),
+                    consented_worktree_roots: pairing.consented_worktree_roots.clone(),
+                    scan_roots: pairing.agent_scan_roots.clone(),
+                    worktree_roots: pairing.agent_worktree_roots.clone(),
+                    roots_revision: pairing.agent_roots_revision,
+                    schedule: pairing.schedule.clone(),
+                }),
+                false,
+            )
+        })
+    }
+
+    /// Replace one pairing's consented root envelope (#199). LOCAL-USER
+    /// authority only: this is the GUI/setup writer (mirroring
+    /// [`PairingStore::set_grants`]); no daemon/MCP path calls it. Roots
+    /// arrive service-validated as canonical real directories. Does not
+    /// change the agent-active lists or their revision — narrowing an
+    /// active selection to a shrunken envelope is the agent's next
+    /// typed update (and updates outside the new envelope deny).
+    pub fn set_consented_agent_roots(
+        &self,
+        params: SetConsentedRootsParams<'_>,
+    ) -> Result<(), PairingError> {
+        let SetConsentedRootsParams {
+            pairing_id,
+            scan_roots,
+            worktree_roots,
+            now,
+        } = params;
+        self.with_locked_state(true, None, |state| {
+            let Some(pairing) = state
+                .pairings
+                .iter_mut()
+                .find(|p| p.pairing_id == pairing_id)
+            else {
+                return (Err(PairingError::NotFound), false);
+            };
+            pairing.consented_scan_roots = scan_roots.to_vec();
+            pairing.consented_worktree_roots = worktree_roots.to_vec();
+            Self::record(state, now, "agent_root_envelope_updated", pairing_id);
+            (Ok(()), true)
+        })
+    }
+
+    /// Apply one agent root update (#199): inside the locked
+    /// transaction, every replacement root must sit at-or-under a
+    /// consented envelope root of the same kind (narrower-or-equal).
+    /// Broadening — including any root when no envelope was ever
+    /// consented — is denied fail-closed and audited in the same
+    /// transaction; an empty replacement (removal) always applies.
+    /// Success bumps the roots revision and audits
+    /// `agent_roots_updated`. Returns the new revision.
+    pub fn apply_agent_root_update(
+        &self,
+        params: ApplyAgentRootsParams<'_>,
+    ) -> Result<u64, PairingError> {
+        let ApplyAgentRootsParams {
+            pairing_id,
+            kind,
+            roots,
+            now,
+            lock_deadline,
+        } = params;
+        self.with_locked_state(true, lock_deadline, |state| {
+            let Some(pairing) = state
+                .pairings
+                .iter_mut()
+                .find(|p| p.pairing_id == pairing_id)
+            else {
+                return (Err(PairingError::NotFound), false);
+            };
+            let (envelope, _) = kind.lists(pairing);
+            let envelope: Vec<String> = envelope.to_vec();
+            if !roots_covered_by_envelope(&envelope, roots) {
+                Self::record(state, now, "agent_roots_denied_broadening", pairing_id);
+                return (Err(PairingError::RootBroadeningDenied), true);
+            }
+            let (_, active) = kind.lists_mut(pairing);
+            *active = roots.to_vec();
+            pairing.agent_roots_revision = pairing.agent_roots_revision.saturating_add(1);
+            let revision = pairing.agent_roots_revision;
+            Self::record(state, now, "agent_roots_updated", pairing_id);
+            (Ok(revision), true)
+        })
+    }
+
+    /// Record one agent-settings denial (#199) under the pairing's
+    /// audit trail. The event name is a fixed category; no paths or
+    /// request detail are ever recorded.
+    pub fn record_agent_settings_denial(
+        &self,
+        params: RecordDenialParams<'_>,
+    ) -> Result<(), PairingError> {
+        let RecordDenialParams {
+            pairing_id,
+            event,
+            now,
+            lock_deadline,
+        } = params;
+        self.with_locked_state(true, lock_deadline, |state| {
+            Self::record(state, now, event, pairing_id);
+            (Ok(()), true)
+        })
+    }
+
+    /// Audit event names recorded for one pairing, oldest first
+    /// (diagnostics/tests; names only, never detail).
+    #[cfg(test)]
+    pub(crate) fn audit_event_names(&self, pairing_id: &str) -> Vec<String> {
+        self.with_locked_state(false, None, |state| {
+            (
+                Ok(state
+                    .audit
+                    .iter()
+                    .filter(|event| event.pairing_id == pairing_id)
+                    .map(|event| event.event.clone())
+                    .collect()),
+                false,
+            )
+        })
+        .unwrap_or_default()
+    }
+
+    /// Write one pairing's schedule consent (#199). LOCAL-USER/setup
+    /// authority only: callers are the local setup paths applying the
+    /// user's answers (see `ScheduleConsent::resolve`); the agent
+    /// surface only reads/evaluates. Writing a consent re-anchors any
+    /// interval schedule (evaluation stamp cleared) and is audited.
+    pub fn set_agent_schedule(
+        &self,
+        params: SetAgentScheduleParams<'_>,
+    ) -> Result<(), PairingError> {
+        let SetAgentScheduleParams {
+            pairing_id,
+            consent,
+            now,
+        } = params;
+        self.with_locked_state(true, None, |state| {
+            let Some(pairing) = state
+                .pairings
+                .iter_mut()
+                .find(|p| p.pairing_id == pairing_id)
+            else {
+                return (Err(PairingError::NotFound), false);
+            };
+            pairing.schedule = crate::agent_schedule::StoredAgentSchedule {
+                consent: consent.clone(),
+                configured_at_unix_secs: now,
+                last_evaluated_at_unix_secs: None,
+                last_due_at_unix_secs: None,
+            };
+            let event = match consent {
+                crate::agent_schedule::ScheduleConsent::Declined => "agent_schedule_declined",
+                crate::agent_schedule::ScheduleConsent::Enabled(_) => "agent_schedule_updated",
+            };
+            Self::record(state, now, event, pairing_id);
+            (Ok(()), true)
+        })
+    }
+
+    /// Stamp one schedule evaluation query (#199): sets
+    /// `last_evaluated_at_unix_secs`, the ONLY side effect a schedule
+    /// read may have — and, when the evaluation reported due, the
+    /// interval anchor (`last_due_at_unix_secs`). Non-due stamps never
+    /// move the anchor, so polling cannot postpone due-ness; nothing
+    /// fires between queries (pull-only). Not audited: evaluations
+    /// are reads a polling host may perform arbitrarily often.
+    pub fn stamp_agent_schedule_evaluated(
+        &self,
+        params: StampScheduleParams<'_>,
+    ) -> Result<(), PairingError> {
+        let StampScheduleParams {
+            pairing_id,
+            evaluated_at_unix_secs,
+            due,
+            lock_deadline,
+        } = params;
+        self.with_locked_state(true, lock_deadline, |state| {
+            let Some(pairing) = state
+                .pairings
+                .iter_mut()
+                .find(|p| p.pairing_id == pairing_id)
+            else {
+                return (Err(PairingError::NotFound), false);
+            };
+            pairing.schedule.last_evaluated_at_unix_secs = Some(evaluated_at_unix_secs);
+            if due {
+                pairing.schedule.last_due_at_unix_secs = Some(evaluated_at_unix_secs);
+            }
+            (Ok(()), true)
         })
     }
 
@@ -1104,6 +1487,29 @@ pub(crate) fn random_hex(bytes: usize) -> Result<String, PairingError> {
     let mut buf = vec![0u8; bytes];
     getrandom::fill(&mut buf).map_err(|_| PairingError::RandomUnavailable)?;
     Ok(hex::encode(buf))
+}
+
+/// Whether every root in `roots` sits at-or-under some envelope root
+/// (#199 authority check): segment-aware, case-insensitive, using the
+/// same lexical canonicalization as the core path policy. Any root or
+/// envelope entry that does not parse fails closed (not covered).
+fn roots_covered_by_envelope(envelope: &[String], roots: &[String]) -> bool {
+    let parsed_envelope: Vec<sweeper_core::paths::CanonicalPath> = envelope
+        .iter()
+        .map(|entry| sweeper_core::paths::CanonicalPath::parse_lexical(entry))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_default();
+    if envelope.len() != parsed_envelope.len() {
+        return false;
+    }
+    roots.iter().all(|root| {
+        let Ok(root) = sweeper_core::paths::CanonicalPath::parse_lexical(root) else {
+            return false;
+        };
+        parsed_envelope
+            .iter()
+            .any(|consented| consented.is_self_or_ancestor_of(&root))
+    })
 }
 
 /// Normalize grant labels (#195): trim, ASCII-lowercase, drop empties,

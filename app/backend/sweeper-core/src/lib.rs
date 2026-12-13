@@ -18,6 +18,11 @@ pub mod knowledge {
 }
 pub use sweeper_knowledge::{Risk, Tier};
 
+/// Read-only volume free-space probe re-export (#199): backs the
+/// daemon's pull-only free-space trigger evaluation without exposing
+/// `sweeper-winfs` to the bridge crates directly.
+pub use sweeper_winfs::free_bytes_at_path;
+
 /// Elevation context for scan/clean eligibility decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScanElevationContext {

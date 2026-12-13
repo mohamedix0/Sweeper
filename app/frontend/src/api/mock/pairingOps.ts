@@ -43,7 +43,7 @@ export function buildPairingApi(ctx: MockCtx) {
         status: 'PendingRedeem',
         createdAtUnixSecs: String(nowSecs),
         expiresAtUnixSecs: String(nowSecs + CODE_TTL_SECS),
-        scopes: ['status', 'scan:full', 'scan:developer-caches', 'decisions', 'execute'],
+        scopes: ['status', 'scan:full', 'scan:developer-caches', 'decisions', 'execute', 'settings'],
         code: `mock-code-${seq}`,
       };
       ctx.pairings.push(pairing);

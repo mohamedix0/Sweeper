@@ -30,6 +30,12 @@ fn map_error(err: PairingError) -> ContractError {
         PairingError::NameTooLong => ContractError::InvalidInput {
             reason: "pairing name is too long".into(),
         },
+        // The GUI never applies agent root updates (#199); if the
+        // store ever surfaces broadening here it is an input error,
+        // never a broadening of GUI authority.
+        PairingError::RootBroadeningDenied => ContractError::InvalidInput {
+            reason: "root update exceeds consented roots".into(),
+        },
         // Persistence failures (including a corrupt or unreadable state
         // file, or no derivable state path) get their own fixed category
         // (mirrors update_settings).

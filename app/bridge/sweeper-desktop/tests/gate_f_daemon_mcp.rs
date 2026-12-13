@@ -70,8 +70,10 @@ fn assert_listed_tool_names<'a>(
             "sweeper_submit_decisions",
             "sweeper_execute_plan",
             "sweeper_get_effective_permissions",
+            "sweeper_update_agent_roots",
+            "sweeper_get_schedule",
         ],
-        "exactly the status, scan-job, and #194 decision tools may be listed: {body}"
+        "exactly the status, scan-job, #194 decision, and #199 agent-settings tools may be listed: {body}"
     );
     names
 }
@@ -148,11 +150,12 @@ fn tools_list_returns_status_scan_job_and_decision_tools() {
     );
 
     // Authenticated discovery exposes exactly the status + #193 job tools
-    // plus the #194 decision/execution/permissions tools (no trust write).
+    // plus the #194 decision/execution/permissions tools and the #199
+    // agent-settings tools (no trust write).
     let credential = redeem_list_host(&fx);
     let body = fetch_tools_list(fx.addr, Some(&credential), "authenticated tools/list");
     let tools = body["result"]["tools"].as_array().expect("tools array");
-    assert_eq!(tools.len(), 8, "exactly eight tools may be listed: {body}");
+    assert_eq!(tools.len(), 10, "exactly ten tools may be listed: {body}");
     let names = assert_listed_tool_names(tools, &body);
     assert_no_dangerous_capability_advertised(tools, &names);
 }

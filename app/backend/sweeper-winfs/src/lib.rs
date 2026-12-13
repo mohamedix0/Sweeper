@@ -9,7 +9,7 @@ pub mod drives;
 pub mod elevation;
 pub mod elevation_relaunch;
 
-pub use drives::fixed_drive_letters;
+pub use drives::{fixed_drive_letters, free_bytes_at_path};
 pub use elevation::{
     current_process_creation_token, is_process_elevated, process_instance_liveness,
     process_is_alive, process_liveness, CreationToken, ProcessId, ProcessInstanceLiveness,
