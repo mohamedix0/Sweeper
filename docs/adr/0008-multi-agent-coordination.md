@@ -94,12 +94,18 @@ and trust-policy rules are unchanged.
   listings likewise redact invisible jobs to an anonymous overlap
   indicator (no handle or owner pairing id).
 - **Round 3 refinements (grant freshness, caller-scoped execution).**
-  The GUI grants write publishes the narrowed scope and its bumped
-  revision to the job-store mirror before reporting success (fail
-  closed if publication fails), so an in-flight request authenticated
-  under the previous grants cannot continue under the stale wider
-  mirror; the store additionally re-checks current profile coverage
-  inside the create transaction, before coalescing or insertion.
+  The GUI grants write first persists the narrowed scope and its
+  bumped revision in the pairing record, then publishes them to the
+  job-store mirror. If that publication fails, the command reports
+  failure while the mirror retains its previous revision: requests
+  holding that revision keep the wider mirrored scope until a later
+  authenticated request for the pairing publishes the newer revision
+  (the daemon registers the pairing's current grants on each
+  authenticated request, and a request whose own refresh fails is
+  rejected fail-closed). Atomic publication or revision fencing
+  could close this window; neither design is selected here. The
+  store additionally re-checks current profile coverage inside the
+  create transaction, before coalescing or insertion.
   Execution idempotency is scoped to the executing CALLER (recorded
   separately from the plan owner, who still governs trust-policy
   evaluation): an owner presenting a co-owner's completed key gets a
@@ -130,8 +136,26 @@ and trust-policy rules are unchanged.
   locked snapshot (conflict-relevant items stream outside the lock),
   and the conflict lookup captures its own denials. Denial audit
   events that cannot persist are retained in memory and retried on
-  the next flush after storage recovers — the caller-visible
-  `NotFound` is unchanged, but the audit is never silently lost.
+  the next flush after storage recovers — best-effort: the caller-
+  visible `NotFound` is unchanged, but retained entries are lost if
+  the process restarts before a successful flush, and inserting more
+  than 1,024 retained denials evicts the oldest entry.
+- **Round 4 refinements (recovery, replay integrity, deadlines).**
+  An expired matching claim whose owner is provably dead is reclaimed
+  on the original-key retry with ONE liveness probe (transition,
+  claiming-pairing audit, and classification together) regardless of
+  its removal/checkpoint flags: checkpointed outcomes replay,
+  removal-without-outcomes returns the terminal `OutcomesUnrecorded`,
+  and only a plain claim reactivates — live or indeterminate owners
+  still block. Decision replays and strict lease admission validate
+  loaded reports against the committed item count (a report that
+  parses short is rejected fail-closed, never filtered into a partial
+  result), while an unfinished job's absent report yields no
+  indeterminate lease. Preserved-outcome finalization is blocked by
+  any live claim holding the plan, scoped by caller rather than key
+  string (an already-completed replay stays a no-op). Replay reads
+  and retained-denial recovery wait on the original request deadline,
+  never a fresh budget.
 - **Denials are audited; conflicts and leases are visible.** Every
   cross-principal handle use of an existing job records
   `cross_principal_access_denied` (scope-failing owners/co-owners

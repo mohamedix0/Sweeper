@@ -175,15 +175,80 @@ pub(super) fn find_execution_record<'a>(
     })
 }
 
+/// Reclaim the MATCHING record when it is an expired `InProgress`
+/// claim whose owner is provably dead (#195 round 4): ONE liveness
+/// probe drives the abandon, its audit (naming the claiming pairing),
+/// and the classification that follows in [`prior_execution_claim`] —
+/// no second probe can disagree with the first between the retry
+/// decision and the reclamation. This covers removal-ran records too
+/// (owner died after the removal marker): the record becomes
+/// `Abandoned` here, so the classification replays its checkpointed
+/// outcomes or returns the terminal `OutcomesUnrecorded` instead of
+/// rejecting the original-key retry as merely in-progress until a
+/// sweep runs. A plain claim reclaims the same way and reactivates
+/// under the SAME key in the claim path. Live or indeterminate owners
+/// are never touched (expiry alone is insufficient). Returns whether
+/// the record was reclaimed (the caller marks the transaction dirty).
+pub(super) fn reclaim_matching_expired_claim(
+    state: &mut JobsState,
+    params: &ClaimExecutionParams<'_>,
+    caller: &str,
+) -> bool {
+    let Some(index) = state.executions.iter().position(|record| {
+        execution_record_matches_claim(record, params.job_id, caller, params.idempotency_key)
+    }) else {
+        return false;
+    };
+    let reclaimable = super::super::coordination::lease_reclaimable(
+        &state.executions[index],
+        super::super::coordination::LeaseContest {
+            now: params.now_unix_secs,
+            contender_pairing: caller,
+        },
+    );
+    if !reclaimable {
+        return false;
+    }
+    state.executions[index].state = ExecutionState::Abandoned;
+    let pairing_id = super::super::coordination::lease_owner_pairing_id(&state.executions[index]);
+    record_event(
+        state,
+        AuditEventInput {
+            now: params.now_unix_secs,
+            event: "execution_lease_expired",
+            job_id: params.job_id,
+            pairing_id: &pairing_id,
+            item_id: None,
+            outcome: Some("reclaimed"),
+        },
+    );
+    true
+}
+
+/// Whether a record is an abandoned claim carrying replayable preserved
+/// outcomes (checkpointed, possibly empty, or legacy non-empty results).
+fn preserved_abandoned_claim(record: &ExecutionRecord) -> bool {
+    record.state == ExecutionState::Abandoned && preserved_outcomes_replayable(record)
+}
+
+/// Whether a record is an abandoned claim whose removal ran without any
+/// recorded outcomes: terminally unreplayable, never reactivatable.
+fn unrecorded_abandoned_claim(record: &ExecutionRecord) -> bool {
+    record.state == ExecutionState::Abandoned
+        && record.removal_ran
+        && !preserved_outcomes_replayable(record)
+}
+
 /// A previously recorded COMPLETED execution for this caller/key
 /// replays (caller + key + job is the replay identity, regardless of
-/// the presented plan version); an in-progress one fails closed —
-/// unless it is a plain claim whose lease is expired AND whose owner
-/// is provably dead (#195 round 3), in which case this returns `None`
-/// so the claim path reclaims it and reactivates under the SAME key,
-/// instead of rejecting the original-key retry until a sweep runs.
-/// An abandoned record is not a prior claim result: the claim path
-/// reactivates it after the usual checks.
+/// the presented plan version); an in-progress one fails closed. The
+/// claim path first reclaims a matching expired dead-owner record via
+/// [`reclaim_matching_expired_claim`] (one probe), so a dead owner's
+/// record reaches the abandoned branches below on this same retry:
+/// checkpointed outcomes replay, removal-without-outcomes is the
+/// terminal `OutcomesUnrecorded`, and a plain abandoned record is not
+/// a prior claim result — the claim path reactivates it after the
+/// usual checks (`None` here).
 pub(super) fn prior_execution_claim(
     state: &JobsState,
     params: &ClaimExecutionParams<'_>,
@@ -197,25 +262,6 @@ pub(super) fn prior_execution_claim(
             pairing_id: caller.to_string(),
             finalized: true,
         }),
-        // Only a plain in-progress record (removal never ran, no
-        // outcomes checkpointed) may fall through to reclaim +
-        // reactivation: a removal-ran record keeps failing closed
-        // here and reaches its preserved-replay / `OutcomesUnrecorded`
-        // branches once the sweep abandons it — reactivating it here
-        // would clear the checkpoint and re-run removal.
-        ExecutionState::InProgress
-            if !existing.removal_ran
-                && !existing.outcomes_checkpointed
-                && super::super::coordination::lease_reclaimable(
-                    existing,
-                    super::super::coordination::LeaseContest {
-                        now: params.now_unix_secs,
-                        contender_pairing: caller,
-                    },
-                ) =>
-        {
-            return None;
-        }
         ExecutionState::InProgress => Err(JobError::ExecutionInProgress {
             owner_kind: owner_kind_of(existing),
         }),
@@ -224,14 +270,12 @@ pub(super) fn prior_execution_claim(
         // must never re-run removal or report the deleted file missing.
         // It is NOT finalized: the caller completes the bookkeeping
         // (version bump + audit) before returning success.
-        ExecutionState::Abandoned if preserved_outcomes_replayable(existing) => {
-            Ok(ExecutionClaim::Replay {
-                plan_version: existing.plan_version,
-                results: existing.results.clone(),
-                pairing_id: caller.to_string(),
-                finalized: false,
-            })
-        }
+        _ if preserved_abandoned_claim(existing) => Ok(ExecutionClaim::Replay {
+            plan_version: existing.plan_version,
+            results: existing.results.clone(),
+            pairing_id: caller.to_string(),
+            finalized: false,
+        }),
         // Round-15 (#4) + round-16 (#2): removal ran but NO outcome
         // checkpoint was ever recorded (checkpoint and completion both
         // failed before abandonment). This record must never reactivate
@@ -240,8 +284,8 @@ pub(super) fn prior_execution_claim(
         // `OutcomesUnrecorded`, never the retryable `ExecutionFailed`:
         // every same-key retry returns it, honestly naming that removal
         // may have occurred and a rescan must precede any new decision.
-        ExecutionState::Abandoned if existing.removal_ran => Err(JobError::OutcomesUnrecorded),
-        ExecutionState::Abandoned => return None,
+        _ if unrecorded_abandoned_claim(existing) => Err(JobError::OutcomesUnrecorded),
+        _ => return None,
     })
 }
 

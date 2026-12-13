@@ -220,12 +220,15 @@ fn caller_scoped_results(
     let Some(pairing_id) = params.pairing_id else {
         return Ok(results);
     };
-    if !store.replay_needs_item_filter(params.job_id, pairing_id)? {
+    // Round 4: both replay reads wait on the ORIGINAL request
+    // deadline — replay filtering never starts a fresh lock budget.
+    if !store.replay_needs_item_filter(params.job_id, pairing_id, params.lock_deadline)? {
         return Ok(results);
     }
     let context = store.decision_context(DecisionContextQuery {
         job_id: params.job_id,
         pairing_id: Some(pairing_id),
+        lock_deadline: params.lock_deadline,
     })?;
     let visible: std::collections::HashSet<&str> = context
         .items
@@ -479,28 +482,33 @@ fn verify_context_unchanged(
     let fresh = store.decision_context(DecisionContextQuery {
         job_id: params.job_id,
         pairing_id: params.pairing_id,
+        lock_deadline: None,
     })?;
+    if fresh.decisions != snapshot.decisions {
+        return Err(JobError::StalePlan { current_version });
+    }
+    if fresh.trust_rules != snapshot.trust_rules {
+        return Err(JobError::StalePlan { current_version });
+    }
     // Round 3: the caller-AUTHORIZED item set is part of the context —
     // a grant change that keeps the job visible but drops items from
     // the caller's scope must abort as stale here, never let the
     // snapshot's candidates reach the remover.
-    let snapshot_ids: Vec<&str> = snapshot
-        .items
-        .iter()
-        .map(|item| item.item_id.as_str())
-        .collect();
-    let fresh_ids: Vec<&str> = fresh
-        .items
-        .iter()
-        .map(|item| item.item_id.as_str())
-        .collect();
-    if fresh.decisions != snapshot.decisions
-        || fresh.trust_rules != snapshot.trust_rules
-        || fresh_ids != snapshot_ids
-    {
+    if !same_authorized_items(&fresh.items, &snapshot.items) {
         return Err(JobError::StalePlan { current_version });
     }
     Ok(())
+}
+
+/// Whether two contexts authorize exactly the same item IDs, in order
+/// (#195 round 4): ID iterators compared directly, no allocation.
+fn same_authorized_items(
+    left: &[crate::jobs::StoredReportItem],
+    right: &[crate::jobs::StoredReportItem],
+) -> bool {
+    left.iter()
+        .map(|item| item.item_id.as_str())
+        .eq(right.iter().map(|item| item.item_id.as_str()))
 }
 
 /// The claimed-execution body: evaluate every plan item, run the remover
@@ -515,6 +523,7 @@ fn run_claimed_execution(
     let context = store.decision_context(DecisionContextQuery {
         job_id: params.job_id,
         pairing_id: params.pairing_id,
+        lock_deadline: None,
     })?;
     let (mut preliminary, pending_ids, candidates) = evaluate_all_items(&context, params);
     if !pending_ids.is_empty() {

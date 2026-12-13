@@ -584,6 +584,25 @@ impl JobStore {
         }
     }
 
+    /// The committed report-item count for one job (#195 round 4): a
+    /// retained (unflushed) completion contributes its own item count,
+    /// otherwise the persisted metadata total governs. Loads that parse
+    /// cleanly can still be SHORT (rows missing from the items file), so
+    /// lease classification and filtered replays validate the loaded
+    /// row count against this committed total before trusting it.
+    pub(crate) fn committed_item_count(&self, job: &StoredJob) -> u64 {
+        match self.pending_terminal(&job.job_id) {
+            Some(pending) => pending_total_count(&pending),
+            None => job.total_item_count,
+        }
+    }
+
+    /// Whether loaded report rows match the job's committed item count
+    /// exactly (a valid zero-item completion matches an empty load).
+    pub(crate) fn report_count_matches(&self, job: &StoredJob, items: &[StoredReportItem]) -> bool {
+        self.committed_item_count(job) == items.len() as u64
+    }
+
     pub(crate) fn load_all_items_from_state(
         &self,
         state: &JobsState,

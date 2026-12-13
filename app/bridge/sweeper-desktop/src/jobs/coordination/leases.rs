@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::super::audit::{record_event, AuditEventInput};
 use super::super::decisions::{ExecutionRecord, ExecutionState};
-use super::super::model::{ClaimOwnerKind, JobError, StoredJob, StoredReportItem};
+use super::super::model::{ClaimOwnerKind, JobError, JobStatus, StoredJob, StoredReportItem};
 use super::super::store::{JobStore, JobsState, LockedStateContext};
 use super::access::job_visible_to;
 
@@ -179,7 +179,11 @@ pub(crate) fn reclaim_expired_leases(state: &mut JobsState, contest: LeaseContes
     for record in &mut state.executions {
         if lease_reclaimable(record, contest) {
             record.state = ExecutionState::Abandoned;
-            expired.push((record.job_id.clone(), record.pairing_id.clone()));
+            // Round 4: the audit names the CLAIMING pairing (the lease
+            // owner), matching `LeaseInfo.owner_pairing_id` — the plan
+            // owner on `pairing_id` is a different principal for a
+            // co-owner's claim.
+            expired.push((record.job_id.clone(), lease_owner_pairing_id(record)));
         }
     }
     for (job_id, pairing_id) in &expired {
@@ -289,7 +293,7 @@ fn classify_overlap(
 
 /// The pairing owning one lease record: the claiming pairing when the
 /// record carries one, otherwise the job's owning pairing.
-fn lease_owner_pairing_id(record: &ExecutionRecord) -> String {
+pub(crate) fn lease_owner_pairing_id(record: &ExecutionRecord) -> String {
     if record.lease_owner_pairing_id.is_empty() {
         record.pairing_id.clone()
     } else {
@@ -318,6 +322,26 @@ struct LeaseHolder<'a> {
 /// cannot be decided (read-only fallback for unreadable reports).
 fn metadata_or_unknown(candidate: &StoredJob, other: &StoredJob) -> LeaseScope {
     metadata_overlap(candidate, other).unwrap_or(LeaseScope::Unknown)
+}
+
+/// Read-only fallback scope when one side's report is unavailable
+/// (#195 round 4): a COMPLETED job whose committed report cannot be
+/// read (error, or fewer rows than the committed count) keeps the
+/// indeterminate `Unknown` scope — overlap can be neither confirmed
+/// nor ruled out. An UNFINISHED job legitimately has no retained
+/// completion yet (its absent report is not evidence of anything), so
+/// only the metadata-decidable dimensions speak: no overlap warning
+/// is fabricated for it.
+fn unavailable_report_scope(
+    unavailable: &StoredJob,
+    candidate: &StoredJob,
+    other: &StoredJob,
+) -> Option<LeaseScope> {
+    if unavailable.status == JobStatus::Completed {
+        Some(metadata_or_unknown(candidate, other))
+    } else {
+        metadata_overlap(candidate, other)
+    }
 }
 
 /// The claiming surface of one lease record.
@@ -435,13 +459,7 @@ impl JobStore {
             .map(|items| overlap_index(query.candidate, items));
         let mut leases = Vec::new();
         for holder in holders {
-            if let Some(scope) = self.holder_scope(
-                state,
-                query,
-                holder,
-                candidate_items.as_deref(),
-                index.as_ref(),
-            )? {
+            if let Some(scope) = self.holder_scope(state, query, holder, index.as_ref())? {
                 leases.push(LeaseInfo {
                     scope,
                     job_id: holder.record.job_id.clone(),
@@ -455,9 +473,11 @@ impl JobStore {
     }
 
     /// Candidate items for lease classification: the caller's slice in
-    /// strict (claim) mode, a lazy load in read-only mode. Read-only
-    /// (`None` result) reports with metadata fallback instead of a
-    /// definitive empty overlap; strict mode propagates the error.
+    /// strict (claim) mode, a lazy load in read-only mode. A load that
+    /// parses but yields fewer rows than the committed count is treated
+    /// exactly like an unreadable report (#195 round 4): strict mode
+    /// fails closed, read-only mode falls back (`None`) instead of a
+    /// definitive empty overlap.
     fn candidate_items_for_leases(
         &self,
         state: &JobsState,
@@ -468,39 +488,75 @@ impl JobStore {
             return Ok(None);
         }
         if let Some(items) = query.candidate_items {
-            return Ok(Some(items.to_vec()));
+            return self.checked_candidate_items(query, items.to_vec());
         }
         match self.load_all_items_from_state(state, &query.candidate.job_id) {
-            Ok(items) => Ok(Some(items)),
+            Ok(items) => self.checked_candidate_items(query, items),
             Err(error) if query.strict => Err(error),
             Err(_) => Ok(None),
         }
     }
 
+    /// Validate one candidate report load against the committed count:
+    /// a mismatch is an unreadable report (strict: `PersistFailed`).
+    fn checked_candidate_items(
+        &self,
+        query: LeaseQuery<'_>,
+        items: Vec<StoredReportItem>,
+    ) -> Result<Option<Vec<StoredReportItem>>, JobError> {
+        if self.report_count_matches(query.candidate, &items) {
+            return Ok(Some(items));
+        }
+        if query.strict {
+            return Err(JobError::PersistFailed);
+        }
+        Ok(None)
+    }
+
     /// Overlap scope of one blocking holder, or `None` when it does
     /// not overlap the candidate. Plan identity needs no items; every
-    /// other dimension needs both reports. In read-only mode an
-    /// unreadable report falls back to the metadata-decidable scope
-    /// (repository) or `Unknown`; strict mode propagates the error so
-    /// claim admission fails closed.
+    /// other dimension needs both reports. The candidate side is
+    /// decided by the prebuilt `index` alone (`None` = its report is
+    /// unavailable). A holder report that parses SHORT of the
+    /// committed count is unreadable, exactly like a load error
+    /// (#195 round 4). In read-only mode an unavailable report falls
+    /// back per [`unavailable_report_scope`]; strict mode propagates
+    /// the error so claim admission fails closed.
     fn holder_scope(
         &self,
         state: &JobsState,
         query: LeaseQuery<'_>,
         holder: &LeaseHolder<'_>,
-        candidate_items: Option<&[StoredReportItem]>,
         index: Option<&OverlapIndex>,
     ) -> Result<Option<LeaseScope>, JobError> {
         if holder.other.job_id == query.candidate.job_id {
             return Ok(Some(LeaseScope::Plan));
         }
-        let (Some(_items), Some(index)) = (candidate_items, index) else {
-            return Ok(Some(metadata_or_unknown(query.candidate, holder.other)));
+        let Some(index) = index else {
+            return Ok(unavailable_report_scope(
+                query.candidate,
+                query.candidate,
+                holder.other,
+            ));
         };
         let other_items = match self.load_all_items_from_state(state, &holder.other.job_id) {
-            Ok(items) => items,
+            Ok(items) if self.report_count_matches(holder.other, &items) => items,
+            Ok(_) if query.strict => return Err(JobError::PersistFailed),
+            Ok(_) => {
+                return Ok(unavailable_report_scope(
+                    holder.other,
+                    query.candidate,
+                    holder.other,
+                ));
+            }
             Err(error) if query.strict => return Err(error),
-            Err(_) => return Ok(Some(metadata_or_unknown(query.candidate, holder.other))),
+            Err(_) => {
+                return Ok(unavailable_report_scope(
+                    holder.other,
+                    query.candidate,
+                    holder.other,
+                ));
+            }
         };
         Ok(classify_overlap(
             index,

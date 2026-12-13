@@ -167,6 +167,7 @@ fn assert_context_scopes(store: &JobStore, job_id: &str) {
         .decision_context(crate::jobs::DecisionContextQuery {
             job_id,
             pairing_id: Some("pairing-b"),
+            lock_deadline: None,
         })
         .expect("co-owner context");
     let ids: Vec<&str> = coowner
@@ -183,6 +184,7 @@ fn assert_context_scopes(store: &JobStore, job_id: &str) {
         .decision_context(crate::jobs::DecisionContextQuery {
             job_id,
             pairing_id: Some("pairing-a"),
+            lock_deadline: None,
         })
         .expect("owner context");
     assert_eq!(owner.items.len(), 2, "owner context is complete");
@@ -275,6 +277,7 @@ fn pending_approval_uses_plan_owner_trust_policy() {
         .decision_context(crate::jobs::DecisionContextQuery {
             job_id: &job_id,
             pairing_id: Some("pairing-b"),
+            lock_deadline: None,
         })
         .expect("co-owner context");
     assert!(
@@ -300,6 +303,7 @@ fn pending_approval_uses_plan_owner_trust_policy() {
         .decision_context(crate::jobs::DecisionContextQuery {
             job_id: &job_id,
             pairing_id: Some("pairing-b"),
+            lock_deadline: None,
         })
         .expect("co-owner context after clear");
     assert_eq!(
@@ -367,22 +371,25 @@ fn decision_replay_filters_outcomes_to_current_grants() {
     assert_eq!(replay.outcomes[0].item_id, "i1");
 }
 
+/// One claim-completion call (keeps the string-heavy bundle named).
+struct CompleteClaimCall<'a> {
+    job_id: &'a str,
+    pairing: &'a str,
+    key: &'a str,
+    result_ids: &'a [&'a str],
+    now: u64,
+}
+
 /// Complete one claim under `pairing` with deleted results for the
 /// given items (the execution settlement the claim path records).
-fn complete_claim(
-    store: &JobStore,
-    job_id: &str,
-    pairing: &str,
-    key: &str,
-    result_ids: &[&str],
-    now: u64,
-) {
+fn complete_claim(store: &JobStore, call: CompleteClaimCall<'_>) {
     store
         .complete_execution(crate::jobs::CompleteExecutionParams {
-            job_id: job_id.to_string(),
-            pairing_id: pairing.to_string(),
-            idempotency_key: key.to_string(),
-            results: result_ids
+            job_id: call.job_id.to_string(),
+            pairing_id: call.pairing.to_string(),
+            idempotency_key: call.key.to_string(),
+            results: call
+                .result_ids
                 .iter()
                 .map(|id| crate::jobs::ItemExecutionResult {
                     item_id: id.to_string(),
@@ -390,27 +397,32 @@ fn complete_claim(
                     reason: None,
                 })
                 .collect(),
-            now_unix_secs: now,
+            now_unix_secs: call.now,
             lock_deadline: None,
         })
         .expect("complete claim");
 }
 
-/// Claim `job_id` as `pairing` under `key` at the current version.
-fn claim_at_version(
-    store: &JobStore,
-    job_id: &str,
-    pairing: &str,
-    key: &str,
+/// One version-pinned claim call.
+struct ClaimVersionCall<'a> {
+    job_id: &'a str,
+    pairing: &'a str,
+    key: &'a str,
     version: u64,
     now: u64,
+}
+
+/// Claim `job_id` as `pairing` under `key` at the given version.
+fn claim_at_version(
+    store: &JobStore,
+    call: ClaimVersionCall<'_>,
 ) -> Result<crate::jobs::ExecutionClaim, JobError> {
     store.claim_execution(crate::jobs::ClaimExecutionParams {
-        job_id,
-        pairing_id: Some(pairing),
-        expected_plan_version: version,
-        idempotency_key: key,
-        now_unix_secs: now,
+        job_id: call.job_id,
+        pairing_id: Some(call.pairing),
+        expected_plan_version: call.version,
+        idempotency_key: call.key,
+        now_unix_secs: call.now,
         lock_deadline: None,
         settings_read_failed: false,
     })
@@ -424,32 +436,70 @@ fn claim_at_version(
 fn execution_idempotency_is_scoped_to_the_caller() {
     let store = JobStore::new_in_memory();
     let job_id = coalesced_two_item_job(&store);
-    let claimed_b = claim_at_version(&store, &job_id, "pairing-b", "exec-shared", 1, 2000)
-        .expect("co-owner claim");
+    let claimed_b = claim_at_version(
+        &store,
+        ClaimVersionCall {
+            job_id: &job_id,
+            pairing: "pairing-b",
+            key: "exec-shared",
+            version: 1,
+            now: 2000,
+        },
+    )
+    .expect("co-owner claim");
     assert!(matches!(
         claimed_b,
         crate::jobs::ExecutionClaim::Claimed { .. }
     ));
-    complete_claim(&store, &job_id, "pairing-b", "exec-shared", &["i1"], 2001);
+    complete_claim(
+        &store,
+        CompleteClaimCall {
+            job_id: &job_id,
+            pairing: "pairing-b",
+            key: "exec-shared",
+            result_ids: &["i1"],
+            now: 2001,
+        },
+    );
 
     let version = store.plan_version(&job_id).expect("version after b");
-    let claimed_a = claim_at_version(&store, &job_id, "pairing-a", "exec-shared", version, 2002)
-        .expect("owner claim must not replay the co-owner record");
+    let claimed_a = claim_at_version(
+        &store,
+        ClaimVersionCall {
+            job_id: &job_id,
+            pairing: "pairing-a",
+            key: "exec-shared",
+            version,
+            now: 2002,
+        },
+    )
+    .expect("owner claim must not replay the co-owner record");
     assert!(
         matches!(claimed_a, crate::jobs::ExecutionClaim::Claimed { .. }),
         "owner gets a fresh evaluation, got {claimed_a:?}"
     );
     complete_claim(
         &store,
-        &job_id,
-        "pairing-a",
-        "exec-shared",
-        &["i1", "i2"],
-        2003,
+        CompleteClaimCall {
+            job_id: &job_id,
+            pairing: "pairing-a",
+            key: "exec-shared",
+            result_ids: &["i1", "i2"],
+            now: 2003,
+        },
     );
 
-    let replay_a = claim_at_version(&store, &job_id, "pairing-a", "exec-shared", version, 2004)
-        .expect("owner replay");
+    let replay_a = claim_at_version(
+        &store,
+        ClaimVersionCall {
+            job_id: &job_id,
+            pairing: "pairing-a",
+            key: "exec-shared",
+            version,
+            now: 2004,
+        },
+    )
+    .expect("owner replay");
     match replay_a {
         crate::jobs::ExecutionClaim::Replay {
             results,
@@ -461,8 +511,17 @@ fn execution_idempotency_is_scoped_to_the_caller() {
         }
         other => panic!("expected owner replay, got {other:?}"),
     }
-    let replay_b = claim_at_version(&store, &job_id, "pairing-b", "exec-shared", version, 2005)
-        .expect("co-owner replay");
+    let replay_b = claim_at_version(
+        &store,
+        ClaimVersionCall {
+            job_id: &job_id,
+            pairing: "pairing-b",
+            key: "exec-shared",
+            version,
+            now: 2005,
+        },
+    )
+    .expect("co-owner replay");
     match replay_b {
         crate::jobs::ExecutionClaim::Replay {
             results,
@@ -474,4 +533,314 @@ fn execution_idempotency_is_scoped_to_the_caller() {
         }
         other => panic!("expected co-owner replay, got {other:?}"),
     }
+}
+
+/// Round 4 (#195): a restricted decision replay rejects an INCOMPLETE
+/// report (loaded rows short of the committed count) instead of
+/// returning a partial outcome subset — grant filtering and missing
+/// rows must never be indistinguishable.
+#[test]
+fn decision_replay_rejects_incomplete_report() {
+    let store = JobStore::new_in_memory();
+    let job_id = coalesced_two_item_job(&store);
+    let decisions = || {
+        vec![
+            decide("i1", DecisionKind::Approve),
+            decide("i2", DecisionKind::Approve),
+        ]
+    };
+    submit(
+        &store,
+        SubmitCall {
+            job_id: &job_id,
+            pairing: "pairing-a",
+            version: 1,
+            key: "k-incomplete",
+            decisions: decisions(),
+        },
+    )
+    .expect("owner submit");
+    // Restrict A like the filtered-replay scenario, then simulate a
+    // report that parses but is missing the i2 row (committed count 2).
+    store
+        .set_principal_scope(
+            scope(ScopeCall {
+                pairing: "pairing-a",
+                roots: &["full", "user-temp"],
+                projects: &[],
+                revision: 1,
+            }),
+            1600,
+        )
+        .expect("narrow owner grants");
+    drop_one_report_item(&store, &job_id, "i2");
+    let replay = submit(
+        &store,
+        SubmitCall {
+            job_id: &job_id,
+            pairing: "pairing-a",
+            version: 999,
+            key: "k-incomplete",
+            decisions: decisions(),
+        },
+    );
+    assert_eq!(
+        replay.err(),
+        Some(JobError::PersistFailed),
+        "incomplete report must reject the replay, never filter silently"
+    );
+}
+
+/// Remove one item row from the stored report, simulating a truncated
+/// items file whose remaining rows still parse.
+fn drop_one_report_item(store: &JobStore, job_id: &str, item_id: &str) {
+    store
+        .with_locked_state(
+            crate::jobs::store::LockedStateContext {
+                exclusive: true,
+                lock_deadline: None,
+            },
+            |state| {
+                if let Some(items) = state.items_by_job.get_mut(job_id) {
+                    items.retain(|item| item.item_id != item_id);
+                }
+                (Ok(()), true)
+            },
+        )
+        .expect("tamper report rows");
+}
+
+/// Round 4 (#195): replay reads and retained-denial recovery wait on
+/// the caller's ORIGINAL deadline — an expired deadline fails closed
+/// and leaves retained denials queued; a live deadline flushes them.
+#[test]
+fn replay_reads_and_denial_recovery_honor_original_deadline() {
+    let store = JobStore::new_in_memory();
+    let job_id = coalesced_two_item_job(&store);
+    store.retain_denial(crate::jobs::coordination::CapturedDenial {
+        job_id: job_id.clone(),
+        pairing_id: "pairing-b".to_string(),
+        event: "scope_access_denied",
+        now: 1700,
+    });
+    assert_eq!(store.retained_denial_count(), 1);
+    let expired = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .expect("past instant");
+    let context = |deadline| {
+        store.decision_context(crate::jobs::DecisionContextQuery {
+            job_id: &job_id,
+            pairing_id: Some("pairing-a"),
+            lock_deadline: deadline,
+        })
+    };
+    assert_eq!(context(Some(expired)).err(), Some(JobError::PersistFailed));
+    assert_eq!(
+        store
+            .replay_needs_item_filter(&job_id, "pairing-a", Some(expired))
+            .err(),
+        Some(JobError::PersistFailed)
+    );
+    assert_eq!(
+        store.retained_denial_count(),
+        1,
+        "expired deadline must leave retained denials queued"
+    );
+    context(None).expect("context under live deadline");
+    assert_eq!(store.retained_denial_count(), 0, "live deadline flushes");
+    assert_eq!(
+        audit_events(&store, "scope_access_denied", "pairing-b"),
+        1,
+        "flushed denial lands in the audit trail"
+    );
+}
+
+/// Round 4 (#195 nitpick): the removal-start marker revalidates the
+/// authorized item set DIRECTLY — narrowing grants after the claim
+/// (job still visible, item scope shrunk) fails `StalePlan` and
+/// leaves the removal marker unset, even with no snapshot re-check.
+#[test]
+fn removal_start_marker_revalidates_authorized_items() {
+    let store = JobStore::new_in_memory();
+    let job_id = coalesced_two_item_job(&store);
+    claim_at_version(
+        &store,
+        ClaimVersionCall {
+            job_id: &job_id,
+            pairing: "pairing-a",
+            key: "exec-marker",
+            version: 1,
+            now: 2000,
+        },
+    )
+    .expect("owner claim");
+    let context = store
+        .decision_context(crate::jobs::DecisionContextQuery {
+            job_id: &job_id,
+            pairing_id: Some("pairing-a"),
+            lock_deadline: None,
+        })
+        .expect("snapshot context");
+    let authorized: Vec<String> = context
+        .items
+        .iter()
+        .map(|item| item.item_id.clone())
+        .collect();
+    assert_eq!(authorized.len(), 2);
+    store
+        .set_principal_scope(
+            scope(ScopeCall {
+                pairing: "pairing-a",
+                roots: &["full", "user-temp"],
+                projects: &[],
+                revision: 1,
+            }),
+            1600,
+        )
+        .expect("narrow owner grants");
+    let marked = store.mark_execution_removal_started(crate::jobs::MarkRemovalStartedParams {
+        job_id: &job_id,
+        pairing_id: "pairing-a",
+        idempotency_key: "exec-marker",
+        lock_deadline: None,
+        authorized_item_ids: &authorized,
+        scope_pairing_id: Some("pairing-a"),
+    });
+    assert_eq!(
+        marked.err(),
+        Some(JobError::StalePlan { current_version: 1 }),
+        "narrowed authorization must fail the marker as stale"
+    );
+    assert!(
+        !removal_marker_set(&store, &job_id),
+        "removal marker must remain unset"
+    );
+}
+
+/// Whether any execution record for `job_id` carries the removal marker.
+fn removal_marker_set(store: &JobStore, job_id: &str) -> bool {
+    store
+        .with_locked_state(
+            crate::jobs::store::LockedStateContext {
+                exclusive: false,
+                lock_deadline: None,
+            },
+            |state| {
+                (
+                    Ok(state
+                        .executions
+                        .iter()
+                        .any(|record| record.job_id == job_id && record.removal_ran)),
+                    false,
+                )
+            },
+        )
+        .expect("read executions")
+}
+
+/// Round 4 (#195 outside-diff): preserved-outcome finalization is
+/// blocked by ANY live claim on the plan — including another caller's
+/// claim under the SAME idempotency key string — while an
+/// already-completed replay stays a no-op success.
+#[test]
+fn finalize_preserved_blocked_by_other_callers_live_same_key_claim() {
+    let store = JobStore::new_in_memory();
+    let job_id = coalesced_two_item_job(&store);
+    claim_at_version(
+        &store,
+        ClaimVersionCall {
+            job_id: &job_id,
+            pairing: "pairing-a",
+            key: "exec-shared",
+            version: 1,
+            now: 2000,
+        },
+    )
+    .expect("owner claim");
+    store
+        .record_execution_outcomes(crate::jobs::RecordExecutionOutcomesParams {
+            job_id: job_id.clone(),
+            pairing_id: "pairing-a".to_string(),
+            idempotency_key: "exec-shared".to_string(),
+            results: deleted_results(&["i1", "i2"]),
+            lock_deadline: None,
+        })
+        .expect("checkpoint outcomes");
+    store
+        .abandon_execution(crate::jobs::AbandonExecutionParams {
+            job_id: &job_id,
+            pairing_id: "pairing-a",
+            idempotency_key: "exec-shared",
+            lock_deadline: None,
+        })
+        .expect("abandon with preserved outcomes");
+    // Caller B holds the plan under the SAME key string.
+    claim_at_version(
+        &store,
+        ClaimVersionCall {
+            job_id: &job_id,
+            pairing: "pairing-b",
+            key: "exec-shared",
+            version: 1,
+            now: 2001,
+        },
+    )
+    .expect("co-owner claim under the same key");
+    let finalize_a = |now| {
+        store.finalize_preserved_execution(crate::jobs::CompleteExecutionParams {
+            job_id: job_id.clone(),
+            pairing_id: "pairing-a".to_string(),
+            idempotency_key: "exec-shared".to_string(),
+            results: Vec::new(),
+            now_unix_secs: now,
+            lock_deadline: None,
+        })
+    };
+    assert!(
+        matches!(finalize_a(2002), Err(JobError::ExecutionInProgress { .. })),
+        "finalization must wait for the other caller's live claim"
+    );
+    assert_eq!(
+        store.plan_version(&job_id).expect("version"),
+        1,
+        "blocked finalization must not bump the version"
+    );
+    complete_claim(
+        &store,
+        CompleteClaimCall {
+            job_id: &job_id,
+            pairing: "pairing-b",
+            key: "exec-shared",
+            result_ids: &["i1", "i2"],
+            now: 2003,
+        },
+    );
+    finalize_a(2004).expect("finalize once the plan is free");
+    assert_eq!(store.plan_version(&job_id).expect("version"), 3);
+    // Already-completed: a fresh live claim by A under a new key does
+    // not turn the no-op finalize into a block.
+    claim_at_version(
+        &store,
+        ClaimVersionCall {
+            job_id: &job_id,
+            pairing: "pairing-a",
+            key: "exec-fresh",
+            version: 3,
+            now: 2005,
+        },
+    )
+    .expect("fresh claim");
+    finalize_a(2006).expect("completed replay stays a no-op");
+    assert_eq!(store.plan_version(&job_id).expect("version"), 3);
+}
+
+/// Deleted-item results for the given ids (checkpoint payloads).
+fn deleted_results(ids: &[&str]) -> Vec<crate::jobs::ItemExecutionResult> {
+    ids.iter()
+        .map(|id| crate::jobs::ItemExecutionResult {
+            item_id: id.to_string(),
+            status: crate::jobs::ItemOutcomeStatus::Deleted,
+            reason: None,
+        })
+        .collect()
 }
