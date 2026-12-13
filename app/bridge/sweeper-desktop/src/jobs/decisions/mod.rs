@@ -531,6 +531,18 @@ pub struct DecisionContext {
     pub pending_notifications: Vec<StoredPendingNotification>,
 }
 
+/// Inputs for filtering one loaded report to its caller's item scope.
+struct CallerScopeFilter<'a> {
+    /// Locked store state the caller's grants are read from.
+    state: &'a JobsState,
+    /// Job owning the report (its committed item count governs).
+    job: &'a StoredJob,
+    /// Caller identity (`None` is the local GUI user).
+    pairing_id: Option<&'a str>,
+    /// Unfiltered loaded report rows.
+    items: Vec<StoredReportItem>,
+}
+
 pub(crate) fn current_version_in_state(state: &JobsState, job: &StoredJob) -> u64 {
     if let Some(record) = state
         .plan_versions
@@ -1570,6 +1582,47 @@ impl JobStore {
         )
     }
 
+    /// Filter a loaded report to the caller's item scope (#195 round
+    /// 2): execution item scope is the CALLER's, not the plan owner's.
+    /// A restricted co-owner (or restricted owner) sees — and can
+    /// therefore execute — only in-scope items; the GUI (`None`) and
+    /// unrestricted callers see every row.
+    ///
+    /// Round 5: for a restricted caller the UNFILTERED report is first
+    /// validated against the job's committed item count. A report that
+    /// parses but is short (rows missing) cannot distinguish "grant
+    /// filtered out" from "report incomplete", so filtering it would
+    /// present a truncated report as a legitimate subset (e.g. a
+    /// restricted execution replay returning partial recorded results
+    /// even when grants authorize both items). Reject with
+    /// `PersistFailed` instead; when the counts match, grant filtering
+    /// still returns exactly the in-scope subset.
+    fn items_in_caller_scope(
+        &self,
+        filter: CallerScopeFilter<'_>,
+    ) -> Result<Vec<StoredReportItem>, JobError> {
+        let CallerScopeFilter {
+            state,
+            job,
+            pairing_id,
+            items,
+        } = filter;
+        let Some(pairing) = pairing_id else {
+            return Ok(items);
+        };
+        let scope = super::coordination::grants_for(state, pairing);
+        if scope.is_unrestricted() {
+            return Ok(items);
+        }
+        if !self.report_count_matches(job, &items) {
+            return Err(JobError::PersistFailed);
+        }
+        Ok(items
+            .into_iter()
+            .filter(|item| super::coordination::item_in_scope(&scope, item))
+            .collect())
+    }
+
     /// Snapshot everything execution evaluation needs for one plan.
     pub fn decision_context(
         &self,
@@ -1597,24 +1650,14 @@ impl JobStore {
                     Ok(items) => items,
                     Err(error) => return (Err(error), false),
                 };
-                // #195 round 2: execution item scope is the CALLER's,
-                // not the plan owner's. A restricted co-owner (or a
-                // restricted owner) sees — and therefore can execute —
-                // only in-scope items here; status/report co-owner
-                // access is unchanged. The GUI (`None`) is unrestricted.
-                let items = match pairing_id {
-                    Some(pairing) => {
-                        let scope = super::coordination::grants_for(state, pairing);
-                        if scope.is_unrestricted() {
-                            items
-                        } else {
-                            items
-                                .into_iter()
-                                .filter(|item| super::coordination::item_in_scope(&scope, item))
-                                .collect()
-                        }
-                    }
-                    None => items,
+                let items = match self.items_in_caller_scope(CallerScopeFilter {
+                    state,
+                    job: &job,
+                    pairing_id,
+                    items,
+                }) {
+                    Ok(items) => items,
+                    Err(error) => return (Err(error), false),
                 };
                 let context = DecisionContext {
                     job,

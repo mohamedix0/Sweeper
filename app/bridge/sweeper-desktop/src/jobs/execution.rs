@@ -2475,6 +2475,132 @@ mod tests {
         );
     }
 
+    /// Round 5 (#195): a restricted caller's execution replay rejects a
+    /// TRUNCATED report (valid rows short of the committed count) with
+    /// `PersistFailed` instead of a successful partial replay — even
+    /// when the caller's grants still authorize both items, the missing
+    /// row must not read as grant-filtered. Restoring the report makes
+    /// the same replay succeed with both recorded outcomes intact and
+    /// no removal repeated.
+    #[test]
+    fn restricted_replay_rejects_truncated_report() {
+        let fixture = sandbox_fixture();
+        let file2 = fixture.root.join("junk2.tmp");
+        std::fs::write(&file2, b"junk2-bytes").expect("write second fixture file");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![
+                item_on_disk(ItemOnDiskSpec {
+                    id: "item-1",
+                    category: "user-temp",
+                    risk: Risk::Safe,
+                    path: &fixture.file,
+                    root: &fixture.root,
+                }),
+                item_on_disk(ItemOnDiskSpec {
+                    id: "item-2",
+                    category: "user-temp",
+                    risk: Risk::Safe,
+                    path: &file2,
+                    root: &fixture.root,
+                }),
+            ],
+        );
+        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
+        decide(
+            &store,
+            &job_id,
+            vec![
+                ("item-1", DecisionKind::Approve),
+                ("item-2", DecisionKind::Approve),
+            ],
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = fake_runner(Arc::clone(&calls));
+        let version = store.plan_version(&job_id).expect("version");
+        let first = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("first execution");
+        assert_eq!(first.results.len(), 2, "both items recorded");
+        assert_item_status(&first, "item-1", "deleted");
+        assert_item_status(&first, "item-2", "deleted");
+
+        // Restrict pairing-1, but keep grants authorizing BOTH items
+        // ("full" covers the job profile, "user-temp" both categories).
+        store
+            .set_principal_scope(
+                crate::jobs::PrincipalScope {
+                    pairing_id: "pairing-1".to_string(),
+                    granted_roots: vec!["full".to_string(), "user-temp".to_string()],
+                    granted_projects: Vec::new(),
+                    revision: 1,
+                },
+                1600,
+            )
+            .expect("narrow caller scope");
+
+        // Truncate the NDJSON report to its first valid row (committed
+        // count is still 2).
+        let items_path = JobStore::items_path_for(&path, &job_id).expect("items path");
+        let complete_report = std::fs::read_to_string(&items_path).expect("read items file");
+        let first_row = complete_report
+            .lines()
+            .next()
+            .expect("first report row")
+            .to_string();
+        std::fs::write(&items_path, format!("{first_row}\n")).expect("truncate items file");
+
+        let replay = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        });
+        assert_eq!(
+            replay.err(),
+            Some(crate::jobs::DecisionError::PersistFailed),
+            "truncated report must reject the restricted replay, never filter silently"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "no removal repeated on the rejected replay"
+        );
+
+        // Stored outcomes stay intact: restoring the full report makes
+        // the same-key replay succeed with both results, still without
+        // re-running removal.
+        std::fs::write(&items_path, &complete_report).expect("restore items file");
+        let restored = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("replay after report restore");
+        assert!(restored.replayed);
+        assert_eq!(restored.results.len(), 2, "both recorded outcomes survive");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "replay must not re-run removal"
+        );
+    }
+
     #[test]
     fn panicking_runner_abandons_claim_and_returns_actionable_error() {
         let SingleApprovedJob {
