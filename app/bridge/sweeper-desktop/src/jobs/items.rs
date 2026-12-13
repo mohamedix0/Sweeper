@@ -67,6 +67,24 @@ enum ReportPageSource {
     /// rides in `LockedReportSnapshot::pending` and is sliced (window
     /// only) after the lock — no second deep clone of the retained items.
     Pending,
+    /// Retained outcome under a restricted caller scope (#195 round 2):
+    /// the pending snapshot rides out for the status overlay AND its
+    /// items are scope-filtered after the lock, with the filtered
+    /// count as the page total. The overlay is never dropped.
+    PendingScoped {
+        scope: super::coordination::PrincipalScope,
+    },
+    /// File backend under a restricted caller scope (#195 round 2): the
+    /// whole immutable NDJSON file is streamed AFTER the lock is
+    /// released (deadline checked during the scan), the unfiltered row
+    /// count is validated against the committed metadata count, then
+    /// items are filtered before slicing for an exact filtered total.
+    ScopedDisk {
+        metadata_path: PathBuf,
+        job_id: String,
+        scope: super::coordination::PrincipalScope,
+        committed_total: u64,
+    },
     /// In-memory backend: the bounded slice was taken inside the lock.
     Memory(Vec<StoredReportItem>),
     /// File backend, completed job, in-range offset: stream the NDJSON
@@ -94,6 +112,103 @@ struct LockedReportSnapshot {
     lock_deadline: Option<Instant>,
     source: ReportPageSource,
     total_item_count: u64,
+}
+
+/// Outcome of the locked report snapshot section: the page snapshot
+/// (or the `NotFound` error) plus the denial classified at the original
+/// visibility check in the same locked instant (#195 round 2), so the
+/// audit write afterwards never re-checks visibility.
+struct LockedSnapshotOutcome {
+    result: Result<LockedReportSnapshot, JobError>,
+    denial: Option<super::coordination::CapturedDenial>,
+}
+
+/// Inputs for building a scope-restricted locked snapshot (#195 round
+/// 2): the visible job, its retained-outcome snapshot, the caller
+/// scope, the page window, and the operation deadline.
+struct ScopedSnapshotInput<'a> {
+    state: &'a JobsState,
+    job: StoredJob,
+    pending: Option<std::sync::Arc<PendingTerminal>>,
+    scope: super::coordination::PrincipalScope,
+    window: PageWindow,
+    lock_deadline: Option<Instant>,
+}
+
+/// Build the locked snapshot for a scope-restricted caller: decide the
+/// item source WITHOUT reading the items file under the lock (a
+/// retained outcome rides out as `PendingScoped`, the file backend as
+/// `ScopedDisk`, the memory backend slices in-lock as before). The
+/// retained `pending` snapshot is preserved on every arm so metadata
+/// assembly keeps the terminal overlay status.
+fn scoped_snapshot(
+    store: &JobStore,
+    input: ScopedSnapshotInput<'_>,
+) -> Result<LockedReportSnapshot, JobError> {
+    let ScopedSnapshotInput {
+        state,
+        job,
+        pending,
+        scope,
+        window,
+        lock_deadline,
+    } = input;
+    if pending.is_some() {
+        let total_item_count = pending
+            .as_ref()
+            .map(|pending| pending_total_count(pending))
+            .unwrap_or(0);
+        return Ok(LockedReportSnapshot {
+            job,
+            pending,
+            window,
+            lock_deadline,
+            source: ReportPageSource::PendingScoped { scope },
+            total_item_count,
+        });
+    }
+    if job.status != JobStatus::Completed {
+        return Ok(LockedReportSnapshot {
+            job,
+            pending: None,
+            window,
+            lock_deadline,
+            source: ReportPageSource::Memory(Vec::new()),
+            total_item_count: 0,
+        });
+    }
+    match &store.backend {
+        Backend::File(path) => Ok(LockedReportSnapshot {
+            total_item_count: job.total_item_count,
+            source: ReportPageSource::ScopedDisk {
+                metadata_path: path.clone(),
+                job_id: job.job_id.clone(),
+                scope,
+                committed_total: job.total_item_count,
+            },
+            job,
+            pending: None,
+            window,
+            lock_deadline,
+        }),
+        Backend::Memory(_) => {
+            let all = state
+                .items_by_job
+                .get(&job.job_id)
+                .cloned()
+                .unwrap_or_default();
+            let (items, total_item_count) = scoped_page(all, &scope, window, job.total_item_count)?;
+            Ok(LockedReportSnapshot {
+                job,
+                pending: None,
+                window,
+                lock_deadline,
+                source: ReportPageSource::Memory(items),
+                total_item_count,
+            })
+        }
+        Backend::Unconfigured => Err(JobError::PersistFailed),
+    }
 }
 
 /// The resolved report page, before any retained overlay is applied to
@@ -184,6 +299,59 @@ fn parse_items_ndjson(text: &str) -> Result<Vec<StoredReportItem>, JobError> {
             continue;
         }
         items.push(serde_json::from_str(line).map_err(|_| JobError::PersistFailed)?);
+    }
+    Ok(items)
+}
+
+/// Validate a restricted source against its committed row count, then
+/// filter by scope and slice the window (#195 round 2). A short source
+/// (fewer rows than the committed metadata total) is corrupt and fails
+/// closed — a small FILTERED count is honest only after the unfiltered
+/// source validates. Returns the window items and the filtered total.
+fn scoped_page(
+    all_items: Vec<StoredReportItem>,
+    scope: &super::coordination::PrincipalScope,
+    window: PageWindow,
+    committed_total: u64,
+) -> Result<(Vec<StoredReportItem>, u64), JobError> {
+    if all_items.len() as u64 != committed_total {
+        return Err(JobError::PersistFailed);
+    }
+    let filtered: Vec<StoredReportItem> = all_items
+        .into_iter()
+        .filter(|item| super::coordination::item_in_scope(scope, item))
+        .collect();
+    let total = filtered.len() as u64;
+    let page = filtered
+        .into_iter()
+        .skip(window.offset)
+        .take(window.limit)
+        .collect();
+    Ok((page, total))
+}
+
+/// Stream EVERY item of one job from its NDJSON items file outside the
+/// store lock (#195 round 2), re-checking the request deadline during
+/// the scan so an expired deadline aborts instead of finishing late
+/// while a writer waits. Malformed lines fail closed.
+fn load_all_items_with_deadline(
+    metadata_path: &Path,
+    job_id: &str,
+    lock_deadline: Option<Instant>,
+) -> Result<Vec<StoredReportItem>, JobError> {
+    let Some(items_path) = JobStore::items_path_for(metadata_path, job_id) else {
+        return Err(JobError::PersistFailed);
+    };
+    let file = std::fs::File::open(&items_path).map_err(|_| JobError::PersistFailed)?;
+    let reader = std::io::BufReader::new(file);
+    let mut items = Vec::new();
+    for (index, line) in reader.lines().enumerate() {
+        check_items_stream_deadline(index, lock_deadline)?;
+        let line = line.map_err(|_| JobError::PersistFailed)?;
+        if line.trim().is_empty() {
+            continue;
+        }
+        items.push(serde_json::from_str(&line).map_err(|_| JobError::PersistFailed)?);
     }
     Ok(items)
 }
@@ -367,13 +535,17 @@ impl JobStore {
         let lock_deadline = query.lock_deadline;
         // Flush attempt at the start of the operation (same process).
         let _ = self.flush_pending_terminals_bounded(lock_deadline);
-        let snapshot = match self.report_snapshot_locked(query) {
+        let outcome = self.report_snapshot_locked(query)?;
+        // #195 round 2: audit the denial captured at the original
+        // locked visibility check (never re-check in a second
+        // transaction); an audit failure is internal-only and never
+        // changes the `NotFound` answer.
+        let snapshot = match outcome.result {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                // #195: denied handles are audited (still just NotFound).
                 if error == JobError::NotFound {
-                    if let Some(pairing) = query.pairing_id {
-                        self.record_cross_principal_denial(query.job_id, pairing);
+                    if let Some(denial) = &outcome.denial {
+                        self.audit_captured_denial(denial, lock_deadline);
                     }
                 }
                 return Err(error);
@@ -390,66 +562,76 @@ impl JobStore {
     fn report_snapshot_locked(
         &self,
         query: ReportPageQuery<'_>,
-    ) -> Result<LockedReportSnapshot, JobError> {
+    ) -> Result<LockedSnapshotOutcome, JobError> {
         self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
                 lock_deadline: query.lock_deadline,
             },
-            |state| {
-                let pending = self.pending_terminal(query.job_id);
-                let Some(found) = find_owned(state, query.job_id, query.pairing_id) else {
-                    return (Err(JobError::NotFound), false);
-                };
-                // #195: a scope-restricted principal sees only in-scope
-                // items (filtered before slicing, so pages and totals
-                // are honest). Unrestricted callers keep the streaming
-                // path untouched.
-                if let Some(pairing) = query.pairing_id {
-                    let caller_scope = super::coordination::grants_for(state, pairing);
-                    if !caller_scope.is_unrestricted() {
-                        let all_items = scoped_report_items(self, state, found, &pending);
-                        let all_items = match all_items {
-                            Ok(items) => items,
-                            Err(error) => return (Err(error), false),
-                        };
-                        let filtered: Vec<StoredReportItem> = all_items
-                            .into_iter()
-                            .filter(|item| super::coordination::item_in_scope(&caller_scope, item))
-                            .collect();
-                        let total_item_count = filtered.len() as u64;
-                        let window_items = filtered
-                            .into_iter()
-                            .skip(query.offset)
-                            .take(query.limit)
-                            .collect();
-                        let snapshot = LockedReportSnapshot {
-                            job: found.clone(),
-                            pending: None,
-                            window: PageWindow {
-                                offset: query.offset,
-                                limit: query.limit,
-                            },
-                            lock_deadline: query.lock_deadline,
-                            source: ReportPageSource::Memory(window_items),
-                            total_item_count,
-                        };
-                        return (Ok(snapshot), false);
-                    }
-                }
-                let snapshot = self.locked_snapshot_for_job(LockedSnapshotQuery {
-                    state,
-                    job: found.clone(),
-                    pending,
-                    lock_deadline: query.lock_deadline,
-                    window: PageWindow {
-                        offset: query.offset,
-                        limit: query.limit,
-                    },
-                });
-                (snapshot, false)
-            },
+            |state| (Ok(self.report_snapshot_outcome(state, query)), false),
         )
+    }
+
+    /// The locked section's outcome: the snapshot (or `NotFound`) plus
+    /// any denial classified in this same instant (#195 round 2).
+    fn report_snapshot_outcome(
+        &self,
+        state: &JobsState,
+        query: ReportPageQuery<'_>,
+    ) -> LockedSnapshotOutcome {
+        let pending = self.pending_terminal(query.job_id);
+        let denial = query
+            .pairing_id
+            .and_then(|pairing| super::coordination::capture_denial(state, query.job_id, pairing));
+        let Some(found) = find_owned(state, query.job_id, query.pairing_id) else {
+            return LockedSnapshotOutcome {
+                result: Err(JobError::NotFound),
+                denial,
+            };
+        };
+        let result = self.visible_snapshot(state, query, found.clone(), pending);
+        LockedSnapshotOutcome { result, denial }
+    }
+
+    /// Snapshot choice for a VISIBLE job: restricted callers take the
+    /// scoped source (resolved outside the lock); unrestricted callers
+    /// keep the streaming path untouched.
+    fn visible_snapshot(
+        &self,
+        state: &JobsState,
+        query: ReportPageQuery<'_>,
+        found: StoredJob,
+        pending: Option<std::sync::Arc<PendingTerminal>>,
+    ) -> Result<LockedReportSnapshot, JobError> {
+        if let Some(pairing) = query.pairing_id {
+            let caller_scope = super::coordination::grants_for(state, pairing);
+            if !caller_scope.is_unrestricted() {
+                return scoped_snapshot(
+                    self,
+                    ScopedSnapshotInput {
+                        state,
+                        job: found,
+                        pending,
+                        scope: caller_scope,
+                        window: PageWindow {
+                            offset: query.offset,
+                            limit: query.limit,
+                        },
+                        lock_deadline: query.lock_deadline,
+                    },
+                );
+            }
+        }
+        self.locked_snapshot_for_job(LockedSnapshotQuery {
+            state,
+            job: found,
+            pending,
+            lock_deadline: query.lock_deadline,
+            window: PageWindow {
+                offset: query.offset,
+                limit: query.limit,
+            },
+        })
     }
 
     /// Resolve a locked snapshot into a page OUTSIDE the lock: retained
@@ -481,6 +663,31 @@ impl JobStore {
                     })
                     .unwrap_or_default();
                 (items, total_item_count)
+            }
+            ReportPageSource::PendingScoped { scope } => {
+                // Filter the retained snapshot's items after the lock;
+                // `pending` stays on the snapshot for the overlay.
+                let all = pending
+                    .as_ref()
+                    .map(|pending| match &pending.outcome {
+                        crate::jobs::JobOutcome::Completed { items, .. } => items.clone(),
+                        _ => Vec::new(),
+                    })
+                    .unwrap_or_default();
+                scoped_page(all, &scope, window, total_item_count)?
+            }
+            ReportPageSource::ScopedDisk {
+                metadata_path,
+                job_id,
+                scope,
+                committed_total,
+            } => {
+                // Full scan outside the lock (exact filtered count),
+                // deadline-checked during the scan; the unfiltered row
+                // count validates against the committed total BEFORE
+                // filtering, so a truncated source fails closed.
+                let all = load_all_items_with_deadline(&metadata_path, &job_id, lock_deadline)?;
+                scoped_page(all, &scope, window, committed_total)?
             }
             ReportPageSource::Memory(items) => (items, total_item_count),
             ReportPageSource::Disk {
@@ -627,27 +834,6 @@ impl JobStore {
             total_item_count,
         })
     }
-}
-
-/// Every item of a completed job for a scope-restricted report read
-/// (#195): retained-completion items when present, otherwise the whole
-/// items file/memory list. Non-completed records serve no items.
-fn scoped_report_items(
-    store: &JobStore,
-    state: &JobsState,
-    job: &StoredJob,
-    pending: &Option<std::sync::Arc<PendingTerminal>>,
-) -> Result<Vec<StoredReportItem>, JobError> {
-    if let Some(pending) = pending {
-        return Ok(match &pending.outcome {
-            crate::jobs::JobOutcome::Completed { items, .. } => items.clone(),
-            _ => Vec::new(),
-        });
-    }
-    if job.status != JobStatus::Completed {
-        return Ok(Vec::new());
-    }
-    store.load_all_items_from_state(state, &job.job_id)
 }
 
 /// The bounded memory-backend window cloned inside the lock (the
@@ -1352,5 +1538,110 @@ mod tests {
                 "non-generated id shape must be rejected: {candidate:?}"
             );
         }
+    }
+
+    /// Register a restricted-but-job-visible scope for `pairing`
+    /// (profile covers the job; `user-temp` items stay in scope).
+    fn restrict_pairing(store: &JobStore, pairing: &str) {
+        store
+            .set_principal_scope(
+                crate::jobs::PrincipalScope {
+                    pairing_id: pairing.to_string(),
+                    granted_roots: vec!["full".to_string(), "user-temp".to_string()],
+                    granted_projects: Vec::new(),
+                    revision: 0,
+                },
+                900,
+            )
+            .expect("register restricted scope");
+    }
+
+    fn restricted_page(
+        store: &JobStore,
+        job_id: &str,
+        pairing: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<ReportPage, crate::jobs::JobError> {
+        store.report_page_query(ReportPageQuery {
+            job_id,
+            pairing_id: Some(pairing),
+            offset,
+            limit,
+            lock_deadline: None,
+        })
+    }
+
+    /// Round 2 (#10): a short NDJSON source (committed 3 rows, file
+    /// truncated to 1 valid row) must fail closed on a restricted read
+    /// — never a successful page with a smaller filtered total.
+    #[test]
+    fn restricted_read_validates_committed_row_count_before_filtering() {
+        let (_dir, store, path, job_id) = completed_job_with_malformed_items_file();
+        let items_path = JobStore::items_path_for(&path, &job_id).expect("items path");
+        let valid: Vec<String> = (1..=3)
+            .map(|n| serde_json::to_string(&stored_item(n)).expect("serialize item"))
+            .collect();
+        std::fs::write(&items_path, &valid[0]).expect("write truncated items file");
+        restrict_pairing(&store, "pairing-1");
+
+        let truncated = restricted_page(&store, &job_id, "pairing-1", 0, 2);
+        assert_eq!(
+            truncated.err(),
+            Some(crate::jobs::JobError::PersistFailed),
+            "short source must fail closed, not shrink the total"
+        );
+
+        // Intact source: the same restricted window serves honestly.
+        std::fs::write(&items_path, valid.join("\n")).expect("restore items file");
+        let page = restricted_page(&store, &job_id, "pairing-1", 0, 2).expect("intact page");
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.total_item_count, 3);
+    }
+
+    /// Round 2 (#9): a restricted page served from a RETAINED completion
+    /// (completion write and read-start flush both failing) keeps the
+    /// retained terminal overlay — status `Completed`, not `Running` —
+    /// with the filtered items and filtered count intact.
+    #[test]
+    fn restricted_retained_page_preserves_terminal_overlay_status() {
+        let (_dir, store, job_id, _outcomes) = retained_multi_item_job();
+        restrict_pairing(&store, "pairing-1");
+
+        let page = restricted_page(&store, &job_id, "pairing-1", 0, 2).expect("retained page");
+        assert_eq!(page.job.status, crate::jobs::JobStatus::Completed);
+        assert_eq!(page.items.len(), 2);
+        assert_eq!(page.total_item_count, 3);
+        assert_eq!(
+            store.pending_terminal_count(),
+            1,
+            "page served from retention, overlay preserved"
+        );
+    }
+
+    /// Round 2 (#8): the restricted full scan runs outside the lock
+    /// with the request deadline checked DURING the scan — an expired
+    /// deadline aborts the scan and serves no page; a live deadline
+    /// scans the whole file normally.
+    #[test]
+    fn restricted_scan_checks_deadline_during_scan() {
+        let (_dir, _store, path, job_id) = completed_job_with_malformed_items_file();
+        let items_path = JobStore::items_path_for(&path, &job_id).expect("items path");
+        let valid: Vec<String> = (1..=3)
+            .map(|n| serde_json::to_string(&stored_item(n)).expect("serialize item"))
+            .collect();
+        std::fs::write(&items_path, valid.join("\n")).expect("restore items file");
+        let expired = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("instant arithmetic");
+        let aborted = super::load_all_items_with_deadline(&path, &job_id, Some(expired));
+        assert_eq!(
+            aborted.err(),
+            Some(crate::jobs::JobError::PersistFailed),
+            "expired deadline must abort the restricted scan"
+        );
+        let scanned =
+            super::load_all_items_with_deadline(&path, &job_id, None).expect("deadline-less scan");
+        assert_eq!(scanned.len(), 3);
     }
 }

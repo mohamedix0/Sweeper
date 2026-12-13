@@ -16,6 +16,8 @@ function toPairing(pairing: MockPairing, nowSecs: number): Pairing {
     createdAtUnixSecs: pairing.createdAtUnixSecs,
     expiresAtUnixSecs: status === 'PendingRedeem' ? pairing.expiresAtUnixSecs : null,
     scopes: [...pairing.scopes],
+    grantedRoots: [...(pairing.grantedRoots ?? [])],
+    grantedProjects: [...(pairing.grantedProjects ?? [])],
   };
 }
 
@@ -48,6 +50,15 @@ export function buildPairingApi(ctx: MockCtx) {
     async listPairings() {
       const nowSecs = Math.floor(ctx.state.nowMs / 1000);
       return ctx.pairings.map((pairing) => toPairing(pairing, nowSecs));
+    },
+    async setPairingGrants(pairingId: string, grantedRoots: string[], grantedProjects: string[]) {
+      const pairing = ctx.pairings.find((p) => p.pairingId === pairingId);
+      if (!pairing) err({ code: 'notFound', reason: 'pairing not found' });
+      const normalize = (labels: string[]) =>
+        [...new Set(labels.map((label) => label.trim().toLowerCase()).filter(Boolean))].sort();
+      pairing.grantedRoots = normalize(grantedRoots);
+      pairing.grantedProjects = normalize(grantedProjects);
+      return toPairing(pairing, Math.floor(ctx.state.nowMs / 1000));
     },
     async revokePairing(pairingId: string) {
       const pairing = ctx.pairings.find((p) => p.pairingId === pairingId);

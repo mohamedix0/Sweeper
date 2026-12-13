@@ -27,6 +27,13 @@ pub use super::decisions_pending::{
 pub(crate) use super::decisions_trust::dedupe_trust_rules;
 pub use super::decisions_trust::{agent_approval_sufficient, TrustApprovalQuery, TrustRule};
 
+mod claims;
+
+use claims::{
+    execution_record_matches_claim, insert_fresh_claim, live_claim_owner, owner_kind_of,
+    prior_execution_claim, record_lease_denied,
+};
+
 /// Pseudo pairing id recording decisions made by the local GUI user.
 pub const LOCAL_USER_PAIRING_ID: &str = "local-user";
 
@@ -881,6 +888,33 @@ fn submission_outcomes(
     Ok(outcomes)
 }
 
+/// Lengths of the append-only slices `apply_submission` appends to
+/// (#195 round 2): a failed outcome preparation (e.g.
+/// `RandomUnavailable` while creating a pending notification) rolls
+/// the submission writes back to these lengths, so no decision is
+/// persisted without its version bump / replay record. Lease
+/// reclamation and prepare-stage audit writes taken BEFORE the
+/// checkpoint are untouched and still persist.
+struct SubmissionCheckpoint {
+    decisions: usize,
+    pending: usize,
+    audit: usize,
+}
+
+fn submission_checkpoint(state: &JobsState) -> SubmissionCheckpoint {
+    SubmissionCheckpoint {
+        decisions: state.item_decisions.len(),
+        pending: state.pending_notifications.len(),
+        audit: state.audit.len(),
+    }
+}
+
+fn rollback_submission(state: &mut JobsState, checkpoint: SubmissionCheckpoint) {
+    state.item_decisions.truncate(checkpoint.decisions);
+    state.pending_notifications.truncate(checkpoint.pending);
+    state.audit.truncate(checkpoint.audit);
+}
+
 /// Validate, record, and evaluate one submission's decisions.
 fn apply_submission(
     state: &mut JobsState,
@@ -893,123 +927,22 @@ fn apply_submission(
     submission_outcomes(state, params, job, items)
 }
 
-/// Creation-time token of this process (`0` when unreadable: the legacy
-/// no-token sentinel, for which the sweep keeps its pre-instance
-/// dead-pid/alive-pid crash-recovery semantics).
-fn current_owner_creation_token() -> u64 {
-    sweeper_core::elevation::current_process_creation_token()
-        .map(|token| token.get())
-        .unwrap_or(0)
-}
-
-/// Write the fresh claim record for one execution: an abandoned record
-/// for this key reactivates in place (same-key retry after recovery,
-/// version refreshed to the version actually being claimed), otherwise
-/// a new `InProgress` record is pushed. Both paths stamp the #195 lease
-/// expiry and owner identity.
-fn insert_fresh_claim(
-    state: &mut JobsState,
-    params: &ClaimExecutionParams<'_>,
-    owner: &str,
-) -> ExecutionClaim {
-    let owner_kind = if params.pairing_id.is_none() {
-        "gui".to_string()
-    } else {
-        "daemon".to_string()
-    };
-    let expires = params
-        .now_unix_secs
-        .saturating_add(super::coordination::EXECUTION_LEASE_TTL_SECS);
-    if let Some(record) = state.executions.iter_mut().find(|record| {
-        execution_record_matches_claim(record, params.job_id, owner, params.idempotency_key)
-            && record.state == ExecutionState::Abandoned
-    }) {
-        stamp_fresh_claim(
-            record,
-            params,
-            FreshClaimStamp {
-                owner,
-                owner_kind,
-                expires,
-            },
-        );
-    } else {
-        let record = ExecutionRecord {
-            job_id: params.job_id.to_string(),
-            pairing_id: owner.to_string(),
-            idempotency_key: params.idempotency_key.to_string(),
-            plan_version: params.expected_plan_version,
-            state: ExecutionState::InProgress,
-            results: Vec::new(),
-            created_at_unix_secs: params.now_unix_secs,
-            owner_pid: std::process::id(),
-            owner_creation_token: current_owner_creation_token(),
-            owner_kind,
-            removal_ran: false,
-            outcomes_checkpointed: false,
-            lease_expires_at_unix_secs: expires,
-            lease_owner_pairing_id: owner.to_string(),
-        };
-        state.executions.push(record);
+/// Whether ANY execution in the store is currently claimed in progress.
+/// While one is, decision/trust/pending mutations are blocked so the
+/// claims snapshot can never be invalidated mid-run underneath it
+/// (execution additionally re-checks its context before invoking the
+/// remover, as defense in depth for writers that slip past this gate).
+pub(crate) fn ensure_no_execution_in_progress(state: &JobsState) -> Result<(), JobError> {
+    if let Some(record) = state
+        .executions
+        .iter()
+        .find(|record| record.state == ExecutionState::InProgress)
+    {
+        return Err(JobError::ExecutionInProgress {
+            owner_kind: owner_kind_of(record),
+        });
     }
-    ExecutionClaim::Claimed {
-        plan_version: params.expected_plan_version,
-        pairing_id: owner.to_string(),
-    }
-}
-
-/// Owner identity and lease expiry stamped onto a fresh claim record.
-struct FreshClaimStamp<'a> {
-    owner: &'a str,
-    owner_kind: String,
-    expires: u64,
-}
-
-/// Stamp one record as the fresh in-progress claim for this key.
-fn stamp_fresh_claim(
-    record: &mut ExecutionRecord,
-    params: &ClaimExecutionParams<'_>,
-    stamp: FreshClaimStamp<'_>,
-) {
-    let FreshClaimStamp {
-        owner,
-        owner_kind,
-        expires,
-    } = stamp;
-    record.state = ExecutionState::InProgress;
-    record.plan_version = params.expected_plan_version;
-    record.results.clear();
-    record.created_at_unix_secs = params.now_unix_secs;
-    record.owner_pid = std::process::id();
-    record.owner_creation_token = current_owner_creation_token();
-    record.owner_kind = owner_kind;
-    record.removal_ran = false;
-    record.outcomes_checkpointed = false;
-    record.lease_expires_at_unix_secs = expires;
-    record.lease_owner_pairing_id = owner.to_string();
-}
-
-/// Audit one generalized-lease denial (#195): the attempting pairing is
-/// the plan owner resolved by the claim lookup (`GUI` claims by the
-/// local user record the owning pairing so the trail stays aggregable).
-fn record_lease_denied(
-    state: &mut JobsState,
-    params: &ClaimExecutionParams<'_>,
-    owner: &str,
-    scope: super::coordination::LeaseScope,
-) {
-    let label = scope.label();
-    record_event(
-        state,
-        AuditEventInput {
-            now: params.now_unix_secs,
-            event: "execution_lease_denied",
-            job_id: params.job_id,
-            pairing_id: params.pairing_id.unwrap_or(owner),
-            item_id: None,
-            outcome: Some(label),
-        },
-    );
+    Ok(())
 }
 
 /// Bump the plan version, record the submission idempotency entry, and
@@ -1074,115 +1007,6 @@ fn deny_out_of_scope_decisions(
     Ok(())
 }
 
-/// Whether a record is the execution claim for one job/owner/key (the
-/// replay/claim identity shared by every claim lookup).
-fn execution_record_matches_claim(
-    record: &ExecutionRecord,
-    job_id: &str,
-    pairing_id: &str,
-    idempotency_key: &str,
-) -> bool {
-    (
-        record.job_id.as_str(),
-        record.pairing_id.as_str(),
-        record.idempotency_key.as_str(),
-    ) == (job_id, pairing_id, idempotency_key)
-}
-
-/// The recorded execution for one job/owner/key, when one exists.
-fn find_execution_record<'a>(
-    state: &'a JobsState,
-    params: &ClaimExecutionParams<'_>,
-    owner: &str,
-) -> Option<&'a ExecutionRecord> {
-    state.executions.iter().find(|record| {
-        execution_record_matches_claim(record, params.job_id, owner, params.idempotency_key)
-    })
-}
-
-/// A previously recorded COMPLETED execution for this key replays (key +
-/// job is the replay identity, regardless of the presented plan version);
-/// an in-progress one fails closed. An abandoned record is not a prior
-/// claim result: the claim path reactivates it after the usual checks.
-fn prior_execution_claim(
-    state: &JobsState,
-    params: &ClaimExecutionParams<'_>,
-    owner: &str,
-) -> Option<Result<ExecutionClaim, JobError>> {
-    let existing = find_execution_record(state, params, owner)?;
-    Some(match existing.state {
-        ExecutionState::Completed => Ok(ExecutionClaim::Replay {
-            plan_version: existing.plan_version,
-            results: existing.results.clone(),
-            pairing_id: owner.to_string(),
-            finalized: true,
-        }),
-        ExecutionState::InProgress => Err(JobError::ExecutionInProgress {
-            owner_kind: owner_kind_of(existing),
-        }),
-        // An abandoned record that already durably recorded its outcomes
-        // (removal ran, then completion failed) replays them: the retry
-        // must never re-run removal or report the deleted file missing.
-        // It is NOT finalized: the caller completes the bookkeeping
-        // (version bump + audit) before returning success.
-        ExecutionState::Abandoned if preserved_outcomes_replayable(existing) => {
-            Ok(ExecutionClaim::Replay {
-                plan_version: existing.plan_version,
-                results: existing.results.clone(),
-                pairing_id: owner.to_string(),
-                finalized: false,
-            })
-        }
-        // Round-15 (#4) + round-16 (#2): removal ran but NO outcome
-        // checkpoint was ever recorded (checkpoint and completion both
-        // failed before abandonment). This record must never reactivate
-        // into a fresh removal, and the original key can never replay
-        // it — so the error is the distinct TERMINAL
-        // `OutcomesUnrecorded`, never the retryable `ExecutionFailed`:
-        // every same-key retry returns it, honestly naming that removal
-        // may have occurred and a rescan must precede any new decision.
-        ExecutionState::Abandoned if existing.removal_ran => Err(JobError::OutcomesUnrecorded),
-        ExecutionState::Abandoned => return None,
-    })
-}
-
-/// The claiming surface of one stored record (`gui` claims keep the
-/// GUI kind; daemon and legacy records read as daemon-owned).
-fn owner_kind_of(record: &ExecutionRecord) -> ClaimOwnerKind {
-    if record.owner_kind == "gui" {
-        ClaimOwnerKind::Gui
-    } else {
-        ClaimOwnerKind::Daemon
-    }
-}
-
-/// The claiming surface holding a live claim on `job_id`, when one is.
-fn live_claim_owner(state: &JobsState, job_id: &str) -> Option<ClaimOwnerKind> {
-    state
-        .executions
-        .iter()
-        .find(|record| is_live_claim(record, job_id))
-        .map(owner_kind_of)
-}
-
-/// Whether ANY execution in the store is currently claimed in progress.
-/// While one is, decision/trust/pending mutations are blocked so the
-/// claims snapshot can never be invalidated mid-run underneath it
-/// (execution additionally re-checks its context before invoking the
-/// remover, as defense in depth for writers that slip past this gate).
-pub(crate) fn ensure_no_execution_in_progress(state: &JobsState) -> Result<(), JobError> {
-    if let Some(record) = state
-        .executions
-        .iter()
-        .find(|record| record.state == ExecutionState::InProgress)
-    {
-        return Err(JobError::ExecutionInProgress {
-            owner_kind: owner_kind_of(record),
-        });
-    }
-    Ok(())
-}
-
 /// The claim request, candidate plan, and contender evaluated for a
 /// generalized-lease block on a fresh claim (#195).
 struct LeaseBlockQuery<'a, 'b> {
@@ -1196,10 +1020,19 @@ impl JobStore {
     /// Current plan version of a job (1 for a completed job with no recorded
     /// decisions yet, 0 while incomplete). Unknown jobs are `NotFound`.
     pub fn plan_version(&self, job_id: &str) -> Result<u64, JobError> {
+        self.plan_version_with_deadline(job_id, None)
+    }
+
+    /// [`Self::plan_version`] bounded by the caller's original deadline.
+    pub fn plan_version_with_deadline(
+        &self,
+        job_id: &str,
+        lock_deadline: Option<std::time::Instant>,
+    ) -> Result<u64, JobError> {
         self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
-                lock_deadline: None,
+                lock_deadline,
             },
             |state| {
                 let Some(job) = find_owned(state, job_id, None) else {
@@ -1267,9 +1100,18 @@ impl JobStore {
             Ok(prepared) => prepared,
             Err((error, dirty)) => return (Err(error), dirty),
         };
+        // #195 round 2: stage the submission writes — a failure during
+        // outcome preparation rolls decisions/pending/audit back to
+        // the checkpoint, so only the reclaim (and prepare-stage
+        // audit) can persist on failure; success commits decisions,
+        // the version bump, and the replay record together below.
+        let checkpoint = submission_checkpoint(state);
         let outcomes = match apply_submission(state, params, &job, &items) {
             Ok(outcomes) => outcomes,
-            Err(error) => return (Err(error), reclaimed),
+            Err(error) => {
+                rollback_submission(state, checkpoint);
+                return (Err(error), reclaimed);
+            }
         };
         let result = finish_submission(state, params, &job, outcomes);
         (Ok(result), true)
@@ -1660,6 +1502,25 @@ impl JobStore {
                 let items = match self.load_all_items_from_state(state, job_id) {
                     Ok(items) => items,
                     Err(error) => return (Err(error), false),
+                };
+                // #195 round 2: execution item scope is the CALLER's,
+                // not the plan owner's. A restricted co-owner (or a
+                // restricted owner) sees — and therefore can execute —
+                // only in-scope items here; status/report co-owner
+                // access is unchanged. The GUI (`None`) is unrestricted.
+                let items = match pairing_id {
+                    Some(pairing) => {
+                        let scope = super::coordination::grants_for(state, pairing);
+                        if scope.is_unrestricted() {
+                            items
+                        } else {
+                            items
+                                .into_iter()
+                                .filter(|item| super::coordination::item_in_scope(&scope, item))
+                                .collect()
+                        }
+                    }
+                    None => items,
                 };
                 let context = DecisionContext {
                     job,
@@ -2573,5 +2434,78 @@ mod tests {
         assert!(!query(Risk::Protected, false), "Protected never sufficient");
         assert!(!query(Risk::Protected, true), "Protected never sufficient");
         assert!(query(Risk::Safe, false), "Safe unaffected");
+    }
+
+    /// Round 2 (#7): a batch whose outcome preparation fails
+    /// (`RandomUnavailable` creating the second item's pending
+    /// notification) rolls back the whole submission — the first
+    /// item's reject must NOT persist at the old version without a
+    /// version bump or replay record, and the same key retries clean.
+    #[test]
+    fn failed_outcome_preparation_rolls_back_submission_writes() {
+        let store = JobStore::new_in_memory();
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![
+                item(ItemSpec {
+                    id: "item-1",
+                    category: "user-temp",
+                    risk: Risk::Safe,
+                    path: "a.tmp",
+                    root: "root",
+                }),
+                item(ItemSpec {
+                    id: "item-2",
+                    category: "user-temp",
+                    risk: Risk::Safe,
+                    path: "b.tmp",
+                    root: "root",
+                }),
+            ],
+        );
+        let decisions = || vec![reject_input("item-1"), approve("item-2")];
+        crate::pairing::inject_random_hex_failures(1);
+        let failed = submit(SubmitSpec {
+            store: &store,
+            job_id: &job_id,
+            pairing_id: "pairing-1",
+            version: 1,
+            key: "submit-rollback",
+            decisions: decisions(),
+        });
+        assert_eq!(failed.err(), Some(DecisionError::RandomUnavailable));
+        assert_eq!(
+            store.plan_version(&job_id).expect("version"),
+            1,
+            "failed submission must not bump the version"
+        );
+        let context = store
+            .decision_context(super::DecisionContextQuery {
+                job_id: &job_id,
+                pairing_id: Some("pairing-1"),
+            })
+            .expect("context");
+        assert!(
+            context.decisions.is_empty(),
+            "no decision may persist from the failed batch"
+        );
+        assert!(
+            context.pending_notifications.is_empty(),
+            "no pending notification may persist from the failed batch"
+        );
+        // The same key retries cleanly once randomness is back — no
+        // partial replay record was left behind.
+        let retried = submit(SubmitSpec {
+            store: &store,
+            job_id: &job_id,
+            pairing_id: "pairing-1",
+            version: 1,
+            key: "submit-rollback",
+            decisions: decisions(),
+        })
+        .expect("same-key retry after rollback");
+        assert_eq!(retried.plan_version, 2);
+        assert!(!retried.replayed);
     }
 }

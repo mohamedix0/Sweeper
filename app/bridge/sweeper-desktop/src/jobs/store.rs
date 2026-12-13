@@ -269,8 +269,22 @@ impl JobStore {
             load_json_from_path(path).map_err(|_| JobError::PersistFailed)?;
         let (result, dirty) = f(&mut state);
         if dirty {
-            Self::persist_items(path, &state)?;
-            persist_json(path, &state).map_err(|_| JobError::PersistFailed)?;
+            let persisted = Self::persist_items(path, &state)
+                .and_then(|()| persist_json(path, &state).map_err(|_| JobError::PersistFailed));
+            if let Err(error) = persisted {
+                // #195 round 2: a `NotFound` denial is caller-visible
+                // REGARDLESS of whether its audit write persisted — an
+                // audit-save failure must never replace the denial
+                // with `PersistFailed` (unknown and denied handles stay
+                // indistinguishable). The failure is surfaced
+                // internally only; the mutation is dropped with the
+                // transaction, exactly as a failed persist drops it.
+                if matches!(&result, Err(JobError::NotFound)) {
+                    eprintln!("denied-access audit persist failed: {error}");
+                    return result;
+                }
+                return Err(error);
+            }
         }
         result
     }
@@ -1141,5 +1155,31 @@ mod tests {
             entry["status"], "running",
             "metadata must not commit completed without persisted items"
         );
+    }
+
+    /// Round 2 (#11): a cancel denial for an EXISTING job owned by
+    /// another pairing stays `NotFound` even when the denial audit
+    /// cannot persist (read-only metadata) — `PersistFailed` must
+    /// never replace the caller-visible denial, keeping denied and
+    /// unknown handles indistinguishable.
+    #[cfg(windows)]
+    #[test]
+    fn denied_cancel_stays_not_found_when_audit_persist_fails() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let job = create_running_job(&store);
+        let original_permissions = persist_cancel_flag_readonly(&path, &job.job_id);
+
+        let denied = store.request_cancel(&job.job_id, Some("pairing-other"), 1001);
+        let unknown = store.request_cancel(
+            "0123456789abcdef0123456789abcdef",
+            Some("pairing-other"),
+            1001,
+        );
+        std::fs::set_permissions(&path, original_permissions)
+            .expect("restore jobs file permissions");
+        assert_eq!(denied.err(), Some(JobError::NotFound));
+        assert_eq!(unknown.err(), Some(JobError::NotFound));
     }
 }

@@ -192,6 +192,7 @@ export interface SweeperClient {
   readLog(logId: string): Promise<{ id: string; content: string }>;
   createPairing(name: string): Promise<CreatePairingResult>;
   listPairings(): Promise<Pairing[]>;
+  setPairingGrants(pairingId: string, grantedRoots: string[], grantedProjects: string[]): Promise<Pairing>;
   revokePairing(pairingId: string): Promise<void>;
   listScanJobs(): Promise<ScanJob[]>;
   getScanJobReport(jobId: string, limit: number, cursor: string | null): Promise<ScanReportPage>;
@@ -295,6 +296,8 @@ export function createTauriClient(): SweeperClient {
     readLog: async (logId) => unwrap(await commands.readLog({ logId })),
     createPairing: async (name) => unwrap(await commands.createPairing({ name })),
     listPairings: async () => unwrap(await commands.listPairings()),
+    setPairingGrants: async (pairingId, grantedRoots, grantedProjects) =>
+      unwrap(await commands.setPairingGrants({ pairingId, grantedRoots, grantedProjects })),
     revokePairing: async (pairingId) => { unwrap(await commands.revokePairing({ pairingId })); },
     listScanJobs: async () => unwrap(await commands.listScanJobs()),
     getScanJobReport: async (jobId, limit, cursor) => unwrap(await commands.getScanJobReport({ jobId, limit, cursor })),

@@ -320,7 +320,32 @@ fn daemon_pairing_commands(
             },
             &[("pairing_id", "string".to_string())],
         )?,
+        cmd_set_pairing_grants(cfg, type_map)?,
     ])
+}
+
+/// GUI grant editing (#195 round 2): the local operator inspects grants
+/// via `listPairings` and replaces/clears them here. Empty lists are an
+/// explicit clear back to unrestricted-by-label.
+fn cmd_set_pairing_grants(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<String, Box<dyn Error>> {
+    let err = contract_error_ty(cfg, type_map)?;
+    let ok = ty::<PairingDto>(cfg, type_map)?;
+    let labels = ty::<Vec<String>>(cfg, type_map)?;
+    Ok(cmd_fn(
+        CmdSpec {
+            name: "setPairingGrants",
+            invoke: "set_pairing_grants",
+        },
+        &[
+            ("pairing_id", "string".to_string()),
+            ("granted_roots", labels.clone()),
+            ("granted_projects", labels),
+        ],
+        &format!("Result<{ok}, {err}>"),
+    ))
 }
 
 // Durable profile-scan job management (#193): the GUI lists jobs started by

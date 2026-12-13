@@ -29,7 +29,14 @@ and trust-policy rules are unchanged.
   store mirrors the authenticated principal's current grants under the
   pairing id (`principal_scopes`), refreshed by the daemon service when
   they change, so every store surface enforces the same scope without
-  transport knowledge.
+  transport knowledge. Each grants write bumps a monotonic grant
+  revision in the pairing record (round 2): the mirror rejects a
+  registration carrying an older revision, and a mirror that cannot be
+  refreshed at all fails the request closed — an older authenticated
+  request can neither restore wider grants nor proceed under the
+  previously mirrored scope. The GUI edits grants through the local
+  `set_pairing_grants` command (listings show the stored labels;
+  empty lists explicitly clear back to unrestricted).
 - **Scoped visibility is all-or-nothing per job, filtered per item.**
   A job is visible to a principal only when the principal owns the job
   (or was admitted as a coalesced co-owner, below) AND its granted
@@ -62,13 +69,14 @@ and trust-policy rules are unchanged.
   with the overlap scope) when a live lease overlaps the candidate
   plan by, in priority order: the same plan, the same item path, a
   shared project label (repository), or the same target root
-  (worktree). Expiry reclaim is contender-aware: an expired lease is
-  abandoned when the contender is a different principal than the lease
-  owner or the owner process instance is gone (restarted/dead); a live
-  same-instance lease contended by its own principal is never
-  time-reclaimed underneath its execution — the ADR 0007 dead-owner
-  sweep governs that case. Removal semantics (idempotency replay,
-  checkpoints, settlement budgets) are unchanged.
+  (worktree). Round 2: lease expiry is a contention hint, never proof
+  of death — an expired lease is abandoned only when the owner
+  instance is provably dead or pid-reused (the ADR 0007 tri-state
+  probe), for every contender; a live or indeterminate owner keeps
+  blocking however long its runner takes, so two removals can never
+  overlap. The ADR 0007 dead-owner sweep remains the mechanism that
+  reclaims claims whose owner died before expiry. Removal semantics
+  (idempotency replay, checkpoints, settlement budgets) are unchanged.
 - **Conflict precedence is fail-closed and unchanged in shape.**
   Effective decision order: any reject (including a local-user reject,
   i.e. a local hold) wins over every approval; a local approval wins
@@ -77,7 +85,14 @@ and trust-policy rules are unchanged.
   approval is last. "Wins" holds across principals — a co-owner's
   reject defeats the owner's approval and vice versa. Trust-policy
   sufficiency at execution is still judged against the plan OWNER's
-  rules, regardless of which co-principal approved.
+  rules, regardless of which co-principal approved. Round 2: the
+  executing CALLER's item scope bounds execution itself, not only
+  plan lookup — a restricted co-owner neither executes nor receives
+  recorded results for items outside its granted roots/projects
+  (fresh runs evaluate only in-scope items; replays filter recorded
+  outcomes), while status/report co-owner access is unchanged. Lease
+  listings likewise redact invisible jobs to an anonymous overlap
+  indicator (no handle or owner pairing id).
 - **Denials are audited; conflicts and leases are visible.** Every
   cross-principal handle use of an existing job records
   `cross_principal_access_denied` (scope-failing owners/co-owners

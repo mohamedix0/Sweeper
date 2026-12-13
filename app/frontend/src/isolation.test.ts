@@ -53,6 +53,7 @@ const VALID_ARGUMENTS: Record<string, unknown> = {
   reset_pending_close: {},
   create_pairing: { name: 'Test Host' },
   list_pairings: {},
+  set_pairing_grants: { pairingId: 'pairing-1', grantedRoots: ['full'], grantedProjects: [] },
   revoke_pairing: { pairingId: 'pairing-1' },
   list_scan_jobs: {},
   get_scan_job_report: { jobId: 'job-1', limit: 50, cursor: null },

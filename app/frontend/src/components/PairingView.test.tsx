@@ -94,6 +94,9 @@ function clientWith(overrides: Partial<SweeperClient>): SweeperClient {
   return {
     listPairings: vi.fn(async () => [] as Pairing[]),
     createPairing: successfulCreatePairing(),
+    setPairingGrants: vi.fn(async (pairingId: string, grantedRoots: string[], grantedProjects: string[]) =>
+      makePairing({ pairingId, grantedRoots, grantedProjects }),
+    ),
     revokePairing: vi.fn(async () => undefined),
     ...overrides,
   } as unknown as SweeperClient;
@@ -443,5 +446,44 @@ describe('PairingView', () => {
     await user.click(refreshButton());
     await waitFor(() => expect(screen.getByText(REDEEMED_STATUS)).toBeInTheDocument());
     await waitFor(() => expect(screen.queryByText(ONE_TIME_CODE)).not.toBeInTheDocument());
+  });
+
+  it('shows stored grants and saves edited grant labels', async () => {
+    const user = userEvent.setup();
+    const setPairingGrants = vi.fn(
+      async (_pairingId: string, grantedRoots: string[], grantedProjects: string[]) =>
+        makePairing({ grantedRoots, grantedProjects }),
+    );
+    const listPairings = vi.fn(async () => [
+      makePairing({ grantedRoots: ['full'], grantedProjects: [], expiresAtUnixSecs: futureExpiry() }),
+    ]);
+    render(
+      <PairingView client={clientWith({ listPairings, setPairingGrants } as Partial<SweeperClient>)} />,
+    );
+    expect(await screen.findByText(/roots: full/)).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText(/granted projects/i), 'proj-x');
+    await user.click(screen.getByRole('button', { name: /set grants for/i }));
+    await waitFor(() =>
+      expect(setPairingGrants).toHaveBeenCalledWith(PAIRING_ID, ['full'], ['proj-x']),
+    );
+  });
+
+  it('clears grants explicitly back to unrestricted by label', async () => {
+    const user = userEvent.setup();
+    const setPairingGrants = vi.fn(
+      async (_pairingId: string, grantedRoots: string[], grantedProjects: string[]) =>
+        makePairing({ grantedRoots, grantedProjects }),
+    );
+    const listPairings = vi.fn(async () => [
+      makePairing({ grantedRoots: ['full'], grantedProjects: ['proj-x'], expiresAtUnixSecs: futureExpiry() }),
+    ]);
+    render(
+      <PairingView client={clientWith({ listPairings, setPairingGrants } as Partial<SweeperClient>)} />,
+    );
+    expect(await screen.findByText(/projects: proj-x/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /clear grants for/i }));
+    await waitFor(() => expect(setPairingGrants).toHaveBeenCalledWith(PAIRING_ID, [], []));
   });
 });

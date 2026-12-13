@@ -156,7 +156,7 @@ async createPairing(args: { name: string }) : Promise<Result<{ pairingId: string
     else return { status: "error", error: e  as any };
 }
 },
-async listPairings() : Promise<Result<({ pairingId: string; name: string; status: PairingStatusDto; createdAtUnixSecs: string; expiresAtUnixSecs: string | null; scopes: string[] })[], ContractError>> {
+async listPairings() : Promise<Result<({ pairingId: string; name: string; status: PairingStatusDto; createdAtUnixSecs: string; expiresAtUnixSecs: string | null; scopes: string[]; grantedRoots?: string[]; grantedProjects?: string[] })[], ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("list_pairings") };
 } catch (e) {
@@ -167,6 +167,14 @@ async listPairings() : Promise<Result<({ pairingId: string; name: string; status
 async revokePairing(args: { pairingId: string }) : Promise<Result<null, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("revoke_pairing", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async setPairingGrants(args: { pairingId: string; grantedRoots: string[]; grantedProjects: string[] }) : Promise<Result<{ pairingId: string; name: string; status: PairingStatusDto; createdAtUnixSecs: string; expiresAtUnixSecs: string | null; scopes: string[]; grantedRoots?: string[]; grantedProjects?: string[] }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_pairing_grants", args) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

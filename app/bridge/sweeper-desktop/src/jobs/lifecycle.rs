@@ -53,7 +53,7 @@ fn interrupt_active_jobs(state: &mut JobsState, now: u64) -> bool {
 
 /// Startup-sweep probe of a claim's owner instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum OwnerCheck {
+pub(crate) enum OwnerCheck {
     /// Same live instance as recorded (or, for legacy token-less records,
     /// a live pid): never reclaim.
     SameInstance,
@@ -70,7 +70,7 @@ enum OwnerCheck {
 /// recorded; legacy token-less records keep the pre-instance
 /// crash-recovery semantics (dead pid reclaims, live pid is left, and an
 /// indeterminate probe is left too).
-fn owner_check(record: &super::decisions::ExecutionRecord) -> OwnerCheck {
+pub(crate) fn owner_check(record: &super::decisions::ExecutionRecord) -> OwnerCheck {
     use sweeper_core::elevation::{
         CreationToken, ProcessId, ProcessInstanceLiveness, ProcessLiveness,
     };
@@ -100,7 +100,10 @@ fn owner_check(record: &super::decisions::ExecutionRecord) -> OwnerCheck {
 /// Whether the sweep may reclaim a claim: only a confirmed-dead owner or
 /// a confirmed pid reuse. Legacy `owner_pid == 0` records count as dead
 /// (see [`owner_check`]); anything indeterminate is left in progress.
-fn claim_abandonable(record: &super::decisions::ExecutionRecord, check: OwnerCheck) -> bool {
+pub(crate) fn claim_abandonable(
+    record: &super::decisions::ExecutionRecord,
+    check: OwnerCheck,
+) -> bool {
     if record.owner_pid == 0 {
         return true;
     }
@@ -351,24 +354,27 @@ impl JobStore {
                 // Snapshot the retained outcome INSIDE the locked section
                 // so the overlay matches the persisted record read here.
                 let pending = self.pending_terminal(job_id);
-                let found = find_owned(state, job_id, pairing_id)
-                    .cloned()
-                    .ok_or(JobError::NotFound);
-                (found.map(|job| (job, pending)), false)
+                // #195 round 2: classify any denial HERE, in the same
+                // locked section as the visibility check, so the audit
+                // below records the original denial instead of
+                // re-checking visibility in a second transaction.
+                let denial = pairing_id.and_then(|pairing| {
+                    super::coordination::capture_denial(state, job_id, pairing)
+                });
+                let found = find_owned(state, job_id, pairing_id).cloned();
+                (Ok((found, pending, denial)), false)
             },
         );
-        let (mut job, pending) = match locked {
-            Ok(found) => found,
-            Err(error) => {
-                // #195: an existing-but-invisible handle is denied AND
-                // audited (the caller still sees only `NotFound`).
-                if error == JobError::NotFound {
-                    if let Some(pairing) = pairing_id {
-                        self.record_cross_principal_denial(job_id, pairing);
-                    }
-                }
-                return Err(error);
+        let (found, pending, denial) = locked?;
+        let Some(mut job) = found else {
+            // Existing-but-invisible (or unknown) handle: still just
+            // `NotFound`; a captured denial is audited separately,
+            // bounded by the original deadline, and an audit failure
+            // never changes this answer.
+            if let Some(denial) = &denial {
+                self.audit_captured_denial(denial, lock_deadline);
             }
+            return Err(JobError::NotFound);
         };
         if let Some(pending) = pending {
             apply_pending_overlay(&mut job, &pending);

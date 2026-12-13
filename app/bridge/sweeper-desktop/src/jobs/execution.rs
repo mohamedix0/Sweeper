@@ -189,13 +189,45 @@ fn replay_execution(
     if !request.finalized {
         finalize_preserved_bounded(store, params, request.pairing_id, request.results.clone())?;
     }
+    // #195 round 2: recorded results replay through the CALLER's item
+    // scope — a restricted co-owner receives only its in-scope items'
+    // outcomes (finalization above still records the full results).
+    let results = caller_scoped_results(store, params, request.results)?;
     Ok(PlanExecution {
         job_id: params.job_id.to_string(),
         plan_version: request.plan_version,
         idempotency_key: params.idempotency_key.trim().to_string(),
         replayed: true,
-        results: request.results,
+        results,
     })
+}
+
+/// Filter recorded execution results to the calling principal's item
+/// scope (#195 round 2). The decision context already applies the
+/// caller's scope to its items, so retained results are exactly those
+/// whose item id survives in that context. The GUI (`pairing_id:
+/// None`) receives the full recorded results.
+fn caller_scoped_results(
+    store: &JobStore,
+    params: &ExecutePlanParams<'_>,
+    results: Vec<ItemExecutionResult>,
+) -> Result<Vec<ItemExecutionResult>, JobError> {
+    let Some(pairing_id) = params.pairing_id else {
+        return Ok(results);
+    };
+    let context = store.decision_context(DecisionContextQuery {
+        job_id: params.job_id,
+        pairing_id: Some(pairing_id),
+    })?;
+    let visible: std::collections::HashSet<&str> = context
+        .items
+        .iter()
+        .map(|item| item.item_id.as_str())
+        .collect();
+    Ok(results
+        .into_iter()
+        .filter(|result| visible.contains(result.item_id.as_str()))
+        .collect())
 }
 
 /// Fresh-claim phase of [`execute_plan`]: fail closed on an unfaithful

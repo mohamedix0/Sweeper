@@ -10,6 +10,99 @@ import { TrustPolicyMatrix } from './TrustPolicyMatrix';
 // check remains the final authority.
 const MAX_PAIRING_NAME_CODE_POINTS = 128;
 
+function parseGrants(text: string): string[] {
+  return text
+    .split(',')
+    .map((label) => label.trim())
+    .filter((label) => label.length > 0);
+}
+
+function grantsSummary(pairing: Pairing): string {
+  const roots = pairing.grantedRoots ?? [];
+  const projects = pairing.grantedProjects ?? [];
+  if (roots.length === 0 && projects.length === 0) return 'unrestricted by label';
+  return `roots: ${roots.join(', ') || 'all'}; projects: ${projects.join(', ') || 'all'}`;
+}
+
+/** Per-pairing grant editor (#195 round 2): inspect the stored label
+ * grants, replace them, or explicitly clear both lists back to
+ * unrestricted-by-label. The backend normalizes on write. */
+function PairingGrantEditor(props: {
+  pairing: Pairing;
+  client: SweeperClient;
+  disabled: boolean;
+  onSaved: () => Promise<void>;
+}) {
+  const { pairing, client, disabled, onSaved } = props;
+  const [rootsText, setRootsText] = useState((pairing.grantedRoots ?? []).join(', '));
+  const [projectsText, setProjectsText] = useState((pairing.grantedProjects ?? []).join(', '));
+  const [error, setError] = useState<string | null>(null);
+
+  const save = async (clear: boolean) => {
+    setError(null);
+    try {
+      await client.setPairingGrants(
+        pairing.pairingId,
+        clear ? [] : parseGrants(rootsText),
+        clear ? [] : parseGrants(projectsText),
+      );
+      if (clear) {
+        setRootsText('');
+        setProjectsText('');
+      }
+      await onSaved();
+    } catch (e) {
+      setError(formatContractError(e));
+    }
+  };
+
+  return (
+    <span className="pairing-grants">
+      {' '}
+      <span>Grants: {grantsSummary(pairing)}</span>{' '}
+      <label htmlFor={`grants-roots-${pairing.pairingId}`}>Granted roots</label>{' '}
+      <input
+        id={`grants-roots-${pairing.pairingId}`}
+        type="text"
+        value={rootsText}
+        disabled={disabled}
+        onChange={(event) => setRootsText(event.target.value)}
+        placeholder="e.g. full, user-temp"
+      />{' '}
+      <label htmlFor={`grants-projects-${pairing.pairingId}`}>Granted projects</label>{' '}
+      <input
+        id={`grants-projects-${pairing.pairingId}`}
+        type="text"
+        value={projectsText}
+        disabled={disabled}
+        onChange={(event) => setProjectsText(event.target.value)}
+        placeholder="e.g. proj-x"
+      />{' '}
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => void save(false)}
+        aria-label={`Set grants for ${pairing.name}`}
+      >
+        Set grants
+      </button>{' '}
+      <button
+        type="button"
+        disabled={disabled}
+        onClick={() => void save(true)}
+        aria-label={`Clear grants for ${pairing.name}`}
+      >
+        Clear grants
+      </button>
+      {error ? (
+        <span role="alert" className="notice error">
+          {error}
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
 function statusLabel(status: Pairing['status']): string {
   switch (status) {
     case 'PendingRedeem':
@@ -203,6 +296,14 @@ export function PairingView(props: { client: SweeperClient }) {
               <span>{pairing.name}</span>{' '}
               <span data-status={pairing.status}>{statusLabel(pairing.status)}</span>{' '}
               <span>Scopes: {pairing.scopes.join(', ')}</span>{' '}
+              {pairing.status !== 'Revoked' ? (
+                <PairingGrantEditor
+                  pairing={pairing}
+                  client={client}
+                  disabled={busy}
+                  onSaved={reload}
+                />
+              ) : null}{' '}
               {pairing.status !== 'Revoked' ? (
                 <button
                   type="button"

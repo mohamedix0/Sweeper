@@ -561,6 +561,14 @@ pub struct PairingDto {
     pub expires_at_unix_secs: Option<U64String>,
     /// Effective scopes granted to the paired principal.
     pub scopes: Vec<String>,
+    /// Granted root labels (#195; empty = unrestricted by label). Shown
+    /// in the GUI grant editor so the operator can inspect what a
+    /// pairing may see before narrowing or clearing it.
+    #[serde(default)]
+    pub granted_roots: Vec<String>,
+    /// Granted project labels (#195; empty likewise).
+    #[serde(default)]
+    pub granted_projects: Vec<String>,
 }
 
 /// Result of creating a pairing: the one-time code is returned exactly once

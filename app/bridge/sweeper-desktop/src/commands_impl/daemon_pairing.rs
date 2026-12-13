@@ -72,6 +72,27 @@ pub fn list_pairings<C: Clock>(state: &AppState<C>) -> Result<Vec<PairingDto>, C
         .map_err(map_error)
 }
 
+/// `set_pairing_grants` implementation (#195 round 2): replace one
+/// pairing's granted root/project labels (empty lists are an explicit
+/// clear back to unrestricted-by-label) and return the updated DTO.
+/// Local GUI only — no daemon/MCP surface writes grants.
+pub fn set_pairing_grants<C: Clock>(
+    state: &AppState<C>,
+    pairing_id: String,
+    granted_roots: Vec<String>,
+    granted_projects: Vec<String>,
+) -> Result<PairingDto, ContractError> {
+    state
+        .pairings
+        .set_grants(crate::pairing::SetGrantsParams {
+            pairing_id: &pairing_id,
+            granted_roots: &granted_roots,
+            granted_projects: &granted_projects,
+            now: state.clock.now_unix_secs(),
+        })
+        .map_err(map_error)
+}
+
 /// `revoke_pairing` implementation. Terminal and idempotent for an
 /// already-revoked id; unknown ids are `NotFound`.
 pub fn revoke_pairing<C: Clock>(
