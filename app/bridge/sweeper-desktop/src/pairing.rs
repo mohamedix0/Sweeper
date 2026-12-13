@@ -2728,52 +2728,65 @@ mod tests {
         );
     }
 
-    #[test]
-    fn concurrent_flush_persists_each_retained_denial_exactly_once() {
-        // Regression (#199 CodeRabbit round): a flush claims its batch
-        // into in-flight ownership, so (a) a concurrent flush claims
-        // none of the same attempts, (b) the original caller's late
-        // retain-if-absent for an attempt the flush already took does
-        // not queue a second copy, and (c) concurrent flushes over
-        // several retained denials persist each attempt exactly once.
+    /// Fixture for `concurrent_flush_persists_each_retained_denial_exactly_once`:
+    /// a file-backed store whose `_dir` guard keeps the state file alive.
+    struct ConcurrentFlushFixture {
+        _dir: tempfile::TempDir,
+        state_path: PathBuf,
+        store: std::sync::Arc<PairingStore>,
+        pairing_id: String,
+        expired: Instant,
+    }
+
+    fn arrange_concurrent_flush() -> ConcurrentFlushFixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let state_path = dir.path().join("daemon-state.json");
         let store = std::sync::Arc::new(PairingStore::with_path(state_path.clone()));
         let (summary, _code) = store.create("Host", || 1_000).expect("create pairing");
-        let pairing_id = summary.pairing_id.clone();
-        let expired = Instant::now() - Duration::from_secs(1);
-        let audit_denial = |now: u64| {
-            store.audit_agent_settings_denial(RecordDenialParams {
-                pairing_id: &pairing_id,
+        ConcurrentFlushFixture {
+            _dir: dir,
+            state_path,
+            store,
+            pairing_id: summary.pairing_id,
+            expired: Instant::now() - Duration::from_secs(1),
+        }
+    }
+
+    fn retain_expired_denial(fixture: &ConcurrentFlushFixture, now: u64) {
+        fixture
+            .store
+            .audit_agent_settings_denial(RecordDenialParams {
+                pairing_id: &fixture.pairing_id,
                 event: "agent_roots_denied_scope",
                 now,
-                lock_deadline: Some(expired),
+                lock_deadline: Some(fixture.expired),
             });
-        };
-        let scope_denials = |store: &PairingStore| {
-            store
-                .audit_event_names(&pairing_id)
-                .iter()
-                .filter(|event| event.as_str() == "agent_roots_denied_scope")
-                .count()
-        };
+    }
 
-        // Phase 1: hold the file lock so the flush claims the queued
-        // attempt (in-flight) and then blocks before persisting it.
-        audit_denial(1_200);
-        assert_eq!(store.retained_denial_count(), 1, "denial retained");
-        let denial = store
+    fn scope_denial_count(fixture: &ConcurrentFlushFixture) -> usize {
+        fixture
+            .store
+            .audit_event_names(&fixture.pairing_id)
+            .iter()
+            .filter(|event| event.as_str() == "agent_roots_denied_scope")
+            .count()
+    }
+
+    fn first_queued_denial(fixture: &ConcurrentFlushFixture) -> RetainedDenial {
+        fixture
+            .store
             .retained_denials
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .queued[0]
-            .clone();
-        let holder = locked_holder_for(&state_path);
-        let flusher_store = std::sync::Arc::clone(&store);
-        let flusher = std::thread::spawn(move || flusher_store.flush_retained_denials(None));
+            .clone()
+    }
+
+    fn wait_until_flush_claims(fixture: &ConcurrentFlushFixture, denial: &RetainedDenial) {
         let claim_deadline = Instant::now() + Duration::from_secs(5);
         loop {
-            let claimed = store
+            let claimed = fixture
+                .store
                 .retained_denials
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -2788,62 +2801,139 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
-        // A concurrent flush sees nothing to claim (the attempt is
-        // owned by the blocked flusher), and the original caller's
-        // late retain-if-absent must not queue a duplicate.
+    }
+
+    /// Phase 1 setup: retain one denial, hold the file lock, and start a
+    /// flush that claims the queued attempt (in-flight) and then blocks
+    /// before persisting it. Returns the flusher, the lock holder, and
+    /// the claimed denial.
+    fn start_blocked_flush(
+        fixture: &ConcurrentFlushFixture,
+    ) -> (
+        std::thread::JoinHandle<usize>,
+        std::fs::File,
+        RetainedDenial,
+    ) {
+        retain_expired_denial(fixture, 1_200);
+        assert_eq!(fixture.store.retained_denial_count(), 1, "denial retained");
+        let denial = first_queued_denial(fixture);
+        let holder = locked_holder_for(&fixture.state_path);
+        let flusher_store = std::sync::Arc::clone(&fixture.store);
+        let flusher = std::thread::spawn(move || flusher_store.flush_retained_denials(None));
+        wait_until_flush_claims(fixture, &denial);
+        (flusher, holder, denial)
+    }
+
+    /// While the flush owns the attempt in-flight, a concurrent flush
+    /// claims nothing and the original caller's late retain-if-absent
+    /// must not queue a duplicate.
+    fn assert_owned_attempt_not_claimed_or_requeued(
+        fixture: &ConcurrentFlushFixture,
+        denial: &RetainedDenial,
+    ) {
         assert_eq!(
-            store.flush_retained_denials(None),
+            fixture.store.flush_retained_denials(None),
             0,
             "concurrent flush claims no owned attempt"
         );
-        store.retain_denial_if_absent(&denial);
+        fixture.store.retain_denial_if_absent(denial);
         assert_eq!(
-            store.retained_denial_count(),
+            fixture.store.retained_denial_count(),
             0,
             "in-flight owned attempt is not re-queued by its original caller"
         );
+    }
+
+    fn finish_blocked_flush(
+        fixture: &ConcurrentFlushFixture,
+        holder: std::fs::File,
+        flusher: std::thread::JoinHandle<usize>,
+    ) {
         drop(holder);
         assert_eq!(
             flusher.join().expect("flusher thread joins"),
             1,
             "the owning flush persists the attempt once"
         );
-        assert_eq!(scope_denials(&store), 1, "recovered denial audited once");
-        assert_eq!(store.flush_retained_denials(None), 0);
         assert_eq!(
-            scope_denials(&store),
+            scope_denial_count(fixture),
+            1,
+            "recovered denial audited once"
+        );
+        assert_eq!(fixture.store.flush_retained_denials(None), 0);
+        assert_eq!(
+            scope_denial_count(fixture),
             1,
             "no second copy is persisted by a later flush"
         );
+    }
 
-        // Phase 2: four flushes race over six retained attempts,
-        // released together; each attempt persists exactly once.
+    fn retain_six_denials(fixture: &ConcurrentFlushFixture) {
         for _ in 0..6 {
-            audit_denial(1_300);
+            retain_expired_denial(fixture, 1_300);
         }
-        assert_eq!(store.retained_denial_count(), 6, "six attempts retained");
+        assert_eq!(
+            fixture.store.retained_denial_count(),
+            6,
+            "six attempts retained"
+        );
+    }
+
+    fn spawn_racing_flushers(
+        fixture: &ConcurrentFlushFixture,
+    ) -> Vec<std::thread::JoinHandle<usize>> {
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
         let mut handles = Vec::new();
         for _ in 0..4 {
-            let store = std::sync::Arc::clone(&store);
+            let store = std::sync::Arc::clone(&fixture.store);
             let barrier = std::sync::Arc::clone(&barrier);
             handles.push(std::thread::spawn(move || {
                 barrier.wait();
                 store.flush_retained_denials(None)
             }));
         }
-        let total: usize = handles
+        handles
+    }
+
+    fn join_racing_flushers(handles: Vec<std::thread::JoinHandle<usize>>) -> usize {
+        handles
             .into_iter()
             .map(|handle| handle.join().expect("flush thread joins"))
-            .sum();
+            .sum()
+    }
+
+    /// Phase 2 act: retain six attempts and race four flushes over them,
+    /// released together; returns the total number persisted.
+    fn race_concurrent_flushes(fixture: &ConcurrentFlushFixture) -> usize {
+        retain_six_denials(fixture);
+        join_racing_flushers(spawn_racing_flushers(fixture))
+    }
+
+    fn assert_phase_two_persisted_each_denial_once(fixture: &ConcurrentFlushFixture, total: usize) {
         assert_eq!(total, 6, "concurrent flushes persist each attempt once");
-        assert_eq!(store.retained_denial_count(), 0, "queue drains");
+        assert_eq!(fixture.store.retained_denial_count(), 0, "queue drains");
         assert_eq!(
-            scope_denials(&store),
+            scope_denial_count(fixture),
             7,
             "phase-1 attempt plus six phase-2 attempts, each exactly once"
         );
-        assert_eq!(store.flush_retained_denials(None), 0);
+        assert_eq!(fixture.store.flush_retained_denials(None), 0);
+    }
+
+    #[test]
+    fn concurrent_flush_persists_each_retained_denial_exactly_once() {
+        // Regression (#199 CodeRabbit round): a flush claims its batch
+        // into in-flight ownership, so (a) a concurrent flush claims
+        // none of the same attempts, (b) the original caller's late
+        // retain-if-absent for an attempt the flush already took does
+        // not queue a second copy, and (c) concurrent flushes over
+        // several retained denials persist each attempt exactly once.
+        let fixture = arrange_concurrent_flush();
+        let (flusher, holder, denial) = start_blocked_flush(&fixture);
+        assert_owned_attempt_not_claimed_or_requeued(&fixture, &denial);
+        finish_blocked_flush(&fixture, holder, flusher);
+        let total = race_concurrent_flushes(&fixture);
+        assert_phase_two_persisted_each_denial_once(&fixture, total);
     }
 
     #[test]
