@@ -17,7 +17,7 @@
 //! is an empty store; an unreadable or unparseable file fails closed with
 //! [`PairingError::PersistFailed`] and is never overwritten.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -362,17 +362,29 @@ struct RetainedDenial {
     now: u64,
 }
 
-/// Queued retained denials plus the attempt ids a flush currently
-/// owns. Both live under the one `retained_denials` lock so claiming a
-/// batch (queue → in-flight) and every retention check are atomic: an
-/// attempt a flush took stays discoverable as owned until that flush
-/// persists it or re-queues it, so the original caller's late
-/// retain-if-absent (and a failed flush transaction's retention) can
-/// never queue a second copy of an in-flight attempt.
+/// Bound on queued retained denials and on completed-attempt
+/// tombstones (see `RetainedDenialState`): a persistently failing
+/// store must not grow memory without bound under repeated denials.
+const MAX_RETAINED_DENIALS: usize = 1024;
+
+/// Queued retained denials, the attempt ids a flush currently owns,
+/// and a bounded FIFO of tombstones for ids a flush already
+/// persisted. All live under the one `retained_denials` lock so
+/// claiming a batch (queue → in-flight), completing one (in-flight →
+/// tombstone), and every retention check are atomic: an attempt
+/// stays discoverable — queued, owned, or completed — until its
+/// flush persists or re-queues it, so the original caller's late
+/// retain-if-absent can never queue a second copy, whether it
+/// arrives while the flush owns the attempt or after the flush
+/// released it. Tombstone eviction is oldest-first: once more than
+/// `MAX_RETAINED_DENIALS` newer attempts complete, a late retain for
+/// an evicted id could queue a duplicate (fail-safe: a duplicate
+/// audit event only, never a loss or a wrongful allow).
 #[derive(Debug, Default)]
 struct RetainedDenialState {
     queued: Vec<RetainedDenial>,
     in_flight: HashSet<u64>,
+    completed: VecDeque<u64>,
 }
 
 /// Path-backed (production), in-memory (tests), or unconfigured pairing store.
@@ -381,7 +393,8 @@ pub struct PairingStore {
     backend: Backend,
     /// Agent-settings denial events whose audit persist failed,
     /// awaiting retry (bounded; see `retain_denial_if_absent`), plus
-    /// the ids a flush in progress owns (see `RetainedDenialState`).
+    /// the ids a flush owns or already persisted (see
+    /// `RetainedDenialState`).
     retained_denials: Mutex<RetainedDenialState>,
     /// Monotonic source of denial-attempt identities (see
     /// `RetainedDenial::attempt_id`); starts at 1 so 0 never names a
@@ -535,7 +548,6 @@ impl PairingStore {
     /// the `retained_denials` lock and has already decided this attempt
     /// is neither queued nor in flight.
     fn push_queued(retained: &mut RetainedDenialState, denial: RetainedDenial) {
-        const MAX_RETAINED_DENIALS: usize = 1024;
         if retained.queued.len() >= MAX_RETAINED_DENIALS {
             retained.queued.remove(0);
         }
@@ -570,13 +582,16 @@ impl PairingStore {
         }
     }
 
-    /// Retain `denial` unless THIS attempt is already queued or owned
-    /// by a flush in progress. The failed-transaction retention in
-    /// `with_locked_state_attempt` may have queued this very attempt
-    /// already, and a concurrent flush may have claimed it out of the
-    /// queue — either way exactly one copy must survive. The check
-    /// and the push happen under one lock hold so no flush claim can
-    /// slip between them. Identity is the attempt id only — never
+    /// Retain `denial` unless THIS attempt is already queued, owned
+    /// by a flush in progress, or already persisted by a flush (the
+    /// completed tombstone, for a retain arriving after the owning
+    /// flush released the attempt). The failed-transaction retention
+    /// in `with_locked_state_attempt` may have queued this very
+    /// attempt already, and a concurrent flush may since have
+    /// claimed and even persisted it — either way exactly one copy
+    /// must survive. The check and the push happen under one lock
+    /// hold so no flush claim/completion can slip between them.
+    /// Identity is the attempt id only — never
     /// pairing/event/timestamp fields.
     fn retain_denial_if_absent(&self, denial: &RetainedDenial) {
         let mut retained = self
@@ -584,6 +599,7 @@ impl PairingStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if retained.in_flight.contains(&denial.attempt_id)
+            || retained.completed.contains(&denial.attempt_id)
             || retained
                 .queued
                 .iter()
@@ -606,10 +622,11 @@ impl PairingStore {
             .unwrap_or_else(|e| e.into_inner());
         for denial in batch {
             retained.in_flight.remove(&denial.attempt_id);
-            if retained
-                .queued
-                .iter()
-                .any(|queued| queued.attempt_id == denial.attempt_id)
+            if retained.completed.contains(&denial.attempt_id)
+                || retained
+                    .queued
+                    .iter()
+                    .any(|queued| queued.attempt_id == denial.attempt_id)
             {
                 continue;
             }
@@ -617,13 +634,27 @@ impl PairingStore {
         }
     }
 
-    /// Drop flush ownership of one persisted attempt.
-    fn release_in_flight_denial(&self, attempt_id: u64) {
-        self.retained_denials
+    /// Move one persisted attempt from in-flight ownership into the
+    /// bounded completed tombstones, under the same lock, so a late
+    /// retain-if-absent arriving after this release still sees the
+    /// attempt as already persisted instead of queueing a duplicate.
+    /// Failure/requeue paths never call this: they restore the queued
+    /// copy and leave no tombstone. Oldest tombstone evicts first
+    /// when the bound is exceeded (residual window documented on
+    /// `RetainedDenialState`).
+    fn complete_in_flight_denial(&self, attempt_id: u64) {
+        let mut retained = self
+            .retained_denials
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .in_flight
-            .remove(&attempt_id);
+            .unwrap_or_else(|e| e.into_inner());
+        retained.in_flight.remove(&attempt_id);
+        if retained.completed.contains(&attempt_id) {
+            return;
+        }
+        while retained.completed.len() >= MAX_RETAINED_DENIALS {
+            retained.completed.pop_front();
+        }
+        retained.completed.push_back(attempt_id);
     }
 
     /// Retry every retained denial event in capture order, bounded by
@@ -667,7 +698,7 @@ impl PairingStore {
                 denial.attempt_id,
             ) {
                 Ok(()) => {
-                    self.release_in_flight_denial(denial.attempt_id);
+                    self.complete_in_flight_denial(denial.attempt_id);
                     flushed += 1;
                 }
                 Err(_) => {
@@ -2934,6 +2965,35 @@ mod tests {
         finish_blocked_flush(&fixture, holder, flusher);
         let total = race_concurrent_flushes(&fixture);
         assert_phase_two_persisted_each_denial_once(&fixture, total);
+    }
+
+    /// Post-release late retain: the original caller resumes AFTER the
+    /// owning flush persisted and released the attempt (its retain
+    /// was delayed past the flush, e.g. behind the stderr print in
+    /// `audit_agent_settings_denial`). It must queue no second copy.
+    #[test]
+    fn late_retain_after_flush_release_queues_no_duplicate() {
+        let fixture = arrange_concurrent_flush();
+        let (flusher, holder, denial) = start_blocked_flush(&fixture);
+        drop(holder);
+        assert_eq!(
+            flusher.join().expect("flusher thread joins"),
+            1,
+            "owning flush persists the attempt once and releases it"
+        );
+        assert_eq!(scope_denial_count(&fixture), 1, "persisted exactly once");
+        fixture.store.retain_denial_if_absent(&denial);
+        assert_eq!(
+            fixture.store.retained_denial_count(),
+            0,
+            "post-release late retain queues no second copy"
+        );
+        assert_eq!(fixture.store.flush_retained_denials(None), 0);
+        assert_eq!(
+            scope_denial_count(&fixture),
+            1,
+            "exactly one persisted audit event survives"
+        );
     }
 
     #[test]
