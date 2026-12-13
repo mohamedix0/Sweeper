@@ -1,0 +1,109 @@
+---
+status: accepted
+---
+
+# Multi-agent coordination and scoped visibility (issue #195, spec #191)
+
+Multiple paired hosts can now work concurrently on one machine without
+seeing each other's unauthorized scope or executing conflicting plans.
+Sweeper centralizes job coordination in the shared durable job store:
+a principal's granted roots/projects bound what it can view and decide,
+duplicate scans coalesce across principals by a deterministic key,
+execution leases generalize the #194 per-plan claim to item, repository,
+and worktree overlaps, and decision-conflict precedence stays
+fail-closed. This extends ADR 0005 (daemon trust boundary) and ADR 0007
+(decisions/trust/execution); their pairing, loopback, claim-recovery,
+and trust-policy rules are unchanged.
+
+## Decision
+
+- **Granted roots/projects are label scopes, stored server-side.** A
+  pairing may carry granted root labels (profile names, job scope labels,
+  category ids, or target-root labels) and granted project labels.
+  The GUI writes them (`PairingStore::set_grants`); the daemon reads
+  them from the stored pairing record at authentication (`clientInfo`
+  and any client-supplied scope are never consulted). An empty grant
+  list keeps the pre-#195 meaning: unrestricted by label, with
+  owner-binding still enforced. Labels are normalized (trimmed,
+  lowercased, deduped, sorted) and `*` grants a namespace. The job
+  store mirrors the authenticated principal's current grants under the
+  pairing id (`principal_scopes`), refreshed by the daemon service when
+  they change, so every store surface enforces the same scope without
+  transport knowledge.
+- **Scoped visibility is all-or-nothing per job, filtered per item.**
+  A job is visible to a principal only when the principal owns the job
+  (or was admitted as a coalesced co-owner, below) AND its granted
+  scope covers the job: roots are covered when the profile name or
+  every scope label is granted (`*` grants all); project-restricted
+  principals additionally require every snapshot project label of the
+  job to be granted (a job with no project labels is outside a
+  project-restricted scope). Inside a visible job, report pages and
+  decision submission are item-filtered: an item is in scope when its
+  category or target-root label is granted in every non-empty
+  namespace. Restricted report reads filter before slicing, so pages
+  and totals stay honest; unrestricted reads keep the streaming path.
+  Invisible jobs are indistinguishable from unknown (`NotFound`) on
+  every handle surface (get, report, cancel, decide, claim).
+- **Scan coalescing is cross-principal by (scope, profile, config).**
+  The coalescing key is a hash over the profile name, the sorted scope
+  labels, and the configuration fingerprint. A new start coalesces
+  onto an active (queued/running), non-retained job with the same key
+  when the caller's granted scope covers that job; ties break
+  deterministically by (created_at, job_id). A cross-principal hit
+  admits the caller as a co-owner (`shared_pairings`, audited
+  `scan_job_coalesced`) instead of leaking the handle. Completed,
+  failed, cancelled, interrupted, and retained-terminal jobs are never
+  coalesced onto. A start whose scope does not cover the active job
+  creates its own job — coalescing never widens visibility.
+- **Execution leases generalize the #194 claim.** The execution claim
+  now carries a lease: expiry (1800s from claim) and the owning pairing
+  identity beside the existing pid/creation-token owner. A fresh claim
+  is denied (`ExecutionInProgress`, audited `execution_lease_denied`
+  with the overlap scope) when a live lease overlaps the candidate
+  plan by, in priority order: the same plan, the same item path, a
+  shared project label (repository), or the same target root
+  (worktree). Expiry reclaim is contender-aware: an expired lease is
+  abandoned when the contender is a different principal than the lease
+  owner or the owner process instance is gone (restarted/dead); a live
+  same-instance lease contended by its own principal is never
+  time-reclaimed underneath its execution — the ADR 0007 dead-owner
+  sweep governs that case. Removal semantics (idempotency replay,
+  checkpoints, settlement budgets) are unchanged.
+- **Conflict precedence is fail-closed and unchanged in shape.**
+  Effective decision order: any reject (including a local-user reject,
+  i.e. a local hold) wins over every approval; a local approval wins
+  over an agent defer (the ADR 0007 exception: the local user is the
+  confirmation authority); a defer wins over agent approval; agent
+  approval is last. "Wins" holds across principals — a co-owner's
+  reject defeats the owner's approval and vice versa. Trust-policy
+  sufficiency at execution is still judged against the plan OWNER's
+  rules, regardless of which co-principal approved.
+- **Denials are audited; conflicts and leases are visible.** Every
+  cross-principal handle use of an existing job records
+  `cross_principal_access_denied` (scope-failing owners/co-owners
+  record `scope_access_denied`; out-of-scope item decisions record
+  `decision_denied_out_of_scope`; the attempting pairing is the audit
+  identity, never the job owner). Decision conflicts — items carrying
+  both an approval and a reject/defer/hold — are computed in the store
+  (`job_conflicts`, item-scope filtered for restricted callers) and
+  projected on MCP job/report payloads (`conflicts`, `leases`) and the
+  GUI (`ScanJobDto.conflicts`, rendered per job in AgentScanJobs).
+
+## Consequences
+
+- Coalesced jobs have one owner and may gain co-owners; the owner keeps
+  trust-policy authority over execution, co-owners decide only
+  in-scope items, and any principal's reject can block execution of an
+  item everyone else approved.
+- Restricted report reads load the job's items inside the lock to
+  filter before slicing (the unrestricted streaming path is unchanged);
+  very large restricted reports therefore cost one full items scan per
+  page — accepted fail-closed tradeoff, bounded by the job's own items.
+- A principal whose grants are narrowed after acting loses visibility
+  of out-of-scope jobs immediately (recorded idempotent replays still
+  return recorded results and mutate nothing).
+- Legacy pairings and jobs without grants keep working exactly as
+  before #195: owner-bound, same-principal dedupe for their own starts
+  (cross-principal coalescing now also applies to them, since empty
+  grants cover every scope — admitted co-owners still see only the
+  minimized report, never local paths).

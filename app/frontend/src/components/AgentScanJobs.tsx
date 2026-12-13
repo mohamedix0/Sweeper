@@ -208,6 +208,26 @@ function ExecutePlanButton(props: {
   );
 }
 
+function JobConflicts(props: { job: ScanJob }) {
+  const { job } = props;
+  const conflicts = job.conflicts ?? [];
+  if (conflicts.length === 0) return null;
+  return (
+    <span>
+      {' '}
+      {conflicts.length} decision conflict{conflicts.length === 1 ? '' : 's'}:{' '}
+      <ul aria-label="Decision conflicts">
+        {conflicts.map((conflict) => (
+          <li key={conflict.itemId}>
+            {conflict.itemId}: {conflict.pairings.join(', ')} disagree (
+            {conflict.kinds.join(', ')}); {conflict.effective} wins
+          </li>
+        ))}
+      </ul>
+    </span>
+  );
+}
+
 function JobCategorySummaries(props: { job: ScanJob }) {
   const { job } = props;
   if (job.categories.length === 0) return null;
@@ -271,6 +291,7 @@ function JobEntry(props: {
       {canExecuteJob({ job, canExecute }) ? (
         <ExecutePlanButton job={job} busy={busy} onExecute={onExecute} />
       ) : null}
+      <JobConflicts job={job} />
       <JobCategorySummaries job={job} />
       {report ? (
         <JobReport page={report} jobStatus={job.status} busy={busy} onLoadMore={onLoadMore} />

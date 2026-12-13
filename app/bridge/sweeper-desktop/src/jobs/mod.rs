@@ -35,6 +35,7 @@
 //! re-exported unchanged.
 
 mod audit;
+mod coordination;
 mod decisions;
 mod decisions_pending;
 mod decisions_trust;
@@ -50,6 +51,10 @@ mod singleton;
 mod store;
 mod terminal;
 
+pub use coordination::{
+    item_in_scope, scan_coalesce_key, scope_covers_job, scope_covers_profile, ItemConflict,
+    LeaseInfo, LeaseScope, PrincipalScope, EXECUTION_LEASE_TTL_SECS,
+};
 pub(crate) use decisions::dedupe_trust_rules;
 pub use decisions::{
     agent_approval_sufficient, effective_decision, AbandonExecutionParams, ClaimExecutionParams,

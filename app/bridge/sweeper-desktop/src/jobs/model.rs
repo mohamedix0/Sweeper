@@ -162,6 +162,14 @@ pub struct StoredJob {
     pub includes_c_scan: bool,
     /// Non-sensitive scope labels for the profile.
     pub scope_labels: Vec<String>,
+    /// Co-owning pairings admitted by cross-principal scan coalescing
+    /// (#195; the creator in `pairing_id` is never listed here).
+    #[serde(default)]
+    pub shared_pairings: Vec<String>,
+    /// Project labels snapshot from the creator's granted projects at
+    /// creation (#195, for repository leases and scoped visibility).
+    #[serde(default)]
+    pub project_labels: Vec<String>,
     /// Configuration fingerprint used for dedupe.
     pub config_fingerprint: String,
     /// Sanitized failure reason code when `status == Failed`.

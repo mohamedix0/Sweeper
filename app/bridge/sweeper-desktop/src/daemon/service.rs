@@ -19,10 +19,11 @@ use crate::clock::Clock;
 use crate::jobs::{
     config_fingerprint, decision_submission_json, effective_settings_with_system_anchor,
     execute_plan, job_json, minimized_item_json, plan_execution_json, production_clean_runner,
-    profile_by_name, trust_rule_json, CancelJobRequest, CleanRunner, CreateJobParams,
-    ExecutePlanParams, ItemDecisionInput, JobError, JobStore, PlanExecution, ReportPageQuery,
+    profile_by_name, scope_covers_profile, trust_rule_json, CancelJobRequest, CleanRunner,
+    CreateJobParams, ExecutePlanParams, ItemConflict, ItemDecisionInput, JobError, JobStore,
+    LeaseInfo, PlanExecution, PrincipalScope, ReportPageQuery,
 };
-use crate::pairing::{AuthenticatedPrincipal, PairingError, PairingStore};
+use crate::pairing::{normalize_grant_labels, AuthenticatedPrincipal, PairingError, PairingStore};
 
 use super::settings_provider::clean_sanitized;
 use super::worker::{record_spawn_failure, run_scan_worker, CancelRegistryGuard, ScanWorker};
@@ -295,6 +296,8 @@ impl<C: Clock> DaemonService<C> {
             "principal_name": principal.principal_name,
             "pairing_id": principal.pairing_id,
             "scopes": principal.scopes,
+            "granted_roots": principal.granted_roots,
+            "granted_projects": principal.granted_projects,
             "protocol_version": protocol_version,
         })
     }
@@ -318,6 +321,13 @@ impl<C: Clock> DaemonService<C> {
         {
             return Err(JobStartError::InsufficientScope);
         }
+        // #195: a label-restricted principal may only start profiles its
+        // granted roots cover; register the granted scope with the job
+        // store so every later handle surface enforces it.
+        if !scope_covers_profile(&principal_scope_of(principal), &profile) {
+            return Err(JobStartError::InsufficientScope);
+        }
+        self.register_principal_scope(principal);
         // Scan starts keep the loader's safe-defaults behavior on a
         // failed read (unchanged); only fresh EXECUTION refuses.
         let sampled = (self.settings_provider)();
@@ -354,6 +364,7 @@ impl<C: Clock> DaemonService<C> {
         job_id: &str,
         lock_deadline: Instant,
     ) -> Result<Value, JobError> {
+        self.register_principal_scope(principal);
         let job = self.jobs.get_with_deadline(
             job_id,
             Some(&principal.pairing_id),
@@ -361,6 +372,16 @@ impl<C: Clock> DaemonService<C> {
         )?;
         let mut value = job_json(&job, false);
         value["plan_version"] = json!(self.jobs.plan_version(&job.job_id).unwrap_or(0));
+        // #195: conflicts and live leases are visible on the job payload.
+        value["conflicts"] = conflicts_json(
+            self.jobs
+                .job_conflicts(&job.job_id, Some(&principal.pairing_id))?,
+        );
+        value["leases"] = leases_json(self.jobs.job_leases(
+            &job.job_id,
+            Some(&principal.pairing_id),
+            self.clock.now_unix_secs(),
+        )?);
         Ok(value)
     }
 
@@ -373,6 +394,7 @@ impl<C: Clock> DaemonService<C> {
             offset,
             lock_deadline,
         } = request;
+        self.register_principal_scope(principal);
         // Bounded read: the store loads only this job's items and slices
         // the requested page; ownership is enforced inside the store.
         let page = self.jobs.report_page_query(ReportPageQuery {
@@ -392,6 +414,15 @@ impl<C: Clock> DaemonService<C> {
             "items": items,
             "next_cursor": next_cursor,
             "total_item_count": page.total_item_count.to_string(),
+            // #195: decision conflicts + live overlapping leases.
+            "conflicts": conflicts_json(
+                self.jobs.job_conflicts(&page.job.job_id, Some(&principal.pairing_id))?,
+            ),
+            "leases": leases_json(self.jobs.job_leases(
+                &page.job.job_id,
+                Some(&principal.pairing_id),
+                self.clock.now_unix_secs(),
+            )?),
         }))
     }
 
@@ -403,6 +434,7 @@ impl<C: Clock> DaemonService<C> {
         job_id: &str,
         lock_deadline: Instant,
     ) -> Result<Value, JobError> {
+        self.register_principal_scope(principal);
         let now = self.clock.now_unix_secs();
         let job = self.jobs.request_cancel_with_deadline(CancelJobRequest {
             job_id,
@@ -431,6 +463,8 @@ impl<C: Clock> DaemonService<C> {
             "principal_name": principal.principal_name,
             "pairing_id": principal.pairing_id,
             "scopes": principal.scopes,
+            "granted_roots": principal.granted_roots,
+            "granted_projects": principal.granted_projects,
             "trust_rules": mine,
         }))
     }
@@ -446,6 +480,7 @@ impl<C: Clock> DaemonService<C> {
         if !principal.scopes.iter().any(|scope| scope == "decisions") {
             return Err(DecisionServiceError::InsufficientScope);
         }
+        self.register_principal_scope(principal);
         let result = self
             .jobs
             .submit_decisions(crate::jobs::SubmitDecisionsParams {
@@ -473,6 +508,7 @@ impl<C: Clock> DaemonService<C> {
         if !principal.scopes.iter().any(|scope| scope == "execute") {
             return Err(DecisionServiceError::InsufficientScope);
         }
+        self.register_principal_scope(principal);
         let (settings, settings_read_failed) = self.effective_execution_settings();
         let execution: PlanExecution = execute_plan(
             &self.jobs,
@@ -505,6 +541,26 @@ impl<C: Clock> DaemonService<C> {
         let sampled = (self.settings_provider)();
         let read_failed = !sampled.warnings.is_empty();
         (sampled.settings, read_failed)
+    }
+
+    /// Mirror the authenticated principal's granted scope (#195) into the
+    /// job store when it changed, so store-level visibility, item
+    /// filtering, and decide checks enforce the CURRENT grants. A failed
+    /// mirror never fabricates scope: the store keeps its last registered
+    /// (or legacy unrestricted) record and the operation proceeds to the
+    /// store's own owner-binding checks.
+    fn register_principal_scope(&self, principal: &AuthenticatedPrincipal) {
+        let scope = principal_scope_of(principal);
+        let current = self
+            .jobs
+            .principal_scope(&principal.pairing_id)
+            .ok()
+            .flatten();
+        if current.as_ref() != Some(&scope) {
+            let _ = self
+                .jobs
+                .set_principal_scope(scope, self.clock.now_unix_secs());
+        }
     }
 
     fn signal_cancel(&self, job_id: &str) {
@@ -562,6 +618,50 @@ pub enum JobStartError {
     InsufficientScope,
     /// The job store could not persist the new job.
     Internal,
+}
+
+/// The job-store scope view of one authenticated principal (#195).
+fn principal_scope_of(principal: &AuthenticatedPrincipal) -> PrincipalScope {
+    PrincipalScope {
+        pairing_id: principal.pairing_id.clone(),
+        granted_roots: normalize_grant_labels(&principal.granted_roots),
+        granted_projects: normalize_grant_labels(&principal.granted_projects),
+    }
+}
+
+/// Decision-conflict projection (#195): item, precedence winner, kinds,
+/// deciding pairings — never paths.
+fn conflicts_json(conflicts: Vec<ItemConflict>) -> Value {
+    Value::Array(
+        conflicts
+            .iter()
+            .map(|conflict| {
+                json!({
+                    "item_id": conflict.item_id,
+                    "effective": conflict.effective,
+                    "kinds": conflict.kinds,
+                    "pairings": conflict.pairings,
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Live-lease projection (#195): overlap scope, holding job/pairing, expiry.
+fn leases_json(leases: Vec<LeaseInfo>) -> Value {
+    Value::Array(
+        leases
+            .iter()
+            .map(|lease| {
+                json!({
+                    "scope": lease.scope.label(),
+                    "job_id": lease.job_id,
+                    "owner_pairing_id": lease.owner_pairing_id,
+                    "expires_at_unix_secs": lease.expires_at_unix_secs.to_string(),
+                })
+            })
+            .collect(),
+    )
 }
 
 /// Extract the credential from a `Bearer` authorization value: the scheme
@@ -788,6 +888,8 @@ mod tests {
             principal_name: "Host".to_string(),
             pairing_id: "pairing-1".to_string(),
             scopes: vec!["execute".to_string()],
+            granted_roots: Vec::new(),
+            granted_projects: Vec::new(),
         };
         // Warning-invalid (bad field type fell back to a default):
         // refuses before the runner. (A CONFIRMED-ABSENT file is the
@@ -1021,6 +1123,8 @@ mod tests {
             principal_name: "Host".to_string(),
             pairing_id: "pairing-1".to_string(),
             scopes: vec!["scan:full".to_string(), "scan:developer-caches".to_string()],
+            granted_roots: Vec::new(),
+            granted_projects: Vec::new(),
         }
     }
 
@@ -1100,6 +1204,8 @@ mod tests {
             principal_name: "Host".to_string(),
             pairing_id: "pairing-1".to_string(),
             scopes: vec!["scan:full".to_string(), "status".to_string()],
+            granted_roots: Vec::new(),
+            granted_projects: Vec::new(),
         }
     }
 
@@ -1694,6 +1800,8 @@ mod tests {
             principal_name: "Host".to_string(),
             pairing_id: "pairing-1".to_string(),
             scopes: scopes.iter().map(|scope| scope.to_string()).collect(),
+            granted_roots: Vec::new(),
+            granted_projects: Vec::new(),
         }
     }
 

@@ -88,6 +88,7 @@ fn register_types(type_map: &mut TypeCollection) {
     let _ = <ScanJobStatusDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanJobCategoryDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanJobDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ItemConflictDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanReportItemDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanReportPageDto as NamedType>::definition_named_data_type(type_map);
     let _ = <TrustRuleDto as NamedType>::definition_named_data_type(type_map);

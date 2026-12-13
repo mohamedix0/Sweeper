@@ -367,7 +367,18 @@ impl JobStore {
         let lock_deadline = query.lock_deadline;
         // Flush attempt at the start of the operation (same process).
         let _ = self.flush_pending_terminals_bounded(lock_deadline);
-        let snapshot = self.report_snapshot_locked(query)?;
+        let snapshot = match self.report_snapshot_locked(query) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                // #195: denied handles are audited (still just NotFound).
+                if error == JobError::NotFound {
+                    if let Some(pairing) = query.pairing_id {
+                        self.record_cross_principal_denial(query.job_id, pairing);
+                    }
+                }
+                return Err(error);
+            }
+        };
         let locked = self.resolve_report_snapshot(snapshot)?;
         Ok(assemble_report_page(locked))
     }
@@ -390,6 +401,42 @@ impl JobStore {
                 let Some(found) = find_owned(state, query.job_id, query.pairing_id) else {
                     return (Err(JobError::NotFound), false);
                 };
+                // #195: a scope-restricted principal sees only in-scope
+                // items (filtered before slicing, so pages and totals
+                // are honest). Unrestricted callers keep the streaming
+                // path untouched.
+                if let Some(pairing) = query.pairing_id {
+                    let caller_scope = super::coordination::grants_for(state, pairing);
+                    if !caller_scope.is_unrestricted() {
+                        let all_items = scoped_report_items(self, state, found, &pending);
+                        let all_items = match all_items {
+                            Ok(items) => items,
+                            Err(error) => return (Err(error), false),
+                        };
+                        let filtered: Vec<StoredReportItem> = all_items
+                            .into_iter()
+                            .filter(|item| super::coordination::item_in_scope(&caller_scope, item))
+                            .collect();
+                        let total_item_count = filtered.len() as u64;
+                        let window_items = filtered
+                            .into_iter()
+                            .skip(query.offset)
+                            .take(query.limit)
+                            .collect();
+                        let snapshot = LockedReportSnapshot {
+                            job: found.clone(),
+                            pending: None,
+                            window: PageWindow {
+                                offset: query.offset,
+                                limit: query.limit,
+                            },
+                            lock_deadline: query.lock_deadline,
+                            source: ReportPageSource::Memory(window_items),
+                            total_item_count,
+                        };
+                        return (Ok(snapshot), false);
+                    }
+                }
                 let snapshot = self.locked_snapshot_for_job(LockedSnapshotQuery {
                     state,
                     job: found.clone(),
@@ -580,6 +627,27 @@ impl JobStore {
             total_item_count,
         })
     }
+}
+
+/// Every item of a completed job for a scope-restricted report read
+/// (#195): retained-completion items when present, otherwise the whole
+/// items file/memory list. Non-completed records serve no items.
+fn scoped_report_items(
+    store: &JobStore,
+    state: &JobsState,
+    job: &StoredJob,
+    pending: &Option<std::sync::Arc<PendingTerminal>>,
+) -> Result<Vec<StoredReportItem>, JobError> {
+    if let Some(pending) = pending {
+        return Ok(match &pending.outcome {
+            crate::jobs::JobOutcome::Completed { items, .. } => items.clone(),
+            _ => Vec::new(),
+        });
+    }
+    if job.status != JobStatus::Completed {
+        return Ok(Vec::new());
+    }
+    store.load_all_items_from_state(state, &job.job_id)
 }
 
 /// The bounded memory-backend window cloned inside the lock (the

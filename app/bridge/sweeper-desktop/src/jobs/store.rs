@@ -55,6 +55,10 @@ pub(crate) struct JobsState {
     /// completed execution.
     #[serde(default)]
     pub(crate) plan_versions: Vec<super::decisions::PlanVersionRecord>,
+    /// Per-principal granted root/project scopes (#195). Absence means
+    /// unrestricted by label (legacy); owner/co-owner binding still applies.
+    #[serde(default)]
+    pub(crate) principal_scopes: Vec<super::coordination::PrincipalScope>,
 }
 
 /// Parameters for one locked-state transaction: lock mode and the
@@ -301,10 +305,11 @@ impl JobStore {
 }
 
 /// Whether `job` matches the lookup by handle and, when a principal is
-/// named, by owning pairing. `None` names the local GUI user, who may
-/// reach every job.
-fn job_matches(job: &StoredJob, job_id: &str, pairing_id: Option<&str>) -> bool {
-    job.job_id == job_id && pairing_id.is_none_or(|owner| job.pairing_id == owner)
+/// named, by `super::coordination::job_visible_to` (owner or coalesced
+/// co-owner whose granted scope covers the job, #195). `None` names the
+/// local GUI user, who may reach every job.
+fn job_matches(state: &JobsState, job: &StoredJob, job_id: &str, pairing_id: Option<&str>) -> bool {
+    job.job_id == job_id && super::coordination::job_visible_to(state, job, pairing_id)
 }
 
 /// Index of the job matching the lookup, shared by the immutable and
@@ -313,7 +318,7 @@ fn find_job_index(state: &JobsState, job_id: &str, pairing_id: Option<&str>) -> 
     state
         .jobs
         .iter()
-        .position(|job| job_matches(job, job_id, pairing_id))
+        .position(|job| job_matches(state, job, job_id, pairing_id))
 }
 
 pub(crate) fn find_owned<'a>(

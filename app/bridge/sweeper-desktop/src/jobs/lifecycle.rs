@@ -174,14 +174,50 @@ impl JobStore {
                     .keys()
                     .cloned()
                     .collect();
-                if let Some(existing) = state.jobs.iter().find(|job| {
-                    job.pairing_id == params.pairing_id
-                        && job.profile == profile_name
-                        && job.config_fingerprint == params.fingerprint
-                        && job.status.is_active()
-                        && !retained.contains(&job.job_id)
-                }) {
-                    return (Ok((existing.clone(), true)), false);
+                // #195: coalescing is keyed by (scope labels, profile,
+                // configuration fingerprint) across principals whose
+                // granted scope covers the active job; the candidate is
+                // deterministic (oldest, then smallest handle) and a
+                // cross-principal hit admits the caller as co-owner.
+                let scope_labels: Vec<String> = params
+                    .profile
+                    .scope_labels
+                    .iter()
+                    .map(|label| label.to_string())
+                    .collect();
+                if let Some(mut existing) = self.coalesce_candidate(
+                    state,
+                    &params.pairing_id,
+                    &profile_name,
+                    &scope_labels,
+                    &params.fingerprint,
+                    &retained,
+                ) {
+                    if existing.pairing_id == params.pairing_id {
+                        return (Ok((existing, true)), false);
+                    }
+                    if !existing.shared_pairings.contains(&params.pairing_id) {
+                        existing.shared_pairings.push(params.pairing_id.clone());
+                    }
+                    existing.updated_at_unix_secs = params.now_unix_secs;
+                    super::audit::record_event(
+                        state,
+                        super::audit::AuditEventInput {
+                            now: params.now_unix_secs,
+                            event: "scan_job_coalesced",
+                            job_id: &existing.job_id.clone(),
+                            pairing_id: &params.pairing_id,
+                            item_id: None,
+                            outcome: Some("coalesced"),
+                        },
+                    );
+                    let index = state
+                        .jobs
+                        .iter()
+                        .position(|job| job.job_id == existing.job_id)
+                        .expect("coalesce candidate present");
+                    state.jobs[index] = existing.clone();
+                    return (Ok((existing, true)), true);
                 }
                 let job = StoredJob {
                     job_id: job_id.clone(),
@@ -200,6 +236,9 @@ impl JobStore {
                         .iter()
                         .map(|label| label.to_string())
                         .collect(),
+                    shared_pairings: Vec::new(),
+                    project_labels: super::coordination::grants_for(state, &params.pairing_id)
+                        .granted_projects,
                     config_fingerprint: params.fingerprint.clone(),
                     failure_reason: None,
                     categories: Vec::new(),
@@ -275,7 +314,7 @@ impl JobStore {
         if flush {
             let _ = self.flush_pending_terminals_bounded(lock_deadline);
         }
-        let (mut job, pending) = self.with_locked_state(
+        let locked = self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
                 lock_deadline,
@@ -289,7 +328,20 @@ impl JobStore {
                     .ok_or(JobError::NotFound);
                 (found.map(|job| (job, pending)), false)
             },
-        )?;
+        );
+        let (mut job, pending) = match locked {
+            Ok(found) => found,
+            Err(error) => {
+                // #195: an existing-but-invisible handle is denied AND
+                // audited (the caller still sees only `NotFound`).
+                if error == JobError::NotFound {
+                    if let Some(pairing) = pairing_id {
+                        self.record_cross_principal_denial(job_id, pairing);
+                    }
+                }
+                return Err(error);
+            }
+        };
         if let Some(pending) = pending {
             apply_pending_overlay(&mut job, &pending);
         }
@@ -410,6 +462,8 @@ mod tests {
             owner_kind: "daemon".to_string(),
             removal_ran: false,
             outcomes_checkpointed: false,
+            lease_expires_at_unix_secs: 0,
+            lease_owner_pairing_id: "pairing-1".to_string(),
         }
     }
 

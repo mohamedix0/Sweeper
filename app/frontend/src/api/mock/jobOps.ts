@@ -7,7 +7,11 @@ const MAX_LIMIT = 200;
 
 function toScanJob(job: MockJob): ScanJob {
   const { reportItems: _reportItems, ...dto } = job;
-  return { ...dto, categories: dto.categories.map((category) => ({ ...category })) };
+  return {
+    ...dto,
+    categories: dto.categories.map((category) => ({ ...category })),
+    conflicts: (dto.conflicts ?? []).map((conflict) => ({ ...conflict })),
+  };
 }
 
 function findJob(ctx: MockCtx, jobId: string): MockJob {

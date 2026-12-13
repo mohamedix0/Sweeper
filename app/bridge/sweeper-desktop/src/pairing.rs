@@ -75,6 +75,13 @@ struct StoredPairing {
     /// Present only after redemption; hash of the bearer credential.
     credential_hash: Option<String>,
     scopes: Vec<String>,
+    /// Granted root labels #195 (empty = unrestricted by label, the
+    /// pre-#195 legacy meaning; owner-binding always applies).
+    #[serde(default)]
+    granted_roots: Vec<String>,
+    /// Granted project labels #195 (empty likewise).
+    #[serde(default)]
+    granted_projects: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +110,10 @@ pub struct RedeemedPairing {
     pub credential: String,
     /// Effective scopes.
     pub scopes: Vec<String>,
+    /// Granted root labels (#195; empty = unrestricted by label).
+    pub granted_roots: Vec<String>,
+    /// Granted project labels (#195; empty = unrestricted by label).
+    pub granted_projects: Vec<String>,
 }
 
 /// Authenticated principal resolved from a bearer credential.
@@ -114,6 +125,10 @@ pub struct AuthenticatedPrincipal {
     pub pairing_id: String,
     /// Effective scopes.
     pub scopes: Vec<String>,
+    /// Granted root labels (#195; empty = unrestricted by label).
+    pub granted_roots: Vec<String>,
+    /// Granted project labels (#195; empty = unrestricted by label).
+    pub granted_projects: Vec<String>,
 }
 
 /// Errors from pairing operations. Messages are human-safe categories only:
@@ -278,6 +293,8 @@ impl PairingStore {
                 expires_at_unix_secs,
                 credential_hash: None,
                 scopes: TRACER_SCOPES.iter().map(|s| s.to_string()).collect(),
+                granted_roots: Vec::new(),
+                granted_projects: Vec::new(),
             });
             Self::record(state, now, "pairing_created", &pairing_id);
             (
@@ -335,6 +352,34 @@ impl PairingStore {
         })
     }
 
+    /// Replace one pairing's granted root/project labels (#195). Labels are
+    /// normalized (trimmed, lowercased, deduped, sorted); an empty list
+    /// keeps the legacy unrestricted-by-label meaning. Written by GUI
+    /// commands; the daemon only reads the result via authentication.
+    pub fn set_grants(
+        &self,
+        pairing_id: &str,
+        granted_roots: &[String],
+        granted_projects: &[String],
+        now: u64,
+    ) -> Result<(), PairingError> {
+        let roots = normalize_grant_labels(granted_roots);
+        let projects = normalize_grant_labels(granted_projects);
+        self.with_locked_state(true, None, |state| {
+            let Some(pairing) = state
+                .pairings
+                .iter_mut()
+                .find(|p| p.pairing_id == pairing_id)
+            else {
+                return (Err(PairingError::NotFound), false);
+            };
+            pairing.granted_roots = roots;
+            pairing.granted_projects = projects;
+            Self::record(state, now, "pairing_grants_updated", pairing_id);
+            (Ok(()), true)
+        })
+    }
+
     /// Redeem a one-time code exactly once. Replayed, expired, revoked, and
     /// unknown codes are all rejected with the same error so the endpoint
     /// is not an oracle for which codes exist. An expired-code attempt
@@ -388,6 +433,8 @@ impl PairingStore {
                 pairing_id: pairing.pairing_id.clone(),
                 credential,
                 scopes: pairing.scopes.clone(),
+                granted_roots: pairing.granted_roots.clone(),
+                granted_projects: pairing.granted_projects.clone(),
             };
             Self::record(state, now, "pairing_redeemed", &redeemed.pairing_id);
             (Ok(redeemed), true)
@@ -419,6 +466,8 @@ impl PairingStore {
                     principal_name: p.name.clone(),
                     pairing_id: p.pairing_id.clone(),
                     scopes: p.scopes.clone(),
+                    granted_roots: p.granted_roots.clone(),
+                    granted_projects: p.granted_projects.clone(),
                 });
             (found.ok_or(PairingError::Unauthorized), false)
         })
@@ -994,6 +1043,19 @@ pub(crate) fn random_hex(bytes: usize) -> Result<String, PairingError> {
     Ok(hex::encode(buf))
 }
 
+/// Normalize grant labels (#195): trim, ASCII-lowercase, drop empties,
+/// dedupe, sort — so grants compare deterministically everywhere.
+pub(crate) fn normalize_grant_labels(labels: &[String]) -> Vec<String> {
+    let mut normalized: Vec<String> = labels
+        .iter()
+        .map(|label| label.trim().to_ascii_lowercase())
+        .filter(|label| !label.is_empty())
+        .collect();
+    normalized.sort();
+    normalized.dedup();
+    normalized
+}
+
 pub(crate) fn hash_hex(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
@@ -1106,6 +1168,36 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(result.err(), Some(PairingError::CodeInvalid));
         assert!(sampled.load(Ordering::SeqCst), "clock sampled by redeem");
+    }
+
+    #[test]
+    fn granted_roots_and_projects_round_trip_through_authentication() {
+        let store = PairingStore::new_in_memory();
+        let (summary, code) = store.create("Host", || 1_000).expect("create pairing");
+        let redeemed = store.redeem(&code, || 1_100, None).expect("redeem");
+        assert!(
+            redeemed.granted_roots.is_empty(),
+            "legacy default is unrestricted"
+        );
+        store
+            .set_grants(
+                &summary.pairing_id,
+                &[" Full ".to_string(), "USER-TEMP".to_string()],
+                &["Proj-X".to_string()],
+                1_200,
+            )
+            .expect("set grants");
+        let authenticated = store
+            .authenticate(&redeemed.credential, None)
+            .expect("authenticate");
+        assert_eq!(authenticated.granted_roots, vec!["full", "user-temp"]);
+        assert_eq!(authenticated.granted_projects, vec!["proj-x"]);
+        assert_eq!(
+            store
+                .set_grants("no-such-pairing", &["full".to_string()], &[], 1_300)
+                .err(),
+            Some(PairingError::NotFound)
+        );
     }
 
     /// Planted-temp arrangement shared by the temp-recovery and
