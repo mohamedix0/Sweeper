@@ -168,7 +168,7 @@ pub fn execute_plan(
 struct ReplayExecutionRequest<'a> {
     /// Plan version the recorded execution claimed.
     plan_version: u64,
-    /// Owner pairing recorded on the claim.
+    /// Caller identity recorded on the claim (its settlement key).
     pairing_id: &'a str,
     /// Whether the preserved outcomes were already finalized.
     finalized: bool,
@@ -207,6 +207,11 @@ fn replay_execution(
 /// caller's scope to its items, so retained results are exactly those
 /// whose item id survives in that context. The GUI (`pairing_id:
 /// None`) receives the full recorded results.
+///
+/// Round 3: an unrestricted caller (visibility proven from metadata
+/// alone) receives the recorded results directly — the report is
+/// loaded only when filtering is actually necessary, so an unreadable
+/// items file can never fail an already-recorded replay.
 fn caller_scoped_results(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
@@ -215,6 +220,9 @@ fn caller_scoped_results(
     let Some(pairing_id) = params.pairing_id else {
         return Ok(results);
     };
+    if !store.replay_needs_item_filter(params.job_id, pairing_id)? {
+        return Ok(results);
+    }
     let context = store.decision_context(DecisionContextQuery {
         job_id: params.job_id,
         pairing_id: Some(pairing_id),
@@ -236,13 +244,13 @@ fn caller_scoped_results(
 fn execute_claimed(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
-    owner_pairing: &str,
+    caller_pairing: &str,
 ) -> Result<PlanExecution, JobError> {
     // Fail closed on an unfaithful settings read: release the claim and
     // refuse before any evaluation or remover invocation. (Replay above
     // already returned, so recorded results stay readable.)
     if params.settings_read_failed {
-        release_claim(store, params, owner_pairing)?;
+        release_claim(store, params, caller_pairing)?;
         return Err(JobError::SettingsUnavailable);
     }
     let (results, removal_started) = match run_claimed_execution(store, params) {
@@ -252,7 +260,7 @@ fn execute_claimed(
             // plan version is unchanged and nothing was recorded. If the
             // release write itself fails, say so honestly instead of
             // claiming the claim was released.
-            release_claim(store, params, owner_pairing)?;
+            release_claim(store, params, caller_pairing)?;
             return Err(error);
         }
     };
@@ -260,7 +268,7 @@ fn execute_claimed(
         store,
         params,
         CompleteExecutionBoundedRequest {
-            owner_pairing,
+            caller_pairing,
             results: results.clone(),
             removal_started,
         },
@@ -279,11 +287,11 @@ fn execute_claimed(
 fn release_claim(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
-    owner_pairing: &str,
+    caller_pairing: &str,
 ) -> Result<(), JobError> {
     // Pre-settlement release: no removal has run, so the store's own
     // lock budget governs (unchanged behavior).
-    abandon_claimed(store, params, owner_pairing, None).map_err(|_| abandon_failed_error(params))
+    abandon_claimed(store, params, caller_pairing, None).map_err(|_| abandon_failed_error(params))
 }
 
 /// The fixed `AbandonFailed` error for one execution: its owner kind is
@@ -305,12 +313,12 @@ fn abandon_failed_error(params: &ExecutePlanParams<'_>) -> JobError {
 fn abandon_claimed(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
-    owner_pairing: &str,
+    caller_pairing: &str,
     lock_deadline: Option<std::time::Instant>,
 ) -> Result<(), JobError> {
     let attempt = AbandonExecutionParams {
         job_id: params.job_id,
-        pairing_id: owner_pairing,
+        pairing_id: caller_pairing,
         idempotency_key: params.idempotency_key.trim(),
         lock_deadline,
     };
@@ -327,8 +335,8 @@ fn abandon_claimed(
 /// Settlement inputs for [`complete_execution_bounded`] (everything it
 /// needs besides the store and the caller's execution params).
 struct CompleteExecutionBoundedRequest<'a> {
-    /// Owner pairing recorded on the claim.
-    owner_pairing: &'a str,
+    /// Caller identity recorded on the claim.
+    caller_pairing: &'a str,
     /// Per-item outcomes to record durably.
     results: Vec<ItemExecutionResult>,
     /// Whether removal actually started (durable marker set).
@@ -348,7 +356,7 @@ fn complete_execution_bounded(
     request: CompleteExecutionBoundedRequest<'_>,
 ) -> Result<(), JobError> {
     let CompleteExecutionBoundedRequest {
-        owner_pairing,
+        caller_pairing,
         results,
         removal_started,
     } = request;
@@ -358,11 +366,11 @@ fn complete_execution_bounded(
     // for later steps. EACH settlement step (outcome checkpoint,
     // completion attempts, abandon fallback) gets its OWN bounded
     // lock window starting at that step: bounded, never unbounded.
-    let checkpointed = checkpoint_outcomes_bounded(store, params, owner_pairing, &results);
+    let checkpointed = checkpoint_outcomes_bounded(store, params, caller_pairing, &results);
     let completion_deadline = super::lifecycle::bounded_lock_deadline(None);
     let attempt = CompleteExecutionParams {
         job_id: params.job_id.to_string(),
-        pairing_id: owner_pairing.to_string(),
+        pairing_id: caller_pairing.to_string(),
         idempotency_key: params.idempotency_key.trim().to_string(),
         results,
         now_unix_secs: params.now_unix_secs,
@@ -377,7 +385,7 @@ fn complete_execution_bounded(
     // removal-started marker (round-15 #4), so abandoning it can never
     // make it safely re-runnable into a second removal.
     let abandon_deadline = super::lifecycle::bounded_lock_deadline(None);
-    if abandon_claimed(store, params, owner_pairing, Some(abandon_deadline)).is_err() {
+    if abandon_claimed(store, params, caller_pairing, Some(abandon_deadline)).is_err() {
         return Err(abandon_failed_error(params));
     }
     // Round-17: with no recorded checkpoint the abandoned claim is
@@ -405,13 +413,13 @@ fn complete_execution_bounded(
 fn checkpoint_outcomes_bounded(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
-    owner_pairing: &str,
+    caller_pairing: &str,
     results: &[ItemExecutionResult],
 ) -> bool {
     for _ in 0..3 {
         let checkpoint = RecordExecutionOutcomesParams {
             job_id: params.job_id.to_string(),
-            pairing_id: owner_pairing.to_string(),
+            pairing_id: caller_pairing.to_string(),
             idempotency_key: params.idempotency_key.trim().to_string(),
             results: results.to_vec(),
             lock_deadline: Some(super::lifecycle::bounded_lock_deadline(None)),
@@ -430,12 +438,12 @@ fn checkpoint_outcomes_bounded(
 fn finalize_preserved_bounded(
     store: &JobStore,
     params: &ExecutePlanParams<'_>,
-    owner_pairing: &str,
+    caller_pairing: &str,
     results: Vec<ItemExecutionResult>,
 ) -> Result<(), JobError> {
     let attempt = CompleteExecutionParams {
         job_id: params.job_id.to_string(),
-        pairing_id: owner_pairing.to_string(),
+        pairing_id: caller_pairing.to_string(),
         idempotency_key: params.idempotency_key.trim().to_string(),
         results,
         now_unix_secs: params.now_unix_secs,
@@ -472,7 +480,24 @@ fn verify_context_unchanged(
         job_id: params.job_id,
         pairing_id: params.pairing_id,
     })?;
-    if fresh.decisions != snapshot.decisions || fresh.trust_rules != snapshot.trust_rules {
+    // Round 3: the caller-AUTHORIZED item set is part of the context —
+    // a grant change that keeps the job visible but drops items from
+    // the caller's scope must abort as stale here, never let the
+    // snapshot's candidates reach the remover.
+    let snapshot_ids: Vec<&str> = snapshot
+        .items
+        .iter()
+        .map(|item| item.item_id.as_str())
+        .collect();
+    let fresh_ids: Vec<&str> = fresh
+        .items
+        .iter()
+        .map(|item| item.item_id.as_str())
+        .collect();
+    if fresh.decisions != snapshot.decisions
+        || fresh.trust_rules != snapshot.trust_rules
+        || fresh_ids != snapshot_ids
+    {
         return Err(JobError::StalePlan { current_version });
     }
     Ok(())
@@ -491,23 +516,7 @@ fn run_claimed_execution(
         job_id: params.job_id,
         pairing_id: params.pairing_id,
     })?;
-    let targets = embedded_target_map();
-    let mut preliminary: HashMap<String, ItemExecutionResult> = HashMap::new();
-    let mut pending_ids: Vec<String> = Vec::new();
-    let mut candidates: Vec<ValidatedItem> = Vec::new();
-    for item in &context.items {
-        evaluate_item(
-            ItemEvaluation {
-                context: &context,
-                targets: &targets,
-                settings: &params.settings,
-                preliminary: &mut preliminary,
-                pending_ids: &mut pending_ids,
-                candidates: &mut candidates,
-            },
-            item,
-        );
-    }
+    let (mut preliminary, pending_ids, candidates) = evaluate_all_items(&context, params);
     if !pending_ids.is_empty() {
         store.ensure_pending_notifications(EnsurePendingParams {
             job_id: params.job_id,
@@ -519,25 +528,8 @@ fn run_claimed_execution(
         hook();
     }
     verify_context_unchanged(store, params, &context)?;
-    // Round-15 (#4): durably mark removal-started BEFORE the remover
-    // runs. If the marker write fails, execution refuses here and the
-    // claim releases safely re-runnable (removal never ran). Once
-    // durable, no later settlement failure can lose the outcomes into
-    // a re-runnable Abandoned claim. Round-16 (#4): removal has NOT
-    // run yet, so the marker write obeys the REQUEST's absolute lock
-    // deadline (`params.lock_deadline`, e.g. the MCP connection
-    // deadline) — never a fresh lock window that could acquire after
-    // the deadline and start removal anyway. Per-step settlement
-    // budgets apply only AFTER removal, as before.
-    let removal_started = !candidates.is_empty();
-    if removal_started {
-        store.mark_execution_removal_started(MarkRemovalStartedParams {
-            job_id: params.job_id,
-            pairing_id: &context.job.pairing_id,
-            idempotency_key: params.idempotency_key.trim(),
-            lock_deadline: params.lock_deadline,
-        })?;
-    }
+    let removal_started =
+        mark_removal_started_for_candidates(store, params, &context, !candidates.is_empty())?;
     let candidate_outcomes = run_candidates(candidates, params)?;
     for (item_id, outcome) in candidate_outcomes {
         preliminary.insert(item_id, outcome);
@@ -552,6 +544,71 @@ fn run_claimed_execution(
         })
         .collect();
     Ok((results, removal_started))
+}
+
+/// Evaluate every context item, returning the preliminary outcomes,
+/// the newly pending-local-confirmation item ids, and the removal
+/// candidates (in plan order).
+fn evaluate_all_items(
+    context: &DecisionContext,
+    params: &ExecutePlanParams<'_>,
+) -> (
+    HashMap<String, ItemExecutionResult>,
+    Vec<String>,
+    Vec<ValidatedItem>,
+) {
+    let targets = embedded_target_map();
+    let mut preliminary: HashMap<String, ItemExecutionResult> = HashMap::new();
+    let mut pending_ids: Vec<String> = Vec::new();
+    let mut candidates: Vec<ValidatedItem> = Vec::new();
+    for item in &context.items {
+        evaluate_item(
+            ItemEvaluation {
+                context,
+                targets: &targets,
+                settings: &params.settings,
+                preliminary: &mut preliminary,
+                pending_ids: &mut pending_ids,
+                candidates: &mut candidates,
+            },
+            item,
+        );
+    }
+    (preliminary, pending_ids, candidates)
+}
+
+/// Durably mark removal-started BEFORE the remover runs, when there
+/// are candidates (round-15 #4). If the marker write fails, execution
+/// refuses here and the claim releases safely re-runnable (removal
+/// never ran). Round-16 (#4): removal has NOT run yet, so the marker
+/// write obeys the REQUEST's absolute lock deadline
+/// (`params.lock_deadline`) — never a fresh lock window. Round 3:
+/// keyed on the executing CALLER, revalidating the snapshot's
+/// authorized item IDs against current grants under the same lock.
+/// Returns whether removal was marked started.
+fn mark_removal_started_for_candidates(
+    store: &JobStore,
+    params: &ExecutePlanParams<'_>,
+    context: &DecisionContext,
+    has_candidates: bool,
+) -> Result<bool, JobError> {
+    if !has_candidates {
+        return Ok(false);
+    }
+    let authorized_item_ids: Vec<String> = context
+        .items
+        .iter()
+        .map(|item| item.item_id.clone())
+        .collect();
+    store.mark_execution_removal_started(MarkRemovalStartedParams {
+        job_id: params.job_id,
+        pairing_id: params.pairing_id.unwrap_or(&context.job.pairing_id),
+        idempotency_key: params.idempotency_key.trim(),
+        lock_deadline: params.lock_deadline,
+        authorized_item_ids: &authorized_item_ids,
+        scope_pairing_id: params.pairing_id,
+    })?;
+    Ok(true)
 }
 
 /// Everything one item evaluation needs: the plan context, embedded
@@ -2275,6 +2332,138 @@ mod tests {
         })
         .expect("fresh execution after abandon");
         assert_item_status(&result, "item-1", "deleted");
+    }
+
+    /// Before-run hook standing in for a grant writer that slipped
+    /// past the mid-run mutation block: narrows pairing-1's grants to
+    /// the profile name only (job stays visible, its `user-temp` item
+    /// falls out of the caller's item scope) under a locked mutation.
+    fn narrow_pairing_scope_hook(store: &Arc<JobStore>) -> crate::jobs::BeforeRunHook {
+        let hook_store = Arc::clone(store);
+        Arc::new(move || {
+            use crate::jobs::store::LockedStateContext;
+            let _ = hook_store.with_locked_state(
+                LockedStateContext {
+                    exclusive: true,
+                    lock_deadline: None,
+                },
+                |state| {
+                    state
+                        .principal_scopes
+                        .retain(|s| s.pairing_id != "pairing-1");
+                    state.principal_scopes.push(crate::jobs::PrincipalScope {
+                        pairing_id: "pairing-1".to_string(),
+                        granted_roots: vec!["full".to_string()],
+                        granted_projects: Vec::new(),
+                        revision: 1,
+                    });
+                    (Ok(()), true)
+                },
+            );
+        })
+    }
+
+    /// Round 3 (#2639): a grant narrowing between the execution
+    /// snapshot and removal start (job still visible, item scope
+    /// shrinks) aborts as stale with NO deletions — the authorized
+    /// item set is revalidated before removal, not just decisions
+    /// and trust rules.
+    #[test]
+    fn grant_narrowed_between_snapshot_and_run_aborts_with_no_deletions() {
+        let fixture = sandbox_fixture();
+        let store = std::sync::Arc::new(JobStore::new_in_memory());
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
+        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = fake_runner(Arc::clone(&calls));
+        let version = store.plan_version(&job_id).expect("version");
+        let hook = narrow_pairing_scope_hook(&store);
+        let err = execute_full(ExecuteFullSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            settings: SweeperSettings::default(),
+            before_run_hook: Some(hook),
+        })
+        .unwrap_err();
+        assert_eq!(
+            err,
+            crate::jobs::DecisionError::StalePlan {
+                current_version: version
+            },
+            "narrowed item authorization must abort as stale"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "NO deletions on abort");
+        assert!(fixture.file.exists());
+    }
+
+    /// Round 3 (#2637): an unrestricted caller's recorded replay does
+    /// not load the report items — an unreadable items file cannot
+    /// fail a replay whose results are already durably recorded.
+    #[test]
+    fn unrestricted_replay_survives_unreadable_items_file() {
+        let fixture = sandbox_fixture();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let job_id = completed_job(
+            &store,
+            "pairing-1",
+            vec![item_on_disk(ItemOnDiskSpec {
+                id: "item-1",
+                category: "user-temp",
+                risk: Risk::Safe,
+                path: &fixture.file,
+                root: &fixture.root,
+            })],
+        );
+        let _ = store.replace_trust_rules(vec![rule("user-temp", "Safe")], 1500);
+        decide(&store, &job_id, vec![("item-1", DecisionKind::Approve)]);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let runner = fake_runner(Arc::clone(&calls));
+        let version = store.plan_version(&job_id).expect("version");
+        let first = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("first execution");
+        assert_item_status(&first, "item-1", "deleted");
+
+        let items_path = JobStore::items_path_for(&path, &job_id).expect("items path");
+        std::fs::write(&items_path, "not-json\n").expect("corrupt items file");
+        let replay = execute(ExecuteSpec {
+            store: &store,
+            job_id: &job_id,
+            version,
+            key: "exec-1",
+            runner: &runner,
+            min_age_hours: 0,
+        })
+        .expect("unrestricted replay survives unreadable items file");
+        assert!(replay.replayed);
+        assert_item_status(&replay, "item-1", "deleted");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "replay must not re-run removal"
+        );
     }
 
     #[test]

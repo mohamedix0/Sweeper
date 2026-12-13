@@ -252,6 +252,16 @@ impl JobStore {
                 lock_deadline,
             },
             |state| {
+                // Round 3: re-check CURRENT profile coverage inside the
+                // create transaction, before coalescing or insertion. A
+                // grant change landing after the service-side check (and
+                // its mirror registration) must not admit a scan the
+                // caller can no longer see or cancel. Pairings with no
+                // registered mirror keep the legacy unrestricted default.
+                let caller_scope = super::coordination::grants_for(state, &params.pairing_id);
+                if !super::coordination::scope_covers_profile(&caller_scope, &params.profile) {
+                    return (Err(JobError::NotFound), false);
+                }
                 // Snapshot retained outcomes INSIDE the locked section so
                 // dedupe decides against the same instant as the persisted
                 // records (a retain landing after an outside snapshot
@@ -486,6 +496,7 @@ mod tests {
         ExecutionRecord {
             job_id: "job-1".to_string(),
             pairing_id: "pairing-1".to_string(),
+            caller_pairing_id: "pairing-1".to_string(),
             idempotency_key: "exec-1".to_string(),
             plan_version: 1,
             state: ExecutionState::InProgress,

@@ -357,7 +357,13 @@ impl<C: Clock> DaemonService<C> {
                 },
                 Some(lock_deadline),
             )
-            .map_err(|_| JobStartError::Internal)?;
+            .map_err(|error| match error {
+                // Round 3: the store re-checks current profile coverage
+                // inside the create transaction; a grant change since
+                // registration denies the start as insufficient scope.
+                JobError::NotFound => JobStartError::InsufficientScope,
+                _ => JobStartError::Internal,
+            })?;
         if !deduped {
             self.spawn_worker(job.job_id.clone(), settings);
         }
@@ -378,19 +384,19 @@ impl<C: Clock> DaemonService<C> {
             Some(lock_deadline),
         )?;
         let mut value = job_json(&job, false);
-        value["plan_version"] = json!(self
-            .jobs
-            .plan_version_with_deadline(&job.job_id, Some(lock_deadline))
-            .unwrap_or(0));
-        // #195: conflicts and live leases are visible on the job payload.
+        // #195 round 3: plan version and conflicts come from ONE locked
+        // snapshot, so they can never straddle a concurrent submission.
         // Round 2: every store call carries the original deadline.
-        value["conflicts"] = conflicts_json(self.jobs.job_conflicts_with_deadline(
-            ConflictsLookupQuery {
-                job_id: &job.job_id,
-                pairing_id: Some(&principal.pairing_id),
-                lock_deadline: Some(lock_deadline),
-            },
-        )?);
+        let (plan_version, conflicts) =
+            self.jobs
+                .job_conflicts_and_version_with_deadline(ConflictsLookupQuery {
+                    job_id: &job.job_id,
+                    pairing_id: Some(&principal.pairing_id),
+                    lock_deadline: Some(lock_deadline),
+                })?;
+        value["plan_version"] = json!(plan_version);
+        // #195: conflicts and live leases are visible on the job payload.
+        value["conflicts"] = conflicts_json(conflicts);
         value["leases"] = leases_json(self.jobs.job_leases_with_deadline(LeaseLookupQuery {
             job_id: &job.job_id,
             pairing_id: Some(&principal.pairing_id),
@@ -422,20 +428,25 @@ impl<C: Clock> DaemonService<C> {
         let total = page.total_item_count as usize;
         let items: Vec<Value> = page.items.iter().map(minimized_item_json).collect();
         let next_cursor = crate::jobs::next_report_cursor(offset, items.len(), limit, total);
+        // #195 round 3: plan version + conflicts from one locked
+        // snapshot (never a new conflict beside a stale version).
+        let (plan_version, conflicts) =
+            self.jobs
+                .job_conflicts_and_version_with_deadline(ConflictsLookupQuery {
+                    job_id: &page.job.job_id,
+                    pairing_id: Some(&principal.pairing_id),
+                    lock_deadline: Some(lock_deadline),
+                })?;
         Ok(json!({
             "job_id": page.job.job_id,
             "status": page.job.status.label(),
-            "plan_version": self.jobs.plan_version_with_deadline(&page.job.job_id, Some(lock_deadline)).unwrap_or(0),
+            "plan_version": plan_version,
             "items": items,
             "next_cursor": next_cursor,
             "total_item_count": page.total_item_count.to_string(),
             // #195: decision conflicts + live overlapping leases.
             // Round 2: every store call carries the original deadline.
-            "conflicts": conflicts_json(self.jobs.job_conflicts_with_deadline(ConflictsLookupQuery {
-                job_id: &page.job.job_id,
-                pairing_id: Some(&principal.pairing_id),
-                lock_deadline: Some(lock_deadline),
-            })?),
+            "conflicts": conflicts_json(conflicts),
             "leases": leases_json(self.jobs.job_leases_with_deadline(LeaseLookupQuery {
                 job_id: &page.job.job_id,
                 pairing_id: Some(&principal.pairing_id),
@@ -1120,6 +1131,46 @@ mod tests {
         assert_eq!(persisted.status, crate::jobs::JobStatus::Failed);
     }
 
+    /// One test-service component bundle: production runner/spawner and
+    /// default settings unless a scenario overrides a field.
+    struct TestServiceSpec {
+        jobs: Arc<JobStore>,
+        now: u64,
+        runner: ScanRunner,
+        settings_provider: SettingsProvider,
+        spawner: ThreadSpawner,
+        system_anchor_provider: SystemAnchorProvider,
+    }
+
+    impl TestServiceSpec {
+        fn standard(jobs: Arc<JobStore>, now: u64) -> Self {
+            Self {
+                jobs,
+                now,
+                runner: production_scan_runner(),
+                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
+                spawner: production_thread_spawner(),
+                system_anchor_provider: Arc::new(|| None),
+            }
+        }
+    }
+
+    /// Build a test daemon service from one bundle (fresh in-memory
+    /// pairing store, fixed clock at the bundle's instant).
+    fn test_service(spec: TestServiceSpec) -> DaemonService<crate::clock::FixedClock> {
+        DaemonService::<crate::clock::FixedClock>::with_job_components(
+            Arc::new(PairingStore::new_in_memory()),
+            crate::clock::FixedClock::new(spec.now),
+            JobComponents {
+                jobs: spec.jobs,
+                runner: spec.runner,
+                settings_provider: spec.settings_provider,
+                spawner: spec.spawner,
+                system_anchor_provider: spec.system_anchor_provider,
+            },
+        )
+    }
+
     /// Arrange for the anchor-injection test: a capturing runner, the
     /// fake anchor provider, and the marker settings provider.
     fn anchor_service_with_captured_settings(
@@ -1139,37 +1190,37 @@ mod tests {
             })
         });
         let anchor_provider: SystemAnchorProvider = Arc::new(move || Some(fake_anchor.clone()));
-        DaemonService::<crate::clock::FixedClock>::with_job_components(
-            Arc::new(PairingStore::new_in_memory()),
-            crate::clock::FixedClock::new(1000),
-            JobComponents {
-                jobs: Arc::new(JobStore::new_in_memory()),
-                runner,
-                settings_provider: Arc::new(|| {
-                    clean_sanitized(SweeperSettings {
-                        enable_tier1: false,
-                        enable_tier2: false,
-                        enable_tier3: false,
-                        custom_paths: vec!["configured-marker".to_string()],
-                        ..Default::default()
-                    })
-                }),
-                spawner: production_thread_spawner(),
-                system_anchor_provider: anchor_provider,
-            },
-        )
+        let mut spec = TestServiceSpec::standard(Arc::new(JobStore::new_in_memory()), 1000);
+        spec.runner = runner;
+        spec.settings_provider = Arc::new(|| {
+            clean_sanitized(SweeperSettings {
+                enable_tier1: false,
+                enable_tier2: false,
+                enable_tier3: false,
+                custom_paths: vec!["configured-marker".to_string()],
+                ..Default::default()
+            })
+        });
+        spec.system_anchor_provider = anchor_provider;
+        test_service(spec)
     }
 
-    /// Principal authorized for both profiles in the anchor test.
-    fn anchor_test_principal() -> AuthenticatedPrincipal {
+    /// The shared test principal shape: one host identity whose only
+    /// variation between scenarios is its scope list.
+    fn test_principal(scopes: &[&str]) -> AuthenticatedPrincipal {
         AuthenticatedPrincipal {
             principal_name: "Host".to_string(),
             pairing_id: "pairing-1".to_string(),
-            scopes: vec!["scan:full".to_string(), "scan:developer-caches".to_string()],
+            scopes: scopes.iter().map(|scope| scope.to_string()).collect(),
             granted_roots: Vec::new(),
             granted_projects: Vec::new(),
             grants_revision: 0,
         }
+    }
+
+    /// Principal authorized for both profiles in the anchor test.
+    fn anchor_test_principal() -> AuthenticatedPrincipal {
+        test_principal(&["scan:full", "scan:developer-caches"])
     }
 
     /// Poll until the runner has captured `count` settings snapshots.
@@ -1230,28 +1281,13 @@ mod tests {
     fn spawn_failure_service(jobs: &Arc<JobStore>) -> DaemonService<crate::clock::FixedClock> {
         let failing_spawner: ThreadSpawner =
             Arc::new(|_job| Err(std::io::Error::other("test spawn failure")));
-        DaemonService::<crate::clock::FixedClock>::with_job_components(
-            Arc::new(PairingStore::new_in_memory()),
-            crate::clock::FixedClock::new(1000),
-            JobComponents {
-                jobs: Arc::clone(jobs),
-                runner: production_scan_runner(),
-                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
-                spawner: failing_spawner,
-                system_anchor_provider: Arc::new(|| None),
-            },
-        )
+        let mut spec = TestServiceSpec::standard(Arc::clone(jobs), 1000);
+        spec.spawner = failing_spawner;
+        test_service(spec)
     }
 
     fn spawn_failure_principal() -> AuthenticatedPrincipal {
-        AuthenticatedPrincipal {
-            principal_name: "Host".to_string(),
-            pairing_id: "pairing-1".to_string(),
-            scopes: vec!["scan:full".to_string(), "status".to_string()],
-            granted_roots: Vec::new(),
-            granted_projects: Vec::new(),
-            grants_revision: 0,
-        }
+        test_principal(&["scan:full", "status"])
     }
 
     fn assert_cancel_registry_has_no_entry(
@@ -1827,28 +1863,11 @@ mod tests {
     // ---- #194 decisions/trust/execution service tests ----
 
     fn decision_service(jobs: &Arc<JobStore>) -> DaemonService<crate::clock::FixedClock> {
-        DaemonService::<crate::clock::FixedClock>::with_job_components(
-            Arc::new(PairingStore::new_in_memory()),
-            crate::clock::FixedClock::new(2000),
-            JobComponents {
-                jobs: Arc::clone(jobs),
-                runner: production_scan_runner(),
-                settings_provider: Arc::new(|| clean_sanitized(SweeperSettings::default())),
-                spawner: production_thread_spawner(),
-                system_anchor_provider: Arc::new(|| None),
-            },
-        )
+        test_service(TestServiceSpec::standard(Arc::clone(jobs), 2000))
     }
 
     fn decision_principal(scopes: &[&str]) -> AuthenticatedPrincipal {
-        AuthenticatedPrincipal {
-            principal_name: "Host".to_string(),
-            pairing_id: "pairing-1".to_string(),
-            scopes: scopes.iter().map(|scope| scope.to_string()).collect(),
-            granted_roots: Vec::new(),
-            granted_projects: Vec::new(),
-            grants_revision: 0,
-        }
+        test_principal(scopes)
     }
 
     fn completed_plan_job(jobs: &JobStore) -> String {

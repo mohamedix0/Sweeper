@@ -4,9 +4,7 @@
 
 use std::time::Instant;
 
-#[cfg(test)]
-use super::super::audit::JobAuditEvent;
-use super::super::audit::{record_event, AuditEventInput};
+use super::super::audit::{record_event, AuditEventInput, JobAuditEvent};
 use super::super::model::{JobError, StoredJob};
 use super::super::store::{JobStore, JobsState, LockedStateContext};
 
@@ -184,6 +182,8 @@ impl JobStore {
     /// Record a captured denial, surfacing a failed audit write
     /// internally only (stderr, fixed text): the caller-visible denial
     /// (`NotFound`) never changes because the audit could not persist.
+    /// Round 3: a failed write RETAINS the event for retry on the next
+    /// flush instead of dropping it permanently.
     pub(crate) fn audit_captured_denial(
         &self,
         denial: &CapturedDenial,
@@ -191,6 +191,100 @@ impl JobStore {
     ) {
         if let Err(error) = self.record_denial_event(denial, lock_deadline) {
             eprintln!("denied-access audit persist failed: {error}");
+            self.retain_denial(denial.clone());
         }
     }
+
+    /// Retain one denial event for retry after storage recovers
+    /// (#195 round 3). The queue is bounded: on overflow the oldest
+    /// retained event is dropped (a persistently failing store must
+    /// not grow memory without bound under repeated denials).
+    pub(crate) fn retain_denial(&self, denial: CapturedDenial) {
+        const MAX_RETAINED_DENIALS: usize = 1024;
+        let mut retained = self
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if retained.len() >= MAX_RETAINED_DENIALS {
+            retained.remove(0);
+        }
+        retained.push(denial);
+    }
+
+    /// Retain the denial events a dropped (unpersisted) transaction
+    /// appended after `audit_len_before` (#195 round 3): the generic
+    /// `NotFound`-dominates-persist-failure path in the file-backed
+    /// transaction funnels every in-transaction denial audit through
+    /// here, so no denial surface can lose its event silently.
+    pub(crate) fn retain_dropped_denial_events(&self, state: &JobsState, audit_len_before: usize) {
+        let start = audit_len_before.min(state.audit.len());
+        for event in &state.audit[start..] {
+            if let Some(denial) = denial_from_audit_event(event) {
+                self.retain_denial(denial);
+            }
+        }
+    }
+
+    /// Retry every retained denial event in capture order, bounded by
+    /// the caller's deadline; returns how many were persisted. The
+    /// first failure (or deadline expiry) stops the flush and retains
+    /// the remainder for the next attempt.
+    pub(crate) fn flush_retained_denials(&self, lock_deadline: Option<Instant>) -> usize {
+        if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return 0;
+        }
+        let queued: Vec<CapturedDenial> = std::mem::take(
+            &mut *self
+                .retained_denials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        let mut flushed = 0;
+        for (index, denial) in queued.iter().enumerate() {
+            if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                self.retain_denial_batch(&queued[index..]);
+                break;
+            }
+            match self.record_denial_event(denial, lock_deadline) {
+                Ok(()) => flushed += 1,
+                Err(_) => {
+                    self.retain_denial_batch(&queued[index..]);
+                    break;
+                }
+            }
+        }
+        flushed
+    }
+
+    /// Re-queue a denial batch (already-documented overflow applies).
+    fn retain_denial_batch(&self, batch: &[CapturedDenial]) {
+        for denial in batch {
+            self.retain_denial(denial.clone());
+        }
+    }
+
+    /// Retained denial count (tests).
+    #[cfg(test)]
+    pub(crate) fn retained_denial_count(&self) -> usize {
+        self.retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+}
+
+/// Convert one persisted audit event back to a capturable denial, for
+/// events a failed transaction appended but could not persist.
+fn denial_from_audit_event(event: &JobAuditEvent) -> Option<CapturedDenial> {
+    let event_name: &'static str = match event.event.as_str() {
+        "scope_access_denied" => "scope_access_denied",
+        "cross_principal_access_denied" => "cross_principal_access_denied",
+        _ => return None,
+    };
+    Some(CapturedDenial {
+        job_id: event.job_id.clone(),
+        pairing_id: event.pairing_id.clone(),
+        event: event_name,
+        now: event.ts_unix_secs,
+    })
 }

@@ -117,6 +117,19 @@ fn gui_grant_editor_sets_inspects_and_clears_pairing_grants() {
         vec!["full".to_string(), "user-temp".to_string()]
     );
     assert_eq!(updated.granted_projects, vec!["proj-x".to_string()]);
+    // Round 3: the same successful write publishes the narrowed scope
+    // (with its bumped revision) to the job-store mirror immediately —
+    // a request authenticated under the old grants must not keep
+    // operating under the stale wider mirror.
+    let mirrored = fx
+        .state
+        .jobs
+        .principal_scope(&created.pairing_id)
+        .expect("mirror read")
+        .expect("mirror published");
+    assert_eq!(mirrored.granted_roots, updated.granted_roots);
+    assert_eq!(mirrored.granted_projects, updated.granted_projects);
+    assert_eq!(mirrored.revision, 1);
 
     let listed = commands_impl::list_pairings(&fx.state).expect("list after set");
     assert_eq!(listed[0].granted_roots, updated.granted_roots);
@@ -131,6 +144,16 @@ fn gui_grant_editor_sets_inspects_and_clears_pairing_grants() {
     .expect("explicit clear");
     assert!(cleared.granted_roots.is_empty());
     assert!(cleared.granted_projects.is_empty());
+    // The explicit clear publishes too (empty lists, next revision).
+    let mirrored_clear = fx
+        .state
+        .jobs
+        .principal_scope(&created.pairing_id)
+        .expect("mirror read after clear")
+        .expect("mirror published after clear");
+    assert!(mirrored_clear.granted_roots.is_empty());
+    assert!(mirrored_clear.granted_projects.is_empty());
+    assert_eq!(mirrored_clear.revision, 2);
 
     let missing = commands_impl::set_pairing_grants(
         &fx.state,

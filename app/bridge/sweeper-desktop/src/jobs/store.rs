@@ -87,6 +87,11 @@ pub struct JobStore {
     /// behind shared references so metadata reads snapshot outcomes without
     /// deep-copying their report items under the lock.
     pub(crate) pending_terminals: Mutex<HashMap<String, std::sync::Arc<PendingTerminal>>>,
+    /// Access-denial audit events retained after a failed persist
+    /// (#195 round 3), in capture order, retried on the next flush
+    /// after storage recovers — a dropped transaction must never lose
+    /// a denial the caller already observed as `NotFound`.
+    pub(crate) retained_denials: Mutex<Vec<super::coordination::CapturedDenial>>,
     /// Test seam: the next N `finish` attempts fail transiently
     /// (`PersistFailed`) before the real write is attempted. Always zero in
     /// production wiring.
@@ -110,6 +115,7 @@ impl JobStore {
         Self {
             backend,
             pending_terminals: Mutex::new(HashMap::new()),
+            retained_denials: Mutex::new(Vec::new()),
             injected_finish_failures: AtomicU32::new(0),
             injected_complete_failures: AtomicU32::new(0),
             injected_abandon_failures: AtomicU32::new(0),
@@ -267,6 +273,7 @@ impl JobStore {
             .map_err(|_| JobError::PersistFailed)?;
         let mut state: JobsState =
             load_json_from_path(path).map_err(|_| JobError::PersistFailed)?;
+        let audit_len_before = state.audit.len();
         let (result, dirty) = f(&mut state);
         if dirty {
             let persisted = Self::persist_items(path, &state)
@@ -279,7 +286,12 @@ impl JobStore {
                 // indistinguishable). The failure is surfaced
                 // internally only; the mutation is dropped with the
                 // transaction, exactly as a failed persist drops it.
+                // Round 3: denial events appended by this dropped
+                // transaction are RETAINED for retry after storage
+                // recovers, so the audit trail still gains the event
+                // the caller observed (ADR 0008) instead of losing it.
                 if matches!(&result, Err(JobError::NotFound)) {
+                    self.retain_dropped_denial_events(&state, audit_len_before);
                     eprintln!("denied-access audit persist failed: {error}");
                     return result;
                 }
@@ -1181,5 +1193,49 @@ mod tests {
             .expect("restore jobs file permissions");
         assert_eq!(denied.err(), Some(JobError::NotFound));
         assert_eq!(unknown.err(), Some(JobError::NotFound));
+    }
+
+    /// Round 3 (#2645): a denial audit that cannot persist (read-only
+    /// metadata) is RETAINED, not lost: the caller still sees
+    /// `NotFound`, and once storage recovers the next flush persists
+    /// the retained event exactly once. Unknown handles retain
+    /// nothing.
+    #[cfg(windows)]
+    #[test]
+    fn failed_denial_audit_is_retained_and_flushed_after_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let job = create_running_job(&store);
+        let original_permissions = persist_cancel_flag_readonly(&path, &job.job_id);
+
+        let denied = store.request_cancel(&job.job_id, Some("pairing-other"), 1001);
+        let unknown = store.request_cancel(
+            "0123456789abcdef0123456789abcdef",
+            Some("pairing-other"),
+            1001,
+        );
+        std::fs::set_permissions(&path, original_permissions)
+            .expect("restore jobs file permissions");
+        assert_eq!(denied.err(), Some(JobError::NotFound));
+        assert_eq!(unknown.err(), Some(JobError::NotFound));
+        assert_eq!(
+            store.retained_denial_count(),
+            1,
+            "only the existing-job denial is retained"
+        );
+
+        assert_eq!(store.flush_pending_terminals(), 0);
+        assert_eq!(store.retained_denial_count(), 0, "retained denial flushed");
+        let denials = store
+            .audit_trail()
+            .expect("audit trail")
+            .iter()
+            .filter(|event| {
+                event.event == "cross_principal_access_denied"
+                    && event.pairing_id == "pairing-other"
+            })
+            .count();
+        assert_eq!(denials, 1, "retained denial audited exactly once");
     }
 }

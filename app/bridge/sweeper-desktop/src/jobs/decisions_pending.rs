@@ -187,9 +187,12 @@ pub(crate) fn push_pending_for_insufficient_approval(
     // for Unknown here (execution re-checks the raw setting). An approval
     // that later proves sufficient at execution never needed the pending
     // notification to be correct, only to exist when insufficient.
+    // Round 3: trust is judged under the PLAN OWNER's policy — the same
+    // identity execution evaluates — not the submitting co-owner's, so
+    // an owner-allowed approval never waits on a needless pending.
     let sufficient = agent_approval_sufficient(TrustApprovalQuery {
         rules: &state.trust_rules,
-        pairing_id: params.pairing_id,
+        pairing_id: &check.job.pairing_id,
         item,
         job: check.job,
         allow_delete_unknown: false,

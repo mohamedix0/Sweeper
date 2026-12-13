@@ -486,4 +486,36 @@ describe('PairingView', () => {
     await user.click(screen.getByRole('button', { name: /clear grants for/i }));
     await waitFor(() => expect(setPairingGrants).toHaveBeenCalledWith(PAIRING_ID, [], []));
   });
+
+  it('disables grant editing while a save is pending so saves cannot overlap', async () => {
+    const user = userEvent.setup();
+    const pending = deferred<Pairing>();
+    const setPairingGrants = vi.fn(() => pending.promise);
+    const listPairings = vi.fn(async () => [
+      makePairing({ grantedRoots: ['full'], grantedProjects: [], expiresAtUnixSecs: futureExpiry() }),
+    ]);
+    render(
+      <PairingView client={clientWith({ listPairings, setPairingGrants } as Partial<SweeperClient>)} />,
+    );
+    expect(await screen.findByText(/roots: full/)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /clear grants for/i }));
+    // While the save (and its reload) is in flight, every grant control
+    // is disabled: a second submission cannot overtake the first.
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /set grants for/i })).toBeDisabled(),
+    );
+    expect(screen.getByRole('button', { name: /clear grants for/i })).toBeDisabled();
+    expect(screen.getByLabelText(/granted roots/i)).toBeDisabled();
+    expect(screen.getByLabelText(/granted projects/i)).toBeDisabled();
+    await user.click(screen.getByRole('button', { name: /set grants for/i }));
+    expect(setPairingGrants).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      pending.resolve(makePairing({ grantedRoots: [], grantedProjects: [] }));
+    });
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /set grants for/i })).not.toBeDisabled(),
+    );
+  });
 });

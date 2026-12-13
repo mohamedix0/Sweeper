@@ -76,13 +76,19 @@ pub fn list_pairings<C: Clock>(state: &AppState<C>) -> Result<Vec<PairingDto>, C
 /// pairing's granted root/project labels (empty lists are an explicit
 /// clear back to unrestricted-by-label) and return the updated DTO.
 /// Local GUI only — no daemon/MCP surface writes grants.
+///
+/// Round 3: the narrowed scope and its new revision are published to
+/// the job-store mirror BEFORE success is reported (fail closed when
+/// publication fails), so a request authenticated under the previous
+/// grants cannot continue under the stale wider mirror after this
+/// command succeeds. Explicit clears publish empty lists the same way.
 pub fn set_pairing_grants<C: Clock>(
     state: &AppState<C>,
     pairing_id: String,
     granted_roots: Vec<String>,
     granted_projects: Vec<String>,
 ) -> Result<PairingDto, ContractError> {
-    state
+    let dto = state
         .pairings
         .set_grants(crate::pairing::SetGrantsParams {
             pairing_id: &pairing_id,
@@ -90,7 +96,26 @@ pub fn set_pairing_grants<C: Clock>(
             granted_projects: &granted_projects,
             now: state.clock.now_unix_secs(),
         })
-        .map_err(map_error)
+        .map_err(map_error)?;
+    let (roots, projects, revision) = state
+        .pairings
+        .grants_snapshot(&pairing_id)
+        .map_err(map_error)?;
+    state
+        .jobs
+        .set_principal_scope(
+            crate::jobs::PrincipalScope {
+                pairing_id: pairing_id.clone(),
+                granted_roots: roots,
+                granted_projects: projects,
+                revision,
+            },
+            state.clock.now_unix_secs(),
+        )
+        .map_err(|_| ContractError::Internal {
+            reason: "failed to publish pairing grants".into(),
+        })?;
+    Ok(dto)
 }
 
 /// `revoke_pairing` implementation. Terminal and idempotent for an

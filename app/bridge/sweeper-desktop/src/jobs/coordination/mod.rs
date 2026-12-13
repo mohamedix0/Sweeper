@@ -29,7 +29,7 @@ pub use scope::{
 pub(crate) use access::{
     capture_denial, grants_for, job_visible_to, record_denial, CapturedDenial, DenialQuery,
 };
-pub(crate) use leases::{reclaim_expired_leases, LeaseContest, LeaseQuery};
+pub(crate) use leases::{lease_reclaimable, reclaim_expired_leases, LeaseContest, LeaseQuery};
 pub(crate) use scope::CoalesceQuery;
 
 #[cfg(test)]

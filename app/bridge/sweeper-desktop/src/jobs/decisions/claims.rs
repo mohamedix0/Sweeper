@@ -36,18 +36,22 @@ pub(super) fn insert_fresh_claim(
     } else {
         "daemon".to_string()
     };
+    // Round 3: the claim identity is the executing CALLER (the GUI
+    // caller keeps the owner identity, its legacy keying). The plan
+    // owner stays on `pairing_id` for trust-policy evaluation.
+    let caller = params.pairing_id.unwrap_or(owner);
     let expires = params
         .now_unix_secs
         .saturating_add(super::super::coordination::EXECUTION_LEASE_TTL_SECS);
     if let Some(record) = state.executions.iter_mut().find(|record| {
-        execution_record_matches_claim(record, params.job_id, owner, params.idempotency_key)
+        execution_record_matches_claim(record, params.job_id, caller, params.idempotency_key)
             && record.state == ExecutionState::Abandoned
     }) {
         stamp_fresh_claim(
             record,
             params,
             FreshClaimStamp {
-                owner,
+                caller,
                 owner_kind,
                 expires,
             },
@@ -56,6 +60,7 @@ pub(super) fn insert_fresh_claim(
         let record = ExecutionRecord {
             job_id: params.job_id.to_string(),
             pairing_id: owner.to_string(),
+            caller_pairing_id: caller.to_string(),
             idempotency_key: params.idempotency_key.to_string(),
             plan_version: params.expected_plan_version,
             state: ExecutionState::InProgress,
@@ -67,19 +72,19 @@ pub(super) fn insert_fresh_claim(
             removal_ran: false,
             outcomes_checkpointed: false,
             lease_expires_at_unix_secs: expires,
-            lease_owner_pairing_id: owner.to_string(),
+            lease_owner_pairing_id: caller.to_string(),
         };
         state.executions.push(record);
     }
     ExecutionClaim::Claimed {
         plan_version: params.expected_plan_version,
-        pairing_id: owner.to_string(),
+        pairing_id: caller.to_string(),
     }
 }
 
-/// Owner identity and lease expiry stamped onto a fresh claim record.
+/// Caller identity and lease expiry stamped onto a fresh claim record.
 struct FreshClaimStamp<'a> {
-    owner: &'a str,
+    caller: &'a str,
     owner_kind: String,
     expires: u64,
 }
@@ -91,7 +96,7 @@ fn stamp_fresh_claim(
     stamp: FreshClaimStamp<'_>,
 ) {
     let FreshClaimStamp {
-        owner,
+        caller,
         owner_kind,
         expires,
     } = stamp;
@@ -102,10 +107,11 @@ fn stamp_fresh_claim(
     record.owner_pid = std::process::id();
     record.owner_creation_token = current_owner_creation_token();
     record.owner_kind = owner_kind;
+    record.caller_pairing_id = caller.to_string();
     record.removal_ran = false;
     record.outcomes_checkpointed = false;
     record.lease_expires_at_unix_secs = expires;
-    record.lease_owner_pairing_id = owner.to_string();
+    record.lease_owner_pairing_id = caller.to_string();
 }
 
 /// Audit one generalized-lease denial (#195): the attempting pairing is
@@ -131,49 +137,85 @@ pub(super) fn record_lease_denied(
     );
 }
 
-/// Whether a record is the execution claim for one job/owner/key (the
-/// replay/claim identity shared by every claim lookup).
+/// The executing principal a record belongs to: its caller identity,
+/// or the plan owner on legacy records predating caller tracking.
+fn effective_caller(record: &ExecutionRecord) -> &str {
+    if record.caller_pairing_id.is_empty() {
+        &record.pairing_id
+    } else {
+        &record.caller_pairing_id
+    }
+}
+
+/// Whether a record is the execution claim for one job/caller/key (the
+/// replay/claim identity shared by every claim lookup): `caller` is
+/// the executing principal, matched against the record's effective
+/// caller identity.
 pub(super) fn execution_record_matches_claim(
     record: &ExecutionRecord,
     job_id: &str,
-    pairing_id: &str,
+    caller: &str,
     idempotency_key: &str,
 ) -> bool {
     (
         record.job_id.as_str(),
-        record.pairing_id.as_str(),
+        effective_caller(record),
         record.idempotency_key.as_str(),
-    ) == (job_id, pairing_id, idempotency_key)
+    ) == (job_id, caller, idempotency_key)
 }
 
-/// The recorded execution for one job/owner/key, when one exists.
+/// The recorded execution for one job/caller/key, when one exists.
 pub(super) fn find_execution_record<'a>(
     state: &'a JobsState,
     params: &ClaimExecutionParams<'_>,
-    owner: &str,
+    caller: &str,
 ) -> Option<&'a ExecutionRecord> {
     state.executions.iter().find(|record| {
-        execution_record_matches_claim(record, params.job_id, owner, params.idempotency_key)
+        execution_record_matches_claim(record, params.job_id, caller, params.idempotency_key)
     })
 }
 
-/// A previously recorded COMPLETED execution for this key replays (key +
-/// job is the replay identity, regardless of the presented plan version);
-/// an in-progress one fails closed. An abandoned record is not a prior
-/// claim result: the claim path reactivates it after the usual checks.
+/// A previously recorded COMPLETED execution for this caller/key
+/// replays (caller + key + job is the replay identity, regardless of
+/// the presented plan version); an in-progress one fails closed —
+/// unless it is a plain claim whose lease is expired AND whose owner
+/// is provably dead (#195 round 3), in which case this returns `None`
+/// so the claim path reclaims it and reactivates under the SAME key,
+/// instead of rejecting the original-key retry until a sweep runs.
+/// An abandoned record is not a prior claim result: the claim path
+/// reactivates it after the usual checks.
 pub(super) fn prior_execution_claim(
     state: &JobsState,
     params: &ClaimExecutionParams<'_>,
-    owner: &str,
+    caller: &str,
 ) -> Option<Result<ExecutionClaim, JobError>> {
-    let existing = find_execution_record(state, params, owner)?;
+    let existing = find_execution_record(state, params, caller)?;
     Some(match existing.state {
         ExecutionState::Completed => Ok(ExecutionClaim::Replay {
             plan_version: existing.plan_version,
             results: existing.results.clone(),
-            pairing_id: owner.to_string(),
+            pairing_id: caller.to_string(),
             finalized: true,
         }),
+        // Only a plain in-progress record (removal never ran, no
+        // outcomes checkpointed) may fall through to reclaim +
+        // reactivation: a removal-ran record keeps failing closed
+        // here and reaches its preserved-replay / `OutcomesUnrecorded`
+        // branches once the sweep abandons it — reactivating it here
+        // would clear the checkpoint and re-run removal.
+        ExecutionState::InProgress
+            if !existing.removal_ran
+                && !existing.outcomes_checkpointed
+                && super::super::coordination::lease_reclaimable(
+                    existing,
+                    super::super::coordination::LeaseContest {
+                        now: params.now_unix_secs,
+                        contender_pairing: caller,
+                    },
+                ) =>
+        {
+            return None;
+        }
         ExecutionState::InProgress => Err(JobError::ExecutionInProgress {
             owner_kind: owner_kind_of(existing),
         }),
@@ -186,7 +228,7 @@ pub(super) fn prior_execution_claim(
             Ok(ExecutionClaim::Replay {
                 plan_version: existing.plan_version,
                 results: existing.results.clone(),
-                pairing_id: owner.to_string(),
+                pairing_id: caller.to_string(),
                 finalized: false,
             })
         }

@@ -3,6 +3,7 @@
 //! is a contention hint, never proof of death; reclamation requires
 //! a provably dead/pid-reused owner instance (ADR 0007 probe).
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -33,6 +34,12 @@ pub enum LeaseScope {
     Worktree,
     /// Same item path.
     Item,
+    /// Overlap dimension indeterminate (#195 round 3, read-only lease
+    /// lookups only): a live lease exists on the holder job, but its
+    /// report (or the candidate's) could not be read, so item/worktree
+    /// overlap can be neither confirmed nor ruled out. Claim admission
+    /// never sees this scope — it fails closed on the same error.
+    Unknown,
 }
 
 impl LeaseScope {
@@ -43,6 +50,7 @@ impl LeaseScope {
             Self::Repository => "repository",
             Self::Worktree => "worktree",
             Self::Item => "item",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -54,6 +62,7 @@ impl LeaseScope {
             Self::Item => 1,
             Self::Repository => 2,
             Self::Worktree => 3,
+            Self::Unknown => 4,
         }
     }
 }
@@ -82,12 +91,21 @@ pub struct LeaseInfo {
 pub(crate) struct LeaseQuery<'a> {
     /// Candidate plan seeking execution.
     pub candidate: &'a StoredJob,
-    /// Candidate plan's report items.
-    pub candidate_items: &'a [StoredReportItem],
+    /// Candidate plan's report items when the caller already loaded
+    /// them (claim admission, strict); `None` loads lazily only when a
+    /// blocking lease actually needs item comparison (read-only lease
+    /// lookups), so a lease-free status/report poll never reads the
+    /// candidate report at all (#195 round 3).
+    pub candidate_items: Option<&'a [StoredReportItem]>,
     /// Evaluation instant (unix seconds).
     pub now: u64,
     /// Pairing contending for the leased work.
     pub contender_pairing: &'a str,
+    /// Fail-closed mode (claim admission): an unreadable candidate or
+    /// holder report is an error. Read-only lookups pass `false` and
+    /// surface such leases as `LeaseScope::Unknown` instead of failing
+    /// the whole status/report response.
+    pub strict: bool,
 }
 
 /// Parameters for one `job_leases` lookup (#195 round 2): the job, the
@@ -132,7 +150,7 @@ pub(crate) struct LeaseContest<'a> {
     pub contender_pairing: &'a str,
 }
 
-fn lease_reclaimable(record: &ExecutionRecord, contest: LeaseContest<'_>) -> bool {
+pub(crate) fn lease_reclaimable(record: &ExecutionRecord, contest: LeaseContest<'_>) -> bool {
     let _contender = contest.contender_pairing;
     let expired = record.state == ExecutionState::InProgress
         && record.lease_expires_at_unix_secs != 0
@@ -152,16 +170,16 @@ fn lease_blocks(record: &ExecutionRecord, contest: LeaseContest<'_>) -> bool {
 }
 
 /// Abandon every reclaimable expired lease; `true` when any moved.
+/// Each record is probed ONCE (#195 round 3): the single liveness
+/// result drives the transition, its audit entry, and the returned
+/// dirty flag together — an owner exiting between two probes can no
+/// longer yield an abandonment that is neither audited nor persisted.
 pub(crate) fn reclaim_expired_leases(state: &mut JobsState, contest: LeaseContest<'_>) -> bool {
-    let expired: Vec<(String, String)> = state
-        .executions
-        .iter()
-        .filter(|record| lease_reclaimable(record, contest))
-        .map(|record| (record.job_id.clone(), record.pairing_id.clone()))
-        .collect();
+    let mut expired: Vec<(String, String)> = Vec::new();
     for record in &mut state.executions {
         if lease_reclaimable(record, contest) {
             record.state = ExecutionState::Abandoned;
+            expired.push((record.job_id.clone(), record.pairing_id.clone()));
         }
     }
     for (job_id, pairing_id) in &expired {
@@ -180,46 +198,126 @@ pub(crate) fn reclaim_expired_leases(state: &mut JobsState, contest: LeaseContes
     !expired.is_empty()
 }
 
-/// Normalized path-ish comparison for lease overlap (trim + lowercase).
-fn same_label(left: &str, right: &str) -> bool {
-    let (left, right) = (left.trim(), right.trim());
-    !left.is_empty() && left.eq_ignore_ascii_case(right)
+/// Normalized overlap label (trim + ASCII lowercase); empty labels
+/// never overlap, matching the previous pairwise comparison exactly.
+fn normalized_label(label: &str) -> String {
+    label.trim().to_ascii_lowercase()
 }
 
-/// The overlap dimension between a candidate plan and a lease-holding
-/// plan, highest priority first (plan, item, repository, worktree).
-fn classify_overlap(
-    candidate: &StoredJob,
-    candidate_items: &[StoredReportItem],
-    other: &StoredJob,
-    other_items: &[StoredReportItem],
-) -> Option<LeaseScope> {
+/// Normalized candidate label sets for overlap membership checks
+/// (#195 round 3): built once per lookup, so classifying every holder
+/// is linear in the report sizes instead of comparing every item pair.
+struct OverlapIndex {
+    paths: HashSet<String>,
+    roots: HashSet<String>,
+    projects: HashSet<String>,
+}
+
+fn overlap_index(candidate: &StoredJob, candidate_items: &[StoredReportItem]) -> OverlapIndex {
+    let collect = |labels: Vec<String>| -> HashSet<String> {
+        labels
+            .into_iter()
+            .map(|label| normalized_label(&label))
+            .filter(|label| !label.is_empty())
+            .collect()
+    };
+    OverlapIndex {
+        paths: collect(
+            candidate_items
+                .iter()
+                .map(|item| item.local_path.clone())
+                .collect(),
+        ),
+        roots: collect(
+            candidate_items
+                .iter()
+                .map(|item| item.target_root.clone())
+                .collect(),
+        ),
+        projects: collect(candidate.project_labels.clone()),
+    }
+}
+
+/// Whether any of `labels` (normalized) is a member of `set`.
+fn overlaps_any(set: &HashSet<String>, labels: &[String]) -> bool {
+    labels
+        .iter()
+        .any(|label| set.contains(&normalized_label(label)))
+}
+
+/// The overlap dimension decidable from metadata alone (no report
+/// items): plan identity, then shared project label.
+fn metadata_overlap(candidate: &StoredJob, other: &StoredJob) -> Option<LeaseScope> {
     if candidate.job_id == other.job_id {
         return Some(LeaseScope::Plan);
     }
-    let same_item = candidate_items.iter().any(|mine| {
-        other_items
-            .iter()
-            .any(|theirs| same_label(&mine.local_path, &theirs.local_path))
-    });
+    let candidate_projects: HashSet<String> = candidate
+        .project_labels
+        .iter()
+        .map(|label| normalized_label(label))
+        .filter(|label| !label.is_empty())
+        .collect();
+    overlaps_any(&candidate_projects, &other.project_labels).then_some(LeaseScope::Repository)
+}
+
+/// The overlap dimension between a candidate plan and a lease-holding
+/// plan, highest priority first (plan, item, repository, worktree),
+/// tested against the candidate's prebuilt label index.
+fn classify_overlap(
+    index: &OverlapIndex,
+    candidate_job_id: &str,
+    other: &StoredJob,
+    other_items: &[StoredReportItem],
+) -> Option<LeaseScope> {
+    if candidate_job_id == other.job_id {
+        return Some(LeaseScope::Plan);
+    }
+    let same_item = other_items
+        .iter()
+        .any(|theirs| index.paths.contains(&normalized_label(&theirs.local_path)));
     if same_item {
         return Some(LeaseScope::Item);
     }
-    let same_project = candidate.project_labels.iter().any(|mine| {
-        other
-            .project_labels
-            .iter()
-            .any(|theirs| same_label(mine, theirs))
-    });
-    if same_project {
+    if overlaps_any(&index.projects, &other.project_labels) {
         return Some(LeaseScope::Repository);
     }
-    let same_root = candidate_items.iter().any(|mine| {
-        other_items
-            .iter()
-            .any(|theirs| same_label(&mine.target_root, &theirs.target_root))
-    });
+    let same_root = other_items
+        .iter()
+        .any(|theirs| index.roots.contains(&normalized_label(&theirs.target_root)));
     same_root.then_some(LeaseScope::Worktree)
+}
+
+/// The pairing owning one lease record: the claiming pairing when the
+/// record carries one, otherwise the job's owning pairing.
+fn lease_owner_pairing_id(record: &ExecutionRecord) -> String {
+    if record.lease_owner_pairing_id.is_empty() {
+        record.pairing_id.clone()
+    } else {
+        record.lease_owner_pairing_id.clone()
+    }
+}
+
+/// Whether the contender may see the lease-holding job (#195 round 2),
+/// so serializers can redact invisible jobs' identifiers (anonymous
+/// overlap only). The candidate job itself was visibility-checked by
+/// the caller surface, and the GUI contender sees every lease.
+fn contender_can_see_lease(state: &JobsState, query: LeaseQuery<'_>, other: &StoredJob) -> bool {
+    query.contender_pairing.is_empty()
+        || other.job_id == query.candidate.job_id
+        || job_visible_to(state, other, Some(query.contender_pairing))
+}
+
+/// One blocking lease holder from the metadata phase: its execution
+/// record and the holder job it leases.
+struct LeaseHolder<'a> {
+    record: &'a ExecutionRecord,
+    other: &'a StoredJob,
+}
+
+/// Metadata-decidable overlap scope, or `Unknown` when even that
+/// cannot be decided (read-only fallback for unreadable reports).
+fn metadata_or_unknown(candidate: &StoredJob, other: &StoredJob) -> LeaseScope {
+    metadata_overlap(candidate, other).unwrap_or(LeaseScope::Unknown)
 }
 
 /// The claiming surface of one lease record.
@@ -270,17 +368,19 @@ impl JobStore {
                 else {
                     return (Err(JobError::NotFound), false);
                 };
-                let items = self
-                    .load_all_items_from_state(state, job_id)
-                    .unwrap_or_default();
+                // Round 3: candidate items load lazily inside
+                // `live_leases_locked` (non-strict read-only mode) —
+                // never for a job with no blocking lease to compare,
+                // and never as a definitive empty list on failure.
                 let contender = pairing_id.unwrap_or("");
                 let leases = self.live_leases_locked(
                     state,
                     LeaseQuery {
                         candidate: &job,
-                        candidate_items: &items,
+                        candidate_items: None,
                         now,
                         contender_pairing: contender,
+                        strict: false,
                     },
                 );
                 (leases, false)
@@ -296,10 +396,10 @@ impl JobStore {
         state: &JobsState,
         query: LeaseQuery<'_>,
     ) -> Result<Vec<LeaseInfo>, JobError> {
-        let candidate = query.candidate;
-        let candidate_items = query.candidate_items;
-        let contender_is_gui = query.contender_pairing.is_empty();
-        let mut leases: Vec<LeaseInfo> = Vec::new();
+        // Phase 1 (metadata only): blocking records whose holder job
+        // still exists. No report is read in this phase, so a job with
+        // no blocking lease costs no items load at all.
+        let mut holders: Vec<LeaseHolder<'_>> = Vec::new();
         for record in &state.executions {
             if !lease_blocks(record, query.contest()) {
                 continue;
@@ -307,37 +407,9 @@ impl JobStore {
             let Some(other) = state.jobs.iter().find(|job| job.job_id == record.job_id) else {
                 continue;
             };
-            // A lease whose job vanished classifies only by plan identity.
-            let other_items = if other.job_id == candidate.job_id {
-                candidate_items.to_vec()
-            } else {
-                // Fail closed: an unreadable active report must never be
-                // classified as item-less and let a colliding claim in.
-                self.load_all_items_from_state(state, &other.job_id)?
-            };
-            let Some(scope) = classify_overlap(candidate, candidate_items, other, &other_items)
-            else {
-                continue;
-            };
-            // #195 round 2: mark whether the contender may see the
-            // lease-holding job so serializers can redact invisible
-            // jobs' identifiers (anonymous overlap only). The candidate
-            // job itself was visibility-checked by the caller surface.
-            let visible = contender_is_gui
-                || other.job_id == candidate.job_id
-                || job_visible_to(state, other, Some(query.contender_pairing));
-            leases.push(LeaseInfo {
-                scope,
-                job_id: record.job_id.clone(),
-                owner_pairing_id: if record.lease_owner_pairing_id.is_empty() {
-                    record.pairing_id.clone()
-                } else {
-                    record.lease_owner_pairing_id.clone()
-                },
-                expires_at_unix_secs: record.lease_expires_at_unix_secs,
-                visible,
-            });
+            holders.push(LeaseHolder { record, other });
         }
+        let mut leases = self.classify_holders(state, query, &holders)?;
         leases.sort_by(|left, right| {
             (left.scope.rank(), &left.job_id).cmp(&(right.scope.rank(), &right.job_id))
         });
@@ -345,24 +417,118 @@ impl JobStore {
         Ok(leases)
     }
 
+    /// Phase 2: classify each blocking holder. Candidate items are
+    /// loaded only when some holder is not the candidate's own plan
+    /// lease; from then on one prebuilt index serves every holder.
+    fn classify_holders(
+        &self,
+        state: &JobsState,
+        query: LeaseQuery<'_>,
+        holders: &[LeaseHolder<'_>],
+    ) -> Result<Vec<LeaseInfo>, JobError> {
+        let needs_items = holders
+            .iter()
+            .any(|holder| holder.other.job_id != query.candidate.job_id);
+        let candidate_items = self.candidate_items_for_leases(state, query, needs_items)?;
+        let index = candidate_items
+            .as_deref()
+            .map(|items| overlap_index(query.candidate, items));
+        let mut leases = Vec::new();
+        for holder in holders {
+            if let Some(scope) = self.holder_scope(
+                state,
+                query,
+                holder,
+                candidate_items.as_deref(),
+                index.as_ref(),
+            )? {
+                leases.push(LeaseInfo {
+                    scope,
+                    job_id: holder.record.job_id.clone(),
+                    owner_pairing_id: lease_owner_pairing_id(holder.record),
+                    expires_at_unix_secs: holder.record.lease_expires_at_unix_secs,
+                    visible: contender_can_see_lease(state, query, holder.other),
+                });
+            }
+        }
+        Ok(leases)
+    }
+
+    /// Candidate items for lease classification: the caller's slice in
+    /// strict (claim) mode, a lazy load in read-only mode. Read-only
+    /// (`None` result) reports with metadata fallback instead of a
+    /// definitive empty overlap; strict mode propagates the error.
+    fn candidate_items_for_leases(
+        &self,
+        state: &JobsState,
+        query: LeaseQuery<'_>,
+        needs_items: bool,
+    ) -> Result<Option<Vec<StoredReportItem>>, JobError> {
+        if !needs_items {
+            return Ok(None);
+        }
+        if let Some(items) = query.candidate_items {
+            return Ok(Some(items.to_vec()));
+        }
+        match self.load_all_items_from_state(state, &query.candidate.job_id) {
+            Ok(items) => Ok(Some(items)),
+            Err(error) if query.strict => Err(error),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// Overlap scope of one blocking holder, or `None` when it does
+    /// not overlap the candidate. Plan identity needs no items; every
+    /// other dimension needs both reports. In read-only mode an
+    /// unreadable report falls back to the metadata-decidable scope
+    /// (repository) or `Unknown`; strict mode propagates the error so
+    /// claim admission fails closed.
+    fn holder_scope(
+        &self,
+        state: &JobsState,
+        query: LeaseQuery<'_>,
+        holder: &LeaseHolder<'_>,
+        candidate_items: Option<&[StoredReportItem]>,
+        index: Option<&OverlapIndex>,
+    ) -> Result<Option<LeaseScope>, JobError> {
+        if holder.other.job_id == query.candidate.job_id {
+            return Ok(Some(LeaseScope::Plan));
+        }
+        let (Some(_items), Some(index)) = (candidate_items, index) else {
+            return Ok(Some(metadata_or_unknown(query.candidate, holder.other)));
+        };
+        let other_items = match self.load_all_items_from_state(state, &holder.other.job_id) {
+            Ok(items) => items,
+            Err(error) if query.strict => return Err(error),
+            Err(_) => return Ok(Some(metadata_or_unknown(query.candidate, holder.other))),
+        };
+        Ok(classify_overlap(
+            index,
+            &query.candidate.job_id,
+            holder.other,
+            &other_items,
+        ))
+    }
+
     /// The highest-priority live lease blocking a fresh claim on
     /// `candidate`, with the claiming surface of the blocking record.
+    /// Every ranked lease is rechecked in order (#195 round 3): proof
+    /// that the first holder died clears only that holder — when its
+    /// recheck stops blocking, the next still-live blocker wins
+    /// instead of the claim silently proceeding.
     pub(crate) fn blocking_lease(
         &self,
         state: &JobsState,
         query: LeaseQuery<'_>,
     ) -> Result<Option<(LeaseInfo, ClaimOwnerKind)>, JobError> {
         let leases = self.live_leases_locked(state, query)?;
-        let Some(first) = leases.first() else {
-            return Ok(None);
-        };
-        let Some(record) = state
-            .executions
-            .iter()
-            .find(|record| record.job_id == first.job_id && lease_blocks(record, query.contest()))
-        else {
-            return Ok(None);
-        };
-        Ok(Some((first.clone(), lease_owner_kind(record))))
+        for lease in &leases {
+            if let Some(record) = state.executions.iter().find(|record| {
+                record.job_id == lease.job_id && lease_blocks(record, query.contest())
+            }) {
+                return Ok(Some((lease.clone(), lease_owner_kind(record))));
+            }
+        }
+        Ok(None)
     }
 }

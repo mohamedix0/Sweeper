@@ -222,6 +222,16 @@ pub struct ExecutionRecord {
     pub job_id: String,
     /// Owning pairing (the plan's principal).
     pub pairing_id: String,
+    /// Executing principal whose claim this record is (#195 round 3):
+    /// execution idempotency is scoped to the CALLER, so an owner and a
+    /// co-owner may independently execute the same plan under the same
+    /// client key — the owner's later request never replays the
+    /// co-owner's narrower-scope results. The GUI caller records the
+    /// plan owner here (its legacy identity). Empty on legacy records:
+    /// they resolve to `pairing_id` (the owner), preserving replay for
+    /// records written before caller tracking existed.
+    #[serde(default)]
+    pub caller_pairing_id: String,
     /// Client idempotency key.
     pub idempotency_key: String,
     /// Plan version the execution claimed.
@@ -387,7 +397,7 @@ pub enum ExecutionClaim {
         plan_version: u64,
         /// Recorded per-item results.
         results: Vec<ItemExecutionResult>,
-        /// Owning pairing of the recorded execution.
+        /// Executing caller identity of the recorded execution.
         pairing_id: String,
         /// Whether completion bookkeeping (plan-version bump + audit)
         /// already landed. `false` only for the preserved-outcomes
@@ -398,7 +408,8 @@ pub enum ExecutionClaim {
     Claimed {
         /// Plan version claimed.
         plan_version: u64,
-        /// Owning pairing (the plan's principal).
+        /// Executing caller identity the claim is keyed by (#195
+        /// round 3; GUI claims carry the plan owner).
         pairing_id: String,
     },
 }
@@ -452,12 +463,22 @@ pub struct RecordExecutionOutcomesParams {
 pub struct MarkRemovalStartedParams<'a> {
     /// Job (plan) handle.
     pub job_id: &'a str,
-    /// Owning pairing (the plan's principal).
+    /// Executing caller identity the claim is keyed by (#195 round 3;
+    /// GUI callers pass the plan owner, their claim identity).
     pub pairing_id: &'a str,
     /// Idempotency key of the claim.
     pub idempotency_key: &'a str,
     /// Absolute lock-wait deadline for the marker write.
     pub lock_deadline: Option<Instant>,
+    /// Caller-authorized item IDs from the execution snapshot (#195
+    /// round 3): revalidated against current grants INSIDE this
+    /// transaction, so a grant change between the snapshot check and
+    /// the marker write cannot smuggle now-unauthorized items to the
+    /// remover.
+    pub authorized_item_ids: &'a [String],
+    /// Caller whose item scope authorizes `authorized_item_ids`
+    /// (`None` is the unrestricted local GUI caller).
+    pub scope_pairing_id: Option<&'a str>,
 }
 
 /// Parameters for abandoning one in-progress execution claim.
@@ -503,7 +524,7 @@ pub struct DecisionContext {
     pub pending_notifications: Vec<StoredPendingNotification>,
 }
 
-fn current_version_in_state(state: &JobsState, job: &StoredJob) -> u64 {
+pub(crate) fn current_version_in_state(state: &JobsState, job: &StoredJob) -> u64 {
     if let Some(record) = state
         .plan_versions
         .iter()
@@ -516,6 +537,32 @@ fn current_version_in_state(state: &JobsState, job: &StoredJob) -> u64 {
     } else {
         0
     }
+}
+
+/// Item IDs the caller may currently reach: every item for the GUI
+/// (`None`) or an unrestricted scope, otherwise only in-scope items
+/// under the caller's CURRENT grants (#195 round 3). Shared by the
+/// execution snapshot filters and the removal-start revalidation so
+/// both authorize against exactly the same set.
+fn authorized_item_ids(
+    state: &JobsState,
+    pairing_id: Option<&str>,
+    items: &[StoredReportItem],
+) -> Vec<String> {
+    let visible = match pairing_id {
+        Some(pairing) => {
+            let scope = super::coordination::grants_for(state, pairing);
+            if scope.is_unrestricted() {
+                return items.iter().map(|item| item.item_id.clone()).collect();
+            }
+            items
+                .iter()
+                .filter(|item| super::coordination::item_in_scope(&scope, item))
+                .collect::<Vec<_>>()
+        }
+        None => items.iter().collect::<Vec<_>>(),
+    };
+    visible.iter().map(|item| item.item_id.clone()).collect()
 }
 
 pub(crate) fn bump_version_in_state(state: &mut JobsState, job: &StoredJob) -> u64 {
@@ -756,10 +803,18 @@ fn validate_idempotency_key(key: &str) -> Result<(), JobError> {
 /// Replay check for a decision submission, BEFORE any staleness check:
 /// a recorded submission with the same key returns its recorded result;
 /// the same key with a different payload conflicts.
+///
+/// Round 3: the recorded outcomes pass through the caller's CURRENT
+/// item grants before returning — a grant change that keeps the job
+/// visible but excludes a decided item must not leak that item's
+/// outcome through an exact-key replay (a fresh decision on it would
+/// be denied). The recorded version is returned unchanged; the stored
+/// submission itself is never resubmitted or rewritten.
 fn replayed_submission(
+    store: &JobStore,
     state: &JobsState,
     params: &SubmitDecisionsParams<'_>,
-    job: &StoredJob,
+    _job: &StoredJob,
 ) -> Result<Option<DecisionSubmissionResult>, JobError> {
     let Some(existing) = state.decision_submissions.iter().find(|record| {
         record.job_id == params.job_id
@@ -778,14 +833,42 @@ fn replayed_submission(
     } else {
         existing.resulting_plan_version
     };
-    let _ = job;
+    let outcomes = replay_outcomes_in_scope(store, state, params, &existing.outcomes)?;
     Ok(Some(DecisionSubmissionResult {
         job_id: params.job_id.to_string(),
         plan_version: recorded_version,
         idempotency_key: params.idempotency_key.to_string(),
         replayed: true,
-        outcomes: existing.outcomes.clone(),
+        outcomes,
     }))
+}
+
+/// Recorded decision-replay outcomes filtered to the caller's
+/// CURRENT item grants (#195 round 3): unrestricted callers receive
+/// every recorded outcome; restricted callers only outcomes whose
+/// item is in scope now (an unreadable report fails closed — the
+/// replay must not guess visibility).
+fn replay_outcomes_in_scope(
+    store: &JobStore,
+    state: &JobsState,
+    params: &SubmitDecisionsParams<'_>,
+    outcomes: &[ItemDecisionOutcome],
+) -> Result<Vec<ItemDecisionOutcome>, JobError> {
+    let scope = super::coordination::grants_for(state, params.pairing_id);
+    if scope.is_unrestricted() {
+        return Ok(outcomes.to_vec());
+    }
+    let items = store.load_all_items_from_state(state, params.job_id)?;
+    let visible: std::collections::HashSet<&str> = items
+        .iter()
+        .filter(|item| super::coordination::item_in_scope(&scope, item))
+        .map(|item| item.item_id.as_str())
+        .collect();
+    Ok(outcomes
+        .iter()
+        .filter(|outcome| visible.contains(outcome.item_id.as_str()))
+        .cloned()
+        .collect())
 }
 
 /// Require the job to be completed at the caller's expected plan
@@ -1089,7 +1172,7 @@ impl JobStore {
         };
         // Idempotency replay is checked BEFORE staleness: a retry of a
         // recorded submission succeeds even though the version moved on.
-        match replayed_submission(state, params, &job) {
+        match replayed_submission(self, state, params, &job) {
             Ok(Some(replayed)) => return (Ok(replayed), false),
             Ok(None) => {}
             Err(error) => return (Err(error), false),
@@ -1199,9 +1282,10 @@ impl JobStore {
             state,
             super::coordination::LeaseQuery {
                 candidate: job,
-                candidate_items: &candidate_items,
+                candidate_items: Some(&candidate_items),
                 now: params.now_unix_secs,
                 contender_pairing: contender,
+                strict: true,
             },
         )?;
         let Some((lease, owner_kind)) = blocking else {
@@ -1235,9 +1319,13 @@ impl JobStore {
             return (Err(JobError::NotFound), denied);
         };
         let owner = job.pairing_id.clone();
+        // Round 3: replay/claim identity is the executing CALLER (GUI
+        // callers keep the owner identity); the owner still governs
+        // trust-policy evaluation below.
+        let caller = params.pairing_id.unwrap_or(&owner);
         // Recorded replays (completed / preserved-outcomes) are decided
         // first and stay exempt from the settings gate below.
-        if let Some(prior) = prior_execution_claim(state, params, &owner) {
+        if let Some(prior) = prior_execution_claim(state, params, caller) {
             return (prior, false);
         }
         // #195: reclaim expired leases before any live-lease check.
@@ -1292,6 +1380,12 @@ impl JobStore {
     /// (round-15 #4). If this write fails the caller must not run removal
     /// at all — the claim stays safely re-runnable. Once durable, later
     /// settlement failures can never settle into a re-runnable state.
+    ///
+    /// Round 3: the caller-authorized item set is revalidated against
+    /// CURRENT grants inside this same exclusive transaction (the
+    /// mirror write takes the same lock, so no newer revision can
+    /// invalidate the check between it and the marker write). A drift
+    /// fails closed as `StalePlan` with the marker unset.
     pub fn mark_execution_removal_started(
         &self,
         params: MarkRemovalStartedParams<'_>,
@@ -1302,20 +1396,51 @@ impl JobStore {
                 lock_deadline: params.lock_deadline,
             },
             |state| {
-                let Some(record) = state.executions.iter_mut().find(|record| {
+                let matches = |record: &ExecutionRecord| {
                     execution_record_matches_claim(
                         record,
                         params.job_id,
                         params.pairing_id,
                         params.idempotency_key,
                     ) && record.state == ExecutionState::InProgress
-                }) else {
-                    return (Err(JobError::NotFound), false);
                 };
+                if !state.executions.iter().any(matches) {
+                    return (Err(JobError::NotFound), false);
+                }
+                if let Err(error) = self.revalidate_authorized_items(state, &params) {
+                    return (Err(error), false);
+                }
+                let record = state
+                    .executions
+                    .iter_mut()
+                    .find(|record| matches(record))
+                    .expect("checked above under the same lock");
                 record.removal_ran = true;
                 (Ok(()), true)
             },
         )
+    }
+
+    /// Revalidate the snapshot's authorized item IDs against current
+    /// caller grants inside the removal-start transaction (#195
+    /// round 3): the job must still be visible to the caller and the
+    /// authorized ID set must be unchanged.
+    fn revalidate_authorized_items(
+        &self,
+        state: &JobsState,
+        params: &MarkRemovalStartedParams<'_>,
+    ) -> Result<(), JobError> {
+        let Some(job) = find_owned(state, params.job_id, params.scope_pairing_id) else {
+            return Err(JobError::NotFound);
+        };
+        let items = self.load_all_items_from_state(state, params.job_id)?;
+        let current_ids = authorized_item_ids(state, params.scope_pairing_id, &items);
+        if current_ids.as_slice() != params.authorized_item_ids {
+            return Err(JobError::StalePlan {
+                current_version: current_version_in_state(state, job),
+            });
+        }
+        Ok(())
     }
 
     /// Durably record a claimed execution's outcomes on its (still
@@ -1481,6 +1606,34 @@ impl JobStore {
             },
         )?;
         Ok(())
+    }
+
+    /// Whether recorded execution results must be filtered to this
+    /// caller's item scope before replay (#195 round 3): the job must
+    /// be visible to the caller (else `NotFound`, as the filtered
+    /// replay path answers), and filtering is needed exactly when the
+    /// caller's current grants restrict items. Unrestricted callers
+    /// replay recorded results directly, without loading the report —
+    /// an unreadable items file then cannot fail a replay whose
+    /// outcomes are already durably recorded.
+    pub(crate) fn replay_needs_item_filter(
+        &self,
+        job_id: &str,
+        pairing_id: &str,
+    ) -> Result<bool, JobError> {
+        self.with_locked_state(
+            LockedStateContext {
+                exclusive: false,
+                lock_deadline: None,
+            },
+            |state| {
+                if find_owned(state, job_id, Some(pairing_id)).is_none() {
+                    return (Err(JobError::NotFound), false);
+                }
+                let scope = super::coordination::grants_for(state, pairing_id);
+                (Ok(!scope.is_unrestricted()), false)
+            },
+        )
     }
 
     /// Snapshot everything execution evaluation needs for one plan.

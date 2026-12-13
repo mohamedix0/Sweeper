@@ -2,17 +2,17 @@
 //! approval and a reject/defer/hold, with the precedence winner,
 //! filtered to the caller's item scope for restricted callers.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
 use super::super::decisions::{
-    effective_decision, DecisionKind, DecisionSource, StoredItemDecision,
+    current_version_in_state, effective_decision, DecisionKind, DecisionSource, StoredItemDecision,
 };
 use super::super::model::{JobError, StoredJob, StoredReportItem};
-use super::super::store::{JobStore, JobsState, LockedStateContext};
-use super::access::grants_for;
+use super::super::store::{JobStore, LockedStateContext};
+use super::access::{capture_denial, grants_for};
 use super::scope::{item_in_scope, PrincipalScope};
 
 /// Parameters for one `job_conflicts` lookup (#195 round 2).
@@ -60,44 +60,74 @@ impl JobStore {
         &self,
         query: ConflictsLookupQuery<'_>,
     ) -> Result<Vec<ItemConflict>, JobError> {
+        let (_, conflicts) = self.job_conflicts_and_version_with_deadline(query)?;
+        Ok(conflicts)
+    }
+
+    /// [`Self::job_conflicts_with_deadline`] plus the plan version,
+    /// captured in ONE locked snapshot (#195 round 3): the version and
+    /// the conflict inputs can never straddle a concurrent submission,
+    /// so a caller never receives new conflicts with a stale version
+    /// (which its next submit would reject as stale). Report items for
+    /// restricted callers stream outside the metadata lock afterwards.
+    /// A denial against the existing job is classified in this same
+    /// locked section and audited after release (the earlier status
+    /// lookup's capture cannot cover a scope change landing between
+    /// the two reads); the caller-visible answer stays `NotFound`.
+    pub fn job_conflicts_and_version_with_deadline(
+        &self,
+        query: ConflictsLookupQuery<'_>,
+    ) -> Result<(u64, Vec<ItemConflict>), JobError> {
         let ConflictsLookupQuery {
             job_id,
             pairing_id,
             lock_deadline,
         } = query;
-        let result = self.with_locked_state(
+        let locked = self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
                 lock_deadline,
             },
             |state| {
+                let denial = pairing_id.and_then(|pairing| capture_denial(state, job_id, pairing));
                 let Some(job) = super::super::store::find_owned(state, job_id, pairing_id).cloned()
                 else {
-                    return (Err(JobError::NotFound), false);
+                    return (Ok((None, denial)), false);
                 };
+                let version = current_version_in_state(state, &job);
                 let records: Vec<StoredItemDecision> = state
                     .item_decisions
                     .iter()
                     .filter(|record| record.job_id == job_id)
                     .cloned()
                     .collect();
-                if records.is_empty() {
-                    return (Ok(Vec::new()), false);
-                }
                 let caller_scope = pairing_id.map(|pairing| grants_for(state, pairing));
-                let conflicts = build_conflicts(
-                    self,
-                    state,
-                    ConflictQuery {
-                        job: &job,
-                        records: &records,
-                        caller_scope: caller_scope.as_ref(),
-                    },
-                );
-                (conflicts, false)
+                (
+                    Ok((Some((version, job, records, caller_scope)), None)),
+                    false,
+                )
             },
         )?;
-        Ok(result)
+        let (snapshot, denial) = locked;
+        let Some((version, job, records, caller_scope)) = snapshot else {
+            if let Some(denial) = denial {
+                self.audit_captured_denial(&denial, lock_deadline);
+            }
+            return Err(JobError::NotFound);
+        };
+        if records.is_empty() {
+            return Ok((version, Vec::new()));
+        }
+        let conflicts = build_conflicts(
+            self,
+            ConflictQuery {
+                job: &job,
+                records: &records,
+                caller_scope: caller_scope.as_ref(),
+            },
+            lock_deadline,
+        )?;
+        Ok((version, conflicts))
     }
 }
 
@@ -161,36 +191,38 @@ struct ConflictQuery<'a> {
     caller_scope: Option<&'a PrincipalScope>,
 }
 
-/// Load the job's items only when the caller scope restricts visibility.
+/// Load the job's items only when the caller scope restricts visibility,
+/// streaming outside the metadata lock (the snapshot's records/scope
+/// were already captured inside it).
 fn restricted_items(
     store: &JobStore,
-    state: &JobsState,
     query: ConflictQuery<'_>,
     restricted: bool,
+    lock_deadline: Option<Instant>,
 ) -> Result<Vec<StoredReportItem>, JobError> {
     if restricted {
-        store.load_all_items_from_state(state, &query.job.job_id)
+        store.load_all_items_outside_lock(&query.job.job_id, lock_deadline)
     } else {
         Ok(Vec::new())
     }
 }
 
-/// Whether `item_id` is visible under the caller scope (`items` is empty
-/// for unrestricted callers, who see every item).
-fn item_visible(
-    query: ConflictQuery<'_>,
-    restricted: bool,
-    items: &[StoredReportItem],
-    item_id: &str,
-) -> bool {
-    if !restricted {
-        return true;
-    }
-    let scope = query.caller_scope.expect("checked restricted");
+/// In-scope item IDs as a set, built once (#195 round 3): membership
+/// checks replace the per-decided-item linear scan. An item missing
+/// from the report is absent from the set and stays invisible
+/// (fail-closed, as before).
+fn visible_item_ids(scope: &PrincipalScope, items: &[StoredReportItem]) -> HashSet<String> {
     items
         .iter()
-        .find(|item| item.item_id == item_id)
-        .is_some_and(|item| item_in_scope(scope, item))
+        .filter(|item| item_in_scope(scope, item))
+        .map(|item| item.item_id.clone())
+        .collect()
+}
+
+/// Whether `item_id` is visible under the caller scope (unrestricted
+/// callers see every item).
+fn item_visible(restricted: bool, visible_ids: &HashSet<String>, item_id: &str) -> bool {
+    !restricted || visible_ids.contains(item_id)
 }
 
 /// Owned decision records grouped by item id (one pass over `records`).
@@ -209,19 +241,23 @@ fn records_by_item(records: &[StoredItemDecision]) -> HashMap<&str, Vec<StoredIt
 /// a restricted caller (items are loaded only when a scope restricts).
 fn build_conflicts(
     store: &JobStore,
-    state: &JobsState,
     query: ConflictQuery<'_>,
+    lock_deadline: Option<Instant>,
 ) -> Result<Vec<ItemConflict>, JobError> {
     let restricted = query
         .caller_scope
         .is_some_and(|scope| !scope.is_unrestricted());
-    let items = restricted_items(store, state, query, restricted)?;
+    let items = restricted_items(store, query, restricted, lock_deadline)?;
+    let visible_ids = match query.caller_scope {
+        Some(scope) if restricted => visible_item_ids(scope, &items),
+        _ => HashSet::new(),
+    };
     let grouped = records_by_item(query.records);
     let mut item_ids: Vec<&str> = grouped.keys().copied().collect();
     item_ids.sort();
     let mut conflicts = Vec::new();
     for item_id in item_ids {
-        if !item_visible(query, restricted, &items, item_id) {
+        if !item_visible(restricted, &visible_ids, item_id) {
             continue;
         }
         if let Some(conflict) = conflict_for_item(item_id, &grouped[item_id]) {

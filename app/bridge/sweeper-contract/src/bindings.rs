@@ -331,10 +331,10 @@ fn cmd_set_pairing_grants(
     cfg: &specta_typescript::Typescript,
     type_map: &mut TypeCollection,
 ) -> Result<String, Box<dyn Error>> {
-    let err = contract_error_ty(cfg, type_map)?;
-    let ok = ty::<PairingDto>(cfg, type_map)?;
     let labels = ty::<Vec<String>>(cfg, type_map)?;
-    Ok(cmd_fn(
+    cmd_result::<PairingDto>(
+        cfg,
+        type_map,
         CmdSpec {
             name: "setPairingGrants",
             invoke: "set_pairing_grants",
@@ -344,8 +344,7 @@ fn cmd_set_pairing_grants(
             ("granted_roots", labels.clone()),
             ("granted_projects", labels),
         ],
-        &format!("Result<{ok}, {err}>"),
-    ))
+    )
 }
 
 // Durable profile-scan job management (#193): the GUI lists jobs started by
@@ -427,9 +426,9 @@ fn cmd_resolve_pending_notification(
     cfg: &specta_typescript::Typescript,
     type_map: &mut TypeCollection,
 ) -> Result<String, Box<dyn Error>> {
-    let err = contract_error_ty(cfg, type_map)?;
-    let ok = ty::<PendingNotificationDto>(cfg, type_map)?;
-    Ok(cmd_fn(
+    cmd_result::<PendingNotificationDto>(
+        cfg,
+        type_map,
         CmdSpec {
             name: "resolvePendingNotification",
             invoke: "resolve_pending_notification",
@@ -438,17 +437,16 @@ fn cmd_resolve_pending_notification(
             ("notification_id", "string".to_string()),
             ("approve", "boolean".to_string()),
         ],
-        &format!("Result<{ok}, {err}>"),
-    ))
+    )
 }
 
 fn cmd_execute_scan_job_plan(
     cfg: &specta_typescript::Typescript,
     type_map: &mut TypeCollection,
 ) -> Result<String, Box<dyn Error>> {
-    let err = contract_error_ty(cfg, type_map)?;
-    let ok = ty::<PlanExecutionDto>(cfg, type_map)?;
-    Ok(cmd_fn(
+    cmd_result::<PlanExecutionDto>(
+        cfg,
+        type_map,
         CmdSpec {
             name: "executeScanJobPlan",
             invoke: "execute_scan_job_plan",
@@ -458,8 +456,7 @@ fn cmd_execute_scan_job_plan(
             ("plan_version", "string".to_string()),
             ("idempotency_key", "string".to_string()),
         ],
-        &format!("Result<{ok}, {err}>"),
-    ))
+    )
 }
 
 fn cmd_get_scan_job_report(
@@ -467,9 +464,9 @@ fn cmd_get_scan_job_report(
     type_map: &mut TypeCollection,
 ) -> Result<String, Box<dyn Error>> {
     let cursor = ty::<Option<String>>(cfg, type_map)?;
-    let ok = ty::<ScanReportPageDto>(cfg, type_map)?;
-    let err = contract_error_ty(cfg, type_map)?;
-    Ok(cmd_fn(
+    cmd_result::<ScanReportPageDto>(
+        cfg,
+        type_map,
         CmdSpec {
             name: "getScanJobReport",
             invoke: "get_scan_job_report",
@@ -479,8 +476,7 @@ fn cmd_get_scan_job_report(
             ("limit", "number".to_string()),
             ("cursor", cursor),
         ],
-        &format!("Result<{ok}, {err}>"),
-    ))
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -573,19 +569,28 @@ fn cmd_null_result(
     Ok(cmd_fn(spec, args, &format!("Result<null, {err}>")))
 }
 
+// Shared shape for commands answering `Result<Ok, ContractError>`: resolve
+// the error and success types once, then emit the command. Multi-argument
+// emitters compute any non-literal argument types first and pass the
+// resolved argument list in, keeping every emitted signature identical.
+fn cmd_result<R: Type + 'static>(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+    spec: CmdSpec<'_>,
+    args: &[(&str, String)],
+) -> Result<String, Box<dyn Error>> {
+    let err = contract_error_ty(cfg, type_map)?;
+    let ok = ty::<R>(cfg, type_map)?;
+    Ok(cmd_fn(spec, args, &format!("Result<{ok}, {err}>")))
+}
+
 fn cmd_noarg<R: Type + 'static>(
     cfg: &specta_typescript::Typescript,
     type_map: &mut TypeCollection,
     name: &'static str,
     invoke: &'static str,
 ) -> Result<String, Box<dyn Error>> {
-    let err = contract_error_ty(cfg, type_map)?;
-    let ok = ty::<R>(cfg, type_map)?;
-    Ok(cmd_fn(
-        CmdSpec { name, invoke },
-        &[],
-        &format!("Result<{ok}, {err}>"),
-    ))
+    cmd_result::<R>(cfg, type_map, CmdSpec { name, invoke }, &[])
 }
 
 fn cmd_one<R, A>(
@@ -597,18 +602,17 @@ where
     R: Type + 'static,
     A: Type + 'static,
 {
-    let err = contract_error_ty(cfg, type_map)?;
-    let ok = ty::<R>(cfg, type_map)?;
     let (arg_name, kind) = spec.arg;
     let args = vec![(arg_name, arg_type::<A>(cfg, type_map, kind)?)];
-    Ok(cmd_fn(
+    cmd_result::<R>(
+        cfg,
+        type_map,
         CmdSpec {
             name: spec.name,
             invoke: spec.invoke,
         },
         &args,
-        &format!("Result<{ok}, {err}>"),
-    ))
+    )
 }
 
 fn cmd_preview_clean(
@@ -617,9 +621,9 @@ fn cmd_preview_clean(
 ) -> Result<String, Box<dyn Error>> {
     let ids = ty::<Vec<String>>(cfg, type_map)?;
     let conf = ty::<Option<PreviewConfirmationsDto>>(cfg, type_map)?;
-    let ok = ty::<PreviewCleanResponse>(cfg, type_map)?;
-    let err = contract_error_ty(cfg, type_map)?;
-    Ok(cmd_fn(
+    cmd_result::<PreviewCleanResponse>(
+        cfg,
+        type_map,
         CmdSpec {
             name: "previewClean",
             invoke: "preview_clean",
@@ -629,8 +633,7 @@ fn cmd_preview_clean(
             ("item_ids", ids),
             ("confirmations", conf),
         ],
-        &format!("Result<{ok}, {err}>"),
-    ))
+    )
 }
 
 fn render_events(

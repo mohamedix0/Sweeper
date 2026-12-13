@@ -93,6 +93,45 @@ and trust-policy rules are unchanged.
   outcomes), while status/report co-owner access is unchanged. Lease
   listings likewise redact invisible jobs to an anonymous overlap
   indicator (no handle or owner pairing id).
+- **Round 3 refinements (grant freshness, caller-scoped execution).**
+  The GUI grants write publishes the narrowed scope and its bumped
+  revision to the job-store mirror before reporting success (fail
+  closed if publication fails), so an in-flight request authenticated
+  under the previous grants cannot continue under the stale wider
+  mirror; the store additionally re-checks current profile coverage
+  inside the create transaction, before coalescing or insertion.
+  Execution idempotency is scoped to the executing CALLER (recorded
+  separately from the plan owner, who still governs trust-policy
+  evaluation): an owner presenting a co-owner's completed key gets a
+  fresh claim over its full item set, and each caller replays only its
+  own recorded results. Legacy records without a caller identity
+  resolve to the plan owner, preserving their replay. A plain
+  in-progress claim whose lease expired with a provably dead owner
+  reclaims on the original-key retry (removal-ran records keep their
+  preserved-replay / `OutcomesUnrecorded` branches via the sweep).
+  Pending-approval creation judges trust under the plan owner's
+  policy (matching execution), decision replays filter recorded
+  outcomes to the caller's current item grants, unrestricted
+  execution replays return recorded results without loading the
+  report, and the removal-start marker transaction revalidates the
+  caller-authorized item set against current grants under the same
+  lock (a narrowed scope aborts `StalePlan` before any removal).
+- **Round 3 refinements (leases, snapshots, denial durability).**
+  Lease lookups are lazy and read-only-safe: plan/lease-free polls
+  never load the candidate report, overlap classification uses one
+  prebuilt normalized label index per lookup, every ranked blocker
+  is rechecked (proof for one holder never clears another's lease),
+  and an unreadable candidate/holder report surfaces an
+  indeterminate (`unknown`) lease on read-only responses instead of
+  failing status/report reads — claim admission still fails closed
+  on the same errors. Lease reclamation probes each owner once, the
+  single result driving transition, audit, and persistence together.
+  Status/report payloads read plan version and conflicts from one
+  locked snapshot (conflict-relevant items stream outside the lock),
+  and the conflict lookup captures its own denials. Denial audit
+  events that cannot persist are retained in memory and retried on
+  the next flush after storage recovers — the caller-visible
+  `NotFound` is unchanged, but the audit is never silently lost.
 - **Denials are audited; conflicts and leases are visible.** Every
   cross-principal handle use of an existing job records
   `cross_principal_access_denied` (scope-failing owners/co-owners
@@ -116,7 +155,8 @@ and trust-policy rules are unchanged.
   page — accepted fail-closed tradeoff, bounded by the job's own items.
 - A principal whose grants are narrowed after acting loses visibility
   of out-of-scope jobs immediately (recorded idempotent replays still
-  return recorded results and mutate nothing).
+  return recorded results — filtered to the caller's current item
+  grants — and mutate nothing).
 - Legacy pairings and jobs without grants keep working exactly as
   before #195: owner-bound, same-principal dedupe for their own starts
   (cross-principal coalescing now also applies to them, since empty

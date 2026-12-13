@@ -415,6 +415,30 @@ impl PairingStore {
         })
     }
 
+    /// Current stored grants and revision for one pairing (#195 round
+    /// 3): the GUI grant command publishes exactly this snapshot to the
+    /// job-store mirror before reporting success, so an in-flight
+    /// request authenticated under the previous grants can never
+    /// continue under the stale wider mirror.
+    pub fn grants_snapshot(
+        &self,
+        pairing_id: &str,
+    ) -> Result<(Vec<String>, Vec<String>, u64), PairingError> {
+        self.with_locked_state(false, None, |state| {
+            let Some(pairing) = state.pairings.iter().find(|p| p.pairing_id == pairing_id) else {
+                return (Err(PairingError::NotFound), false);
+            };
+            (
+                Ok((
+                    pairing.granted_roots.clone(),
+                    pairing.granted_projects.clone(),
+                    pairing.grants_revision,
+                )),
+                false,
+            )
+        })
+    }
+
     /// Redeem a one-time code exactly once. Replayed, expired, revoked, and
     /// unknown codes are all rejected with the same error so the endpoint
     /// is not an oracle for which codes exist. An expired-code attempt
