@@ -57,7 +57,7 @@ const VALID_ARGUMENTS: Record<string, unknown> = {
   get_agent_setup_bundle: {},
   get_agent_settings: { pairingId: 'pairing-1' },
   set_consented_agent_roots: { pairingId: 'pairing-1', consentedScanRoots: ['some-root'], consentedWorktreeRoots: [] },
-  configure_agent_schedule: { pairingId: 'pairing-1', schedulingEnabled: true, mode: 'interval', intervalSecs: '3600', triggerPath: null, triggerThresholdBytes: null },
+  configure_agent_schedule: { params: { pairingId: 'pairing-1', schedulingEnabled: true, mode: 'interval', intervalSecs: '3600', triggerPath: null, triggerThresholdBytes: null } },
   revoke_pairing: { pairingId: 'pairing-1' },
   list_scan_jobs: {},
   get_scan_job_report: { jobId: 'job-1', limit: 50, cursor: null },

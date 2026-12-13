@@ -253,14 +253,14 @@ function AgentSettingsEditor(props: {
     setSaving(true);
     setError(null);
     try {
-      const settings = await client.configureAgentSchedule(
-        pairing.pairingId,
+      const settings = await client.configureAgentSchedule({
+        pairingId: pairing.pairingId,
         schedulingEnabled,
         mode,
-        mode === 'interval' && intervalText.trim() !== '' ? intervalText.trim() : null,
-        mode === 'trigger' && triggerPathText.trim() !== '' ? triggerPathText.trim() : null,
-        mode === 'trigger' && thresholdText.trim() !== '' ? thresholdText.trim() : null,
-      );
+        intervalSecs: mode === 'interval' && intervalText.trim() !== '' ? intervalText.trim() : null,
+        triggerPath: mode === 'trigger' && triggerPathText.trim() !== '' ? triggerPathText.trim() : null,
+        triggerThresholdBytes: mode === 'trigger' && thresholdText.trim() !== '' ? thresholdText.trim() : null,
+      });
       applySettings(settings);
       await onSaved();
     } catch (e) {

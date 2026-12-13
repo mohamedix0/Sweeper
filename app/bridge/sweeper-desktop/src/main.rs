@@ -5,12 +5,13 @@
 
 use sweeper_contract::{
     AgentSettingsDto, AgentSetupBundleDto, AnalyzerProgressEvent, CleanProgressEvent,
-    CloseReadyResultDto, CloseRequestDto, ContractError, CreatePairingResponse, ElevationStatusDto,
-    ExecuteCleanResponse, ExplainItemResponse, LogMetadataDto, LogReadResponse, PairingDto,
-    PendingNotificationDto, PlanExecutionDto, PreviewCleanResponse, PreviewConfirmationsDto,
-    RelaunchResultDto, ScanJobDto, ScanProgressEvent, ScanReportPageDto, ScanResultsDto,
-    SettingsDto, StartAnalyzerResponse, StartScanResponse, TierDto, TrustRuleDto,
-    ValidateCustomPathResponse, ValidateWorktreeRootResponse, WorktreeDiscoveryDto,
+    CloseReadyResultDto, CloseRequestDto, ConfigureAgentScheduleParams, ContractError,
+    CreatePairingResponse, ElevationStatusDto, ExecuteCleanResponse, ExplainItemResponse,
+    LogMetadataDto, LogReadResponse, PairingDto, PendingNotificationDto, PlanExecutionDto,
+    PreviewCleanResponse, PreviewConfirmationsDto, RelaunchResultDto, ScanJobDto,
+    ScanProgressEvent, ScanReportPageDto, ScanResultsDto, SettingsDto, StartAnalyzerResponse,
+    StartScanResponse, TierDto, TrustRuleDto, ValidateCustomPathResponse,
+    ValidateWorktreeRootResponse, WorktreeDiscoveryDto,
 };
 use sweeper_desktop::close_gate::{CloseApproval, CloseDecision, CloseRequest};
 use sweeper_desktop::{commands_impl, AppState, SystemClock};
@@ -259,27 +260,15 @@ async fn set_consented_agent_roots(
 }
 
 /// Apply setup answers to one pairing's schedule (#199, local GUI
-/// only); numeric fields travel as decimal strings.
+/// only); numeric fields travel as decimal strings inside the single
+/// grouped params object.
 #[tauri::command]
 async fn configure_agent_schedule(
     state: tauri::State<'_, AppState<SystemClock>>,
-    pairing_id: String,
-    scheduling_enabled: bool,
-    mode: Option<String>,
-    interval_secs: Option<String>,
-    trigger_path: Option<String>,
-    trigger_threshold_bytes: Option<String>,
+    params: ConfigureAgentScheduleParams,
 ) -> Result<AgentSettingsDto, ContractError> {
     run_blocking(state, move |s| {
-        commands_impl::configure_agent_schedule(
-            s,
-            pairing_id,
-            scheduling_enabled,
-            mode,
-            interval_secs,
-            trigger_path,
-            trigger_threshold_bytes,
-        )
+        commands_impl::configure_agent_schedule(s, params)
     })
     .await
 }

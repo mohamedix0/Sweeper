@@ -88,6 +88,10 @@ export type AgentSettings = Extract<
   { status: 'ok' }
 >['data'];
 
+// The grouped schedule-configuration inputs come from the generated
+// `configureAgentSchedule` signature's single params object.
+export type ConfigureAgentScheduleParams = Parameters<typeof commands.configureAgentSchedule>[0]['params'];
+
 export type AgentSetupBundle = Extract<
   Awaited<ReturnType<typeof commands.getAgentSetupBundle>>,
   { status: 'ok' }
@@ -210,14 +214,7 @@ export interface SweeperClient {
   getAgentSetupBundle(): Promise<AgentSetupBundle>;
   getAgentSettings(pairingId: string): Promise<AgentSettings>;
   setConsentedAgentRoots(pairingId: string, consentedScanRoots: string[], consentedWorktreeRoots: string[]): Promise<AgentSettings>;
-  configureAgentSchedule(
-    pairingId: string,
-    schedulingEnabled: boolean,
-    mode: string | null,
-    intervalSecs: string | null,
-    triggerPath: string | null,
-    triggerThresholdBytes: string | null,
-  ): Promise<AgentSettings>;
+  configureAgentSchedule(params: ConfigureAgentScheduleParams): Promise<AgentSettings>;
   revokePairing(pairingId: string): Promise<void>;
   listScanJobs(): Promise<ScanJob[]>;
   getScanJobReport(jobId: string, limit: number, cursor: string | null): Promise<ScanReportPage>;
@@ -327,8 +324,8 @@ export function createTauriClient(): SweeperClient {
     getAgentSettings: async (pairingId) => unwrap(await commands.getAgentSettings({ pairingId })),
     setConsentedAgentRoots: async (pairingId, consentedScanRoots, consentedWorktreeRoots) =>
       unwrap(await commands.setConsentedAgentRoots({ pairingId, consentedScanRoots, consentedWorktreeRoots })),
-    configureAgentSchedule: async (pairingId, schedulingEnabled, mode, intervalSecs, triggerPath, triggerThresholdBytes) =>
-      unwrap(await commands.configureAgentSchedule({ pairingId, schedulingEnabled, mode, intervalSecs, triggerPath, triggerThresholdBytes })),
+    configureAgentSchedule: async (params) =>
+      unwrap(await commands.configureAgentSchedule({ params })),
     revokePairing: async (pairingId) => { unwrap(await commands.revokePairing({ pairingId })); },
     listScanJobs: async () => unwrap(await commands.listScanJobs()),
     getScanJobReport: async (jobId, limit, cursor) => unwrap(await commands.getScanJobReport({ jobId, limit, cursor })),

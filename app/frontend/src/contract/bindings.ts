@@ -204,7 +204,7 @@ async setConsentedAgentRoots(args: { pairingId: string; consentedScanRoots: stri
     else return { status: "error", error: e  as any };
 }
 },
-async configureAgentSchedule(args: { pairingId: string; schedulingEnabled: boolean; mode: string | null; intervalSecs: string | null; triggerPath: string | null; triggerThresholdBytes: string | null }) : Promise<Result<{ consentedScanRoots: string[]; consentedWorktreeRoots: string[]; scanRoots: string[]; worktreeRoots: string[]; rootsRevision: string; schedule: AgentScheduleDto }, ContractError>> {
+async configureAgentSchedule(args: { params: { pairingId: string; schedulingEnabled: boolean; mode: string | null; intervalSecs: string | null; triggerPath: string | null; triggerThresholdBytes: string | null } }) : Promise<Result<{ consentedScanRoots: string[]; consentedWorktreeRoots: string[]; scanRoots: string[]; worktreeRoots: string[]; rootsRevision: string; schedule: AgentScheduleDto }, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("configure_agent_schedule", args) };
 } catch (e) {

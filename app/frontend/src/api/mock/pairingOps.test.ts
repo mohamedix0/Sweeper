@@ -126,27 +126,29 @@ describe('mock pairing controller', () => {
     const client = createMockController();
     const created = await client.createPairing('Schedule Host');
 
-    const accepted = await client.configureAgentSchedule(
-      created.pairingId, true, null, null, null, null,
-    );
+    const accepted = await client.configureAgentSchedule({
+      pairingId: created.pairingId, schedulingEnabled: true, mode: null, intervalSecs: null, triggerPath: null, triggerThresholdBytes: null,
+    });
     expect(accepted.schedule.consent).toBe('enabled');
     expect(accepted.schedule.kind).toBe('interval');
     expect(accepted.schedule.intervalSecs).toBe('604800');
 
-    const custom = await client.configureAgentSchedule(
-      created.pairingId, true, 'interval', '3600', null, null,
-    );
+    const custom = await client.configureAgentSchedule({
+      pairingId: created.pairingId, schedulingEnabled: true, mode: 'interval', intervalSecs: '3600', triggerPath: null, triggerThresholdBytes: null,
+    });
     expect(custom.schedule.intervalSecs).toBe('3600');
 
     await expect(
-      client.configureAgentSchedule(created.pairingId, true, 'interval', '0', null, null),
+      client.configureAgentSchedule({
+        pairingId: created.pairingId, schedulingEnabled: true, mode: 'interval', intervalSecs: '0', triggerPath: null, triggerThresholdBytes: null,
+      }),
     ).rejects.toMatchObject({ code: 'invalidInput' });
     const intact = await client.getAgentSettings(created.pairingId);
     expect(intact.schedule.intervalSecs).toBe('3600');
 
-    const declined = await client.configureAgentSchedule(
-      created.pairingId, false, 'trigger', null, null, null,
-    );
+    const declined = await client.configureAgentSchedule({
+      pairingId: created.pairingId, schedulingEnabled: false, mode: 'trigger', intervalSecs: null, triggerPath: null, triggerThresholdBytes: null,
+    });
     expect(declined.schedule.consent).toBe('declined');
     expect(declined.schedule.kind).toBeNull();
   });

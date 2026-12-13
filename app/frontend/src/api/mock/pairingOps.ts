@@ -1,4 +1,4 @@
-import type { AgentSettings, Pairing } from '../client';
+import type { AgentSettings, ConfigureAgentScheduleParams, Pairing } from '../client';
 import { err } from './helpers';
 import type { MockCtx, MockPairing } from './types';
 
@@ -43,22 +43,23 @@ function normalizeRoots(roots: string[]): string[] {
   return normalized;
 }
 
-function parseDecimalSeconds(value: string | null, reason: string): string | null {
-  if (value === null || value.trim() === '') return null;
-  if (!/^\d+$/.test(value.trim())) err({ code: 'invalidInput', reason });
-  return value.trim();
+function parseDecimalSeconds(input: { value: string | null; reason: string }): string | null {
+  if (input.value === null || input.value.trim() === '') return null;
+  if (!/^\d+$/.test(input.value.trim())) err({ code: 'invalidInput', reason: input.reason });
+  return input.value.trim();
 }
 
 /** ASCII-only lowercase, mirroring the backend's `to_ascii_lowercase`
  * grant normalization: non-ASCII letters (e.g. `Ä`) are preserved, so
  * mock and desktop modes store identical grants for the same input. */
-function toAsciiLowercase(text: string): string {
-  return text.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+function toAsciiLowercase(input: { text: string }): string {
+  return input.text.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
 }
 
-function toPairing(pairing: MockPairing, nowSecs: number): Pairing {
+function toPairing(input: { pairing: MockPairing; nowSecs: number }): Pairing {
+  const { pairing } = input;
   const status =
-    pairing.status === 'PendingRedeem' && nowSecs > Number(pairing.expiresAtUnixSecs)
+    pairing.status === 'PendingRedeem' && input.nowSecs > Number(pairing.expiresAtUnixSecs)
       ? 'Expired'
       : pairing.status;
   return {
@@ -71,6 +72,108 @@ function toPairing(pairing: MockPairing, nowSecs: number): Pairing {
     grantedRoots: [...(pairing.grantedRoots ?? [])],
     grantedProjects: [...(pairing.grantedProjects ?? [])],
   };
+}
+
+function requirePairing(input: { ctx: MockCtx; pairingId: string }): MockPairing {
+  const pairing = input.ctx.pairings.find((p) => p.pairingId === input.pairingId);
+  if (!pairing) err({ code: 'notFound', reason: 'pairing not found' });
+  return pairing;
+}
+
+/** Validated schedule modes, mirroring the backend `ScheduleMode`. */
+type ScheduleMode = 'interval' | 'trigger';
+
+/** A resolved trigger probe (validated path + decimal threshold). */
+interface TriggerSpec {
+  path: string;
+  thresholdBytes: string;
+}
+
+type AgentSchedule = AgentSettings['schedule'];
+
+function resolveScheduleMode(input: { mode: string | null }): ScheduleMode {
+  const resolvedMode = input.mode ?? 'interval';
+  if (resolvedMode !== 'interval' && resolvedMode !== 'trigger') {
+    err({ code: 'invalidInput', reason: 'schedule mode is invalid' });
+  }
+  return resolvedMode;
+}
+
+function buildDeclinedSchedule(input: { configuredAtUnixSecs: string }): AgentSchedule {
+  return { ...DECLINED_SCHEDULE, configuredAtUnixSecs: input.configuredAtUnixSecs };
+}
+
+function buildIntervalSchedule(input: {
+  intervalSecs: string | null;
+  configuredAtUnixSecs: string;
+}): AgentSchedule {
+  const interval =
+    parseDecimalSeconds({ value: input.intervalSecs, reason: 'schedule interval is invalid' }) ??
+    WEEKLY_INTERVAL_SECS;
+  if (interval === '0') err({ code: 'invalidInput', reason: 'schedule interval must be positive' });
+  return {
+    consent: 'enabled',
+    kind: 'interval',
+    intervalSecs: interval,
+    triggerPath: null,
+    triggerThresholdBytes: null,
+    configuredAtUnixSecs: input.configuredAtUnixSecs,
+    lastEvaluatedAtUnixSecs: null,
+    lastDueAtUnixSecs: null,
+  };
+}
+
+function resolveTriggerSpec(input: {
+  triggerPath: string | null;
+  triggerThresholdBytes: string | null;
+}): TriggerSpec {
+  if (!input.triggerPath || input.triggerPath.trim() === '') {
+    err({ code: 'invalidInput', reason: 'trigger condition is required' });
+  }
+  return {
+    path: input.triggerPath.trim(),
+    thresholdBytes:
+      parseDecimalSeconds({ value: input.triggerThresholdBytes, reason: 'trigger threshold is invalid' }) ??
+      '0',
+  };
+}
+
+function buildTriggerSchedule(input: {
+  params: ConfigureAgentScheduleParams;
+  configuredAtUnixSecs: string;
+}): AgentSchedule {
+  const trigger = resolveTriggerSpec({
+    triggerPath: input.params.triggerPath,
+    triggerThresholdBytes: input.params.triggerThresholdBytes,
+  });
+  return {
+    consent: 'enabled',
+    kind: 'trigger',
+    intervalSecs: null,
+    triggerPath: trigger.path,
+    triggerThresholdBytes: trigger.thresholdBytes,
+    configuredAtUnixSecs: input.configuredAtUnixSecs,
+    lastEvaluatedAtUnixSecs: null,
+    lastDueAtUnixSecs: null,
+  };
+}
+
+/** Mirrors the backend setup-answer resolution: declined wins first,
+ * then the mode resolves, then interval/trigger validation applies. */
+function resolveAgentSchedule(input: {
+  params: ConfigureAgentScheduleParams;
+  configuredAtUnixSecs: string;
+}): AgentSchedule {
+  if (!input.params.schedulingEnabled) {
+    return buildDeclinedSchedule({ configuredAtUnixSecs: input.configuredAtUnixSecs });
+  }
+  if (resolveScheduleMode({ mode: input.params.mode }) === 'trigger') {
+    return buildTriggerSchedule(input);
+  }
+  return buildIntervalSchedule({
+    intervalSecs: input.params.intervalSecs,
+    configuredAtUnixSecs: input.configuredAtUnixSecs,
+  });
 }
 
 export function buildPairingApi(ctx: MockCtx) {
@@ -101,16 +204,15 @@ export function buildPairingApi(ctx: MockCtx) {
     },
     async listPairings() {
       const nowSecs = Math.floor(ctx.state.nowMs / 1000);
-      return ctx.pairings.map((pairing) => toPairing(pairing, nowSecs));
+      return ctx.pairings.map((pairing) => toPairing({ pairing, nowSecs }));
     },
     async setPairingGrants(pairingId: string, grantedRoots: string[], grantedProjects: string[]) {
-      const pairing = ctx.pairings.find((p) => p.pairingId === pairingId);
-      if (!pairing) err({ code: 'notFound', reason: 'pairing not found' });
+      const pairing = requirePairing({ ctx, pairingId });
       const normalize = (labels: string[]) =>
-        [...new Set(labels.map((label) => toAsciiLowercase(label.trim())).filter(Boolean))].sort();
+        [...new Set(labels.map((label) => toAsciiLowercase({ text: label.trim() })).filter(Boolean))].sort();
       pairing.grantedRoots = normalize(grantedRoots);
       pairing.grantedProjects = normalize(grantedProjects);
-      return toPairing(pairing, Math.floor(ctx.state.nowMs / 1000));
+      return toPairing({ pairing, nowSecs: Math.floor(ctx.state.nowMs / 1000) });
     },
     async getAgentSetupBundle() {
       // Mirrors the backend `build_setup_bundle` (#199) verbatim.
@@ -125,69 +227,24 @@ export function buildPairingApi(ctx: MockCtx) {
       };
     },
     async getAgentSettings(pairingId: string) {
-      const pairing = ctx.pairings.find((p) => p.pairingId === pairingId);
-      if (!pairing) err({ code: 'notFound', reason: 'pairing not found' });
-      return toAgentSettings(pairing);
+      return toAgentSettings(requirePairing({ ctx, pairingId }));
     },
     async setConsentedAgentRoots(pairingId: string, consentedScanRoots: string[], consentedWorktreeRoots: string[]) {
-      const pairing = ctx.pairings.find((p) => p.pairingId === pairingId);
-      if (!pairing) err({ code: 'notFound', reason: 'pairing not found' });
+      const pairing = requirePairing({ ctx, pairingId });
       pairing.consentedScanRoots = normalizeRoots(consentedScanRoots);
       pairing.consentedWorktreeRoots = normalizeRoots(consentedWorktreeRoots);
       return toAgentSettings(pairing);
     },
-    async configureAgentSchedule(
-      pairingId: string,
-      schedulingEnabled: boolean,
-      mode: string | null,
-      intervalSecs: string | null,
-      triggerPath: string | null,
-      triggerThresholdBytes: string | null,
-    ) {
-      const pairing = ctx.pairings.find((p) => p.pairingId === pairingId);
-      if (!pairing) err({ code: 'notFound', reason: 'pairing not found' });
-      const nowSecs = String(Math.floor(ctx.state.nowMs / 1000));
-      if (!schedulingEnabled) {
-        pairing.agentSchedule = { ...DECLINED_SCHEDULE, configuredAtUnixSecs: nowSecs };
-        return toAgentSettings(pairing);
-      }
-      const resolvedMode = mode ?? 'interval';
-      if (resolvedMode !== 'interval' && resolvedMode !== 'trigger') {
-        err({ code: 'invalidInput', reason: 'schedule mode is invalid' });
-      }
-      if (resolvedMode === 'trigger') {
-        if (!triggerPath || triggerPath.trim() === '') {
-          err({ code: 'invalidInput', reason: 'trigger condition is required' });
-        }
-        pairing.agentSchedule = {
-          consent: 'enabled',
-          kind: 'trigger',
-          intervalSecs: null,
-          triggerPath: triggerPath.trim(),
-          triggerThresholdBytes: parseDecimalSeconds(triggerThresholdBytes, 'trigger threshold is invalid') ?? '0',
-          configuredAtUnixSecs: nowSecs,
-          lastEvaluatedAtUnixSecs: null,
-          lastDueAtUnixSecs: null,
-        };
-        return toAgentSettings(pairing);
-      }
-      const interval = parseDecimalSeconds(intervalSecs, 'schedule interval is invalid') ?? WEEKLY_INTERVAL_SECS;
-      if (interval === '0') err({ code: 'invalidInput', reason: 'schedule interval must be positive' });
-      pairing.agentSchedule = {
-        consent: 'enabled',
-        kind: 'interval',
-        intervalSecs: interval,
-        triggerPath: null,
-        triggerThresholdBytes: null,
-        configuredAtUnixSecs: nowSecs,
-        lastEvaluatedAtUnixSecs: null,
-        lastDueAtUnixSecs: null,
-      };
+    async configureAgentSchedule(params: ConfigureAgentScheduleParams) {
+      const pairing = requirePairing({ ctx, pairingId: params.pairingId });
+      pairing.agentSchedule = resolveAgentSchedule({
+        params,
+        configuredAtUnixSecs: String(Math.floor(ctx.state.nowMs / 1000)),
+      });
       return toAgentSettings(pairing);
     },
     async revokePairing(pairingId: string) {
-      const pairing = ctx.pairings.find((p) => p.pairingId === pairingId);
-      if (!pairing) err({ code: 'notFound', reason: 'pairing not found' });
+      const pairing = requirePairing({ ctx, pairingId });
       pairing.status = 'Revoked';
     },
   };

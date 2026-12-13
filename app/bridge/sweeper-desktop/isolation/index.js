@@ -80,6 +80,18 @@ function isOptional(value, predicate) {
   return value === undefined || value === null || predicate(value);
 }
 
+function isScheduleParams(value) {
+  return (
+    isRecord(value) &&
+    isString(value.pairingId) &&
+    isBoolean(value.schedulingEnabled) &&
+    isOptional(value.mode, isString) &&
+    isOptional(value.intervalSecs, isString) &&
+    isOptional(value.triggerPath, isString) &&
+    isOptional(value.triggerThresholdBytes, isString)
+  );
+}
+
 // Basic per-command argument shapes derived from the contract bindings.
 const ARGUMENT_SHAPES = {
   start_scan: { tiers: (v) => isOptional(v, isStringArray) },
@@ -118,14 +130,7 @@ const ARGUMENT_SHAPES = {
     consentedScanRoots: isStringArray,
     consentedWorktreeRoots: isStringArray,
   },
-  configure_agent_schedule: {
-    pairingId: isString,
-    schedulingEnabled: isBoolean,
-    mode: (v) => isOptional(v, isString),
-    intervalSecs: (v) => isOptional(v, isString),
-    triggerPath: (v) => isOptional(v, isString),
-    triggerThresholdBytes: (v) => isOptional(v, isString),
-  },
+  configure_agent_schedule: { params: isScheduleParams },
   revoke_pairing: { pairingId: isString },
   list_scan_jobs: {},
   get_scan_job_report: {

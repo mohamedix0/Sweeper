@@ -88,6 +88,7 @@ fn register_types(type_map: &mut TypeCollection) {
     let _ = <AgentScheduleDto as NamedType>::definition_named_data_type(type_map);
     let _ = <SetupQuestionDto as NamedType>::definition_named_data_type(type_map);
     let _ = <AgentSetupBundleDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ConfigureAgentScheduleParams as NamedType>::definition_named_data_type(type_map);
     let _ = <PairingStatusDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanJobStatusDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ScanJobCategoryDto as NamedType>::definition_named_data_type(type_map);
@@ -318,8 +319,19 @@ fn daemon_pairing_commands(
     cfg: &specta_typescript::Typescript,
     type_map: &mut TypeCollection,
 ) -> Result<Vec<String>, Box<dyn Error>> {
+    let lifecycle = pairing_lifecycle_commands(cfg, type_map)?;
+    let agent_settings = agent_settings_commands(cfg, type_map)?;
+    Ok([lifecycle, agent_settings].concat())
+}
+
+// Pairing lifecycle + GUI grant editing (#195 round 2): the local operator
+// inspects grants via `listPairings` and replaces/clears them here. Empty
+// lists are an explicit clear back to unrestricted-by-label.
+fn pairing_lifecycle_commands(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<Vec<String>, Box<dyn Error>> {
     let labels = ty::<Vec<String>>(cfg, type_map)?;
-    let optional_string = ty::<Option<String>>(cfg, type_map)?;
     Ok(vec![
         cmd_one::<CreatePairingResponse, String>(
             cfg,
@@ -340,9 +352,6 @@ fn daemon_pairing_commands(
             },
             &[("pairing_id", "string".to_string())],
         )?,
-        // GUI grant editing (#195 round 2): the local operator inspects
-        // grants via `listPairings` and replaces/clears them here. Empty
-        // lists are an explicit clear back to unrestricted-by-label.
         cmd_result::<PairingDto>(
             cfg,
             type_map,
@@ -353,13 +362,23 @@ fn daemon_pairing_commands(
             &[
                 ("pairing_id", "string".to_string()),
                 ("granted_roots", labels.clone()),
-                ("granted_projects", labels.clone()),
+                ("granted_projects", labels),
             ],
         )?,
-        // Agent settings setup (#199): the local operator inspects the
-        // consented envelopes/schedule, consents root envelopes, and
-        // answers the setup bundle here. Local GUI only — envelope and
-        // schedule consent stay unavailable to MCP callers.
+    ])
+}
+
+// Agent settings setup (#199): the local operator inspects the consented
+// envelopes/schedule, consents root envelopes, and answers the setup bundle
+// here. Local GUI only — envelope and schedule consent stay unavailable to
+// MCP callers. Schedule configuration takes one grouped params object.
+fn agent_settings_commands(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let labels = ty::<Vec<String>>(cfg, type_map)?;
+    let schedule_params = ty::<ConfigureAgentScheduleParams>(cfg, type_map)?;
+    Ok(vec![
         cmd_noarg::<AgentSetupBundleDto>(
             cfg,
             type_map,
@@ -385,7 +404,7 @@ fn daemon_pairing_commands(
             &[
                 ("pairing_id", "string".to_string()),
                 ("consented_scan_roots", labels.clone()),
-                ("consented_worktree_roots", labels.clone()),
+                ("consented_worktree_roots", labels),
             ],
         )?,
         cmd_result::<AgentSettingsDto>(
@@ -395,14 +414,7 @@ fn daemon_pairing_commands(
                 name: "configureAgentSchedule",
                 invoke: "configure_agent_schedule",
             },
-            &[
-                ("pairing_id", "string".to_string()),
-                ("scheduling_enabled", "boolean".to_string()),
-                ("mode", optional_string.clone()),
-                ("interval_secs", optional_string.clone()),
-                ("trigger_path", optional_string.clone()),
-                ("trigger_threshold_bytes", optional_string),
-            ],
+            &[("params", schedule_params)],
         )?,
     ])
 }

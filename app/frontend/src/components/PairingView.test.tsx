@@ -578,14 +578,14 @@ describe('PairingView', () => {
     await user.type(screen.getByLabelText(/interval seconds/i), '3600');
     await user.click(screen.getByRole('button', { name: /configure schedule for/i }));
     await waitFor(() =>
-      expect(configureAgentSchedule).toHaveBeenCalledWith(
-        PAIRING_ID,
-        true,
-        'interval',
-        '3600',
-        null,
-        null,
-      ),
+      expect(configureAgentSchedule).toHaveBeenCalledWith({
+        pairingId: PAIRING_ID,
+        schedulingEnabled: true,
+        mode: 'interval',
+        intervalSecs: '3600',
+        triggerPath: null,
+        triggerThresholdBytes: null,
+      }),
     );
   });
 });

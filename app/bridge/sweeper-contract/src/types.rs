@@ -654,6 +654,27 @@ pub struct AgentSetupBundleDto {
     pub proposed_default_interval_secs: U64String,
 }
 
+/// Inputs for `configure_agent_schedule` (#199): grouped into one
+/// params object so the Tauri command takes a single argument besides
+/// app state. Numeric fields travel as decimal strings, mirroring the
+/// previous flat wire shape's field names and types.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigureAgentScheduleParams {
+    /// Pairing whose schedule is configured.
+    pub pairing_id: String,
+    /// Whether scheduling is enabled (`false` declines any schedule).
+    pub scheduling_enabled: bool,
+    /// `interval` / `trigger` when enabled; none defaults to interval.
+    pub mode: Option<String>,
+    /// Interval seconds for interval mode (decimal string).
+    pub interval_secs: Option<String>,
+    /// Free-space trigger probe path for trigger mode.
+    pub trigger_path: Option<String>,
+    /// Free-space trigger threshold bytes (decimal string).
+    pub trigger_threshold_bytes: Option<String>,
+}
+
 /// Lifecycle state of a durable profile-scan job (#193).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 pub enum ScanJobStatusDto {

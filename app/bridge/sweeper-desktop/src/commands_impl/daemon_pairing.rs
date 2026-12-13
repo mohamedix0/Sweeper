@@ -7,8 +7,8 @@
 use std::time::{Duration, Instant};
 
 use sweeper_contract::{
-    AgentScheduleDto, AgentSettingsDto, AgentSetupBundleDto, ContractError, CreatePairingResponse,
-    PairingDto, SetupQuestionDto, U64String,
+    AgentScheduleDto, AgentSettingsDto, AgentSetupBundleDto, ConfigureAgentScheduleParams,
+    ContractError, CreatePairingResponse, PairingDto, SetupQuestionDto, U64String,
 };
 
 use crate::agent_schedule::{
@@ -327,6 +327,30 @@ fn parse_optional_u64(value: &Option<String>, reason: &str) -> Result<Option<u64
     }
 }
 
+fn schedule_mode(mode: &Option<String>) -> Result<Option<ScheduleMode>, ContractError> {
+    match mode.as_deref() {
+        None => Ok(None),
+        Some("interval") => Ok(Some(ScheduleMode::Interval)),
+        Some("trigger") => Ok(Some(ScheduleMode::Trigger)),
+        Some(_) => Err(ContractError::InvalidInput {
+            reason: "schedule mode is invalid".into(),
+        }),
+    }
+}
+
+fn schedule_trigger(
+    trigger_path: Option<String>,
+    trigger_threshold_bytes: Option<u64>,
+) -> Option<TriggerCondition> {
+    match (trigger_path, trigger_threshold_bytes) {
+        (None, None) => None,
+        (path, threshold) => Some(TriggerCondition::FreeSpaceBelow {
+            path: path.unwrap_or_default(),
+            threshold_bytes: threshold.unwrap_or(0),
+        }),
+    }
+}
+
 /// `configure_agent_schedule` implementation (#199): apply the local
 /// user's setup answers (the GUI surface of
 /// `build_setup_bundle`/`ScheduleConsent::resolve`) through the typed
@@ -334,38 +358,24 @@ fn parse_optional_u64(value: &Option<String>, reason: &str) -> Result<Option<u64
 /// MCP/agent surface reaches this command.
 pub fn configure_agent_schedule<C: Clock>(
     state: &AppState<C>,
-    pairing_id: String,
-    scheduling_enabled: bool,
-    mode: Option<String>,
-    interval_secs: Option<String>,
-    trigger_path: Option<String>,
-    trigger_threshold_bytes: Option<String>,
+    params: ConfigureAgentScheduleParams,
 ) -> Result<AgentSettingsDto, ContractError> {
-    let mode = match mode.as_deref() {
-        None => None,
-        Some("interval") => Some(ScheduleMode::Interval),
-        Some("trigger") => Some(ScheduleMode::Trigger),
-        Some(_) => {
-            return Err(ContractError::InvalidInput {
-                reason: "schedule mode is invalid".into(),
-            })
-        }
-    };
+    let ConfigureAgentScheduleParams {
+        pairing_id,
+        scheduling_enabled,
+        mode,
+        interval_secs,
+        trigger_path,
+        trigger_threshold_bytes,
+    } = params;
+    let mode = schedule_mode(&mode)?;
     let interval_secs = parse_optional_u64(&interval_secs, "schedule interval is invalid")?;
-    let trigger_threshold_bytes =
-        parse_optional_u64(&trigger_threshold_bytes, "trigger threshold is invalid")?;
-    let trigger = match (trigger_path, trigger_threshold_bytes) {
-        (None, None) => None,
-        (path, threshold) => Some(TriggerCondition::FreeSpaceBelow {
-            path: path.unwrap_or_default(),
-            threshold_bytes: threshold.unwrap_or(0),
-        }),
-    };
+    let threshold = parse_optional_u64(&trigger_threshold_bytes, "trigger threshold is invalid")?;
     let answers = SetupAnswers {
         scheduling_enabled,
         mode,
         interval_secs,
-        trigger,
+        trigger: schedule_trigger(trigger_path, threshold),
     };
     let service = DaemonService::new(state.pairings.clone(), state.clock.clone());
     service
