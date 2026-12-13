@@ -18,7 +18,7 @@ fn accepted_answers() -> SetupAnswers {
 /// for real in the pure tests — the probe is injected).
 fn free_space_trigger(threshold_bytes: u64) -> TriggerCondition {
     TriggerCondition::FreeSpaceBelow {
-        path: "C:\\Fixture".to_string(),
+        path: "C:\\Temp\\Fixture".to_string(),
         threshold_bytes,
     }
 }
