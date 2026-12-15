@@ -238,7 +238,29 @@ impl JobStore {
     /// A completing job's items file always lands while its metadata
     /// record (still active) exists, so presence in `jobs` protects it.
     fn retire_orphan_items_files(&self, items_dir: &std::path::Path) -> usize {
-        let live_ids: HashSet<String> = match self.with_locked_state(
+        let Some(live_ids) = self.live_job_ids() else {
+            return 0;
+        };
+        let Ok(entries) = std::fs::read_dir(items_dir) else {
+            return 0;
+        };
+        let mut retired = 0;
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !is_orphan_items_file_name(&name, &live_ids) {
+                continue;
+            }
+            if sweeper_core::journal::retire_job_items_file(items_dir, &name).is_ok() {
+                retired += 1;
+            }
+        }
+        retired
+    }
+
+    /// Current metadata job ids; `None` when the locked read fails, in
+    /// which case no orphan may be retired (fail closed).
+    fn live_job_ids(&self) -> Option<HashSet<String>> {
+        let ids = self.with_locked_state(
             LockedStateContext {
                 exclusive: false,
                 lock_deadline: None,
@@ -249,31 +271,29 @@ impl JobStore {
                     false,
                 )
             },
-        ) {
-            Ok(ids) => ids,
-            Err(_) => return 0,
-        };
-        let Ok(entries) = std::fs::read_dir(items_dir) else {
-            return 0;
-        };
-        let mut retired = 0;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(stem) = name.strip_suffix(".ndjson") else {
-                continue;
-            };
-            if stem.len() == 32
-                && stem
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-                && !live_ids.contains(stem)
-                && sweeper_core::journal::retire_job_items_file(items_dir, &name).is_ok()
-            {
-                retired += 1;
-            }
-        }
-        retired
+        );
+        ids.ok()
     }
+}
+
+/// Whether `name` is a minted items-file name (`<32 lowercase hex>.ndjson`)
+/// whose job has no live metadata record.
+fn is_orphan_items_file_name(name: &str, live_ids: &HashSet<String>) -> bool {
+    let Some(stem) = name.strip_suffix(".ndjson") else {
+        return false;
+    };
+    if !is_job_items_stem(stem) {
+        return false;
+    }
+    !live_ids.contains(stem)
+}
+
+fn is_job_items_stem(stem: &str) -> bool {
+    if stem.len() != 32 {
+        return false;
+    }
+    stem.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[cfg(test)]

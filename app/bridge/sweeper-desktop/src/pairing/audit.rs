@@ -1,0 +1,116 @@
+//! Pairing audit retention and review for the local audit history
+//! (#201): read-back of sanitized audit entries, retention expiry, and
+//! explicit clear. Split out of `pairing.rs` following the
+//! `pairing::schedule` layout; the public `PairingStore` surface is
+//! unchanged.
+
+use super::{PairingError, PairingStore, RetainedDenialState};
+
+/// One pairing audit entry as read for the local audit review (#201):
+/// timestamp, fixed event name, and pairing handle only — never codes,
+/// credentials, or hashes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PairingAuditEntry {
+    /// Event timestamp (unix seconds).
+    pub ts_unix_secs: u64,
+    /// Fixed audit event name.
+    pub event: String,
+    /// Pairing the event concerns (`local-user` for local actions).
+    pub pairing_id: String,
+}
+
+impl PairingStore {
+    /// Every pairing audit entry, oldest first (#201 audit review).
+    pub fn audit_entries(&self) -> Result<Vec<PairingAuditEntry>, PairingError> {
+        self.with_locked_state(false, None, |state| {
+            (
+                Ok(state
+                    .audit
+                    .iter()
+                    .map(|event| PairingAuditEntry {
+                        ts_unix_secs: event.ts_unix_secs,
+                        event: event.event.clone(),
+                        pairing_id: event.pairing_id.clone(),
+                    })
+                    .collect()),
+                false,
+            )
+        })
+    }
+
+    /// Expire pairing audit entries older than the retention window
+    /// (#201). Returns how many were removed; when anything expired, one
+    /// `retention_purge` marker for the local user is recorded. Pairings
+    /// and their credentials/scopes are never touched.
+    pub fn purge_audit_expired(
+        &self,
+        now: u64,
+        retention_secs: u64,
+    ) -> Result<usize, PairingError> {
+        let cutoff = now.saturating_sub(retention_secs);
+        self.with_locked_state(true, None, |state| {
+            let before = state.audit.len();
+            state.audit.retain(|event| event.ts_unix_secs >= cutoff);
+            let removed = before - state.audit.len();
+            if removed > 0 {
+                Self::record(state, now, "retention_purge", "local-user");
+            }
+            (Ok(removed), removed > 0)
+        })
+    }
+
+    /// Clear the whole local pairing audit history (explicit user
+    /// action, #201). Returns how many entries were removed; one
+    /// `audit_history_cleared` marker remains. Retained (unpersisted)
+    /// denial events are dropped with the history they belonged to, so
+    /// a later flush cannot resurrect cleared entries.
+    pub fn clear_audit_history(&self, now: u64) -> Result<usize, PairingError> {
+        let cleared = self.with_locked_state(true, None, |state| {
+            let cleared = state.audit.len();
+            state.audit.clear();
+            Self::record(state, now, "audit_history_cleared", "local-user");
+            (Ok(cleared), true)
+        })?;
+        *self
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = RetainedDenialState::default();
+        Ok(cleared)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::PairingStore;
+
+    /// #201: pairing audit history expires by the retention window and
+    /// clears on explicit user action; pairings themselves are untouched.
+    #[test]
+    fn pairing_audit_purge_and_clear_follow_retention() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = PairingStore::with_path(dir.path().join("daemon-state.json"));
+        let (_summary, _code) = store.create("Host", || 1_000).expect("create pairing");
+        assert_eq!(
+            store.purge_audit_expired(1_000 + 31 * 86_400, 30 * 86_400),
+            Ok(1),
+            "the creation entry expires"
+        );
+        let entries = store.audit_entries().expect("entries");
+        assert!(
+            entries.iter().any(|e| e.event == "retention_purge"),
+            "purge is audited: {entries:?}"
+        );
+        assert_eq!(store.list(2_000).expect("pairings").len(), 1);
+        let cleared = store.clear_audit_history(3_000).expect("clear");
+        assert!(cleared >= 1, "marker + any survivors cleared: {cleared}");
+        let entries = store.audit_entries().expect("entries after clear");
+        assert_eq!(
+            entries.len(),
+            1,
+            "only the clear marker remains: {entries:?}"
+        );
+        assert_eq!(entries[0].event, "audit_history_cleared");
+        assert_eq!(entries[0].pairing_id, "local-user");
+        assert_eq!(store.list(4_000).expect("pairings").len(), 1);
+    }
+}

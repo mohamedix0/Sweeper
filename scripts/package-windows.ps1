@@ -217,139 +217,213 @@ function Verify-Sha256Sums {
     }
 }
 
-$repoRoot = Resolve-RepoRoot
-if ([string]::IsNullOrWhiteSpace($OutputDir)) {
-    $OutputDir = Join-Path $repoRoot "target\release-artifacts\windows"
-}
-
-if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
-    $env:CARGO_TARGET_DIR = Join-Path $repoRoot "target"
-}
-$env:CARGO_TARGET_DIR = [System.IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
-
-$manifestPath = Join-Path $repoRoot "app\Cargo.toml"
-$frontendDir = Join-Path $repoRoot "app\frontend"
-$desktopDir = Join-Path $repoRoot "app\bridge\sweeper-desktop"
-$tauri = Get-TauriConf -RepoRoot $repoRoot
-$productName = [string]$tauri.Data.productName
-$version = [string]$tauri.Data.version
-if ([string]::IsNullOrWhiteSpace($productName) -or [string]::IsNullOrWhiteSpace($version)) {
-    throw "Missing productName or version in $($tauri.Path)"
-}
-
-Write-Step "Repository root: $repoRoot"
-Write-Step "CARGO_TARGET_DIR: $env:CARGO_TARGET_DIR"
-Write-Step "Output directory: $OutputDir"
-
-if (-not $SkipFrontendInstall) {
-    Write-Step "Building frontend (pnpm install --frozen-lockfile && pnpm run build)"
-    Push-Location $repoRoot
-    try {
-        Invoke-Checked -FilePath "pnpm" -Arguments @("--dir", $frontendDir, "install", "--frozen-lockfile") -ErrorMessage "pnpm install failed"
-        Invoke-Checked -FilePath "pnpm" -Arguments @("--dir", $frontendDir, "run", "build") -ErrorMessage "pnpm build failed"
-    } finally {
-        Pop-Location
+function Resolve-OutputDirectory {
+    param([string]$RequestedOutputDir, [string]$RepoRoot)
+    if ([string]::IsNullOrWhiteSpace($RequestedOutputDir)) {
+        return (Join-Path $RepoRoot "target\release-artifacts\windows")
     }
-} else {
-    Write-Step "Skipping frontend install/build steps (-SkipFrontendInstall)"
-    $distIndex = Join-Path $frontendDir "dist\index.html"
-    if (-not (Test-Path -LiteralPath $distIndex)) {
-        throw "Frontend dist is missing ($distIndex). Run without -SkipFrontendInstall or build frontend first."
+    return $RequestedOutputDir
+}
+
+function Initialize-CargoTargetDir {
+    param([string]$RepoRoot)
+    if ([string]::IsNullOrWhiteSpace($env:CARGO_TARGET_DIR)) {
+        $env:CARGO_TARGET_DIR = Join-Path $RepoRoot "target"
+    }
+    $env:CARGO_TARGET_DIR = [System.IO.Path]::GetFullPath($env:CARGO_TARGET_DIR)
+}
+
+function Get-ProductInfo {
+    param($Tauri)
+    $productName = [string]$Tauri.Data.productName
+    $version = [string]$Tauri.Data.version
+    if ([string]::IsNullOrWhiteSpace($productName) -or [string]::IsNullOrWhiteSpace($version)) {
+        throw "Missing productName or version in $($Tauri.Path)"
+    }
+    return [pscustomobject]@{ ProductName = $productName; Version = $version }
+}
+
+function Invoke-FrontendStage {
+    param(
+        [switch]$SkipFrontendInstall,
+        [string]$RepoRoot,
+        [string]$FrontendDir
+    )
+    if (-not $SkipFrontendInstall) {
+        Write-Step "Building frontend (pnpm install --frozen-lockfile && pnpm run build)"
+        Push-Location $RepoRoot
+        try {
+            Invoke-Checked -FilePath "pnpm" -Arguments @("--dir", $FrontendDir, "install", "--frozen-lockfile") -ErrorMessage "pnpm install failed"
+            Invoke-Checked -FilePath "pnpm" -Arguments @("--dir", $FrontendDir, "run", "build") -ErrorMessage "pnpm build failed"
+        } finally {
+            Pop-Location
+        }
+    } else {
+        Write-Step "Skipping frontend install/build steps (-SkipFrontendInstall)"
+        $distIndex = Join-Path $FrontendDir "dist\index.html"
+        if (-not (Test-Path -LiteralPath $distIndex)) {
+            throw "Frontend dist is missing ($distIndex). Run without -SkipFrontendInstall or build frontend first."
+        }
     }
 }
 
-Write-Step "Building standalone desktop release binary (--locked)"
-Invoke-Checked -FilePath "cargo" -Arguments @("build", "--manifest-path", $manifestPath, "--package", "sweeper-desktop", "--release", "--locked") -ErrorMessage "cargo build (sweeper-desktop release) failed"
-
-Write-Step "Building daemon + stdio-bridge sidecar release binaries (--locked)"
-Invoke-Checked -FilePath "cargo" -Arguments @("build", "--manifest-path", $manifestPath, "--package", "sweeper-desktop", "--bin", "sweeper-daemon", "--bin", "sweeper-stdio-bridge", "--release", "--locked") -ErrorMessage "cargo build (daemon sidecars release) failed"
-Stage-SidecarBinaries -DesktopDir $desktopDir -ReleaseDir (Join-Path $env:CARGO_TARGET_DIR "release")
-
-$tauriCmd = $null
-$nsisPath = Get-MakensisPath
-if (-not $StandaloneOnly) {
-    $tauriCmd = Get-CargoTauriCommand
-    if (-not $tauriCmd) {
-        throw "Tauri CLI is required for default packaging mode (NSIS installer) but was not found. Install @tauri-apps/cli/cargo-tauri or run with -StandaloneOnly for standalone-only packaging."
+function Invoke-NsisBundleStage {
+    param(
+        [switch]$StandaloneOnly,
+        [string]$DesktopDir
+    )
+    $tauriCmd = $null
+    $nsisPath = Get-MakensisPath
+    if (-not $StandaloneOnly) {
+        $tauriCmd = Get-CargoTauriCommand
+        if (-not $tauriCmd) {
+            throw "Tauri CLI is required for default packaging mode (NSIS installer) but was not found. Install @tauri-apps/cli/cargo-tauri or run with -StandaloneOnly for standalone-only packaging."
+        }
+        if (-not $nsisPath) {
+            throw "NSIS (makensis.exe) is required for default packaging mode but was not found on PATH or in standard install locations. Install NSIS or run with -StandaloneOnly."
+        }
+        Write-Step "Building NSIS bundle via Tauri CLI (--bundles nsis, --no-sign, --ci, --locked) from sweeper-desktop directory"
+        # Tauri v2 CLI discovers tauri.conf.json/Cargo.toml from cwd; --manifest-path/--config are not accepted for `tauri build`.
+        Push-Location $DesktopDir
+        try {
+            $tauriArgs = @()
+            $tauriArgs += $tauriCmd.PrefixArgs
+            $tauriArgs += @("build", "--bundles", "nsis", "--no-sign", "--ci", "--", "--locked")
+            Invoke-Checked -FilePath $tauriCmd.FilePath -Arguments $tauriArgs -ErrorMessage "Tauri NSIS bundle build failed"
+        } finally {
+            Pop-Location
+        }
+    } else {
+        Write-Step "Standalone-only mode requested (-StandaloneOnly): skipping NSIS bundle generation"
+        if (-not $tauriCmd) { Write-Host "Tauri CLI: not detected (not required in -StandaloneOnly mode)." }
+        if (-not $nsisPath) { Write-Host "NSIS (makensis): not detected (not required in -StandaloneOnly mode)." }
     }
-    if (-not $nsisPath) {
-        throw "NSIS (makensis.exe) is required for default packaging mode but was not found on PATH or in standard install locations. Install NSIS or run with -StandaloneOnly."
-    }
-    Write-Step "Building NSIS bundle via Tauri CLI (--bundles nsis, --no-sign, --ci, --locked) from sweeper-desktop directory"
-    # Tauri v2 CLI discovers tauri.conf.json/Cargo.toml from cwd; --manifest-path/--config are not accepted for `tauri build`.
-    Push-Location $desktopDir
-    try {
-        $tauriArgs = @()
-        $tauriArgs += $tauriCmd.PrefixArgs
-        $tauriArgs += @("build", "--bundles", "nsis", "--no-sign", "--ci", "--", "--locked")
-        Invoke-Checked -FilePath $tauriCmd.FilePath -Arguments $tauriArgs -ErrorMessage "Tauri NSIS bundle build failed"
-    } finally {
-        Pop-Location
-    }
-} else {
-    Write-Step "Standalone-only mode requested (-StandaloneOnly): skipping NSIS bundle generation"
-    if (-not $tauriCmd) { Write-Host "Tauri CLI: not detected (not required in -StandaloneOnly mode)." }
-    if (-not $nsisPath) { Write-Host "NSIS (makensis): not detected (not required in -StandaloneOnly mode)." }
 }
 
-if (Test-Path -LiteralPath $OutputDir) {
-    Write-Step "Cleaning output directory: $OutputDir"
-    Remove-Item -LiteralPath $OutputDir -Recurse -Force
-}
-New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
-
-$releaseDir = Join-Path $env:CARGO_TARGET_DIR "release"
-$bundleNsisDir = Join-Path $env:CARGO_TARGET_DIR "release\bundle\nsis"
-$standaloneSrc = Join-Path $releaseDir "sweeper-desktop.exe"
-if (-not (Test-Path -LiteralPath $standaloneSrc)) {
-    throw "Standalone executable not found after build: $standaloneSrc"
-}
-$standaloneName = "$productName-$version-windows-x64-standalone.exe"
-$copiedStandalone = Copy-IfExists -Source $standaloneSrc -DestinationDir $OutputDir -DestinationName $standaloneName
-if (-not $copiedStandalone) { throw "Failed to copy standalone executable to output directory." }
-Write-Host "Standalone artifact: $copiedStandalone"
-
-# Daemon + stdio-bridge standalone artifacts (#201): the same binaries the
-# NSIS installer ships as sidecars and registers for per-user autostart.
-foreach ($sidecar in @(
-    @{ Src = (Join-Path $releaseDir "sweeper-daemon.exe"); Name = "$productName-$version-windows-x64-daemon.exe" },
-    @{ Src = (Join-Path $releaseDir "sweeper-stdio-bridge.exe"); Name = "$productName-$version-windows-x64-stdio-bridge.exe" }
-)) {
-    $copiedSidecar = Copy-IfExists -Source $sidecar.Src -DestinationDir $OutputDir -DestinationName $sidecar.Name
-    if (-not $copiedSidecar) { throw "Failed to copy sidecar artifact: $($sidecar.Src)" }
-    Write-Host "Sidecar artifact: $copiedSidecar"
-}
-
-if (-not $StandaloneOnly) {
-    if (-not (Test-Path -LiteralPath $bundleNsisDir)) {
-        throw "NSIS bundle output directory not found: $bundleNsisDir"
+function Reset-OutputDirectory {
+    param([string]$OutputDir)
+    if (Test-Path -LiteralPath $OutputDir) {
+        Write-Step "Cleaning output directory: $OutputDir"
+        Remove-Item -LiteralPath $OutputDir -Recurse -Force
     }
-    $nsisInstallers = @(Get-ChildItem -LiteralPath $bundleNsisDir -File -Filter *.exe | Sort-Object LastWriteTime -Descending)
-    if (-not $nsisInstallers -or $nsisInstallers.Count -eq 0) {
-        throw "No NSIS installer .exe produced in $bundleNsisDir"
-    }
-    $installerSrc = $nsisInstallers[0].FullName
-    $installerName = "$productName-$version-windows-x64-nsis-setup.exe"
-    $copiedInstaller = Copy-IfExists -Source $installerSrc -DestinationDir $OutputDir -DestinationName $installerName
-    if (-not $copiedInstaller) { throw "Failed to copy NSIS installer to output directory." }
-    Write-Host "NSIS installer artifact: $copiedInstaller"
+    New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 }
 
-$signing = Get-SigningConfig
-if ($signing.Enabled) {
-    Write-Step "Signing .exe artifacts with signtool and verifying signatures"
-    $exeArtifacts = @(Get-ChildItem -LiteralPath $OutputDir -File -Filter *.exe | Sort-Object Name)
-    foreach ($exe in $exeArtifacts) {
-        Write-Host "Signing: $($exe.FullName)"
-        Invoke-SignExe -ExePath $exe.FullName -Config $signing
+function Copy-StandaloneArtifacts {
+    param(
+        [string]$OutputDir,
+        [string]$ReleaseDir,
+        [string]$ProductName,
+        [string]$Version
+    )
+    $standaloneSrc = Join-Path $ReleaseDir "sweeper-desktop.exe"
+    if (-not (Test-Path -LiteralPath $standaloneSrc)) {
+        throw "Standalone executable not found after build: $standaloneSrc"
     }
-} else {
-    Write-Host $signing.Reason
+    $standaloneName = "$ProductName-$Version-windows-x64-standalone.exe"
+    $copiedStandalone = Copy-IfExists -Source $standaloneSrc -DestinationDir $OutputDir -DestinationName $standaloneName
+    if (-not $copiedStandalone) { throw "Failed to copy standalone executable to output directory." }
+    Write-Host "Standalone artifact: $copiedStandalone"
+
+    # Daemon + stdio-bridge standalone artifacts (#201): the same binaries the
+    # NSIS installer ships as sidecars and registers for per-user autostart.
+    foreach ($sidecar in @(
+        @{ Src = (Join-Path $ReleaseDir "sweeper-daemon.exe"); Name = "$ProductName-$Version-windows-x64-daemon.exe" },
+        @{ Src = (Join-Path $ReleaseDir "sweeper-stdio-bridge.exe"); Name = "$ProductName-$Version-windows-x64-stdio-bridge.exe" }
+    )) {
+        $copiedSidecar = Copy-IfExists -Source $sidecar.Src -DestinationDir $OutputDir -DestinationName $sidecar.Name
+        if (-not $copiedSidecar) { throw "Failed to copy sidecar artifact: $($sidecar.Src)" }
+        Write-Host "Sidecar artifact: $copiedSidecar"
+    }
 }
 
-Write-Step "Generating SHA256SUMS.txt (sorted, LF, UTF-8 without BOM) and verifying"
-$shaPath = Write-Sha256Sums -Directory $OutputDir
-Verify-Sha256Sums -Directory $OutputDir -ShaPath $shaPath
-Write-Host "SHA256SUMS.txt: $shaPath"
-Write-Host "Packaging completed successfully. Artifacts in: $OutputDir"
-exit 0
+function Invoke-InstallerArtifactStage {
+    param(
+        [switch]$StandaloneOnly,
+        [string]$BundleNsisDir,
+        [string]$OutputDir,
+        [string]$ProductName,
+        [string]$Version
+    )
+    if (-not $StandaloneOnly) {
+        if (-not (Test-Path -LiteralPath $BundleNsisDir)) {
+            throw "NSIS bundle output directory not found: $BundleNsisDir"
+        }
+        $nsisInstallers = @(Get-ChildItem -LiteralPath $BundleNsisDir -File -Filter *.exe | Sort-Object LastWriteTime -Descending)
+        if (-not $nsisInstallers -or $nsisInstallers.Count -eq 0) {
+            throw "No NSIS installer .exe produced in $BundleNsisDir"
+        }
+        $installerSrc = $nsisInstallers[0].FullName
+        $installerName = "$ProductName-$Version-windows-x64-nsis-setup.exe"
+        $copiedInstaller = Copy-IfExists -Source $installerSrc -DestinationDir $OutputDir -DestinationName $installerName
+        if (-not $copiedInstaller) { throw "Failed to copy NSIS installer to output directory." }
+        Write-Host "NSIS installer artifact: $copiedInstaller"
+    }
+}
+
+function Invoke-ArtifactSigning {
+    param([string]$OutputDir)
+    $signing = Get-SigningConfig
+    if ($signing.Enabled) {
+        Write-Step "Signing .exe artifacts with signtool and verifying signatures"
+        $exeArtifacts = @(Get-ChildItem -LiteralPath $OutputDir -File -Filter *.exe | Sort-Object Name)
+        foreach ($exe in $exeArtifacts) {
+            Write-Host "Signing: $($exe.FullName)"
+            Invoke-SignExe -ExePath $exe.FullName -Config $signing
+        }
+    } else {
+        Write-Host $signing.Reason
+    }
+}
+
+function Invoke-PackagingMain {
+    param(
+        [string]$RequestedOutputDir,
+        [switch]$SkipFrontendInstall,
+        [switch]$StandaloneOnly
+    )
+    $repoRoot = Resolve-RepoRoot
+    $outputDir = Resolve-OutputDirectory -RequestedOutputDir $RequestedOutputDir -RepoRoot $repoRoot
+    Initialize-CargoTargetDir -RepoRoot $repoRoot
+
+    $manifestPath = Join-Path $repoRoot "app\Cargo.toml"
+    $frontendDir = Join-Path $repoRoot "app\frontend"
+    $desktopDir = Join-Path $repoRoot "app\bridge\sweeper-desktop"
+    $tauri = Get-TauriConf -RepoRoot $repoRoot
+    $product = Get-ProductInfo -Tauri $tauri
+    $productName = $product.ProductName
+    $version = $product.Version
+
+    Write-Step "Repository root: $repoRoot"
+    Write-Step "CARGO_TARGET_DIR: $env:CARGO_TARGET_DIR"
+    Write-Step "Output directory: $outputDir"
+
+    Invoke-FrontendStage -SkipFrontendInstall:$SkipFrontendInstall -RepoRoot $repoRoot -FrontendDir $frontendDir
+
+    Write-Step "Building standalone desktop release binary (--locked)"
+    Invoke-Checked -FilePath "cargo" -Arguments @("build", "--manifest-path", $manifestPath, "--package", "sweeper-desktop", "--release", "--locked") -ErrorMessage "cargo build (sweeper-desktop release) failed"
+
+    Write-Step "Building daemon + stdio-bridge sidecar release binaries (--locked)"
+    Invoke-Checked -FilePath "cargo" -Arguments @("build", "--manifest-path", $manifestPath, "--package", "sweeper-desktop", "--bin", "sweeper-daemon", "--bin", "sweeper-stdio-bridge", "--release", "--locked") -ErrorMessage "cargo build (daemon sidecars release) failed"
+    Stage-SidecarBinaries -DesktopDir $desktopDir -ReleaseDir (Join-Path $env:CARGO_TARGET_DIR "release")
+
+    Invoke-NsisBundleStage -StandaloneOnly:$StandaloneOnly -DesktopDir $desktopDir
+
+    Reset-OutputDirectory -OutputDir $outputDir
+
+    $releaseDir = Join-Path $env:CARGO_TARGET_DIR "release"
+    $bundleNsisDir = Join-Path $env:CARGO_TARGET_DIR "release\bundle\nsis"
+    Copy-StandaloneArtifacts -OutputDir $outputDir -ReleaseDir $releaseDir -ProductName $productName -Version $version
+    Invoke-InstallerArtifactStage -StandaloneOnly:$StandaloneOnly -BundleNsisDir $bundleNsisDir -OutputDir $outputDir -ProductName $productName -Version $version
+
+    Invoke-ArtifactSigning -OutputDir $outputDir
+
+    Write-Step "Generating SHA256SUMS.txt (sorted, LF, UTF-8 without BOM) and verifying"
+    $shaPath = Write-Sha256Sums -Directory $outputDir
+    Verify-Sha256Sums -Directory $outputDir -ShaPath $shaPath
+    Write-Host "SHA256SUMS.txt: $shaPath"
+    Write-Host "Packaging completed successfully. Artifacts in: $outputDir"
+    exit 0
+}
+
+Invoke-PackagingMain -RequestedOutputDir $OutputDir -SkipFrontendInstall:$SkipFrontendInstall -StandaloneOnly:$StandaloneOnly

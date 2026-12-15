@@ -20,13 +20,18 @@ fn main() {
         return;
     }
 
+    build_with_stub_config(&manifest_dir);
+}
+
+/// Build against a generated stub Tauri config so clean checkouts without
+/// `frontend/dist` can compile.
+fn build_with_stub_config(manifest_dir: &Path) {
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"));
     let stub_root = out_dir.join("stub-tauri");
     let stub_dist = stub_root.join("frontend-dist");
     let stub_capabilities = stub_root.join("capabilities");
     let stub_isolation = stub_root.join("isolation");
-    std::fs::create_dir_all(&stub_dist).expect("create stub frontend dist");
-    std::fs::create_dir_all(&stub_root).expect("create stub tauri root");
+    create_stub_directories(&stub_root, &stub_dist);
     copy_dir_all(&manifest_dir.join("capabilities"), &stub_capabilities)
         .expect("copy capabilities for stub tauri config");
     copy_dir_all(&manifest_dir.join("isolation"), &stub_isolation)
@@ -37,10 +42,42 @@ fn main() {
     )
     .expect("write stub index.html");
 
+    let stub_config_path = write_stub_tauri_config(&stub_root, &stub_dist, &stub_isolation);
+    write_stub_tauri_context(&out_dir, &stub_config_path);
+
+    // Point tauri-build at the stub config so clean checkouts without frontend/dist can compile.
+    // `TAURI_CONFIG` is interpreted as a JSON config override string by Tauri.
+    // SAFETY: build scripts are single-process for this crate; this env var is process-local.
+    let stub_config_json =
+        std::fs::read_to_string(&stub_config_path).expect("read stub tauri config");
+    std::env::set_var("TAURI_CONFIG", stub_config_json);
+    tauri_build::build();
+}
+
+fn create_stub_directories(stub_root: &Path, stub_dist: &Path) {
+    std::fs::create_dir_all(stub_dist).expect("create stub frontend dist");
+    std::fs::create_dir_all(stub_root).expect("create stub tauri root");
+}
+
+fn write_stub_tauri_config(stub_root: &Path, stub_dist: &Path, stub_isolation: &Path) -> PathBuf {
     let stub_config_path = stub_root.join("tauri.conf.json");
-    let stub_dist_json = json_path(&stub_dist);
-    let isolation_dir_json = json_path(&stub_isolation);
-    let stub_config = format!(
+    let stub_config = stub_tauri_config(&json_path(stub_dist), &json_path(stub_isolation));
+    std::fs::write(&stub_config_path, stub_config).expect("write stub tauri config");
+    stub_config_path
+}
+
+fn write_stub_tauri_context(out_dir: &Path, stub_config_path: &Path) {
+    let context_rs_path = out_dir.join("tauri_context.rs");
+    let stub_config_rs = json_path(stub_config_path);
+    std::fs::write(
+        &context_rs_path,
+        format!("tauri::generate_context!(\"{stub_config_rs}\")\n"),
+    )
+    .expect("write stub tauri context include");
+}
+
+fn stub_tauri_config(stub_dist_json: &str, isolation_dir_json: &str) -> String {
+    format!(
         r#"{{
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Sweeper",
@@ -81,24 +118,7 @@ fn main() {
     "active": false
   }}
 }}"#
-    );
-    std::fs::write(&stub_config_path, stub_config).expect("write stub tauri config");
-
-    let context_rs_path = out_dir.join("tauri_context.rs");
-    let stub_config_rs = json_path(&stub_config_path);
-    std::fs::write(
-        &context_rs_path,
-        format!("tauri::generate_context!(\"{stub_config_rs}\")\n"),
     )
-    .expect("write stub tauri context include");
-
-    // Point tauri-build at the stub config so clean checkouts without frontend/dist can compile.
-    // `TAURI_CONFIG` is interpreted as a JSON config override string by Tauri.
-    // SAFETY: build scripts are single-process for this crate; this env var is process-local.
-    let stub_config_json =
-        std::fs::read_to_string(&stub_config_path).expect("read stub tauri config");
-    std::env::set_var("TAURI_CONFIG", stub_config_json);
-    tauri_build::build();
 }
 
 /// `externalBin` sidecars (#201) must exist before `tauri_build`

@@ -124,12 +124,13 @@ function Assert-WinfsGatedFunction([string]$winfsLib, [string]$fnName, [string]$
 
 function Invoke-CheckWinfsBounds {
   $winfsLib = Join-Path $repoRoot 'app\backend\sweeper-winfs\src\lib.rs'
-  Assert-SelectStringCount $winfsLib '\bDeleteFileW\b' 5 "Expected exactly 5 DeleteFileW occurrences in app/backend/sweeper-winfs/src/lib.rs (import, call + context string in each of retire_sweeper_log_file and retire_sweeper_job_items_file)."
-  Assert-SelectStringCount $winfsLib 'unsafe\s*\{\s*DeleteFileW\(' 2 "Expected exactly 2 raw DeleteFileW API call sites in app/backend/sweeper-winfs/src/lib.rs."
-  Assert-SelectStringCount $winfsLib 'pub fn retire_sweeper_log_file' 1 "Expected retire_sweeper_log_file to exist in app/backend/sweeper-winfs/src/lib.rs."
-  Assert-SelectStringCount $winfsLib 'DeleteFileW\(retire_sweeper_log_file\)' 1 "Expected DeleteFileW usage to be scoped to retire_sweeper_log_file context."
-  Assert-SelectStringCount $winfsLib 'pub fn retire_sweeper_job_items_file' 1 "Expected retire_sweeper_job_items_file to exist in app/backend/sweeper-winfs/src/lib.rs."
-  Assert-SelectStringCount $winfsLib 'DeleteFileW\(retire_sweeper_job_items_file\)' 1 "Expected DeleteFileW usage to be scoped to retire_sweeper_job_items_file context."
+  $winfsRetire = Join-Path $repoRoot 'app\backend\sweeper-winfs\src\retire.rs'
+  Assert-SelectStringCount $winfsRetire '\bDeleteFileW\b' 5 "Expected exactly 5 DeleteFileW occurrences in app/backend/sweeper-winfs/src/retire.rs (import, call + context string in each of retire_sweeper_log_file and retire_sweeper_job_items_file)."
+  Assert-SelectStringCount $winfsRetire 'unsafe\s*\{\s*DeleteFileW\(' 2 "Expected exactly 2 raw DeleteFileW API call sites in app/backend/sweeper-winfs/src/retire.rs."
+  Assert-SelectStringCount $winfsRetire 'pub fn retire_sweeper_log_file' 1 "Expected retire_sweeper_log_file to exist in app/backend/sweeper-winfs/src/retire.rs."
+  Assert-SelectStringCount $winfsRetire 'DeleteFileW\(retire_sweeper_log_file\)' 1 "Expected DeleteFileW usage to be scoped to retire_sweeper_log_file context."
+  Assert-SelectStringCount $winfsRetire 'pub fn retire_sweeper_job_items_file' 1 "Expected retire_sweeper_job_items_file to exist in app/backend/sweeper-winfs/src/retire.rs."
+  Assert-SelectStringCount $winfsRetire 'DeleteFileW\(retire_sweeper_job_items_file\)' 1 "Expected DeleteFileW usage to be scoped to retire_sweeper_job_items_file context."
   Assert-WinfsGatedFunction $winfsLib 'create_directory_junction' "create_directory_junction must be gated with #[cfg(any(test, feature = `"test-support`"))]."
   Assert-WinfsGatedFunction $winfsLib 'set_last_write_time' "set_last_write_time must be gated with #[cfg(any(test, feature = `"test-support`"))]."
   Assert-SelectStringCount $winfsLib '\bRemoveDirectoryW\b' 3 "Expected exactly 3 RemoveDirectoryW occurrences in app/backend/sweeper-winfs/src/lib.rs (gated import + 2 call sites in gated helper)."
