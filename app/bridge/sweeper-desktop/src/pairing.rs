@@ -368,23 +368,28 @@ struct RetainedDenial {
 const MAX_RETAINED_DENIALS: usize = 1024;
 
 /// Queued retained denials, the attempt ids a flush currently owns,
-/// and a bounded FIFO of tombstones for ids a flush already
-/// persisted. All live under the one `retained_denials` lock so
-/// claiming a batch (queue → in-flight), completing one (in-flight →
-/// tombstone), and every retention check are atomic: an attempt
-/// stays discoverable — queued, owned, or completed — until its
-/// flush persists or re-queues it, so the original caller's late
-/// retain-if-absent can never queue a second copy, whether it
-/// arrives while the flush owns the attempt or after the flush
-/// released it. Tombstone eviction is oldest-first: once more than
-/// `MAX_RETAINED_DENIALS` newer attempts complete, a late retain for
-/// an evicted id could queue a duplicate (fail-safe: a duplicate
-/// audit event only, never a loss or a wrongful allow).
+/// a bounded FIFO of tombstones for ids a flush already persisted,
+/// and whether a flush is active. All live under the one
+/// `retained_denials` lock so claiming a batch (queue → in-flight),
+/// completing one (in-flight → tombstone), and every retention check
+/// are atomic: an attempt stays discoverable — queued, owned, or
+/// completed — until its flush persists or re-queues it, so the
+/// original caller's late retain-if-absent can never queue a second
+/// copy, whether it arrives while the flush owns the attempt or
+/// after the flush released it. `flush_in_progress` is only a flag
+/// read/set under this lock during the brief claim/release (never
+/// held across file I/O), so a concurrent flush sees it and returns
+/// without waiting for the active flush's I/O. Tombstone eviction
+/// is oldest-first: once more than `MAX_RETAINED_DENIALS` newer
+/// attempts complete, a late retain for an evicted id could queue a
+/// duplicate (fail-safe: a duplicate audit event only, never a
+/// loss or a wrongful allow).
 #[derive(Debug, Default)]
 struct RetainedDenialState {
     queued: Vec<RetainedDenial>,
     in_flight: HashSet<u64>,
     completed: VecDeque<u64>,
+    flush_in_progress: bool,
 }
 
 impl RetainedDenialState {
@@ -624,16 +629,25 @@ impl PairingStore {
         Self::push_queued(&mut retained, denial.clone());
     }
 
-    /// Release flush ownership of `batch` and re-queue whatever is not
-    /// already queued (bounded overflow applies). Used when a flush
-    /// stops early (failure or deadline): its in-flight copies are the
-    /// only ones, because retention skipped owned attempts, so this
-    /// restores exactly one queued copy per attempt.
+    /// Release flush ownership of the unpersisted suffix `batch` and
+    /// re-queue it AHEAD of denials queued while the flush was active,
+    /// preserving relative capture order among both groups. Used when
+    /// a flush stops early (failure or deadline): its in-flight copies
+    /// are the only ones, because retention skipped owned attempts,
+    /// so this restores exactly one queued copy per attempt.
+    /// Overflow: if suffix + queue exceeds `MAX_RETAINED_DENIALS`,
+    /// keep the oldest entries overall — the suffix first, then the
+    /// earliest queued — and drop the newest tail. The suffix
+    /// predates every queued entry, so tail eviction here (unlike
+    /// `push_queued`'s oldest-first eviction for fresh arrivals)
+    /// never silently drops an older retained denial in favour of a
+    /// newer tail arrival.
     fn requeue_in_flight_denials(&self, batch: &[RetainedDenial]) {
         let mut retained = self
             .retained_denials
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        let mut suffix: Vec<RetainedDenial> = Vec::new();
         for denial in batch {
             retained.in_flight.remove(&denial.attempt_id);
             if retained.completed.contains(&denial.attempt_id)
@@ -644,8 +658,11 @@ impl PairingStore {
             {
                 continue;
             }
-            Self::push_queued(&mut retained, denial.clone());
+            suffix.push(denial.clone());
         }
+        suffix.extend(std::mem::take(&mut retained.queued));
+        suffix.truncate(MAX_RETAINED_DENIALS);
+        retained.queued = suffix;
     }
 
     /// Move one persisted attempt from in-flight ownership into the
@@ -671,31 +688,48 @@ impl PairingStore {
         retained.completed.push_back(attempt_id);
     }
 
-    /// Retry every retained denial event in capture order, bounded by
-    /// the caller's deadline; returns how many were persisted. The
-    /// first failure (or deadline expiry) stops the flush and retains
-    /// the remainder for the next attempt.
-    pub(crate) fn flush_retained_denials(&self, lock_deadline: Option<Instant>) -> usize {
-        if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            return 0;
+    /// Claim the whole queue for one flush, marking it active.
+    /// Returns `None` immediately (without waiting for the active
+    /// flush's file I/O) when a flush is already in progress, so a
+    /// later flush can never persist a newer denial ahead of the
+    /// batch this flush owns. The retained-denials lock is released
+    /// before any I/O; only the `flush_in_progress` flag persists,
+    /// and the caller must clear it via
+    /// [`Self::finish_flush_claim`] on every exit.
+    fn claim_flush_batch(&self) -> Option<Vec<RetainedDenial>> {
+        let mut retained = self
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if retained.flush_in_progress {
+            return None;
         }
-        // Claim the whole queue under the retained-denials lock: this
-        // flush becomes the sole owner of these attempts (recorded in
-        // `in_flight`) until it persists or re-queues each one, so a
-        // concurrent flush can only claim attempts queued after this
-        // claim, and a late retain-if-absent for an owned attempt is
-        // skipped instead of queueing a duplicate copy.
-        let queued: Vec<RetainedDenial> = {
-            let mut retained = self
-                .retained_denials
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            let batch = std::mem::take(&mut retained.queued);
-            for denial in &batch {
-                retained.in_flight.insert(denial.attempt_id);
-            }
-            batch
-        };
+        retained.flush_in_progress = true;
+        let batch = std::mem::take(&mut retained.queued);
+        for denial in &batch {
+            retained.in_flight.insert(denial.attempt_id);
+        }
+        Some(batch)
+    }
+
+    /// Clear the active-flush flag set by [`Self::claim_flush_batch`].
+    fn finish_flush_claim(&self) {
+        self.retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_in_progress = false;
+    }
+
+    /// Persist `queued` in capture order, stopping at the first
+    /// failure or deadline expiry and re-queueing the unpersisted
+    /// suffix ahead of newly queued denials. Returns how many were
+    /// persisted. The failed transaction's retention skipped each
+    /// owned attempt, so re-queueing restores exactly one copy each.
+    fn flush_claimed_batch(
+        &self,
+        queued: &[RetainedDenial],
+        lock_deadline: Option<Instant>,
+    ) -> usize {
         let mut flushed = 0;
         for (index, denial) in queued.iter().enumerate() {
             if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
@@ -716,14 +750,32 @@ impl PairingStore {
                     flushed += 1;
                 }
                 Err(_) => {
-                    // The failed transaction's retention skipped this
-                    // owned attempt, so re-queueing current + remainder
-                    // here restores exactly one copy of each.
                     self.requeue_in_flight_denials(&queued[index..]);
                     break;
                 }
             }
         }
+        flushed
+    }
+
+    /// Retry every retained denial event in capture order, bounded by
+    /// the caller's deadline; returns how many were persisted. The
+    /// first failure (or deadline expiry) stops the flush and retains
+    /// the remainder for the next attempt. Only one flush may claim
+    /// work at a time: a concurrent flush returns 0 immediately
+    /// without waiting for the active flush's file I/O, so persisted
+    /// order always matches capture order across flushes and
+    /// retries. The active flush's claim is cleared on every exit,
+    /// including failure and deadline expiry.
+    pub(crate) fn flush_retained_denials(&self, lock_deadline: Option<Instant>) -> usize {
+        if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return 0;
+        }
+        let Some(queued) = self.claim_flush_batch() else {
+            return 0;
+        };
+        let flushed = self.flush_claimed_batch(&queued, lock_deadline);
+        self.finish_flush_claim();
         flushed
     }
 
@@ -2808,6 +2860,38 @@ mod tests {
             });
     }
 
+    fn scope_denial_timestamps(fixture: &ConcurrentFlushFixture) -> Vec<u64> {
+        fixture
+            .store
+            .with_locked_state(false, None, |state| {
+                (
+                    Ok(state
+                        .audit
+                        .iter()
+                        .filter(|event| {
+                            event.pairing_id == fixture.pairing_id
+                                && event.event == "agent_roots_denied_scope"
+                        })
+                        .map(|event| event.ts_unix_secs)
+                        .collect()),
+                    false,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn queued_denial_timestamps(fixture: &ConcurrentFlushFixture) -> Vec<u64> {
+        fixture
+            .store
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queued
+            .iter()
+            .map(|denial| denial.now)
+            .collect()
+    }
+
     fn scope_denial_count(fixture: &ConcurrentFlushFixture) -> usize {
         fixture
             .store
@@ -3007,6 +3091,123 @@ mod tests {
             scope_denial_count(&fixture),
             1,
             "exactly one persisted audit event survives"
+        );
+    }
+
+    /// A flush blocked on the file lock owns A; B queued meanwhile must
+    /// not be persisted by a concurrent flush ahead of A: the concurrent
+    /// flush returns 0 immediately, and audit order stays A then B.
+    #[test]
+    fn concurrent_flush_cannot_persist_newer_denial_before_blocked_flush() {
+        let fixture = arrange_concurrent_flush();
+        let (flusher, holder, _denial) = start_blocked_flush(&fixture);
+        retain_expired_denial(&fixture, 1_300);
+        assert_eq!(
+            fixture.store.retained_denial_count(),
+            1,
+            "B queued behind owned A"
+        );
+        assert_eq!(
+            fixture.store.flush_retained_denials(None),
+            0,
+            "concurrent flush must not claim or persist B while A is owned"
+        );
+        drop(holder);
+        assert_eq!(flusher.join().expect("flusher thread joins"), 1);
+        assert_eq!(scope_denial_timestamps(&fixture), vec![1_200]);
+        assert_eq!(
+            fixture.store.flush_retained_denials(None),
+            1,
+            "B flushes next"
+        );
+        assert_eq!(
+            scope_denial_timestamps(&fixture),
+            vec![1_200, 1_300],
+            "capture order preserved across flushes"
+        );
+    }
+
+    /// A flush that stops before persisting its batch requeues the
+    /// unpersisted suffix ahead of denials queued while it was blocked,
+    /// so the retry persists the older denials first.
+    #[test]
+    fn failed_flush_requeues_suffix_ahead_of_newer_queued_denial() {
+        let fixture = arrange_concurrent_flush();
+        retain_expired_denial(&fixture, 1_200);
+        retain_expired_denial(&fixture, 1_201);
+        let denial = first_queued_denial(&fixture);
+        let holder = locked_holder_for(&fixture.state_path);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let flusher_store = std::sync::Arc::clone(&fixture.store);
+        let flusher =
+            std::thread::spawn(move || flusher_store.flush_retained_denials(Some(deadline)));
+        wait_until_flush_claims(&fixture, &denial);
+        retain_expired_denial(&fixture, 1_300);
+        assert_eq!(
+            flusher.join().expect("flusher thread joins"),
+            0,
+            "deadline-blocked flush persists nothing"
+        );
+        drop(holder);
+        assert_eq!(
+            queued_denial_timestamps(&fixture),
+            vec![1_200, 1_201, 1_300],
+            "unpersisted suffix requeued ahead of newer queued denial"
+        );
+        assert_eq!(fixture.store.flush_retained_denials(None), 3);
+        assert_eq!(
+            scope_denial_timestamps(&fixture),
+            vec![1_200, 1_201, 1_300],
+            "retry persists in capture order"
+        );
+    }
+
+    /// Requeue overflow keeps the oldest entries overall: the older
+    /// suffix first, then the earliest queued, dropping the newest
+    /// tail — never the older suffix in favour of newer arrivals.
+    #[test]
+    fn requeue_overflow_keeps_oldest_and_drops_newest_tail() {
+        let store = PairingStore::new_in_memory();
+        {
+            let mut retained = store
+                .retained_denials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for index in 0..MAX_RETAINED_DENIALS {
+                retained.queued.push(RetainedDenial {
+                    attempt_id: 100 + index as u64,
+                    pairing_id: "pairing-1".to_string(),
+                    event: "agent_roots_denied_scope".to_string(),
+                    now: 5_000 + index as u64,
+                });
+            }
+        }
+        let suffix = vec![
+            RetainedDenial {
+                attempt_id: 1,
+                pairing_id: "pairing-1".to_string(),
+                event: "agent_roots_denied_scope".to_string(),
+                now: 1_200,
+            },
+            RetainedDenial {
+                attempt_id: 2,
+                pairing_id: "pairing-1".to_string(),
+                event: "agent_roots_denied_scope".to_string(),
+                now: 1_201,
+            },
+        ];
+        store.requeue_in_flight_denials(&suffix);
+        let retained = store
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_eq!(retained.queued.len(), MAX_RETAINED_DENIALS);
+        assert_eq!(retained.queued[0].now, 1_200, "older suffix stays first");
+        assert_eq!(retained.queued[1].now, 1_201);
+        assert_eq!(
+            retained.queued.last().expect("non-empty queue").now,
+            5_000 + (MAX_RETAINED_DENIALS - 3) as u64,
+            "newest tail arrivals are dropped, earliest queued survive"
         );
     }
 
