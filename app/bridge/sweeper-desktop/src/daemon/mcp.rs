@@ -1,12 +1,16 @@
 //! MCP JSON-RPC surface of the daemon service: method dispatch for
-//! `initialize`, notifications, `ping`, `tools/list`, and the eight tool
+//! `initialize`, notifications, `ping`, `tools/list`, and the ten tool
 //! calls (`sweeper_status`, `sweeper_start_profile_scan`,
 //! `sweeper_get_scan_job`, `sweeper_get_scan_report`,
 //! `sweeper_cancel_scan_job`, `sweeper_submit_decisions`,
-//! `sweeper_execute_plan`, `sweeper_get_effective_permissions`) — the
-//! status operation plus the durable profile-scan job operations and the
-//! #194 decision/execution operations over the shared job store. There is
-//! intentionally no MCP write operation for the trust policy. Since
+//! `sweeper_execute_plan`, `sweeper_get_effective_permissions`,
+//! `sweeper_update_agent_roots`, `sweeper_get_schedule`) — the
+//! status operation plus the durable profile-scan job operations, the
+//! #194 decision/execution operations, and the #199 agent-settings
+//! operations over the shared stores. There is intentionally no MCP
+//! write operation for the trust policy: write attempts under the
+//! reserved attempt name are denied deterministically and audited.
+//! Since
 //! #200 every MCP request (initialize, ping, tools/list, notifications,
 //! and tool calls alike) is authenticated once at this seam via
 //! [`super::service::DaemonService::authenticate`]; client
@@ -23,15 +27,17 @@ use crate::clock::Clock;
 use crate::jobs::{job_json, JobError};
 use crate::pairing::AuthenticatedPrincipal;
 
+use super::agent_roots::{AgentRootUpdateRequest, AgentSettingsError};
 use super::service::{
     DaemonService, DecisionServiceError, ExecutePlanRequest, JobStartError, ScanReportPageRequest,
     SubmitDecisionsRequest,
 };
 use super::{
     supported_protocol_version, CANCEL_JOB_TOOL, EFFECTIVE_PERMISSIONS_TOOL, EXECUTE_PLAN_TOOL,
-    GET_JOB_TOOL, GET_REPORT_TOOL, KNOWN_TOOLS, START_SCAN_TOOL, STATUS_TOOL,
-    SUBMIT_DECISIONS_TOOL,
+    GET_JOB_TOOL, GET_REPORT_TOOL, GET_SCHEDULE_TOOL, KNOWN_TOOLS, START_SCAN_TOOL, STATUS_TOOL,
+    SUBMIT_DECISIONS_TOOL, TRUST_WRITE_ATTEMPT_TOOL, UPDATE_AGENT_ROOTS_TOOL,
 };
+use crate::pairing::AgentRootKind;
 
 struct StatusToolCall<'a> {
     request: &'a Value,
@@ -183,6 +189,19 @@ impl<C: Clock> DaemonService<C> {
             .pointer("/params/name")
             .and_then(Value::as_str)
             .unwrap_or("");
+        // A trust-policy write attempt is never a real tool (#199): it
+        // is intercepted before the known-tool guard so the attempt is
+        // denied deterministically AND audited, instead of vanishing
+        // into the generic unknown-tool arm. It is never listed.
+        if tool == TRUST_WRITE_ATTEMPT_TOOL {
+            let _ = self.deny_agent_trust_write(&call.principal, call.lock_deadline);
+            return error_response_body(
+                call.id.clone(),
+                403,
+                -32001,
+                "trust policy can only be modified by the local user",
+            );
+        }
         if !KNOWN_TOOLS.contains(&tool) {
             return jsonrpc_error(call.id, -32602, "unknown tool");
         }
@@ -195,6 +214,8 @@ impl<C: Clock> DaemonService<C> {
             SUBMIT_DECISIONS_TOOL => self.call_submit_decisions_tool(call),
             EXECUTE_PLAN_TOOL => self.call_execute_plan_tool(call),
             EFFECTIVE_PERMISSIONS_TOOL => self.call_permissions_tool(call),
+            UPDATE_AGENT_ROOTS_TOOL => self.call_update_roots_tool(call),
+            GET_SCHEDULE_TOOL => self.call_schedule_tool(call),
             // Unreachable behind the KNOWN_TOOLS guard above; fail closed
             // with an internal error rather than ever routing an unknown
             // tool name to the cancel handler.
@@ -304,6 +325,42 @@ impl<C: Clock> DaemonService<C> {
             Ok(principal) => match self.effective_permissions(principal) {
                 Ok(payload) => jsonrpc_ok(call.id, tool_result_for(call.protocol_version, payload)),
                 Err(_) => internal_error_body(call.id.clone()),
+            },
+            Err(error) => error,
+        }
+    }
+
+    /// `sweeper_update_agent_roots` (#199): replace the caller's own
+    /// active roots of one kind. Arguments are exactly `root_kind`
+    /// (`scan`/`worktree`) and `roots` (string array); anything else
+    /// is invalid outright. Scope, validation, envelope, persistence,
+    /// and audit live in the service operation; this handler only
+    /// parses and maps its fixed error categories.
+    fn call_update_roots_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
+        let principal = &call.principal;
+        let arguments = tool_arguments(call.request);
+        let Some(request) = root_update_argument(&arguments) else {
+            return jsonrpc_error(call.id, -32602, "invalid root update");
+        };
+        match self.update_agent_roots(principal, request, call.lock_deadline) {
+            Ok(payload) => jsonrpc_ok(call.id, tool_result_for(call.protocol_version, payload)),
+            Err(error) => agent_settings_error_response(call.id, error),
+        }
+    }
+
+    /// `sweeper_get_schedule` (#199): evaluate the caller's schedule
+    /// on query and report due-ness. Pull-only by construction —
+    /// there is no push/wake operation anywhere in this surface.
+    fn call_schedule_tool(&self, call: StatusToolCall<'_>) -> (u16, Value) {
+        let principal = &call.principal;
+        let arguments = tool_arguments(call.request);
+        if has_unsupported_keys(&arguments, &[]) {
+            return jsonrpc_error(call.id, -32602, "invalid schedule request");
+        }
+        match Self::require_scope(principal, "status", call.id) {
+            Ok(()) => match self.evaluate_agent_schedule(principal, call.lock_deadline) {
+                Ok(payload) => jsonrpc_ok(call.id, tool_result_for(call.protocol_version, payload)),
+                Err(error) => agent_settings_error_response(call.id, error),
             },
             Err(error) => error,
         }
@@ -496,7 +553,28 @@ fn tools_list_result() -> Value {
                 "description": "Read your effective scopes and trust-policy permissions. Read-only: the trust policy itself is user-only and can never be modified over MCP.",
                 "inputSchema": { "type": "object", "properties": {} },
             },
+            update_agent_roots_tool_listing(),
+            {
+                "name": GET_SCHEDULE_TOOL,
+                "description": "Evaluate your Sweeper schedule at query time and report whether it is due. Pull-only: nothing is pushed to disconnected hosts.",
+                "inputSchema": { "type": "object", "properties": {} },
+            },
         ]
+    })
+}
+
+fn update_agent_roots_tool_listing() -> Value {
+    json!({
+        "name": UPDATE_AGENT_ROOTS_TOOL,
+        "description": "Replace your active Sweeper roots of one kind (scan or worktree) with real directories you are authorized for. Roots are validated and must stay within the envelope the user consented; broader roots are denied.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "root_kind": { "type": "string", "enum": ["scan", "worktree"] },
+                "roots": { "type": "array", "items": { "type": "string" } },
+            },
+            "required": ["root_kind", "roots"],
+        },
     })
 }
 
@@ -713,6 +791,56 @@ fn execute_error_response(id: &Value, error: DecisionServiceError) -> (u16, Valu
     }
     decision_error_response(id, error)
 }
+
+/// Map an agent-settings service failure (#199) to its JSON-RPC
+/// shape. Messages are fixed categories: they never echo a proposed
+/// path back to the caller.
+fn agent_settings_error_response(id: &Value, error: AgentSettingsError) -> (u16, Value) {
+    match error {
+        AgentSettingsError::InsufficientScope => insufficient_scope_body(id.clone()),
+        AgentSettingsError::RootBroadeningDenied => error_response_body(
+            id.clone(),
+            403,
+            -32001,
+            "root update exceeds consented roots",
+        ),
+        AgentSettingsError::InvalidRoot => jsonrpc_error(id, -32602, "invalid root"),
+        AgentSettingsError::ProtectedRoot => jsonrpc_error(id, -32602, "root is a protected path"),
+        AgentSettingsError::LinkPointRoot => jsonrpc_error(id, -32602, "root is a link point"),
+        AgentSettingsError::TrustPolicyUserOnly
+        | AgentSettingsError::InvalidSchedule(_)
+        | AgentSettingsError::ValidationTimedOut
+        | AgentSettingsError::Internal => internal_error_body(id.clone()),
+    }
+}
+
+/// Parse the `sweeper_update_agent_roots` arguments: exactly
+/// `root_kind` (`scan`/`worktree`) and `roots` (an array of path
+/// strings, at most [`MAX_AGENT_ROOTS`] entries). Any other shape —
+/// extra keys, unknown kinds, non-string roots — is invalid; path
+/// validity itself is the service pipeline's job.
+fn root_update_argument(arguments: &Value) -> Option<AgentRootUpdateRequest> {
+    if has_unsupported_keys(arguments, &["root_kind", "roots"]) {
+        return None;
+    }
+    let kind = match arguments.get("root_kind")?.as_str()? {
+        "scan" => AgentRootKind::Scan,
+        "worktree" => AgentRootKind::Worktree,
+        _ => return None,
+    };
+    let entries = arguments.get("roots")?.as_array()?;
+    if entries.len() > MAX_AGENT_ROOTS {
+        return None;
+    }
+    let mut roots = Vec::with_capacity(entries.len());
+    for entry in entries {
+        roots.push(entry.as_str()?.to_string());
+    }
+    Some(AgentRootUpdateRequest { kind, roots })
+}
+
+/// Upper bound on roots in one agent root update (#199).
+const MAX_AGENT_ROOTS: usize = 64;
 
 /// Map a decision/execution service failure to its JSON-RPC shape. The
 /// stale-plan message is actionable: it names the current version.

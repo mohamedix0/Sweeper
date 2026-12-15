@@ -5,7 +5,9 @@ Protocol) over loopback HTTP. This document describes the transports,
 authentication, supported protocol revisions, and onboarding flows for
 desktop agent hosts. The trust-boundary rationale lives in
 [ADR 0005](./adr/0005-local-daemon-trust-boundary.md) (including its
-#200 extension) and [ADR 0007](./adr/0007-decisions-trust-policy-execution.md).
+#200 extension), [ADR 0007](./adr/0007-decisions-trust-policy-execution.md),
+and [ADR 0009](./adr/0009-agent-settings-and-schedules.md) (agent
+settings operations and schedule setup).
 
 ## Transports
 
@@ -81,9 +83,10 @@ missing-header rule is deterministic: a present-but-unsupported
 and a missing header on a non-`initialize` request assumes
 `2025-03-26` (the MCP backwards-compatibility assumption).
 
-Per-revision behavior on the shared tool surface (the eight tools:
+Per-revision behavior on the shared tool surface (the ten tools:
 status, profile-scan start/get/report/cancel, decision submission,
-plan execution, effective permissions):
+plan execution, effective permissions, agent root update, schedule
+read):
 
 - Tool list, job handles, pagination cursors, and error codes are
   identical on every revision.
@@ -148,6 +151,54 @@ env:
   SWEEPER_DAEMON_CREDENTIAL=<credential>
   SWEEPER_DAEMON_URL=http://127.0.0.1:43117/mcp
 ```
+
+## Agent settings and schedules (#199)
+
+Two further tools round out the surface; the trust-boundary
+rationale lives in [ADR 0009](./adr/0009-agent-settings-and-schedules.md).
+
+- **`sweeper_get_effective_permissions`** (existing since #194)
+  now also carries the grants revision, the caller's agent-active
+  scan/worktree roots and their revision, the schedule consent
+  summary, and `trust_policy_writable: false`. The trust policy is
+  user-only: there is no MCP write tool for it, and a write attempt
+  under the reserved `sweeper_set_trust_policy` name is denied
+  deterministically (`403`, `trust policy can only be modified by
+  the local user`) and audited in the pairing trail. The local GUI
+  remains the only writer.
+- **`sweeper_update_agent_roots`** replaces the caller's own active
+  roots of one kind (`root_kind`: `scan` or `worktree`; `roots`:
+  path strings) and requires the `settings` scope (minted for
+  pairings created since #199). Every proposed root is validated
+  as a real directory, denied when it is a Protected Path or is /
+  passes through a Link Point, and must sit at-or-under the
+  envelope the user consented at setup — narrower-or-equal only.
+  Broadening is denied (`403`); applied updates persist with a
+  revision bump and are audited, as is every denial category.
+- **`sweeper_get_schedule`** evaluates the caller's stored schedule
+  at query time and reports `due`, `next_due_at_unix_secs`, and
+  (for trigger schedules) `condition_met`. Evaluation is
+  pull-only: Sweeper has no timer or push path, and a disconnected
+  host is never woken — the host's own polling loop decides when
+  to query and when a due verdict starts a scan through the
+  existing tools.
+
+### Setup questions
+
+Host setup (the onboarding bundle) asks the user three scheduling
+questions before any schedule exists:
+
+1. Should Sweeper run periodic cleanup on a schedule?
+2. Should the schedule be interval-based or trigger-based?
+3. What interval (seconds) or trigger condition should be used?
+
+Declining installs no schedule at all (an explicit declined state,
+audited as such). Accepting without choosing mode/value installs
+the proposed default: a weekly interval. Trigger mode requires an
+explicit condition (today: free space on a chosen volume dropping
+below a threshold). Answers resolve through the same typed consent
+operation the local setup path applies, so bundle output
+round-trips unchanged into the stored schedule.
 
 ## Disconnects, revocation, and re-pairing
 

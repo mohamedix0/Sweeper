@@ -169,8 +169,8 @@ pub struct ScanReportPageRequest<'a> {
 /// shared [`PairingStore`]. Transport-independent at this seam; the HTTP
 /// layer in [`super::http`] is a thin loopback front end.
 pub struct DaemonService<C: Clock> {
-    store: Arc<PairingStore>,
-    clock: C,
+    pub(crate) store: Arc<PairingStore>,
+    pub(crate) clock: C,
     jobs: Arc<JobStore>,
     runner: ScanRunner,
     settings_provider: SettingsProvider,
@@ -476,9 +476,11 @@ impl<C: Clock> DaemonService<C> {
         Ok(job_json(&job, false))
     }
 
-    /// The caller's effective permissions (#194): scopes plus the trust
-    /// rules applying to this principal. Read-only — there is intentionally
-    /// no MCP write operation for the user-only trust policy.
+    /// The caller's effective permissions (#194, #199): scopes, grant
+    /// revision, agent-active roots, schedule consent, and the trust
+    /// rules applying to this principal. Read-only — there is
+    /// intentionally no MCP write operation for the user-only trust
+    /// policy (`trust_policy_writable` is always false here).
     pub fn effective_permissions(
         &self,
         principal: &AuthenticatedPrincipal,
@@ -489,14 +491,46 @@ impl<C: Clock> DaemonService<C> {
             .filter(|rule| rule.pairing_id == principal.pairing_id)
             .map(trust_rule_json)
             .collect();
+        let snapshot = self.agent_settings_snapshot_or_default(principal)?;
         Ok(json!({
             "principal_name": principal.principal_name,
             "pairing_id": principal.pairing_id,
             "scopes": principal.scopes,
+            "grants_revision": principal.grants_revision,
             "granted_roots": principal.granted_roots,
             "granted_projects": principal.granted_projects,
+            "agent_scan_roots": snapshot.scan_roots,
+            "agent_worktree_roots": snapshot.worktree_roots,
+            "agent_roots_revision": snapshot.roots_revision,
+            "schedule": super::schedule_ops::stored_schedule_payload(&snapshot.schedule),
+            "trust_policy_writable": false,
             "trust_rules": mine,
         }))
+    }
+
+    /// The stored agent-settings snapshot for `principal`, defaulting
+    /// (empty envelope/roots, explicit declined schedule) when the
+    /// pairing has no stored record yet; genuine store failures fail
+    /// closed instead of reporting invented defaults.
+    fn agent_settings_snapshot_or_default(
+        &self,
+        principal: &AuthenticatedPrincipal,
+    ) -> Result<crate::pairing::AgentSettingsSnapshot, JobError> {
+        match self
+            .store
+            .agent_settings_snapshot(&principal.pairing_id, None)
+        {
+            Ok(snapshot) => Ok(snapshot),
+            Err(PairingError::NotFound) => Ok(crate::pairing::AgentSettingsSnapshot {
+                consented_scan_roots: Vec::new(),
+                consented_worktree_roots: Vec::new(),
+                scan_roots: Vec::new(),
+                worktree_roots: Vec::new(),
+                roots_revision: 0,
+                schedule: crate::agent_schedule::StoredAgentSchedule::default(),
+            }),
+            Err(_) => Err(JobError::PersistFailed),
+        }
     }
 
     /// Submit per-item approve/reject/defer decisions for an owned plan.

@@ -17,9 +17,11 @@
 //! is an empty store; an unreadable or unparseable file fails closed with
 //! [`PairingError::PersistFailed`] and is never overwritten.
 
+use std::collections::{HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -27,21 +29,27 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sweeper_contract::{PairingDto, PairingStatusDto, U64String};
 
+mod schedule;
+
+pub use schedule::{EvaluateScheduleParams, SetAgentScheduleParams};
+
 /// One-time pairing codes live for ten minutes (mirrors the preview-token
 /// lifetime convention in the implementation plan).
 pub const PAIRING_CODE_TTL_SECS: u64 = 600;
 
 /// Scopes granted to a newly created pairing: `status` (#192), the
-/// profile-scan scopes (#193), and the decision/execution scopes (#194).
-/// Scopes are stored server-side per pairing, so pairings created before
-/// #193/#194 keep exactly their stored scopes and stay unauthorized for
-/// the newer operations until re-paired.
-pub const TRACER_SCOPES: [&str; 5] = [
+/// profile-scan scopes (#193), the decision/execution scopes (#194),
+/// and the agent-settings scope (#199). Scopes are stored server-side
+/// per pairing, so pairings created before #193/#194/#199 keep exactly
+/// their stored scopes and stay unauthorized for the newer operations
+/// until re-paired.
+pub const TRACER_SCOPES: [&str; 6] = [
     "status",
     "scan:full",
     "scan:developer-caches",
     "decisions",
     "execute",
+    "settings",
 ];
 
 /// Maximum pairing-name length in characters (after trimming).
@@ -88,6 +96,32 @@ struct StoredPairing {
     /// records without the field read as revision 0.
     #[serde(default)]
     grants_revision: u64,
+    /// User-consented scan-root envelope (#199): the local user (GUI/
+    /// setup) consents these real directories; an agent may only
+    /// narrow within them via the typed root update. Empty = no root
+    /// authority was ever consented.
+    #[serde(default)]
+    consented_scan_roots: Vec<String>,
+    /// User-consented worktree-root envelope (#199), same authority
+    /// shape as `consented_scan_roots`.
+    #[serde(default)]
+    consented_worktree_roots: Vec<String>,
+    /// Agent-active scan roots (#199): the agent's current selection
+    /// within the consented envelope.
+    #[serde(default)]
+    agent_scan_roots: Vec<String>,
+    /// Agent-active worktree roots (#199), same shape as
+    /// `agent_scan_roots`.
+    #[serde(default)]
+    agent_worktree_roots: Vec<String>,
+    /// Monotonic revision of the agent-active root lists (#199):
+    /// bumped on every applied root update.
+    #[serde(default)]
+    agent_roots_revision: u64,
+    /// The pairing's schedule consent and evaluation stamps (#199).
+    /// Defaults to the explicit declined (none) state.
+    #[serde(default)]
+    schedule: crate::agent_schedule::StoredAgentSchedule,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -155,6 +189,118 @@ pub struct SetGrantsParams<'a> {
     pub now: u64,
 }
 
+/// Which agent-managed root list an update addresses (#199).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentRootKind {
+    /// Scan roots (Custom Path semantics in `sweeper-core`).
+    Scan,
+    /// Git worktree discovery roots (read-only search roots).
+    Worktree,
+}
+
+impl AgentRootKind {
+    /// Stable wire label for the kind.
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Scan => "scan",
+            Self::Worktree => "worktree",
+        }
+    }
+
+    /// The (consented, active) root lists of one pairing for this kind.
+    fn lists<'a>(&self, pairing: &'a StoredPairing) -> (&'a [String], &'a [String]) {
+        match self {
+            Self::Scan => (&pairing.consented_scan_roots, &pairing.agent_scan_roots),
+            Self::Worktree => (
+                &pairing.consented_worktree_roots,
+                &pairing.agent_worktree_roots,
+            ),
+        }
+    }
+
+    fn lists_mut<'a>(
+        &self,
+        pairing: &'a mut StoredPairing,
+    ) -> (&'a mut Vec<String>, &'a mut Vec<String>) {
+        match self {
+            Self::Scan => (
+                &mut pairing.consented_scan_roots,
+                &mut pairing.agent_scan_roots,
+            ),
+            Self::Worktree => (
+                &mut pairing.consented_worktree_roots,
+                &mut pairing.agent_worktree_roots,
+            ),
+        }
+    }
+}
+
+/// Effective agent-settings state for one pairing (#199): the
+/// user-consented root envelope, the agent-active roots, their
+/// revision, and the stored schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentSettingsSnapshot {
+    /// Consented scan-root envelope.
+    pub consented_scan_roots: Vec<String>,
+    /// Consented worktree-root envelope.
+    pub consented_worktree_roots: Vec<String>,
+    /// Agent-active scan roots.
+    pub scan_roots: Vec<String>,
+    /// Agent-active worktree roots.
+    pub worktree_roots: Vec<String>,
+    /// Monotonic agent-roots revision.
+    pub roots_revision: u64,
+    /// Stored schedule (consent + stamps).
+    pub schedule: crate::agent_schedule::StoredAgentSchedule,
+}
+
+/// Parameters for replacing one pairing's consented root envelope
+/// (#199). Local-user authority only (GUI/setup path): the daemon
+/// agent surface never writes the envelope.
+#[derive(Debug, Clone, Copy)]
+pub struct SetConsentedRootsParams<'a> {
+    /// Pairing whose envelope is replaced.
+    pub pairing_id: &'a str,
+    /// Consented scan roots (already validated as real directories).
+    pub scan_roots: &'a [String],
+    /// Consented worktree roots (already validated).
+    pub worktree_roots: &'a [String],
+    /// Audit timestamp (unix seconds).
+    pub now: u64,
+}
+
+/// Parameters for one agent root update (#199): replace one kind's
+/// active root list. The store re-checks envelope coverage inside the
+/// locked transaction, so no caller can widen roots by bypassing the
+/// service-layer validation.
+#[derive(Debug, Clone, Copy)]
+pub struct ApplyAgentRootsParams<'a> {
+    /// Owning pairing (always the authenticated principal's own id).
+    pub pairing_id: &'a str,
+    /// Which root list to replace.
+    pub kind: AgentRootKind,
+    /// Replacement roots (canonical, service-validated).
+    pub roots: &'a [String],
+    /// Audit timestamp (unix seconds).
+    pub now: u64,
+    /// Original connection deadline bounding the lock wait.
+    pub lock_deadline: Option<Instant>,
+}
+
+/// Parameters for recording one agent-settings denial (#199). Denial
+/// events carry only the fixed category name — never paths.
+#[derive(Debug, Clone, Copy)]
+pub struct RecordDenialParams<'a> {
+    /// Pairing the denial belongs to.
+    pub pairing_id: &'a str,
+    /// Fixed audit event name (e.g. `agent_roots_denied_scope`).
+    pub event: &'a str,
+    /// Audit timestamp (unix seconds).
+    pub now: u64,
+    /// Original connection deadline bounding the lock wait.
+    pub lock_deadline: Option<Instant>,
+}
+
 /// Errors from pairing operations. Messages are human-safe categories only:
 /// they never embed secrets, hashes, or filesystem paths.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -174,6 +320,10 @@ pub enum PairingError {
     /// The supplied name exceeds [`MAX_PAIRING_NAME_CHARS`] after trimming.
     #[error("pairing name is too long")]
     NameTooLong,
+    /// An agent root update would broaden roots beyond the
+    /// user-consented envelope (#199).
+    #[error("root update exceeds consented roots")]
+    RootBroadeningDenied,
     /// Persistence failed (sanitized; no path or OS detail).
     #[error("failed to persist pairing state")]
     PersistFailed,
@@ -194,10 +344,97 @@ enum Backend {
     Unconfigured,
 }
 
+/// One agent-settings denial event retained after a failed audit
+/// persist (#199 CodeRabbit round): the caller-visible denial never
+/// changes because the audit could not persist, but the event is kept
+/// for retry on the next flush instead of being dropped permanently
+/// (mirrors the job-store retained-denial pattern in
+/// `jobs::coordination::access`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RetainedDenial {
+    /// Identity of the single denial attempt that produced this event.
+    /// Two distinct attempts may share pairing, event, and timestamp;
+    /// deduplication is by this id only, never by those fields, so a
+    /// second identical denial is retained alongside the first.
+    attempt_id: u64,
+    pairing_id: String,
+    event: String,
+    now: u64,
+}
+
+/// Bound on queued retained denials and on completed-attempt
+/// tombstones (see `RetainedDenialState`): a persistently failing
+/// store must not grow memory without bound under repeated denials.
+const MAX_RETAINED_DENIALS: usize = 1024;
+
+/// Queued retained denials, the attempt ids a flush currently owns,
+/// a bounded FIFO of tombstones for ids a flush already persisted,
+/// and whether a flush is active. All live under the one
+/// `retained_denials` lock so claiming a batch (queue → in-flight),
+/// completing one (in-flight → tombstone), and every retention check
+/// are atomic: an attempt stays discoverable — queued, owned, or
+/// completed — until its flush persists or re-queues it, so the
+/// original caller's late retain-if-absent can never queue a second
+/// copy, whether it arrives while the flush owns the attempt or
+/// after the flush released it. `flush_in_progress` is only a flag
+/// read/set under this lock during the brief claim/release (never
+/// held across file I/O), so a concurrent flush sees it and returns
+/// without waiting for the active flush's I/O. Tombstone eviction
+/// is oldest-first: once more than `MAX_RETAINED_DENIALS` newer
+/// attempts complete, a late retain for an evicted id could queue a
+/// duplicate (fail-safe: a duplicate audit event only, never a
+/// loss or a wrongful allow).
+#[derive(Debug, Default)]
+struct RetainedDenialState {
+    queued: Vec<RetainedDenial>,
+    in_flight: HashSet<u64>,
+    completed: VecDeque<u64>,
+    flush_in_progress: bool,
+}
+
+impl RetainedDenialState {
+    /// Whether `attempt_id` is already tracked in any of the three
+    /// retention stages: queued for retry, owned by a flush in
+    /// progress, or persisted by a completed flush (tombstone).
+    /// Identity is the attempt id only — never pairing/event/
+    /// timestamp fields — so a distinct attempt with identical audit
+    /// fields is never reported as tracked.
+    fn denial_already_tracked(&self, attempt_id: u64) -> bool {
+        if self.in_flight.contains(&attempt_id) {
+            return true;
+        }
+        if self.completed.contains(&attempt_id) {
+            return true;
+        }
+        self.queued
+            .iter()
+            .any(|queued| queued.attempt_id == attempt_id)
+    }
+}
+
 /// Path-backed (production), in-memory (tests), or unconfigured pairing store.
 #[derive(Debug)]
 pub struct PairingStore {
     backend: Backend,
+    /// Agent-settings denial events whose audit persist failed,
+    /// awaiting retry (bounded; see `retain_denial_if_absent`), plus
+    /// the ids a flush owns or already persisted (see
+    /// `RetainedDenialState`).
+    retained_denials: Mutex<RetainedDenialState>,
+    /// Monotonic source of denial-attempt identities (see
+    /// `RetainedDenial::attempt_id`); starts at 1 so 0 never names a
+    /// real attempt.
+    next_denial_attempt_id: AtomicU64,
+}
+
+/// Parameters for [`PairingStore::with_locked_state_attempt`]: the
+/// lock mode, the caller's lock deadline, and the denial-attempt
+/// identity (see that method).
+#[derive(Debug, Clone, Copy)]
+struct LockedStateAttemptParams {
+    exclusive: bool,
+    lock_deadline: Option<Instant>,
+    denial_attempt_id: Option<u64>,
 }
 
 impl PairingStore {
@@ -205,6 +442,8 @@ impl PairingStore {
     pub fn with_path(path: PathBuf) -> Self {
         Self {
             backend: Backend::File(path),
+            retained_denials: Mutex::new(RetainedDenialState::default()),
+            next_denial_attempt_id: AtomicU64::new(1),
         }
     }
 
@@ -212,6 +451,8 @@ impl PairingStore {
     pub fn new_in_memory() -> Self {
         Self {
             backend: Backend::Memory(Mutex::new(DaemonState::default())),
+            retained_denials: Mutex::new(RetainedDenialState::default()),
+            next_denial_attempt_id: AtomicU64::new(1),
         }
     }
 
@@ -219,6 +460,8 @@ impl PairingStore {
     pub fn unconfigured() -> Self {
         Self {
             backend: Backend::Unconfigured,
+            retained_denials: Mutex::new(RetainedDenialState::default()),
+            next_denial_attempt_id: AtomicU64::new(1),
         }
     }
 
@@ -255,13 +498,55 @@ impl PairingStore {
         lock_deadline: Option<Instant>,
         f: impl FnOnce(&mut DaemonState) -> (Result<T, PairingError>, bool),
     ) -> Result<T, PairingError> {
+        self.with_locked_state_attempt(
+            LockedStateAttemptParams {
+                exclusive,
+                lock_deadline,
+                denial_attempt_id: None,
+            },
+            f,
+        )
+    }
+
+    /// [`Self::with_locked_state`] with an explicit denial-attempt
+    /// identity: when a denial recorded by this transaction cannot be
+    /// persisted, its retained copy carries `denial_attempt_id` (the
+    /// owning attempt), so the caller can tell "already retained for
+    /// THIS attempt" from an identical earlier-fielded entry belonging
+    /// to a different attempt. `None` assigns a fresh identity per
+    /// retained event (transactions that record a denial as a side
+    /// effect of a larger operation).
+    fn with_locked_state_attempt<T>(
+        &self,
+        params: LockedStateAttemptParams,
+        f: impl FnOnce(&mut DaemonState) -> (Result<T, PairingError>, bool),
+    ) -> Result<T, PairingError> {
+        let LockedStateAttemptParams {
+            exclusive,
+            lock_deadline,
+            denial_attempt_id,
+        } = params;
         match &self.backend {
             Backend::File(path) => {
                 let _lock = acquire_file_lock(path, exclusive, lock_deadline)?;
-                let mut state = load_json_from_path(path)?;
+                let mut state: DaemonState = load_json_from_path(path)?;
+                let audit_len_before = state.audit.len();
                 let (result, dirty) = f(&mut state);
                 if dirty {
-                    persist_json(path, &state)?;
+                    if let Err(error) = persist_json(path, &state) {
+                        // The transaction's in-memory audit events were
+                        // not persisted. Agent-settings denial events
+                        // among them are retained for retry (mirrors
+                        // the job-store dropped-transaction retention)
+                        // so a persist failure cannot silently erase a
+                        // required denial record; the caller-visible
+                        // result is unchanged.
+                        self.retain_denial_events(
+                            &state.audit[audit_len_before.min(state.audit.len())..],
+                            denial_attempt_id,
+                        );
+                        return Err(error);
+                    }
                 }
                 result
             }
@@ -280,6 +565,229 @@ impl PairingStore {
             event: event.to_string(),
             pairing_id: pairing_id.to_string(),
         });
+    }
+
+    /// Push one denial onto the bounded queue: on overflow the oldest
+    /// queued event is dropped (a persistently failing store must not
+    /// grow memory without bound under repeated denials). Caller holds
+    /// the `retained_denials` lock and has already decided this attempt
+    /// is not already tracked (see `RetainedDenialState::denial_already_tracked`).
+    fn push_queued(retained: &mut RetainedDenialState, denial: RetainedDenial) {
+        if retained.queued.len() >= MAX_RETAINED_DENIALS {
+            retained.queued.remove(0);
+        }
+        retained.queued.push(denial);
+    }
+
+    /// Next fresh denial-attempt identity.
+    fn next_denial_attempt_id(&self) -> u64 {
+        self.next_denial_attempt_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Retain the agent-settings denial events among `events` (the
+    /// events a failed-persist transaction appended but could not
+    /// persist). `attempt_id` is the owning attempt when the caller
+    /// recorded the denial itself (see `with_locked_state_attempt`);
+    /// callers that also retain on error use
+    /// `retain_denial_if_absent` so the same attempt is still never
+    /// queued twice — while distinct attempts (distinct ids) are
+    /// always both queued, even with identical audit fields.
+    fn retain_denial_events(&self, events: &[AuditEvent], attempt_id: Option<u64>) {
+        for event in events {
+            if event.event.starts_with("agent_roots_denied_")
+                || event.event == "trust_policy_write_denied"
+            {
+                self.retain_denial_if_absent(&RetainedDenial {
+                    attempt_id: attempt_id.unwrap_or_else(|| self.next_denial_attempt_id()),
+                    pairing_id: event.pairing_id.clone(),
+                    event: event.event.clone(),
+                    now: event.ts_unix_secs,
+                });
+            }
+        }
+    }
+
+    /// Retain `denial` unless THIS attempt is already queued, owned
+    /// by a flush in progress, or already persisted by a flush (the
+    /// completed tombstone, for a retain arriving after the owning
+    /// flush released the attempt). The failed-transaction retention
+    /// in `with_locked_state_attempt` may have queued this very
+    /// attempt already, and a concurrent flush may since have
+    /// claimed and even persisted it — either way exactly one copy
+    /// must survive. The check and the push happen under one lock
+    /// hold so no flush claim/completion can slip between them.
+    /// Identity is the attempt id only — never
+    /// pairing/event/timestamp fields.
+    fn retain_denial_if_absent(&self, denial: &RetainedDenial) {
+        let mut retained = self
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if retained.denial_already_tracked(denial.attempt_id) {
+            return;
+        }
+        Self::push_queued(&mut retained, denial.clone());
+    }
+
+    /// Release flush ownership of the unpersisted suffix `batch` and
+    /// re-queue it AHEAD of denials queued while the flush was active,
+    /// preserving relative capture order among both groups. Used when
+    /// a flush stops early (failure or deadline): its in-flight copies
+    /// are the only ones, because retention skipped owned attempts,
+    /// so this restores exactly one queued copy per attempt.
+    /// Overflow: if suffix + queue exceeds `MAX_RETAINED_DENIALS`,
+    /// keep the oldest entries overall — the suffix first, then the
+    /// earliest queued — and drop the newest tail. The suffix
+    /// predates every queued entry, so tail eviction here (unlike
+    /// `push_queued`'s oldest-first eviction for fresh arrivals)
+    /// never silently drops an older retained denial in favour of a
+    /// newer tail arrival.
+    fn requeue_in_flight_denials(&self, batch: &[RetainedDenial]) {
+        let mut retained = self
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut suffix: Vec<RetainedDenial> = Vec::new();
+        for denial in batch {
+            retained.in_flight.remove(&denial.attempt_id);
+            if retained.completed.contains(&denial.attempt_id)
+                || retained
+                    .queued
+                    .iter()
+                    .any(|queued| queued.attempt_id == denial.attempt_id)
+            {
+                continue;
+            }
+            suffix.push(denial.clone());
+        }
+        suffix.extend(std::mem::take(&mut retained.queued));
+        suffix.truncate(MAX_RETAINED_DENIALS);
+        retained.queued = suffix;
+    }
+
+    /// Move one persisted attempt from in-flight ownership into the
+    /// bounded completed tombstones, under the same lock, so a late
+    /// retain-if-absent arriving after this release still sees the
+    /// attempt as already persisted instead of queueing a duplicate.
+    /// Failure/requeue paths never call this: they restore the queued
+    /// copy and leave no tombstone. Oldest tombstone evicts first
+    /// when the bound is exceeded (residual window documented on
+    /// `RetainedDenialState`).
+    fn complete_in_flight_denial(&self, attempt_id: u64) {
+        let mut retained = self
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        retained.in_flight.remove(&attempt_id);
+        if retained.completed.contains(&attempt_id) {
+            return;
+        }
+        while retained.completed.len() >= MAX_RETAINED_DENIALS {
+            retained.completed.pop_front();
+        }
+        retained.completed.push_back(attempt_id);
+    }
+
+    /// Claim the whole queue for one flush, marking it active.
+    /// Returns `None` immediately (without waiting for the active
+    /// flush's file I/O) when a flush is already in progress, so a
+    /// later flush can never persist a newer denial ahead of the
+    /// batch this flush owns. The retained-denials lock is released
+    /// before any I/O; only the `flush_in_progress` flag persists,
+    /// and the caller must clear it via
+    /// [`Self::finish_flush_claim`] on every exit.
+    fn claim_flush_batch(&self) -> Option<Vec<RetainedDenial>> {
+        let mut retained = self
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if retained.flush_in_progress {
+            return None;
+        }
+        retained.flush_in_progress = true;
+        let batch = std::mem::take(&mut retained.queued);
+        for denial in &batch {
+            retained.in_flight.insert(denial.attempt_id);
+        }
+        Some(batch)
+    }
+
+    /// Clear the active-flush flag set by [`Self::claim_flush_batch`].
+    fn finish_flush_claim(&self) {
+        self.retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .flush_in_progress = false;
+    }
+
+    /// Persist `queued` in capture order, stopping at the first
+    /// failure or deadline expiry and re-queueing the unpersisted
+    /// suffix ahead of newly queued denials. Returns how many were
+    /// persisted. The failed transaction's retention skipped each
+    /// owned attempt, so re-queueing restores exactly one copy each.
+    fn flush_claimed_batch(
+        &self,
+        queued: &[RetainedDenial],
+        lock_deadline: Option<Instant>,
+    ) -> usize {
+        let mut flushed = 0;
+        for (index, denial) in queued.iter().enumerate() {
+            if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                self.requeue_in_flight_denials(&queued[index..]);
+                break;
+            }
+            match self.record_denial_attempt(
+                RecordDenialParams {
+                    pairing_id: &denial.pairing_id,
+                    event: &denial.event,
+                    now: denial.now,
+                    lock_deadline,
+                },
+                denial.attempt_id,
+            ) {
+                Ok(()) => {
+                    self.complete_in_flight_denial(denial.attempt_id);
+                    flushed += 1;
+                }
+                Err(_) => {
+                    self.requeue_in_flight_denials(&queued[index..]);
+                    break;
+                }
+            }
+        }
+        flushed
+    }
+
+    /// Retry every retained denial event in capture order, bounded by
+    /// the caller's deadline; returns how many were persisted. The
+    /// first failure (or deadline expiry) stops the flush and retains
+    /// the remainder for the next attempt. Only one flush may claim
+    /// work at a time: a concurrent flush returns 0 immediately
+    /// without waiting for the active flush's file I/O, so persisted
+    /// order always matches capture order across flushes and
+    /// retries. The active flush's claim is cleared on every exit,
+    /// including failure and deadline expiry.
+    pub(crate) fn flush_retained_denials(&self, lock_deadline: Option<Instant>) -> usize {
+        if lock_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return 0;
+        }
+        let Some(queued) = self.claim_flush_batch() else {
+            return 0;
+        };
+        let flushed = self.flush_claimed_batch(&queued, lock_deadline);
+        self.finish_flush_claim();
+        flushed
+    }
+
+    /// Queued retained denial count, excluding attempts a flush in
+    /// progress owns (tests).
+    #[cfg(test)]
+    pub(crate) fn retained_denial_count(&self) -> usize {
+        self.retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queued
+            .len()
     }
 
     /// Create a named pairing and return its id plus the one-time code
@@ -320,6 +828,12 @@ impl PairingStore {
                 granted_roots: Vec::new(),
                 granted_projects: Vec::new(),
                 grants_revision: 0,
+                consented_scan_roots: Vec::new(),
+                consented_worktree_roots: Vec::new(),
+                agent_scan_roots: Vec::new(),
+                agent_worktree_roots: Vec::new(),
+                agent_roots_revision: 0,
+                schedule: crate::agent_schedule::StoredAgentSchedule::default(),
             });
             Self::record(state, now, "pairing_created", &pairing_id);
             (
@@ -437,6 +951,194 @@ impl PairingStore {
                 false,
             )
         })
+    }
+
+    /// Current agent-settings snapshot for one pairing (#199): consented
+    /// envelope, active roots + revision, and the stored schedule.
+    pub fn agent_settings_snapshot(
+        &self,
+        pairing_id: &str,
+        lock_deadline: Option<Instant>,
+    ) -> Result<AgentSettingsSnapshot, PairingError> {
+        // Opportunistic recovery (#199): a later successful request
+        // retries denial events retained after an earlier audit
+        // persist failure, so none is permanently lost while storage
+        // has recovered. Bounded by the caller's deadline; failures
+        // simply stay queued for the next attempt.
+        self.flush_retained_denials(lock_deadline);
+        self.with_locked_state(false, lock_deadline, |state| {
+            let Some(pairing) = state.pairings.iter().find(|p| p.pairing_id == pairing_id) else {
+                return (Err(PairingError::NotFound), false);
+            };
+            (
+                Ok(AgentSettingsSnapshot {
+                    consented_scan_roots: pairing.consented_scan_roots.clone(),
+                    consented_worktree_roots: pairing.consented_worktree_roots.clone(),
+                    scan_roots: pairing.agent_scan_roots.clone(),
+                    worktree_roots: pairing.agent_worktree_roots.clone(),
+                    roots_revision: pairing.agent_roots_revision,
+                    schedule: pairing.schedule.clone(),
+                }),
+                false,
+            )
+        })
+    }
+
+    /// Replace one pairing's consented root envelope (#199). LOCAL-USER
+    /// authority only: this is the GUI/setup writer (mirroring
+    /// [`PairingStore::set_grants`]); no daemon/MCP path calls it. Roots
+    /// arrive service-validated as canonical real directories. Does not
+    /// change the agent-active lists or their revision — narrowing an
+    /// active selection to a shrunken envelope is the agent's next
+    /// typed update (and updates outside the new envelope deny).
+    pub fn set_consented_agent_roots(
+        &self,
+        params: SetConsentedRootsParams<'_>,
+    ) -> Result<(), PairingError> {
+        let SetConsentedRootsParams {
+            pairing_id,
+            scan_roots,
+            worktree_roots,
+            now,
+        } = params;
+        self.with_locked_state(true, None, |state| {
+            let Some(pairing) = state
+                .pairings
+                .iter_mut()
+                .find(|p| p.pairing_id == pairing_id)
+            else {
+                return (Err(PairingError::NotFound), false);
+            };
+            pairing.consented_scan_roots = scan_roots.to_vec();
+            pairing.consented_worktree_roots = worktree_roots.to_vec();
+            Self::record(state, now, "agent_root_envelope_updated", pairing_id);
+            (Ok(()), true)
+        })
+    }
+
+    /// Apply one agent root update (#199): inside the locked
+    /// transaction, every replacement root must sit at-or-under a
+    /// consented envelope root of the same kind (narrower-or-equal).
+    /// Broadening — including any root when no envelope was ever
+    /// consented — is denied fail-closed and audited in the same
+    /// transaction; an empty replacement (removal) always applies.
+    /// Success bumps the roots revision and audits
+    /// `agent_roots_updated`. Returns the new revision.
+    pub fn apply_agent_root_update(
+        &self,
+        params: ApplyAgentRootsParams<'_>,
+    ) -> Result<u64, PairingError> {
+        let ApplyAgentRootsParams {
+            pairing_id,
+            kind,
+            roots,
+            now,
+            lock_deadline,
+        } = params;
+        self.with_locked_state(true, lock_deadline, |state| {
+            let Some(pairing) = state
+                .pairings
+                .iter_mut()
+                .find(|p| p.pairing_id == pairing_id)
+            else {
+                return (Err(PairingError::NotFound), false);
+            };
+            let (envelope, _) = kind.lists(pairing);
+            let envelope: Vec<String> = envelope.to_vec();
+            if !roots_covered_by_envelope(&envelope, roots) {
+                Self::record(state, now, "agent_roots_denied_broadening", pairing_id);
+                return (Err(PairingError::RootBroadeningDenied), true);
+            }
+            let (_, active) = kind.lists_mut(pairing);
+            *active = roots.to_vec();
+            pairing.agent_roots_revision = pairing.agent_roots_revision.saturating_add(1);
+            let revision = pairing.agent_roots_revision;
+            Self::record(state, now, "agent_roots_updated", pairing_id);
+            (Ok(revision), true)
+        })
+    }
+
+    /// Record one agent-settings denial (#199) under the pairing's
+    /// audit trail. The event name is a fixed category; no paths or
+    /// request detail are ever recorded.
+    pub fn record_agent_settings_denial(
+        &self,
+        params: RecordDenialParams<'_>,
+    ) -> Result<(), PairingError> {
+        self.record_denial_attempt(params, self.next_denial_attempt_id())
+    }
+
+    /// [`Self::record_agent_settings_denial`] for one known denial
+    /// attempt: if the transaction records the event but cannot
+    /// persist it, the retained copy carries `attempt_id`, letting the
+    /// caller deduplicate by attempt instead of by audit fields.
+    fn record_denial_attempt(
+        &self,
+        params: RecordDenialParams<'_>,
+        attempt_id: u64,
+    ) -> Result<(), PairingError> {
+        let RecordDenialParams {
+            pairing_id,
+            event,
+            now,
+            lock_deadline,
+        } = params;
+        self.with_locked_state_attempt(
+            LockedStateAttemptParams {
+                exclusive: true,
+                lock_deadline,
+                denial_attempt_id: Some(attempt_id),
+            },
+            |state| {
+                Self::record(state, now, event, pairing_id);
+                (Ok(()), true)
+            },
+        )
+    }
+
+    /// Record one agent-settings denial, surfacing a failed audit
+    /// write internally only (stderr, fixed text) and RETAINING the
+    /// event for retry instead of dropping it (#199): the
+    /// caller-visible denial never changes because the audit could
+    /// not persist, but the promised audit record is not permanently
+    /// lost — retained events flush on the next audit/flush once
+    /// storage recovers (mirrors `jobs` denial retention).
+    pub fn audit_agent_settings_denial(&self, params: RecordDenialParams<'_>) {
+        self.flush_retained_denials(params.lock_deadline);
+        // One identity for THIS attempt, generated before recording:
+        // a failed-transaction retention inside the record call queues
+        // under this id, and a failure before the transaction (e.g. an
+        // expired lock deadline) queues below under the same id — so
+        // dedupe sees exactly this attempt, while a later distinct
+        // attempt with identical fields keeps its own entry.
+        let attempt_id = self.next_denial_attempt_id();
+        if let Err(error) = self.record_denial_attempt(params, attempt_id) {
+            eprintln!("agent-settings denied-access audit persist failed: {error}");
+            self.retain_denial_if_absent(&RetainedDenial {
+                attempt_id,
+                pairing_id: params.pairing_id.to_string(),
+                event: params.event.to_string(),
+                now: params.now,
+            });
+        }
+    }
+
+    /// Audit event names recorded for one pairing, oldest first
+    /// (diagnostics/tests; names only, never detail).
+    #[cfg(test)]
+    pub(crate) fn audit_event_names(&self, pairing_id: &str) -> Vec<String> {
+        self.with_locked_state(false, None, |state| {
+            (
+                Ok(state
+                    .audit
+                    .iter()
+                    .filter(|event| event.pairing_id == pairing_id)
+                    .map(|event| event.event.clone())
+                    .collect()),
+                false,
+            )
+        })
+        .unwrap_or_default()
     }
 
     /// Redeem a one-time code exactly once. Replayed, expired, revoked, and
@@ -1106,6 +1808,29 @@ pub(crate) fn random_hex(bytes: usize) -> Result<String, PairingError> {
     Ok(hex::encode(buf))
 }
 
+/// Whether every root in `roots` sits at-or-under some envelope root
+/// (#199 authority check): segment-aware, case-insensitive, using the
+/// same lexical canonicalization as the core path policy. Any root or
+/// envelope entry that does not parse fails closed (not covered).
+fn roots_covered_by_envelope(envelope: &[String], roots: &[String]) -> bool {
+    let parsed_envelope: Vec<sweeper_core::paths::CanonicalPath> = envelope
+        .iter()
+        .map(|entry| sweeper_core::paths::CanonicalPath::parse_lexical(entry))
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap_or_default();
+    if envelope.len() != parsed_envelope.len() {
+        return false;
+    }
+    roots.iter().all(|root| {
+        let Ok(root) = sweeper_core::paths::CanonicalPath::parse_lexical(root) else {
+            return false;
+        };
+        parsed_envelope
+            .iter()
+            .any(|consented| consented.is_self_or_ancestor_of(&root))
+    })
+}
+
 /// Normalize grant labels (#195): trim, ASCII-lowercase, drop empties,
 /// dedupe, sort — so grants compare deterministically everywhere.
 pub(crate) fn normalize_grant_labels(labels: &[String]) -> Vec<String> {
@@ -1673,9 +2398,7 @@ mod tests {
         assert_leftover_quarantined(&planted, b"", "empty temp is quarantined aside intact");
     }
 
-    #[test]
-    fn unconfigured_store_fails_closed_on_every_operation() {
-        let store = PairingStore::unconfigured();
+    fn assert_unconfigured_create_list_revoke_fail_closed(store: &PairingStore) {
         assert_eq!(
             store.create("Host", || 1_000).err(),
             Some(PairingError::PersistFailed),
@@ -1691,6 +2414,9 @@ mod tests {
             Some(PairingError::PersistFailed),
             "revoke on an unconfigured store must fail closed"
         );
+    }
+
+    fn assert_unconfigured_redeem_authenticate_fail_closed(store: &PairingStore) {
         assert_eq!(
             store.redeem("some-code", || 1_000, None).err(),
             Some(PairingError::PersistFailed),
@@ -1701,6 +2427,13 @@ mod tests {
             Some(PairingError::PersistFailed),
             "authenticate on an unconfigured store must fail closed"
         );
+    }
+
+    #[test]
+    fn unconfigured_store_fails_closed_on_every_operation() {
+        let store = PairingStore::unconfigured();
+        assert_unconfigured_create_list_revoke_fail_closed(&store);
+        assert_unconfigured_redeem_authenticate_fail_closed(&store);
     }
 
     #[test]
@@ -2017,6 +2750,551 @@ mod tests {
         assert!(
             store.authenticate(&redeemed.credential, None).is_ok(),
             "authenticate without a caller deadline must succeed"
+        );
+    }
+
+    #[test]
+    fn failed_denial_audit_is_retained_and_flushed_after_recovery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = PairingStore::with_path(dir.path().join("daemon-state.json"));
+        let (summary, _code) = store.create("Host", || 1_000).expect("create pairing");
+
+        // An already-expired deadline fails the audit persist: the
+        // event must be retained (not discarded) and absent from the
+        // persisted trail until a later flush recovers it exactly once.
+        let expired = Instant::now() - Duration::from_secs(1);
+        store.audit_agent_settings_denial(RecordDenialParams {
+            pairing_id: &summary.pairing_id,
+            event: "agent_roots_denied_scope",
+            now: 1_200,
+            lock_deadline: Some(expired),
+        });
+        assert_eq!(
+            store.retained_denial_count(),
+            1,
+            "failed denial audit is retained for retry"
+        );
+        assert!(
+            store
+                .audit_event_names(&summary.pairing_id)
+                .iter()
+                .all(|event| event != "agent_roots_denied_scope"),
+            "unpersisted denial is not yet in the trail: {:?}",
+            store.audit_event_names(&summary.pairing_id)
+        );
+
+        let flushed = store.flush_retained_denials(None);
+        assert_eq!(flushed, 1, "retained denial flushes after recovery");
+        assert_eq!(store.retained_denial_count(), 0, "queue drains on flush");
+        let events = store.audit_event_names(&summary.pairing_id);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.as_str() == "agent_roots_denied_scope")
+                .count(),
+            1,
+            "recovered denial is audited exactly once: {events:?}"
+        );
+        // A second flush records nothing more (no duplicates).
+        assert_eq!(store.flush_retained_denials(None), 0);
+    }
+
+    #[test]
+    fn identical_denials_from_distinct_attempts_are_both_retained() {
+        // Regression: two separate denials in the same second (e.g. an
+        // MCP batch sharing one deadline) must not dedupe into one
+        // retained event — dedupe is by attempt identity, not fields.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = PairingStore::with_path(dir.path().join("daemon-state.json"));
+        let (summary, _code) = store.create("Host", || 1_000).expect("create pairing");
+        let expired = Instant::now() - Duration::from_secs(1);
+        for _ in 0..2 {
+            store.audit_agent_settings_denial(RecordDenialParams {
+                pairing_id: &summary.pairing_id,
+                event: "agent_roots_denied_scope",
+                now: 1_200,
+                lock_deadline: Some(expired),
+            });
+        }
+        assert_eq!(
+            store.retained_denial_count(),
+            2,
+            "both distinct attempts are retained despite identical fields"
+        );
+        assert_eq!(store.flush_retained_denials(None), 2);
+        let events = store.audit_event_names(&summary.pairing_id);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.as_str() == "agent_roots_denied_scope")
+                .count(),
+            2,
+            "recovery records both attempts exactly once: {events:?}"
+        );
+    }
+
+    /// Fixture for `concurrent_flush_persists_each_retained_denial_exactly_once`:
+    /// a file-backed store whose `_dir` guard keeps the state file alive.
+    struct ConcurrentFlushFixture {
+        _dir: tempfile::TempDir,
+        state_path: PathBuf,
+        store: std::sync::Arc<PairingStore>,
+        pairing_id: String,
+        expired: Instant,
+    }
+
+    fn arrange_concurrent_flush() -> ConcurrentFlushFixture {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let state_path = dir.path().join("daemon-state.json");
+        let store = std::sync::Arc::new(PairingStore::with_path(state_path.clone()));
+        let (summary, _code) = store.create("Host", || 1_000).expect("create pairing");
+        ConcurrentFlushFixture {
+            _dir: dir,
+            state_path,
+            store,
+            pairing_id: summary.pairing_id,
+            expired: Instant::now() - Duration::from_secs(1),
+        }
+    }
+
+    fn retain_expired_denial(fixture: &ConcurrentFlushFixture, now: u64) {
+        fixture
+            .store
+            .audit_agent_settings_denial(RecordDenialParams {
+                pairing_id: &fixture.pairing_id,
+                event: "agent_roots_denied_scope",
+                now,
+                lock_deadline: Some(fixture.expired),
+            });
+    }
+
+    fn scope_denial_timestamps(fixture: &ConcurrentFlushFixture) -> Vec<u64> {
+        fixture
+            .store
+            .with_locked_state(false, None, |state| {
+                (
+                    Ok(state
+                        .audit
+                        .iter()
+                        .filter(|event| {
+                            event.pairing_id == fixture.pairing_id
+                                && event.event == "agent_roots_denied_scope"
+                        })
+                        .map(|event| event.ts_unix_secs)
+                        .collect()),
+                    false,
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    fn queued_denial_timestamps(fixture: &ConcurrentFlushFixture) -> Vec<u64> {
+        fixture
+            .store
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queued
+            .iter()
+            .map(|denial| denial.now)
+            .collect()
+    }
+
+    fn scope_denial_count(fixture: &ConcurrentFlushFixture) -> usize {
+        fixture
+            .store
+            .audit_event_names(&fixture.pairing_id)
+            .iter()
+            .filter(|event| event.as_str() == "agent_roots_denied_scope")
+            .count()
+    }
+
+    fn first_queued_denial(fixture: &ConcurrentFlushFixture) -> RetainedDenial {
+        fixture
+            .store
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queued[0]
+            .clone()
+    }
+
+    fn wait_until_flush_claims(fixture: &ConcurrentFlushFixture, denial: &RetainedDenial) {
+        let claim_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let claimed = fixture
+                .store
+                .retained_denials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight
+                .contains(&denial.attempt_id);
+            if claimed {
+                break;
+            }
+            assert!(
+                Instant::now() < claim_deadline,
+                "flush must claim the retained attempt while blocked on the file lock"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Phase 1 setup: retain one denial, hold the file lock, and start a
+    /// flush that claims the queued attempt (in-flight) and then blocks
+    /// before persisting it. Returns the flusher, the lock holder, and
+    /// the claimed denial.
+    fn start_blocked_flush(
+        fixture: &ConcurrentFlushFixture,
+    ) -> (
+        std::thread::JoinHandle<usize>,
+        std::fs::File,
+        RetainedDenial,
+    ) {
+        retain_expired_denial(fixture, 1_200);
+        assert_eq!(fixture.store.retained_denial_count(), 1, "denial retained");
+        let denial = first_queued_denial(fixture);
+        let holder = locked_holder_for(&fixture.state_path);
+        let flusher_store = std::sync::Arc::clone(&fixture.store);
+        let flusher = std::thread::spawn(move || flusher_store.flush_retained_denials(None));
+        wait_until_flush_claims(fixture, &denial);
+        (flusher, holder, denial)
+    }
+
+    /// While the flush owns the attempt in-flight, a concurrent flush
+    /// claims nothing and the original caller's late retain-if-absent
+    /// must not queue a duplicate.
+    fn assert_owned_attempt_not_claimed_or_requeued(
+        fixture: &ConcurrentFlushFixture,
+        denial: &RetainedDenial,
+    ) {
+        assert_eq!(
+            fixture.store.flush_retained_denials(None),
+            0,
+            "concurrent flush claims no owned attempt"
+        );
+        fixture.store.retain_denial_if_absent(denial);
+        assert_eq!(
+            fixture.store.retained_denial_count(),
+            0,
+            "in-flight owned attempt is not re-queued by its original caller"
+        );
+    }
+
+    fn assert_blocked_flush_persisted_attempt_once(
+        fixture: &ConcurrentFlushFixture,
+        flusher: std::thread::JoinHandle<usize>,
+    ) {
+        assert_eq!(
+            flusher.join().expect("flusher thread joins"),
+            1,
+            "the owning flush persists the attempt once"
+        );
+        assert_eq!(
+            scope_denial_count(fixture),
+            1,
+            "recovered denial audited once"
+        );
+    }
+
+    fn finish_blocked_flush(
+        fixture: &ConcurrentFlushFixture,
+        holder: std::fs::File,
+        flusher: std::thread::JoinHandle<usize>,
+    ) {
+        drop(holder);
+        assert_blocked_flush_persisted_attempt_once(fixture, flusher);
+        assert_eq!(fixture.store.flush_retained_denials(None), 0);
+        assert_eq!(
+            scope_denial_count(fixture),
+            1,
+            "no second copy is persisted by a later flush"
+        );
+    }
+
+    fn retain_six_denials(fixture: &ConcurrentFlushFixture) {
+        for _ in 0..6 {
+            retain_expired_denial(fixture, 1_300);
+        }
+        assert_eq!(
+            fixture.store.retained_denial_count(),
+            6,
+            "six attempts retained"
+        );
+    }
+
+    fn spawn_racing_flushers(
+        fixture: &ConcurrentFlushFixture,
+    ) -> Vec<std::thread::JoinHandle<usize>> {
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let store = std::sync::Arc::clone(&fixture.store);
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                barrier.wait();
+                store.flush_retained_denials(None)
+            }));
+        }
+        handles
+    }
+
+    fn join_racing_flushers(handles: Vec<std::thread::JoinHandle<usize>>) -> usize {
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("flush thread joins"))
+            .sum()
+    }
+
+    /// Phase 2 act: retain six attempts and race four flushes over them,
+    /// released together; returns the total number persisted.
+    fn race_concurrent_flushes(fixture: &ConcurrentFlushFixture) -> usize {
+        retain_six_denials(fixture);
+        join_racing_flushers(spawn_racing_flushers(fixture))
+    }
+
+    fn assert_phase_two_total_persisted_and_queue_drained(
+        fixture: &ConcurrentFlushFixture,
+        total: usize,
+    ) {
+        assert_eq!(total, 6, "concurrent flushes persist each attempt once");
+        assert_eq!(fixture.store.retained_denial_count(), 0, "queue drains");
+    }
+
+    fn assert_phase_two_persisted_each_denial_once(fixture: &ConcurrentFlushFixture, total: usize) {
+        assert_phase_two_total_persisted_and_queue_drained(fixture, total);
+        assert_eq!(
+            scope_denial_count(fixture),
+            7,
+            "phase-1 attempt plus six phase-2 attempts, each exactly once"
+        );
+        assert_eq!(fixture.store.flush_retained_denials(None), 0);
+    }
+
+    #[test]
+    fn concurrent_flush_persists_each_retained_denial_exactly_once() {
+        // Regression (#199 CodeRabbit round): a flush claims its batch
+        // into in-flight ownership, so (a) a concurrent flush claims
+        // none of the same attempts, (b) the original caller's late
+        // retain-if-absent for an attempt the flush already took does
+        // not queue a second copy, and (c) concurrent flushes over
+        // several retained denials persist each attempt exactly once.
+        let fixture = arrange_concurrent_flush();
+        let (flusher, holder, denial) = start_blocked_flush(&fixture);
+        assert_owned_attempt_not_claimed_or_requeued(&fixture, &denial);
+        finish_blocked_flush(&fixture, holder, flusher);
+        let total = race_concurrent_flushes(&fixture);
+        assert_phase_two_persisted_each_denial_once(&fixture, total);
+    }
+
+    /// Post-release late retain: the original caller resumes AFTER the
+    /// owning flush persisted and released the attempt (its retain
+    /// was delayed past the flush, e.g. behind the stderr print in
+    /// `audit_agent_settings_denial`). It must queue no second copy.
+    #[test]
+    fn late_retain_after_flush_release_queues_no_duplicate() {
+        let fixture = arrange_concurrent_flush();
+        let (flusher, holder, denial) = start_blocked_flush(&fixture);
+        drop(holder);
+        assert_eq!(
+            flusher.join().expect("flusher thread joins"),
+            1,
+            "owning flush persists the attempt once and releases it"
+        );
+        assert_eq!(scope_denial_count(&fixture), 1, "persisted exactly once");
+        fixture.store.retain_denial_if_absent(&denial);
+        assert_eq!(
+            fixture.store.retained_denial_count(),
+            0,
+            "post-release late retain queues no second copy"
+        );
+        assert_eq!(fixture.store.flush_retained_denials(None), 0);
+        assert_eq!(
+            scope_denial_count(&fixture),
+            1,
+            "exactly one persisted audit event survives"
+        );
+    }
+
+    fn assert_blocked_flush_persisted_first_denial(
+        fixture: &ConcurrentFlushFixture,
+        flusher: std::thread::JoinHandle<usize>,
+    ) {
+        assert_eq!(flusher.join().expect("flusher thread joins"), 1);
+        assert_eq!(scope_denial_timestamps(fixture), vec![1_200]);
+    }
+
+    fn assert_next_flush_persists_second_denial_in_capture_order(fixture: &ConcurrentFlushFixture) {
+        assert_eq!(
+            fixture.store.flush_retained_denials(None),
+            1,
+            "B flushes next"
+        );
+        assert_eq!(
+            scope_denial_timestamps(fixture),
+            vec![1_200, 1_300],
+            "capture order preserved across flushes"
+        );
+    }
+
+    /// A flush blocked on the file lock owns A; B queued meanwhile must
+    /// not be persisted by a concurrent flush ahead of A: the concurrent
+    /// flush returns 0 immediately, and audit order stays A then B.
+    #[test]
+    fn concurrent_flush_cannot_persist_newer_denial_before_blocked_flush() {
+        let fixture = arrange_concurrent_flush();
+        let (flusher, holder, _denial) = start_blocked_flush(&fixture);
+        retain_expired_denial(&fixture, 1_300);
+        assert_eq!(
+            fixture.store.retained_denial_count(),
+            1,
+            "B queued behind owned A"
+        );
+        assert_eq!(
+            fixture.store.flush_retained_denials(None),
+            0,
+            "concurrent flush must not claim or persist B while A is owned"
+        );
+        drop(holder);
+        assert_blocked_flush_persisted_first_denial(&fixture, flusher);
+        assert_next_flush_persists_second_denial_in_capture_order(&fixture);
+    }
+
+    /// A flush that stops before persisting its batch requeues the
+    /// unpersisted suffix ahead of denials queued while it was blocked,
+    /// so the retry persists the older denials first.
+    #[test]
+    fn failed_flush_requeues_suffix_ahead_of_newer_queued_denial() {
+        let fixture = arrange_concurrent_flush();
+        retain_expired_denial(&fixture, 1_200);
+        retain_expired_denial(&fixture, 1_201);
+        let denial = first_queued_denial(&fixture);
+        let holder = locked_holder_for(&fixture.state_path);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let flusher_store = std::sync::Arc::clone(&fixture.store);
+        let flusher =
+            std::thread::spawn(move || flusher_store.flush_retained_denials(Some(deadline)));
+        wait_until_flush_claims(&fixture, &denial);
+        retain_expired_denial(&fixture, 1_300);
+        assert_eq!(
+            flusher.join().expect("flusher thread joins"),
+            0,
+            "deadline-blocked flush persists nothing"
+        );
+        drop(holder);
+        assert_eq!(
+            queued_denial_timestamps(&fixture),
+            vec![1_200, 1_201, 1_300],
+            "unpersisted suffix requeued ahead of newer queued denial"
+        );
+        assert_eq!(fixture.store.flush_retained_denials(None), 3);
+        assert_eq!(
+            scope_denial_timestamps(&fixture),
+            vec![1_200, 1_201, 1_300],
+            "retry persists in capture order"
+        );
+    }
+
+    fn assert_requeue_overflow_queue_keeps_oldest_entries(retained: &RetainedDenialState) {
+        assert_eq!(retained.queued.len(), MAX_RETAINED_DENIALS);
+        assert_eq!(retained.queued[0].now, 1_200, "older suffix stays first");
+    }
+
+    /// Requeue overflow keeps the oldest entries overall: the older
+    /// suffix first, then the earliest queued, dropping the newest
+    /// tail — never the older suffix in favour of newer arrivals.
+    #[test]
+    fn requeue_overflow_keeps_oldest_and_drops_newest_tail() {
+        let store = PairingStore::new_in_memory();
+        {
+            let mut retained = store
+                .retained_denials
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for index in 0..MAX_RETAINED_DENIALS {
+                retained.queued.push(RetainedDenial {
+                    attempt_id: 100 + index as u64,
+                    pairing_id: "pairing-1".to_string(),
+                    event: "agent_roots_denied_scope".to_string(),
+                    now: 5_000 + index as u64,
+                });
+            }
+        }
+        let suffix = vec![
+            RetainedDenial {
+                attempt_id: 1,
+                pairing_id: "pairing-1".to_string(),
+                event: "agent_roots_denied_scope".to_string(),
+                now: 1_200,
+            },
+            RetainedDenial {
+                attempt_id: 2,
+                pairing_id: "pairing-1".to_string(),
+                event: "agent_roots_denied_scope".to_string(),
+                now: 1_201,
+            },
+        ];
+        store.requeue_in_flight_denials(&suffix);
+        let retained = store
+            .retained_denials
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        assert_requeue_overflow_queue_keeps_oldest_entries(&retained);
+        assert_eq!(retained.queued[1].now, 1_201);
+        assert_eq!(
+            retained.queued.last().expect("non-empty queue").now,
+            5_000 + (MAX_RETAINED_DENIALS - 3) as u64,
+            "newest tail arrivals are dropped, earliest queued survive"
+        );
+    }
+
+    /// Truth table for `denial_already_tracked`: an attempt is tracked
+    /// when it is queued, in-flight, or completed, and untracked when
+    /// absent from all three — a different attempt id is never tracked
+    /// even when the queued entry's audit fields are identical.
+    #[test]
+    fn denial_already_tracked_covers_each_retention_stage() {
+        let denial = RetainedDenial {
+            attempt_id: 7,
+            pairing_id: "pairing-1".to_string(),
+            event: "agent_roots_denied_scope".to_string(),
+            now: 1_200,
+        };
+        let empty = RetainedDenialState::default();
+        assert!(
+            !empty.denial_already_tracked(7),
+            "absent attempt is untracked"
+        );
+
+        let queued = RetainedDenialState {
+            queued: vec![denial.clone()],
+            ..RetainedDenialState::default()
+        };
+        assert!(
+            queued.denial_already_tracked(7),
+            "queued attempt is tracked"
+        );
+        assert!(
+            !queued.denial_already_tracked(8),
+            "identical fields under a different id are untracked"
+        );
+
+        let in_flight = RetainedDenialState {
+            in_flight: HashSet::from([7]),
+            ..RetainedDenialState::default()
+        };
+        assert!(
+            in_flight.denial_already_tracked(7),
+            "in-flight attempt is tracked"
+        );
+
+        let completed = RetainedDenialState {
+            completed: VecDeque::from([7]),
+            ..RetainedDenialState::default()
+        };
+        assert!(
+            completed.denial_already_tracked(7),
+            "completed attempt is tracked"
         );
     }
 

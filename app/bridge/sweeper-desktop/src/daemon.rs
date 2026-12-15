@@ -1,7 +1,8 @@
 //! Per-user loopback daemon application service (#192, #193): a versioned
 //! MCP status operation over loopback HTTP, the one-time-code redemption
-//! endpoint a paired test host uses during setup, and durable profile-scan
-//! job tools (start/status/report/cancel) over the shared job store.
+//! endpoint a paired test host uses during setup, durable profile-scan
+//! job tools (start/status/report/cancel) over the shared job store, and
+//! the #199 agent-settings tools (typed root updates, schedule reads).
 //!
 //! Trust boundary (ADR 0005): the listener binds `127.0.0.1` only, a
 //! foreign `Origin` header is rejected (DNS-rebinding defence), and every
@@ -19,10 +20,12 @@
 //! loopback `Host`/`Origin` checks. This module keeps the shared limits
 //! and the public re-exports.
 
+mod agent_roots;
 mod authority;
 mod chunked;
 mod http;
 mod mcp;
+mod schedule_ops;
 mod server;
 mod service;
 mod settings_provider;
@@ -30,6 +33,7 @@ mod stdio_bridge;
 mod target_roots;
 mod worker;
 
+pub use agent_roots::{AgentRootKind, AgentSettingsError};
 pub use server::{serve, spawn_loopback};
 pub use service::{
     configured_settings_provider, production_scan_runner, production_system_anchor_provider,
@@ -97,9 +101,19 @@ pub const EXECUTE_PLAN_TOOL: &str = "sweeper_execute_plan";
 /// MCP tool name to read the caller's effective permissions (#194). Read-only:
 /// there is intentionally NO MCP write operation for the trust policy.
 pub const EFFECTIVE_PERMISSIONS_TOOL: &str = "sweeper_get_effective_permissions";
+/// MCP tool name to replace the caller's active roots (#199): typed,
+/// validated, envelope-bounded; requires the `settings` scope.
+pub const UPDATE_AGENT_ROOTS_TOOL: &str = "sweeper_update_agent_roots";
+/// MCP tool name to evaluate the caller's schedule on query (#199):
+/// pull-only, never wakes a disconnected host.
+pub const GET_SCHEDULE_TOOL: &str = "sweeper_get_schedule";
+/// The trust-policy write attempt name (#199): deliberately NOT a
+/// known/listed tool. Dispatch intercepts it to record the audited,
+/// deterministic denial; the policy stays local-user writable only.
+pub const TRUST_WRITE_ATTEMPT_TOOL: &str = "sweeper_set_trust_policy";
 
 /// Every MCP tool name the daemon dispatches (discovery + auth routing).
-pub const KNOWN_TOOLS: [&str; 8] = [
+pub const KNOWN_TOOLS: [&str; 10] = [
     STATUS_TOOL,
     START_SCAN_TOOL,
     GET_JOB_TOOL,
@@ -108,6 +122,8 @@ pub const KNOWN_TOOLS: [&str; 8] = [
     SUBMIT_DECISIONS_TOOL,
     EXECUTE_PLAN_TOOL,
     EFFECTIVE_PERMISSIONS_TOOL,
+    UPDATE_AGENT_ROOTS_TOOL,
+    GET_SCHEDULE_TOOL,
 ];
 
 const MAX_REQUEST_BYTES: usize = 64 * 1024;

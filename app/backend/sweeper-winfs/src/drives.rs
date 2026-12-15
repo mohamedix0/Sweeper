@@ -5,7 +5,9 @@
 //! placeholder. Callers remain responsible for applying their own Protected Path and Link
 //! Point policy to any path they derive from a returned drive letter (ADR 0001 / 0003).
 
-use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+use windows_sys::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives,
+};
 
 /// `DRIVE_FIXED` return value of `GetDriveTypeW` (not exposed by the enabled windows-sys features).
 const DRIVE_FIXED: u32 = 3;
@@ -47,6 +49,30 @@ fn is_fixed_drive_type(drive_type: u32) -> bool {
     drive_type == DRIVE_FIXED
 }
 
+/// Free bytes available to the caller on the volume containing
+/// `path`, or `None` when the volume cannot be queried (missing
+/// drive, malformed path encoding is impossible for `&str`, query
+/// failure). Read-only query in the same discipline as
+/// [`fixed_drive_letters`]: no handle is opened and nothing is
+/// traversed, so no Link Point is followed and no cloud placeholder
+/// is hydrated — the volume is resolved by the OS query itself.
+pub fn free_bytes_at_path(path: &str) -> Option<u64> {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut free_bytes: u64 = 0;
+    // SAFETY: `wide` is a NUL-terminated UTF-16 buffer that stays
+    // alive for the call; `free_bytes` is a live, writable `u64` the
+    // API fills on success and leaves untouched on failure.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_bytes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free_bytes)
+}
+
 fn to_wide(root: &str) -> Vec<u16> {
     let mut wide: Vec<u16> = root.encode_utf16().collect();
     wide.push(0);
@@ -56,6 +82,21 @@ fn to_wide(root: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn free_bytes_at_path_reads_a_real_volume() {
+        // The OS temp directory always sits on a queried volume in
+        // the supported test environment.
+        let temp = std::env::temp_dir();
+        let free = free_bytes_at_path(&temp.to_string_lossy());
+        assert!(free.is_some(), "temp volume free bytes must query");
+    }
+
+    #[test]
+    fn free_bytes_at_path_missing_drive_is_none() {
+        // A drive letter that cannot exist (query fails closed).
+        assert_eq!(free_bytes_at_path("\\nonexistent-volume\\"), None);
+    }
 
     #[test]
     fn logical_drive_letters_decodes_mask() {

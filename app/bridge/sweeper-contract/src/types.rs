@@ -586,6 +586,95 @@ pub struct CreatePairingResponse {
     pub expires_at_unix_secs: U64String,
 }
 
+/// One pairing's stored schedule (#199), as shown in the GUI agent
+/// settings editor. Consent/spec detail only — never a secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentScheduleDto {
+    /// `declined` (explicit none) or `enabled`.
+    pub consent: String,
+    /// `interval` / `trigger` when enabled; otherwise none.
+    pub kind: Option<String>,
+    /// Interval seconds when interval-based (decimal string).
+    pub interval_secs: Option<U64String>,
+    /// Free-space trigger probe path (user-configured) when trigger-based.
+    pub trigger_path: Option<String>,
+    /// Free-space trigger threshold bytes when trigger-based.
+    pub trigger_threshold_bytes: Option<U64String>,
+    /// When the consent was configured (decimal string).
+    pub configured_at_unix_secs: U64String,
+    /// Last on-query evaluation stamp, when one exists.
+    pub last_evaluated_at_unix_secs: Option<U64String>,
+    /// Last due-reporting evaluation stamp (interval anchor).
+    pub last_due_at_unix_secs: Option<U64String>,
+}
+
+/// One pairing's agent-settings state (#199): the user-consented root
+/// envelopes, the agent-active roots + revision, and the schedule.
+/// Read/written only by local GUI commands — no MCP surface writes
+/// envelopes or schedule consent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSettingsDto {
+    /// User-consented scan-root envelope (canonical directories).
+    pub consented_scan_roots: Vec<String>,
+    /// User-consented worktree-root envelope.
+    pub consented_worktree_roots: Vec<String>,
+    /// Agent-active scan roots within the envelope.
+    pub scan_roots: Vec<String>,
+    /// Agent-active worktree roots within the envelope.
+    pub worktree_roots: Vec<String>,
+    /// Monotonic agent-roots revision (decimal string).
+    pub roots_revision: U64String,
+    /// The pairing's stored schedule.
+    pub schedule: AgentScheduleDto,
+}
+
+/// One question of the host setup bundle (#199).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupQuestionDto {
+    /// Stable question identifier.
+    pub id: String,
+    /// Human-readable prompt shown to the user.
+    pub prompt: String,
+}
+
+/// The host setup bundle (#199): the scheduling questions the local
+/// setup flow asks, plus the proposed default applied when the user
+/// accepts scheduling without choosing another mode/value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSetupBundleDto {
+    /// The questions, in asking order.
+    pub questions: Vec<SetupQuestionDto>,
+    /// Proposed default spec kind (`interval`).
+    pub proposed_default_kind: String,
+    /// Proposed default interval seconds (decimal string).
+    pub proposed_default_interval_secs: U64String,
+}
+
+/// Inputs for `configure_agent_schedule` (#199): grouped into one
+/// params object so the Tauri command takes a single argument besides
+/// app state. Numeric fields travel as decimal strings, mirroring the
+/// previous flat wire shape's field names and types.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigureAgentScheduleParams {
+    /// Pairing whose schedule is configured.
+    pub pairing_id: String,
+    /// Whether scheduling is enabled (`false` declines any schedule).
+    pub scheduling_enabled: bool,
+    /// `interval` / `trigger` when enabled; none defaults to interval.
+    pub mode: Option<String>,
+    /// Interval seconds for interval mode (decimal string).
+    pub interval_secs: Option<String>,
+    /// Free-space trigger probe path for trigger mode.
+    pub trigger_path: Option<String>,
+    /// Free-space trigger threshold bytes (decimal string).
+    pub trigger_threshold_bytes: Option<String>,
+}
+
 /// Lifecycle state of a durable profile-scan job (#193).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
 pub enum ScanJobStatusDto {

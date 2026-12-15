@@ -242,7 +242,7 @@ pub(super) fn assert_revision_tool_list(ctx: RevisionContext<'_>) {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 8, "eight tools on {revision}: {body}");
+    assert_eq!(names.len(), 10, "ten tools on {revision}: {body}");
     assert!(names.contains(&"sweeper_status"));
 }
 
