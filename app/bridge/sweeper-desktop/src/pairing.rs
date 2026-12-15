@@ -2398,9 +2398,7 @@ mod tests {
         assert_leftover_quarantined(&planted, b"", "empty temp is quarantined aside intact");
     }
 
-    #[test]
-    fn unconfigured_store_fails_closed_on_every_operation() {
-        let store = PairingStore::unconfigured();
+    fn assert_unconfigured_create_list_revoke_fail_closed(store: &PairingStore) {
         assert_eq!(
             store.create("Host", || 1_000).err(),
             Some(PairingError::PersistFailed),
@@ -2416,6 +2414,9 @@ mod tests {
             Some(PairingError::PersistFailed),
             "revoke on an unconfigured store must fail closed"
         );
+    }
+
+    fn assert_unconfigured_redeem_authenticate_fail_closed(store: &PairingStore) {
         assert_eq!(
             store.redeem("some-code", || 1_000, None).err(),
             Some(PairingError::PersistFailed),
@@ -2426,6 +2427,13 @@ mod tests {
             Some(PairingError::PersistFailed),
             "authenticate on an unconfigured store must fail closed"
         );
+    }
+
+    #[test]
+    fn unconfigured_store_fails_closed_on_every_operation() {
+        let store = PairingStore::unconfigured();
+        assert_unconfigured_create_list_revoke_fail_closed(&store);
+        assert_unconfigured_redeem_authenticate_fail_closed(&store);
     }
 
     #[test]
@@ -2973,12 +2981,10 @@ mod tests {
         );
     }
 
-    fn finish_blocked_flush(
+    fn assert_blocked_flush_persisted_attempt_once(
         fixture: &ConcurrentFlushFixture,
-        holder: std::fs::File,
         flusher: std::thread::JoinHandle<usize>,
     ) {
-        drop(holder);
         assert_eq!(
             flusher.join().expect("flusher thread joins"),
             1,
@@ -2989,6 +2995,15 @@ mod tests {
             1,
             "recovered denial audited once"
         );
+    }
+
+    fn finish_blocked_flush(
+        fixture: &ConcurrentFlushFixture,
+        holder: std::fs::File,
+        flusher: std::thread::JoinHandle<usize>,
+    ) {
+        drop(holder);
+        assert_blocked_flush_persisted_attempt_once(fixture, flusher);
         assert_eq!(fixture.store.flush_retained_denials(None), 0);
         assert_eq!(
             scope_denial_count(fixture),
@@ -3038,9 +3053,16 @@ mod tests {
         join_racing_flushers(spawn_racing_flushers(fixture))
     }
 
-    fn assert_phase_two_persisted_each_denial_once(fixture: &ConcurrentFlushFixture, total: usize) {
+    fn assert_phase_two_total_persisted_and_queue_drained(
+        fixture: &ConcurrentFlushFixture,
+        total: usize,
+    ) {
         assert_eq!(total, 6, "concurrent flushes persist each attempt once");
         assert_eq!(fixture.store.retained_denial_count(), 0, "queue drains");
+    }
+
+    fn assert_phase_two_persisted_each_denial_once(fixture: &ConcurrentFlushFixture, total: usize) {
+        assert_phase_two_total_persisted_and_queue_drained(fixture, total);
         assert_eq!(
             scope_denial_count(fixture),
             7,
@@ -3094,6 +3116,27 @@ mod tests {
         );
     }
 
+    fn assert_blocked_flush_persisted_first_denial(
+        fixture: &ConcurrentFlushFixture,
+        flusher: std::thread::JoinHandle<usize>,
+    ) {
+        assert_eq!(flusher.join().expect("flusher thread joins"), 1);
+        assert_eq!(scope_denial_timestamps(fixture), vec![1_200]);
+    }
+
+    fn assert_next_flush_persists_second_denial_in_capture_order(fixture: &ConcurrentFlushFixture) {
+        assert_eq!(
+            fixture.store.flush_retained_denials(None),
+            1,
+            "B flushes next"
+        );
+        assert_eq!(
+            scope_denial_timestamps(fixture),
+            vec![1_200, 1_300],
+            "capture order preserved across flushes"
+        );
+    }
+
     /// A flush blocked on the file lock owns A; B queued meanwhile must
     /// not be persisted by a concurrent flush ahead of A: the concurrent
     /// flush returns 0 immediately, and audit order stays A then B.
@@ -3113,18 +3156,8 @@ mod tests {
             "concurrent flush must not claim or persist B while A is owned"
         );
         drop(holder);
-        assert_eq!(flusher.join().expect("flusher thread joins"), 1);
-        assert_eq!(scope_denial_timestamps(&fixture), vec![1_200]);
-        assert_eq!(
-            fixture.store.flush_retained_denials(None),
-            1,
-            "B flushes next"
-        );
-        assert_eq!(
-            scope_denial_timestamps(&fixture),
-            vec![1_200, 1_300],
-            "capture order preserved across flushes"
-        );
+        assert_blocked_flush_persisted_first_denial(&fixture, flusher);
+        assert_next_flush_persists_second_denial_in_capture_order(&fixture);
     }
 
     /// A flush that stops before persisting its batch requeues the
@@ -3160,6 +3193,11 @@ mod tests {
             vec![1_200, 1_201, 1_300],
             "retry persists in capture order"
         );
+    }
+
+    fn assert_requeue_overflow_queue_keeps_oldest_entries(retained: &RetainedDenialState) {
+        assert_eq!(retained.queued.len(), MAX_RETAINED_DENIALS);
+        assert_eq!(retained.queued[0].now, 1_200, "older suffix stays first");
     }
 
     /// Requeue overflow keeps the oldest entries overall: the older
@@ -3201,8 +3239,7 @@ mod tests {
             .retained_denials
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        assert_eq!(retained.queued.len(), MAX_RETAINED_DENIALS);
-        assert_eq!(retained.queued[0].now, 1_200, "older suffix stays first");
+        assert_requeue_overflow_queue_keeps_oldest_entries(&retained);
         assert_eq!(retained.queued[1].now, 1_201);
         assert_eq!(
             retained.queued.last().expect("non-empty queue").now,
