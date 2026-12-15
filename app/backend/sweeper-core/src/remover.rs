@@ -39,7 +39,10 @@ mod tests;
 // Public named-field inputs for the constructor entry points, re-exported from
 // the private `constructors` module so bridge and integration-test callers can
 // name them.
-pub use constructors::{AllowlistedScanInput, Tier3ProjectDirectoryInput};
+pub use constructors::{
+    AllowlistedScanInput, GitWorktreeAdminRootInput, GitWorktreeRootInput,
+    Tier3ProjectDirectoryInput,
+};
 
 // Internal names from the submodules, re-exported into this module so the
 // existing `super::X` import paths in the submodules keep working unchanged.
@@ -119,6 +122,27 @@ pub enum ValidatedSource {
     /// contents. Never used for caches that can contain non-regenerable data.
     WholeCache {
         /// Owning target id (e.g. `uv-cache`, `maven-wrapper-dists`).
+        target_id: String,
+    },
+    /// Issue #197 Safe Merged linked-worktree scope: the entire
+    /// checked-out tree (including its `.git` pointer file) is removed
+    /// as one unit after Git-state revalidation by the caller. The
+    /// root itself is removed after its contents; Minimum Age does not
+    /// apply (Git classification is the eligibility evidence). Branch
+    /// references live in the shared repository and are never touched.
+    GitWorktree {
+        /// Owning target id (`git-worktree`).
+        target_id: String,
+    },
+    /// Issue #197 scoped Git metadata scope: ONE worktree
+    /// administrative registration directory
+    /// (`<common-dir>/worktrees/<id>`) left behind after its
+    /// checked-out tree was removed. The root itself is removed after
+    /// its contents; Minimum Age does not apply. Construction requires
+    /// the exact `.../.git/worktrees/<id>` shape so no other metadata
+    /// can enter this source.
+    GitWorktreeAdmin {
+        /// Owning target id (`git-worktree-admin`).
         target_id: String,
     },
 }

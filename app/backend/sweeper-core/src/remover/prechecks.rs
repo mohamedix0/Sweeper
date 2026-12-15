@@ -190,10 +190,20 @@ fn leftover_entries_outcome(
     bytes: u64,
     contents_kind: ItemOutcomeKind,
 ) -> ProcessOutcome {
-    if matches!(item.source, ValidatedSource::WholeCache { .. }) {
-        whole_cache_partial_outcome(bytes, contents_kind)
-    } else {
-        ProcessOutcome::Deleted(bytes)
+    match &item.source {
+        ValidatedSource::WholeCache { .. } => whole_cache_partial_outcome(bytes, contents_kind),
+        // #197: a worktree tree or admin registration with entries left
+        // (locked/access-denied children) was NOT fully removed, so it
+        // reports Skipped with its partial bytes — never a Deleted
+        // success over a surviving checkout or registration.
+        ValidatedSource::GitWorktree { .. } | ValidatedSource::GitWorktreeAdmin { .. } => {
+            ProcessOutcome::Skipped(
+                "Skipped: git worktree not fully cleaned (entries remain)".to_string(),
+                bytes,
+                contents_kind,
+            )
+        }
+        _ => ProcessOutcome::Deleted(bytes),
     }
 }
 

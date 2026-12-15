@@ -104,6 +104,19 @@ fn is_ancestor_of_fixed_subtree_protected(path: &CanonicalPath) -> bool {
 
 /// Returns true if `path` is under or equal to any fixed subtree-protected path.
 fn matches_fixed_subtree_protected(path: &CanonicalPath) -> bool {
+    matches_fixed_subtree_protected_excluding_git_segment(path, false)
+}
+
+/// Subtree-protected test with only the `.git` segment pattern waived
+/// (issue #197): the scoped Git administrative registration directory
+/// (`<common-dir>/worktrees/<id>`) legitimately lives under a `.git`
+/// segment, so the worktree-admin remover source judges that exact
+/// shape with every other protected rule still applied. All other
+/// callers keep the full test above.
+fn matches_fixed_subtree_protected_excluding_git_segment(
+    path: &CanonicalPath,
+    exclude_git_segment: bool,
+) -> bool {
     if FIXED_SUBTREE_PROTECTED_SEGMENTS
         .iter()
         .any(|pattern| segments_start_with_ci(path, pattern))
@@ -111,13 +124,7 @@ fn matches_fixed_subtree_protected(path: &CanonicalPath) -> bool {
         return true;
     }
     // Pattern-based subtree protections (drive- and location-independent)
-    if has_segment_named(path, ".git")
-        || has_segment_named(path, ".ssh")
-        || has_segment_named(path, ".gnupg")
-        || has_segment_named(path, ".aws")
-        || has_segment_named(path, ".kube")
-        || has_segment_named(path, ".docker")
-    {
+    if has_pattern_protected_segment(path, exclude_git_segment) {
         return true;
     }
     // Recovery / System Volume Information anywhere under any drive.
@@ -125,14 +132,8 @@ fn matches_fixed_subtree_protected(path: &CanonicalPath) -> bool {
         return true;
     }
     // NTUSER.DAT* files and OS system files (by final segment prefix)
-    if let Some(last) = path_last_segment(path) {
-        let u = last.to_ascii_uppercase();
-        if u.starts_with("NTUSER.DAT") {
-            return true;
-        }
-        if matches!(u.as_str(), "PAGEFILE.SYS" | "HIBERFIL.SYS" | "SWAPFILE.SYS") {
-            return true;
-        }
+    if is_system_file_leaf(path) {
+        return true;
     }
     // Common user data folders under any user profile.
     if is_user_profile_data_subtree(path) {
@@ -204,6 +205,54 @@ pub fn is_under_protected_container_root(path: &CanonicalPath) -> bool {
     // Browser container roots: "User Data" and descendants, and profile roots under User Data.
     let segs: Vec<&str> = path.segments().collect();
     if segs.iter().any(|s| s.eq_ignore_ascii_case("User Data")) {
+        return true;
+    }
+    false
+}
+
+/// Whether a `.git` segment protects `path`, honoring the waiver:
+/// when the segment is excluded it never protects on its own.
+fn git_segment_protects(path: &CanonicalPath, exclude_git_segment: bool) -> bool {
+    if exclude_git_segment {
+        return false;
+    }
+    has_segment_named(path, ".git")
+}
+
+/// Whether the final segment names an NTUSER.DAT* hive file or an
+/// OS paging/hibernation system file (exact names, case-insensitive).
+fn is_system_file_leaf(path: &CanonicalPath) -> bool {
+    let Some(last) = path_last_segment(path) else {
+        return false;
+    };
+    let u = last.to_ascii_uppercase();
+    if u.starts_with("NTUSER.DAT") {
+        return true;
+    }
+    matches!(u.as_str(), "PAGEFILE.SYS" | "HIBERFIL.SYS" | "SWAPFILE.SYS")
+}
+
+/// Whether `path` contains a pattern-protected segment anywhere:
+/// `.git` (waived only when `exclude_git_segment` is set) or one of
+/// the secret-bearing `.ssh`-family segments. Each segment is its own
+/// early return so the truth table stays legible segment by segment.
+fn has_pattern_protected_segment(path: &CanonicalPath, exclude_git_segment: bool) -> bool {
+    if git_segment_protects(path, exclude_git_segment) {
+        return true;
+    }
+    if has_segment_named(path, ".ssh") {
+        return true;
+    }
+    if has_segment_named(path, ".gnupg") {
+        return true;
+    }
+    if has_segment_named(path, ".aws") {
+        return true;
+    }
+    if has_segment_named(path, ".kube") {
+        return true;
+    }
+    if has_segment_named(path, ".docker") {
         return true;
     }
     false
@@ -304,6 +353,15 @@ fn is_browser_container_root(path: &CanonicalPath) -> bool {
 /// Determine if a path is subtree-protected (self or under subtree-protected).
 pub fn is_subtree_protected(path: &CanonicalPath) -> bool {
     matches_fixed_subtree_protected(path)
+}
+
+/// Subtree-protected test waiving ONLY the `.git` segment pattern (see
+/// [`matches_fixed_subtree_protected_excluding_git_segment`]). Used
+/// solely for the validated worktree-admin registration shape; every
+/// other protected rule (fixed paths, `.ssh`-family segments, user-data
+/// folders, OneDrive roots, system files) still applies.
+pub fn is_subtree_protected_excluding_git_segment(path: &CanonicalPath) -> bool {
+    matches_fixed_subtree_protected_excluding_git_segment(path, true)
 }
 
 /// Combined lexical check: protected for Custom Path / Analyzer selection?
@@ -633,6 +691,41 @@ mod tests {
             assert!(is_subtree_protected(&canon(p)), "expected protected: {p}");
         }
         assert!(!is_subtree_protected(&canon(r"C:\Temp\safe")));
+    }
+
+    #[test]
+    fn excluding_git_segment_waives_only_exact_git_segment() {
+        // Truth table for the #197 waiver: only an exact `.git` segment
+        // (any position, any case) is waived; every other protected
+        // rule (secret segments, fixed subtrees) still applies.
+        for (input, full, excluding) in [
+            (r"C:\Temp\safe", false, false),
+            (r"C:\Users\Alice\.git", true, false),
+            (r"C:\Users\Alice\.git\worktrees\feat", true, false),
+            (r"C:\Users\Alice\.GIT\worktrees\feat", true, false),
+            (r"C:\Users\Alice\.gitignore", false, false),
+            (r"C:\Users\Alice\x.git", false, false),
+            (r"C:\Users\Alice\.ssh", true, true),
+            (r"C:\Users\Alice\.gnupg\agent", true, true),
+            (r"C:\Users\Alice\.aws\config", true, true),
+            (r"C:\Users\Alice\.kube\config", true, true),
+            (r"C:\Users\Alice\.docker\config", true, true),
+            (r"C:\Users\Alice\.git\.ssh", true, true),
+            (r"C:\Windows\System32\.git\drivers", true, true),
+        ] {
+            let p = canon(input);
+            assert_eq!(is_subtree_protected(&p), full, "full test: {input}");
+            assert_eq!(
+                is_subtree_protected_excluding_git_segment(&p),
+                excluding,
+                "excluding-.git test: {input}"
+            );
+        }
+        // Edge position: `.git` as the very first segment (assembled
+        // at runtime, like the drive-agnostic tests above).
+        let git_first = canon(&format!("{}:\\{}", 'C', ".git\\repo"));
+        assert!(is_subtree_protected(&git_first));
+        assert!(!is_subtree_protected_excluding_git_segment(&git_first));
     }
 
     #[test]

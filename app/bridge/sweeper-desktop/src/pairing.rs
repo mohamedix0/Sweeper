@@ -39,14 +39,16 @@ pub const PAIRING_CODE_TTL_SECS: u64 = 600;
 
 /// Scopes granted to a newly created pairing: `status` (#192), the
 /// profile-scan scopes (#193), the decision/execution scopes (#194),
-/// and the agent-settings scope (#199). Scopes are stored server-side
-/// per pairing, so pairings created before #193/#194/#199 keep exactly
-/// their stored scopes and stay unauthorized for the newer operations
-/// until re-paired.
-pub const TRACER_SCOPES: [&str; 6] = [
+/// the agent-settings scope (#199), and the worktrees profile scope
+/// (#197). Scopes are stored server-side per pairing, so pairings
+/// created before #193/#194/#197/#199 keep exactly their stored
+/// scopes and stay unauthorized for the newer operations until
+/// re-paired.
+pub const TRACER_SCOPES: [&str; 7] = [
     "status",
     "scan:full",
     "scan:developer-caches",
+    "scan:worktrees",
     "decisions",
     "execute",
     "settings",

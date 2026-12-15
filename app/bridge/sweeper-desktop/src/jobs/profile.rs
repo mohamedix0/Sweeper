@@ -30,9 +30,12 @@ pub struct ScanProfile {
     pub scope_labels: &'static [&'static str],
 }
 
-/// Every profile this ticket offers. Worktree/project profiles belong to
-/// the later worktree-classification tickets and are rejected here.
-pub const SCAN_PROFILES: [ScanProfile; 2] = [
+/// Wire name of the Worktrees Only profile (#197).
+pub const WORKTREES_ONLY_PROFILE: &str = "worktrees-only";
+
+/// Every profile this ticket offers. Project profiles belong to later
+/// tickets and are rejected here.
+pub const SCAN_PROFILES: [ScanProfile; 3] = [
     ScanProfile {
         name: "full",
         required_scope: "scan:full",
@@ -44,6 +47,12 @@ pub const SCAN_PROFILES: [ScanProfile; 2] = [
         required_scope: "scan:developer-caches",
         includes_c_scan: false,
         scope_labels: &["developer-caches"],
+    },
+    ScanProfile {
+        name: WORKTREES_ONLY_PROFILE,
+        required_scope: "scan:worktrees",
+        includes_c_scan: false,
+        scope_labels: &["worktrees"],
     },
 ];
 
@@ -87,6 +96,11 @@ pub fn effective_settings(profile: ScanProfile, settings: &SweeperSettings) -> S
             effective.custom_paths.clear();
             effective
         }
+        // Worktrees Only (#197): no target tiers are scanned; the
+        // worker discovers Git worktrees under the configured
+        // `git_worktree_roots` instead. Settings pass through
+        // unchanged so those roots reach the worker verbatim.
+        WORKTREES_ONLY_PROFILE => settings.clone(),
         _ => settings.clone(),
     }
 }
@@ -179,10 +193,27 @@ pub fn config_fingerprint(profile: &str, settings: &SweeperSettings) -> String {
     );
     // Custom Paths enter sorted, so the same path set in a different order
     // fingerprints identically (order-insensitive dedupe).
+    // Field separators with counts keep the two path lists distinct:
+    // without them `custom=[] roots=[A,B]` and `custom=[A] roots=[B]`
+    // would hash the identical byte stream and split no dedupe.
+    hasher.update(format!("|custom_paths={}|", settings.custom_paths.len()).as_bytes());
     let mut sorted_paths: Vec<&str> = settings.custom_paths.iter().map(String::as_str).collect();
     sorted_paths.sort_unstable();
     for path in sorted_paths {
         hasher.update(hash_hex(path).as_bytes());
+    }
+    hasher.update(format!("|git_worktree_roots={}|", settings.git_worktree_roots.len()).as_bytes());
+    // Worktree roots (#197) likewise enter only as hashes, sorted:
+    // a roots change must split dedupe for worktrees-only starts
+    // without the fingerprint itself revealing a local path.
+    let mut sorted_roots: Vec<&str> = settings
+        .git_worktree_roots
+        .iter()
+        .map(String::as_str)
+        .collect();
+    sorted_roots.sort_unstable();
+    for root in sorted_roots {
+        hasher.update(hash_hex(root).as_bytes());
     }
     hex::encode(hasher.finalize())
 }
@@ -318,6 +349,32 @@ mod tests {
             config_fingerprint("full", &forward),
             config_fingerprint("full", &reversed),
             "same Custom Path set in a different order must dedupe together"
+        );
+    }
+
+    #[test]
+    fn fingerprint_separates_custom_paths_from_worktree_roots() {
+        let roots_only = SweeperSettings {
+            git_worktree_roots: vec!["alpha".to_string(), "beta".to_string()],
+            ..settings_with_tiers_off_and_paths(&[])
+        };
+        let split_lists = SweeperSettings {
+            git_worktree_roots: vec!["beta".to_string()],
+            ..settings_with_tiers_off_and_paths(&["alpha"])
+        };
+        assert_ne!(
+            config_fingerprint("full", &roots_only),
+            config_fingerprint("full", &split_lists),
+            "the same hashes in different lists must not dedupe together"
+        );
+        let roots_reordered = SweeperSettings {
+            git_worktree_roots: vec!["beta".to_string(), "alpha".to_string()],
+            ..settings_with_tiers_off_and_paths(&[])
+        };
+        assert_eq!(
+            config_fingerprint("full", &roots_only),
+            config_fingerprint("full", &roots_reordered),
+            "root order-insensitivity is preserved within the list"
         );
     }
 

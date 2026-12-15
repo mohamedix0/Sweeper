@@ -56,6 +56,8 @@ pub(crate) fn completed_report(report: &ScanReport) -> CompletedReport {
                     volume_serial: identity.volume_serial,
                     file_index: identity.file_index,
                 }),
+                worktree_repository_path: None,
+                worktree_branch: None,
             });
         }
     }

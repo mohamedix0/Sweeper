@@ -209,7 +209,7 @@ function createPairingRecord(input: { ctx: MockCtx; name: string }) {
     status: 'PendingRedeem',
     createdAtUnixSecs: String(nowSecs),
     expiresAtUnixSecs: String(nowSecs + CODE_TTL_SECS),
-    scopes: ['status', 'scan:full', 'scan:developer-caches', 'decisions', 'execute', 'settings'],
+    scopes: ['status', 'scan:full', 'scan:developer-caches', 'scan:worktrees', 'decisions', 'execute', 'settings'],
     code: `mock-code-${seq}`,
   };
   ctx.pairings.push(pairing);

@@ -78,6 +78,37 @@ pub struct AllowlistedScanInput {
     pub mtime_unix_secs: Option<u64>,
 }
 
+/// Named inputs for the Safe Merged linked-worktree pipeline (#197).
+///
+/// This is the single named-field argument of
+/// [`ValidatedItem::from_git_worktree_root`]. Git-state eligibility
+/// (linked, clean, unlocked, Safe Merged) is revalidated by the
+/// caller immediately before construction; this constructor enforces
+/// the filesystem-shape rules (depth, protection, link points, the
+/// `.git` pointer-file marker of a linked checkout).
+pub struct GitWorktreeRootInput {
+    /// Stable item id.
+    pub id: String,
+    /// Canonical checked-out linked-worktree directory to remove.
+    pub path: String,
+    /// Estimated logical size in bytes (checked-out content only).
+    pub size_bytes: u64,
+    /// Last write time as unix seconds (if known).
+    pub mtime_unix_secs: Option<u64>,
+}
+
+/// Named inputs for the scoped worktree-admin registration pipeline
+/// (#197). This is the single named-field argument of
+/// [`ValidatedItem::from_git_worktree_admin_root`].
+pub struct GitWorktreeAdminRootInput {
+    /// Stable item id (derived from the worktree item id by the caller).
+    pub id: String,
+    /// Canonical `<common-dir>/worktrees/<id>` registration directory.
+    pub path: String,
+    /// Estimated size in bytes of the registration directory.
+    pub size_bytes: u64,
+}
+
 /// Named inputs for the Tier 3 stale project-directory pipeline.
 ///
 /// This is the single named-field argument of
@@ -353,5 +384,138 @@ impl ValidatedItem {
             mtime_unix_secs: None,
             source,
         }))
+    }
+
+    /// Construct a validated Safe Merged linked-worktree root item (#197).
+    ///
+    /// `path` is the entire checked-out linked worktree and is also the
+    /// `target_root`: the remover cleans its contents (including the
+    /// `.git` pointer file, the one protected-shaped entry this source
+    /// may remove) and then removes the root itself. The path must
+    /// exist, be at least three segments deep, not be protected or a
+    /// Link Point, and carry a `.git` pointer FILE (the linked-checkout
+    /// marker; a main worktree's `.git` directory is rejected).
+    pub fn from_git_worktree_root(input: GitWorktreeRootInput) -> Result<Self, String> {
+        let GitWorktreeRootInput {
+            id,
+            path,
+            size_bytes,
+            mtime_unix_secs,
+        } = input;
+        let canon = Self::validated_git_worktree_root(&path)?;
+        require_linked_worktree_marker(&canon)?;
+        Ok(Self::new_root_item(RootItemContext {
+            id,
+            target_id: "git-worktree".to_string(),
+            canon: canon.to_string(),
+            size_bytes,
+            mtime_unix_secs,
+            source: ValidatedSource::GitWorktree {
+                target_id: "git-worktree".to_string(),
+            },
+        }))
+    }
+
+    /// Construct a validated worktree-admin registration root item (#197).
+    ///
+    /// `path` must be exactly one registration directory of the shape
+    /// `.../.git/worktrees/<id>` (lexically and after resolution); the
+    /// remover cleans its contents and removes the directory itself.
+    /// This source is the ONLY path by which scoped Git metadata
+    /// cleanup runs, and it can never name the common dir, another
+    /// registration, or any path outside that shape.
+    pub fn from_git_worktree_admin_root(input: GitWorktreeAdminRootInput) -> Result<Self, String> {
+        let GitWorktreeAdminRootInput {
+            id,
+            path,
+            size_bytes,
+        } = input;
+        let canon = Self::validated_git_worktree_admin_root(&path)?;
+        Ok(Self::new_root_item(RootItemContext {
+            id,
+            target_id: "git-worktree-admin".to_string(),
+            canon: canon.to_string(),
+            size_bytes,
+            mtime_unix_secs: None,
+            source: ValidatedSource::GitWorktreeAdmin {
+                target_id: "git-worktree-admin".to_string(),
+            },
+        }))
+    }
+
+    /// Depth/protection/link-point policy for a linked-worktree root:
+    /// the strict root checks minus the subtree-descendant walk (a
+    /// linked checkout legitimately contains its `.git` pointer file,
+    /// which the Tier 3 descendant scan would reject by shape).
+    fn validated_git_worktree_root(path: &str) -> Result<CanonicalPath, String> {
+        let lexical =
+            CanonicalPath::parse_lexical(path).map_err(|e| format!("invalid git worktree: {e}"))?;
+        if lexical.segment_count() < 3 {
+            return Err("git worktree depth < 3".to_string());
+        }
+        if is_protected_root(&lexical) {
+            return Err("git worktree path is protected".to_string());
+        }
+        let resolved = CanonicalPath::from_existing_path(path)
+            .map_err(|e| format!("git worktree resolution failed: {e}"))?
+            .into_canonical();
+        if resolved.segment_count() < 3 || is_protected_root(&resolved) {
+            return Err("resolved git worktree path is protected".to_string());
+        }
+        Ok(resolved)
+    }
+
+    /// Shape policy for one worktree administrative registration:
+    /// `.../.git/worktrees/<id>` exactly, judged with every protected
+    /// rule except the `.git` segment pattern itself.
+    fn validated_git_worktree_admin_root(path: &str) -> Result<CanonicalPath, String> {
+        let lexical = CanonicalPath::parse_lexical(path)
+            .map_err(|e| format!("invalid git worktree admin path: {e}"))?;
+        if !has_admin_registration_shape(&lexical) || admin_path_is_protected(&lexical) {
+            return Err("git worktree admin path is not a scoped registration".to_string());
+        }
+        let resolved = CanonicalPath::from_existing_path(path)
+            .map_err(|e| format!("git worktree admin resolution failed: {e}"))?
+            .into_canonical();
+        if !has_admin_registration_shape(&resolved) || admin_path_is_protected(&resolved) {
+            return Err(
+                "resolved git worktree admin path is not a scoped registration".to_string(),
+            );
+        }
+        Ok(resolved)
+    }
+}
+
+/// Whether `path` ends with exactly `.git` / `worktrees` / `<id>` where
+/// `<id>` is one non-empty final segment.
+fn has_admin_registration_shape(path: &CanonicalPath) -> bool {
+    let segments: Vec<&str> = path.segments().collect();
+    match segments.len().checked_sub(3) {
+        Some(at) => {
+            segments[at].eq_ignore_ascii_case(".git")
+                && segments[at + 1].eq_ignore_ascii_case("worktrees")
+                && !segments[at + 2].is_empty()
+        }
+        None => false,
+    }
+}
+
+/// Protected judgment for an admin registration path: every rule of
+/// [`is_protected_root`] with only the `.git` segment pattern waived
+/// (the registration legitimately lives under `.git/worktrees/`).
+fn admin_path_is_protected(path: &CanonicalPath) -> bool {
+    policy::is_subtree_protected_excluding_git_segment(path)
+        || policy::is_ancestor_of_subtree_protected(path)
+        || policy::is_protected_container_root(path)
+}
+
+/// Require the linked-checkout marker: `<root>/.git` must be a regular
+/// pointer FILE (never a directory, never a link). The pointer target
+/// itself is validated by the caller's Git revalidation, not here.
+fn require_linked_worktree_marker(root: &CanonicalPath) -> Result<(), String> {
+    let marker = std::path::Path::new(root.as_str()).join(".git");
+    match std::fs::symlink_metadata(&marker) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => Ok(()),
+        _ => Err("git worktree missing .git pointer file".to_string()),
     }
 }

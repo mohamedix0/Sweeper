@@ -29,7 +29,7 @@ fn start_scan_rejects_unauthenticated_unknown_profile_and_path_scope() {
     );
     assert_eq!(status, 401, "unauthenticated start body: {body}");
 
-    for profile in ["worktrees-only", "project", "everything", ""] {
+    for profile in ["worktree", "project", "everything", ""] {
         let (status, body) = call_tool_args(
             fx.addr,
             Some(&credential),

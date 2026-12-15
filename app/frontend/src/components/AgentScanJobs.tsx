@@ -118,7 +118,10 @@ function JobReport(props: {
               <span>{item.label}</span>{' '}
               <span>{item.category}</span>{' '}
               <span>{item.risk}</span>{' '}
-              <span>{formatBytes({ bytes: item.sizeBytes })}</span>{' '}
+              <span>
+                {formatBytes({ bytes: item.sizeBytes })}
+                {item.reasonCodes.includes('size_incomplete') ? ' (partial)' : ''}
+              </span>{' '}
               <span>{item.reasonCodes.join(', ')}</span>
             </li>
           ))}
@@ -166,6 +169,36 @@ function summarizeExecution(results: PlanExecutionResult['results']): string {
   if (failed === 0) return summary;
   const reasons = [...new Set(results.filter((r) => r.status === 'failed').map((r) => r.reason ?? 'clean_failed'))];
   return `${summary} (${reasons.join(', ')})`;
+}
+
+/// Per-item outcome record shown after an execution (#197): the
+/// final outcome of every plan item, worktrees included, labelled
+/// from the job report when it was opened.
+type ExecutionNotice = { jobId: string; results: PlanExecutionResult['results'] };
+
+function executionItemLabel(props: {
+  notice: ExecutionNotice;
+  itemId: string;
+  reports: Record<string, ScanReportPage>;
+}): string {
+  const items = props.reports[props.notice.jobId]?.items ?? [];
+  return items.find((item) => item.itemId === props.itemId)?.label ?? props.itemId;
+}
+
+function ExecutionResultsList(props: {
+  notice: ExecutionNotice;
+  reports: Record<string, ScanReportPage>;
+}) {
+  return (
+    <ul aria-label="Execution results">
+      {props.notice.results.map((result) => (
+        <li key={result.itemId}>
+          {executionItemLabel({ ...props, itemId: result.itemId })}: {result.status}
+          {result.reason ? ` (${result.reason})` : ''}
+        </li>
+      ))}
+    </ul>
+  );
 }
 
 function JobCancelControl(props: {
@@ -238,7 +271,10 @@ function JobCategorySummaries(props: { job: ScanJob }) {
           <span>{category.label}</span>{' '}
           <span>{category.risk}</span>{' '}
           <span>{formatBytes({ bytes: category.sizeBytes })}</span>{' '}
-          <span>{category.itemCount} items</span>
+          <span>{category.itemCount} items</span>{' '}
+          {category.skipReasonCodes.length > 0 ? (
+            <span>({category.skipReasonCodes.join(', ')})</span>
+          ) : null}
         </li>
       ))}
     </ul>
@@ -360,7 +396,7 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
   // clears on retry (see runAction) or explicit dismissal.
   const [listError, setListError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [executionNotice, setExecutionNotice] = useState<string | null>(null);
+  const [executionNotice, setExecutionNotice] = useState<ExecutionNotice | null>(null);
   const [busy, setBusy] = useState(false);
   const [reports, setReports] = useState<Record<string, ScanReportPage>>({});
   const reloadGeneration = useRef(0);
@@ -558,7 +594,7 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
         });
         // A successful response can still carry per-item failures: show the
         // outcome summary instead of discarding the results.
-        setExecutionNotice(summarizeExecution(result.results));
+        setExecutionNotice({ jobId, results: result.results });
         await reload();
       } catch (e) {
         if (
@@ -623,7 +659,8 @@ export function AgentScanJobs(props: { client: SweeperClient }) {
       <JobsErrorNotice error={actionError} onDismiss={() => setActionError(null)} />
       {executionNotice ? (
         <div role="status" className="notice">
-          {executionNotice}{' '}
+          {summarizeExecution(executionNotice.results)}{' '}
+          <ExecutionResultsList notice={executionNotice} reports={reports} />{' '}
           <button type="button" aria-label="Dismiss execution result" onClick={() => setExecutionNotice(null)}>
             Dismiss
           </button>

@@ -22,7 +22,7 @@ describe('mock pairing controller', () => {
       String(Number(listed.createdAtUnixSecs) + 600),
     );
     expect(listed.expiresAtUnixSecs).toBe(created.expiresAtUnixSecs);
-    expect(listed.scopes).toEqual(['status', 'scan:full', 'scan:developer-caches', 'decisions', 'execute', 'settings']);
+    expect(listed.scopes).toEqual(['status', 'scan:full', 'scan:developer-caches', 'scan:worktrees', 'decisions', 'execute', 'settings']);
   });
 
   it('derives Expired status (and null expiry) once the TTL passes', async () => {

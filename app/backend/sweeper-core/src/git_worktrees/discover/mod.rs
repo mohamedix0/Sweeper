@@ -14,7 +14,7 @@ mod admin;
 mod classify;
 mod default_branch;
 mod inspect;
-mod metadata;
+pub(crate) mod metadata;
 mod size;
 mod walks;
 
@@ -34,8 +34,27 @@ pub fn discover_worktrees_in_roots(
     roots: &[String],
     config: &super::GitInspectionConfig,
 ) -> WorktreeDiscovery {
+    discover_worktrees_in_roots_cancellable(
+        roots,
+        config,
+        &std::sync::atomic::AtomicBool::new(false),
+    )
+}
+
+/// Cancellable form of [`discover_worktrees_in_roots`]: `cancel` is
+/// checked during the candidate walk and between per-repository Git
+/// inspections, so a cancelled scan stops promptly instead of
+/// walking every remaining root. On cancellation the walk stops,
+/// records gathered so far are returned with a path-free
+/// `discovery_cancelled` warning, and callers must discard the
+/// partial result (the scan worker maps it to `Cancelled`).
+pub fn discover_worktrees_in_roots_cancellable(
+    roots: &[String],
+    config: &super::GitInspectionConfig,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> WorktreeDiscovery {
     let mut warnings: Vec<String> = Vec::new();
-    let candidates = collect_candidates(roots, &mut warnings);
+    let candidates = collect_candidates(roots, &mut warnings, cancel);
     let runner = GitRunner::new(config);
     let mut records = Vec::new();
     let mut processed_commons: HashSet<String> = HashSet::new();
@@ -44,6 +63,10 @@ pub fn discover_worktrees_in_roots(
         warnings: &mut warnings,
     };
     for candidate in candidates {
+        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+            warnings.push("discovery_cancelled".to_string());
+            break;
+        }
         inspect_candidate(&runner, &candidate, &mut processed_commons, &mut sink);
     }
     records.sort_by(|a, b| {

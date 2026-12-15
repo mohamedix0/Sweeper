@@ -42,12 +42,29 @@ fn ensure_authorized_source(source: &ValidatedSource) {
         | ValidatedSource::CustomPath
         | ValidatedSource::Tier3ProjectDirectory { .. }
         | ValidatedSource::Tier3RecycleBin
-        | ValidatedSource::WholeCache { .. } => {}
+        | ValidatedSource::WholeCache { .. }
+        | ValidatedSource::GitWorktree { .. }
+        | ValidatedSource::GitWorktreeAdmin { .. } => {}
     }
 }
 
 /// Protected Path exclusion (Container & Subtree via canonical handle identity).
-fn reject_protected_path(final_canon: &CanonicalPath) -> Result<(), String> {
+///
+/// Source-aware waivers (#197), each scoped to the exact entry shape the
+/// constructor already validated: a `GitWorktree` item may remove its own
+/// root's `.git` pointer FILE (exactly `<target_root>/.git`), and a
+/// `GitWorktreeAdmin` item judges entries under its registration root
+/// with only the `.git` segment pattern waived. Every other protected
+/// rule applies unchanged, and any other `.git`-shaped entry (a nested
+/// repository inside a worktree, say) still skips.
+fn reject_protected_path(
+    final_canon: &CanonicalPath,
+    target_root: &CanonicalPath,
+    source: &ValidatedSource,
+) -> Result<(), String> {
+    if protected_path_exempt(final_canon, target_root, source) {
+        return Ok(());
+    }
     if policy::is_subtree_protected(final_canon)
         || policy::is_ancestor_of_subtree_protected(final_canon)
     {
@@ -57,6 +74,37 @@ fn reject_protected_path(final_canon: &CanonicalPath) -> Result<(), String> {
         return Err("Skipped: protected container root".to_string());
     }
     Ok(())
+}
+
+/// The two narrow #197 exemptions of [`reject_protected_path`]: the
+/// worktree's own `.git` pointer file, and admin-registration entries
+/// (self or descendants of the validated registration root) that are
+/// clean under every protected rule except the `.git` segment pattern.
+fn protected_path_exempt(
+    final_canon: &CanonicalPath,
+    target_root: &CanonicalPath,
+    source: &ValidatedSource,
+) -> bool {
+    match source {
+        ValidatedSource::GitWorktree { .. } => is_worktree_dotgit_file(final_canon, target_root),
+        ValidatedSource::GitWorktreeAdmin { .. } => {
+            target_root.is_self_or_ancestor_of(final_canon)
+                && !policy::is_subtree_protected_excluding_git_segment(final_canon)
+                && !policy::is_ancestor_of_subtree_protected(final_canon)
+                && !policy::is_protected_container_root(final_canon)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `final_canon` is exactly `<worktree_root>/.git`: the linked
+/// checkout's pointer file and nothing else.
+fn is_worktree_dotgit_file(final_canon: &CanonicalPath, target_root: &CanonicalPath) -> bool {
+    let root_segments: Vec<&str> = target_root.segments().collect();
+    let final_segments: Vec<&str> = final_canon.segments().collect();
+    final_segments.len() == root_segments.len() + 1
+        && final_segments[..root_segments.len()] == root_segments[..]
+        && final_segments[root_segments.len()].eq_ignore_ascii_case(".git")
 }
 
 /// Final path containment within the Target root, plus the link-point checks
@@ -174,7 +222,7 @@ pub(super) fn revalidate_handle(req: &RevalidateRequest<'_>) -> Result<(), Strin
     // 1) Authorized source.
     ensure_authorized_source(&req.item.source);
     // 2) Protected Path exclusion.
-    reject_protected_path(&final_canon)?;
+    reject_protected_path(&final_canon, &target_root, &req.item.source)?;
     // 3) Final path containment and link-point ancestors.
     check_root_containment(
         &final_canon,

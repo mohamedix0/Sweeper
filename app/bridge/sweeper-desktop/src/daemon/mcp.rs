@@ -520,7 +520,7 @@ fn tools_list_result() -> Value {
             },
             {
                 "name": START_SCAN_TOOL,
-                "description": "Start an authorized Sweeper profile scan by name (full or developer-caches) as a durable background job and return its handle.",
+                "description": "Start an authorized Sweeper profile scan by name (full, developer-caches, or worktrees-only) as a durable background job and return its handle.",
                 "inputSchema": {
                     "type": "object",
                     "properties": { "profile": { "type": "string" } },

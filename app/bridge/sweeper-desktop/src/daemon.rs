@@ -32,6 +32,9 @@ mod settings_provider;
 mod stdio_bridge;
 mod target_roots;
 mod worker;
+mod worktree_items;
+#[cfg(test)]
+mod worktree_service_tests;
 
 pub use agent_roots::{AgentRootKind, AgentSettingsError};
 pub use server::{serve, spawn_loopback};

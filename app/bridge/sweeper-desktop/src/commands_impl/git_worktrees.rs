@@ -87,49 +87,19 @@ fn classification_dto(
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::process::Command;
 
     use sweeper_contract::ContractError;
 
     use super::{discover_git_worktrees, validate_worktree_root};
     use crate::clock::FixedClock;
+    use crate::test_support::{canonical_stripped, sanitized_git_command};
     use crate::AppState;
-
-    /// Canonical (long-form) fixture root: `%TEMP%` may be 8.3 on CI.
-    fn canonical_stripped(path: &Path) -> PathBuf {
-        let canon = std::fs::canonicalize(path).expect("canonicalize fixture path");
-        let text = canon.to_string_lossy();
-        match text.strip_prefix(r"\\?\") {
-            Some(rest) => PathBuf::from(rest.to_string()),
-            None => canon,
-        }
-    }
-
-    /// Inherited Git repository-location overrides removed from every
-    /// fixture command: `current_dir` alone lets a stray `GIT_DIR` /
-    /// `GIT_INDEX_FILE` redirect init/add/commit into another repo.
-    const GIT_LOCATION_ENV_VARS: &[&str] = &[
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_COMMON_DIR",
-        "GIT_NAMESPACE",
-        "GIT_PREFIX",
-        "GIT_CEILING_DIRECTORIES",
-    ];
 
     fn test_git(dir: &Path, args: &[&str]) {
         let mut full: Vec<&str> = vec!["-c", "core.autocrlf=false"];
         full.extend_from_slice(args);
-        let mut cmd = Command::new("git");
-        for var in GIT_LOCATION_ENV_VARS {
-            cmd.env_remove(var);
-        }
-        let out = cmd
+        let out = sanitized_git_command(dir)
             .args(&full)
-            .current_dir(dir)
             .output()
             .expect("spawn git in test setup");
         assert!(

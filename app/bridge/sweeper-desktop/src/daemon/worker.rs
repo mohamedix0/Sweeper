@@ -10,10 +10,11 @@ use std::sync::{Arc, Mutex};
 use sweeper_core::scanner::{ScanError, ScanProgressCallback, ScanReport};
 use sweeper_core::settings::SweeperSettings;
 
-use crate::jobs::{FinishJobParams, JobOutcome, JobProgress, JobStore};
+use crate::jobs::{FinishJobParams, JobOutcome, JobProgress, JobStore, WORKTREES_ONLY_PROFILE};
 
 use super::service::ScanRunner;
 use super::target_roots::completed_report;
+use super::worktree_items::completed_worktree_report;
 
 /// Record the terminal outcome for a job whose worker thread could not be
 /// spawned by retaining it in memory ONLY: this runs on the start-request
@@ -73,6 +74,9 @@ pub(crate) struct ScanWorker<'a> {
     pub(crate) settings: &'a SweeperSettings,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) now: Arc<dyn Fn() -> u64 + Send + Sync>,
+    /// Profile wire name: `worktrees-only` runs Git discovery
+    /// instead of the target scanner (#197).
+    pub(crate) profile_name: &'a str,
 }
 
 /// How often the cancellation watcher re-reads the persisted cancel flag
@@ -160,30 +164,35 @@ pub(crate) fn run_scan_worker(worker: ScanWorker<'_>) {
             Arc::clone(&watcher_stop),
         ),
     };
-    // A panicking runner must be converted into the ordinary terminal
+    // Worktrees Only (#197) runs Git discovery instead of the target
+    // scanner; every other profile keeps the runner path below. A
+    // panicking runner must be converted into the ordinary terminal
     // failure path below (watcher stop, bounded finish, registry release
     // by the spawner's guard) instead of unwinding past all of it and
     // stranding the job active. The panic payload is deliberately NOT
     // read: it can carry local detail that must never be persisted or
     // surfaced, and `summarize_outcome` maps every `Targets` error to
     // the fixed `scan_failed` reason.
-    let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        (worker.runner)(
-            worker.settings,
-            Arc::clone(&worker.cancel),
-            Some(progress_cb),
-        )
-    })) {
-        Ok(result) => result,
-        Err(_) => Err(ScanError::Targets("scan runner panicked".to_string())),
+    let (outcome, final_progress) = if worker.profile_name == WORKTREES_ONLY_PROFILE {
+        worktree_terminal_outcome(&worker)
+    } else {
+        let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            (worker.runner)(
+                worker.settings,
+                Arc::clone(&worker.cancel),
+                Some(progress_cb),
+            )
+        })) {
+            Ok(result) => result,
+            Err(_) => Err(ScanError::Targets("scan runner panicked".to_string())),
+        };
+        let in_hand_progress = last_progress
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        summarize_outcome(&worker.jobs, worker.job_id, result, in_hand_progress)
     };
     watcher.stop_and_join();
-    let in_hand_progress = last_progress
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    let (outcome, final_progress) =
-        summarize_outcome(&worker.jobs, worker.job_id, result, in_hand_progress);
     // Bounded retry/backoff on the terminal write happens HERE, inside the
     // worker, before ownership (the cancel registry entry) is released by
     // the spawner. If every attempt still fails transiently, the store
@@ -195,6 +204,42 @@ pub(crate) fn run_scan_worker(worker: ScanWorker<'_>) {
         progress: final_progress,
         now_unix_secs: now_fn(),
     });
+}
+
+/// Worktrees Only terminal outcome (#197): discovery over the
+/// configured `git_worktree_roots` (already inside `settings`),
+/// projected to Safe Merged report items. Cancellation is honored
+/// before and after the bounded discovery pass.
+fn worktree_terminal_outcome(worker: &ScanWorker<'_>) -> (JobOutcome, JobProgress) {
+    if worker.cancel.load(Ordering::Relaxed) || worker.jobs.is_cancel_requested(worker.job_id) {
+        return (JobOutcome::Cancelled, JobProgress::default());
+    }
+    let discovery = sweeper_core::git_worktrees::discover_worktrees_in_roots_cancellable(
+        &worker.settings.git_worktree_roots,
+        &sweeper_core::git_worktrees::GitInspectionConfig::default(),
+        &worker.cancel,
+    );
+    if worker.cancel.load(Ordering::Relaxed) || worker.jobs.is_cancel_requested(worker.job_id) {
+        return (JobOutcome::Cancelled, JobProgress::default());
+    }
+    let report = completed_worktree_report(&discovery);
+    let progress = JobProgress {
+        completed_targets: 1,
+        total_targets: 1,
+        scanned_items: report.items.len() as u64,
+        scanned_bytes: report.items.iter().map(|item| item.size_bytes).sum(),
+        current_target_name: Some("Git worktree".to_string()),
+    };
+    let _ = worker
+        .jobs
+        .update_progress(worker.job_id, progress.clone(), (worker.now)());
+    (
+        JobOutcome::Completed {
+            categories: report.categories,
+            items: report.items,
+        },
+        progress,
+    )
 }
 
 pub(crate) fn summarize_outcome(
