@@ -84,29 +84,19 @@ fn is_plain_file(inspection: &HandleInspection) -> bool {
 /// Only files whose names match Sweeper activity-log naming (`clean-*.jsonl` or
 /// `scan-*.jsonl`) are eligible.
 pub fn retire_sweeper_log_file(logs_dir: &Path, file_name: &str) -> Result<()> {
-    retire_sweeper_file(&RetirementRequest {
-        dir: logs_dir,
+    retire_sweeper_file(&retirement_request(
+        RetirementKind::LogFile,
+        logs_dir,
         file_name,
-        is_valid_name: is_valid_sweeper_log_file_name,
-        name_context: "retire_sweeper_log_file(validate file_name)",
-        dir_context: "retire_sweeper_log_file(validate logs_dir)",
-        target_context: "retire_sweeper_log_file(validate target file)",
-        containment_context: "retire_sweeper_log_file(validate containment)",
-        delete_context: "DeleteFileW(retire_sweeper_log_file)",
-    })
+    ))
 }
 
 fn is_valid_sweeper_log_file_name(file_name: &str) -> bool {
-    if file_name.is_empty() {
-        return false;
-    }
-    if file_name.contains('/') {
-        return false;
-    }
-    if file_name.contains('\\') {
-        return false;
-    }
-    if file_name.contains("..") {
+    if file_name.is_empty()
+        || file_name.contains('/')
+        || file_name.contains('\\')
+        || file_name.contains("..")
+    {
         return false;
     }
     is_sweeper_journal_log_name(file_name)
@@ -122,16 +112,48 @@ fn is_valid_sweeper_log_file_name(file_name: &str) -> bool {
 /// foreign names, directories, reparse points, or a target escaping the
 /// directory — is refused. A missing file is a no-op success.
 pub fn retire_sweeper_job_items_file(items_dir: &Path, file_name: &str) -> Result<()> {
-    retire_sweeper_file(&RetirementRequest {
-        dir: items_dir,
+    retire_sweeper_file(&retirement_request(
+        RetirementKind::JobItemsFile,
+        items_dir,
         file_name,
-        is_valid_name: is_sweeper_job_items_name,
-        name_context: "retire_sweeper_job_items_file(validate file_name)",
-        dir_context: "retire_sweeper_job_items_file(validate items_dir)",
-        target_context: "retire_sweeper_job_items_file(validate target file)",
-        containment_context: "retire_sweeper_job_items_file(validate containment)",
-        delete_context: "DeleteFileW(retire_sweeper_job_items_file)",
-    })
+    ))
+}
+
+/// Which scoped retirement a public wrapper performs: the name-shape
+/// validator and the fixed error contexts differ, everything else
+/// (the shared pipeline in [`retire_sweeper_file`]) is identical.
+enum RetirementKind {
+    LogFile,
+    JobItemsFile,
+}
+
+fn retirement_request<'a>(
+    kind: RetirementKind,
+    dir: &'a Path,
+    file_name: &'a str,
+) -> RetirementRequest<'a> {
+    match kind {
+        RetirementKind::LogFile => RetirementRequest {
+            dir,
+            file_name,
+            is_valid_name: is_valid_sweeper_log_file_name,
+            name_context: "retire_sweeper_log_file(validate file_name)",
+            dir_context: "retire_sweeper_log_file(validate logs_dir)",
+            target_context: "retire_sweeper_log_file(validate target file)",
+            containment_context: "retire_sweeper_log_file(validate containment)",
+            delete_context: "DeleteFileW(retire_sweeper_log_file)",
+        },
+        RetirementKind::JobItemsFile => RetirementRequest {
+            dir,
+            file_name,
+            is_valid_name: is_sweeper_job_items_name,
+            name_context: "retire_sweeper_job_items_file(validate file_name)",
+            dir_context: "retire_sweeper_job_items_file(validate items_dir)",
+            target_context: "retire_sweeper_job_items_file(validate target file)",
+            containment_context: "retire_sweeper_job_items_file(validate containment)",
+            delete_context: "DeleteFileW(retire_sweeper_job_items_file)",
+        },
+    }
 }
 
 /// One scoped retirement: the directory to inspect, the exact file-name
@@ -151,12 +173,19 @@ struct RetirementRequest<'a> {
 /// Shared retirement pipeline for both public wrappers: validate the
 /// name shape, inspect the directory, re-validate the opened target
 /// from its handle, then delete the validated path. A missing file is
-/// a no-op success at every step.
+/// a no-op success at every step — including an absent items/logs
+/// directory, which means the file is already gone just the same.
+/// Other directory-open failures (denied access, invalid directory,
+/// inspection failures) still surface unchanged.
 fn retire_sweeper_file(request: &RetirementRequest) -> Result<()> {
     if !(request.is_valid_name)(request.file_name) {
         return Err(invalid_parameter(request.name_context));
     }
-    let final_dir = validated_final_dir(request.dir, request.dir_context)?;
+    let final_dir = match validated_final_dir(request.dir, request.dir_context) {
+        Ok(final_dir) => final_dir,
+        Err(WinfsError::Win32 { code, .. }) if is_not_found(code) => return Ok(()),
+        Err(error) => return Err(error),
+    };
     let target_path = final_dir.join(request.file_name);
     let Some(file_handle) = open_target_if_present(&target_path)? else {
         return Ok(());

@@ -374,7 +374,39 @@ struct RetainedDenial {
     /// Audit-clear generation when this denial was retained (#201):
     /// a flush whose stamp no longer matches the persisted generation
     /// drops the event (captured before an explicit clear).
-    clear_generation: u64,
+    clear_generation: ClearGenerationStamp,
+}
+
+/// Audit-clear generation stamp carried by a retained denial.
+/// `Unavailable` (the bounded stamp read timed out / failed) is
+/// distinct from generation zero: generation zero is a real,
+/// replayable stamp from before any clear, while an unavailable
+/// stamp can never prove the denial post-dates the last clear, so
+/// its replay fails closed (drained without writing) instead of
+/// being conflated with generation zero via `unwrap_or(0)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClearGenerationStamp {
+    Available(u64),
+    Unavailable,
+}
+
+impl ClearGenerationStamp {
+    /// Stamp a generation read result: `Some(gen)` is available,
+    /// `None` (bounded read failed) is unavailable — never zero.
+    fn from_read(generation: Option<u64>) -> Self {
+        match generation {
+            Some(generation) => Self::Available(generation),
+            None => Self::Unavailable,
+        }
+    }
+
+    /// Whether a replay stamped `self` may still write against the
+    /// persisted `current` generation: only an available stamp that
+    /// still matches. Unavailable and stale stamps drain without
+    /// writing.
+    fn allows_replay(self, current: u64) -> bool {
+        matches!(self, Self::Available(generation) if generation == current)
+    }
 }
 
 /// Bound on queued retained denials and on completed-attempt
@@ -559,7 +591,7 @@ impl PairingStore {
                         self.retain_denial_events(
                             &state.audit[audit_len_before.min(state.audit.len())..],
                             denial_attempt_id,
-                            state.audit_clear_generation,
+                            ClearGenerationStamp::Available(state.audit_clear_generation),
                         );
                         return Err(error);
                     }
@@ -612,7 +644,7 @@ impl PairingStore {
         &self,
         events: &[AuditEvent],
         attempt_id: Option<u64>,
-        clear_generation: u64,
+        clear_generation: ClearGenerationStamp,
     ) {
         for event in events {
             if event.event.starts_with("agent_roots_denied_")
@@ -629,19 +661,23 @@ impl PairingStore {
         }
     }
 
-    /// Current persisted audit-clear generation, read under the store
-    /// lock with a short bounded wait (this stamps a denial being
-    /// retained after a failed write; it must never stall the caller
-    /// behind a contended lock — e.g. a flush deliberately blocked on
-    /// the exclusive lock). `None` when the read itself fails: callers
-    /// then stamp 0, which any post-clear generation supersedes at
-    /// replay — the fail-safe direction for the clear contract.
-    fn current_clear_generation(&self) -> Option<u64> {
+    /// Current persisted audit-clear generation as a
+    /// [`ClearGenerationStamp`], read under the store lock with a
+    /// short bounded wait (this stamps a denial when it is observed;
+    /// it must never stall the caller behind a contended lock — e.g.
+    /// a flush deliberately blocked on the exclusive lock). The
+    /// 100 ms bound stays, but a failed read stamps `Unavailable`,
+    /// never generation zero: conflating the two would let a
+    /// post-clear denial masquerade as a pre-clear generation-zero
+    /// denial and be silently discarded at replay.
+    fn current_clear_generation(&self) -> ClearGenerationStamp {
         let deadline = Instant::now() + Duration::from_millis(100);
-        self.with_locked_state(false, Some(deadline), |state| {
-            (Ok(state.audit_clear_generation), false)
-        })
-        .ok()
+        let generation = self
+            .with_locked_state(false, Some(deadline), |state| {
+                (Ok(state.audit_clear_generation), false)
+            })
+            .ok();
+        ClearGenerationStamp::from_read(generation)
     }
 
     /// Retain `denial` unless THIS attempt is already queued, owned
@@ -1114,7 +1150,7 @@ impl PairingStore {
         &self,
         params: RecordDenialParams<'_>,
         attempt_id: u64,
-        expected_clear_generation: Option<u64>,
+        expected_clear_generation: Option<ClearGenerationStamp>,
     ) -> Result<(), PairingError> {
         let RecordDenialParams {
             pairing_id,
@@ -1129,11 +1165,17 @@ impl PairingStore {
                 denial_attempt_id: Some(attempt_id),
             },
             |state| {
-                if expected_clear_generation.is_some_and(|gen| gen != state.audit_clear_generation)
+                if expected_clear_generation
+                    .is_some_and(|stamp| !stamp.allows_replay(state.audit_clear_generation))
                 {
-                    // Replay of a denial captured before an explicit
-                    // audit clear (this or another process): drop it
-                    // without writing so the flush drains the batch.
+                    // Replay whose stamp no longer matches the
+                    // persisted generation (captured before an
+                    // explicit audit clear in this or another
+                    // process), or whose stamp was unavailable when
+                    // captured: fail closed — drop it without writing
+                    // so the flush drains the batch. An available
+                    // generation-zero stamp still matches a
+                    // never-cleared store and replays normally.
                     return (Ok(()), false);
                 }
                 Self::record(state, now, event, pairing_id);
@@ -1158,6 +1200,13 @@ impl PairingStore {
         // dedupe sees exactly this attempt, while a later distinct
         // attempt with identical fields keeps its own entry.
         let attempt_id = self.next_denial_attempt_id();
+        // Capture the clear generation when this denial is observed,
+        // BEFORE the write is attempted: a clear that completes
+        // while the write fails must not be read back afterwards and
+        // stamped onto this earlier denial (which would resurrect
+        // pre-clear history at replay). A failed capture stays
+        // `Unavailable`, distinct from generation zero.
+        let clear_generation = self.current_clear_generation();
         if let Err(error) = self.record_denial_attempt(params, attempt_id, None) {
             eprintln!("agent-settings denied-access audit persist failed: {error}");
             self.retain_denial_if_absent(&RetainedDenial {
@@ -1165,7 +1214,7 @@ impl PairingStore {
                 pairing_id: params.pairing_id.to_string(),
                 event: params.event.to_string(),
                 now: params.now,
-                clear_generation: self.current_clear_generation().unwrap_or(0),
+                clear_generation,
             });
         }
     }
@@ -2915,6 +2964,25 @@ mod tests {
             });
     }
 
+    /// Retain a denial observed while the file lock is held by
+    /// another holder, stamped `Available(0)` — the shape the
+    /// in-transaction retention path produces (generation read from
+    /// the loaded state under the lock). Going through
+    /// `audit_agent_settings_denial` here would capture an
+    /// `Unavailable` stamp (the bounded read cannot acquire the held
+    /// lock), and an unavailable stamp fails closed at replay by
+    /// design (#201 round 4) — these ordering tests exercise flush
+    /// claim/requeue order, not stamp capture.
+    fn retain_blocked_denial(fixture: &ConcurrentFlushFixture, now: u64) {
+        fixture.store.retain_denial_if_absent(&RetainedDenial {
+            attempt_id: fixture.store.next_denial_attempt_id(),
+            pairing_id: fixture.pairing_id.clone(),
+            event: "agent_roots_denied_scope".to_string(),
+            now,
+            clear_generation: ClearGenerationStamp::Available(0),
+        });
+    }
+
     fn scope_denial_timestamps(fixture: &ConcurrentFlushFixture) -> Vec<u64> {
         fixture
             .store
@@ -3191,7 +3259,7 @@ mod tests {
     fn concurrent_flush_cannot_persist_newer_denial_before_blocked_flush() {
         let fixture = arrange_concurrent_flush();
         let (flusher, holder, _denial) = start_blocked_flush(&fixture);
-        retain_expired_denial(&fixture, 1_300);
+        retain_blocked_denial(&fixture, 1_300);
         assert_eq!(
             fixture.store.retained_denial_count(),
             1,
@@ -3222,7 +3290,7 @@ mod tests {
         let flusher =
             std::thread::spawn(move || flusher_store.flush_retained_denials(Some(deadline)));
         wait_until_flush_claims(&fixture, &denial);
-        retain_expired_denial(&fixture, 1_300);
+        retain_blocked_denial(&fixture, 1_300);
         assert_eq!(
             flusher.join().expect("flusher thread joins"),
             0,
@@ -3264,7 +3332,7 @@ mod tests {
                     pairing_id: "pairing-1".to_string(),
                     event: "agent_roots_denied_scope".to_string(),
                     now: 5_000 + index as u64,
-                    clear_generation: 0,
+                    clear_generation: ClearGenerationStamp::Available(0),
                 });
             }
         }
@@ -3274,14 +3342,14 @@ mod tests {
                 pairing_id: "pairing-1".to_string(),
                 event: "agent_roots_denied_scope".to_string(),
                 now: 1_200,
-                clear_generation: 0,
+                clear_generation: ClearGenerationStamp::Available(0),
             },
             RetainedDenial {
                 attempt_id: 2,
                 pairing_id: "pairing-1".to_string(),
                 event: "agent_roots_denied_scope".to_string(),
                 now: 1_201,
-                clear_generation: 0,
+                clear_generation: ClearGenerationStamp::Available(0),
             },
         ];
         store.requeue_in_flight_denials(&suffix);
@@ -3309,7 +3377,7 @@ mod tests {
             pairing_id: "pairing-1".to_string(),
             event: "agent_roots_denied_scope".to_string(),
             now: 1_200,
-            clear_generation: 0,
+            clear_generation: ClearGenerationStamp::Available(0),
         };
         let empty = RetainedDenialState::default();
         assert!(

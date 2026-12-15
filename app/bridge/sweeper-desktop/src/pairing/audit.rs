@@ -137,28 +137,53 @@ mod tests {
     /// Cross-instance clear contract: a denial retained by one store
     /// instance (the daemon) before another instance (the GUI) clears
     /// must not resurrect cleared history when the daemon flushes; a
-    /// denial stamped with the post-clear generation replays.
+    /// denial stamped with the post-clear generation replays. An
+    /// available generation-zero stamp (never cleared) replays
+    /// normally, while an unavailable stamp fails closed: drained
+    /// without writing, distinct from generation zero (#201 round 4).
     #[test]
     fn clear_generation_drops_pre_clear_retained_denials_across_instances() {
+        use super::super::ClearGenerationStamp;
+
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("daemon-state.json");
         let daemon = PairingStore::with_path(path.clone());
         let gui = PairingStore::with_path(path);
-        let denial = |attempt_id: u64, clear_generation: u64| RetainedDenial {
+        let denial = |attempt_id: u64, clear_generation: ClearGenerationStamp| RetainedDenial {
             attempt_id,
             pairing_id: "pairing-1".to_string(),
             event: "agent_roots_denied_scope".to_string(),
             now: 100,
             clear_generation,
         };
-        daemon.retain_denial_if_absent(&denial(41, 0));
+        // Generation zero applies when no clear has ever happened.
+        daemon.retain_denial_if_absent(&denial(40, ClearGenerationStamp::Available(0)));
+        daemon.flush_retained_denials(None);
+        let entries = daemon.audit_entries().expect("entries");
+        assert_eq!(entries.len(), 1, "gen-0 denial replays: {entries:?}");
+        assert_eq!(entries[0].event, "agent_roots_denied_scope");
+
+        // An unavailable stamp drops at replay (fail-closed drain).
+        daemon.retain_denial_if_absent(&denial(43, ClearGenerationStamp::Unavailable));
+        daemon.flush_retained_denials(None);
+        let entries = daemon.audit_entries().expect("entries");
+        assert_eq!(
+            entries.len(),
+            1,
+            "unavailable stamp must not write: {entries:?}"
+        );
+        assert_eq!(daemon.retained_denial_count(), 0, "unavailable drained");
+
+        // A pre-clear generation-zero stamp is stale after a clear.
+        daemon.retain_denial_if_absent(&denial(41, ClearGenerationStamp::Available(0)));
         gui.clear_audit_history(200).expect("clear");
         daemon.flush_retained_denials(None);
         let entries = daemon.audit_entries().expect("entries");
         assert_eq!(entries.len(), 1, "only the clear marker: {entries:?}");
         assert_eq!(entries[0].event, "audit_history_cleared");
 
-        daemon.retain_denial_if_absent(&denial(42, 1));
+        // The post-clear generation applies again.
+        daemon.retain_denial_if_absent(&denial(42, ClearGenerationStamp::Available(1)));
         daemon.flush_retained_denials(None);
         let entries = daemon.audit_entries().expect("entries after replay");
         assert_eq!(entries.len(), 2, "post-clear denial replays: {entries:?}");

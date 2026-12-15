@@ -167,13 +167,31 @@ function Invoke-SignExe {
     Invoke-Checked -FilePath $Config.SignTool -Arguments @("verify", "/pa", $ExePath) -ErrorMessage "signtool verify failed for $ExePath"
 }
 
+# Absolute, dot-segment-free form of a path. Relative paths anchor
+# on the PowerShell location (where the caller invoked the script),
+# not the process current directory, which PowerShell does not keep
+# in sync under Set-Location.
+function ConvertTo-FullPath {
+    param([string]$PathValue)
+    if ([System.IO.Path]::IsPathRooted($PathValue)) {
+        return [System.IO.Path]::GetFullPath($PathValue)
+    }
+    return [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $PathValue))
+}
+
 # Path of an artifact relative to the output directory, with forward
 # slashes (the daemon ships in a versioned subdirectory; SHA256SUMS
 # entries name paths, not bare file names).
 function Get-RelativeArtifactPath {
     param([string]$Directory, [string]$FullName)
-    $root = $Directory.TrimEnd('\', '/')
-    return $FullName.Substring($root.Length + 1).Replace('\', '/')
+    # Normalize the directory to a full path first: with a relative
+    # -OutputDir the raw string is shorter than the absolute
+    # $FullName prefix, so substring arithmetic would start inside
+    # the absolute path and corrupt the manifest key. Normalization
+    # also resolves dot segments and trailing separators.
+    $root = (ConvertTo-FullPath $Directory).TrimEnd('\', '/')
+    $full = ConvertTo-FullPath $FullName
+    return $full.Substring($root.Length + 1).Replace('\', '/')
 }
 
 function Get-ExeArtifacts {
@@ -237,9 +255,12 @@ function Verify-Sha256Sums {
 function Resolve-OutputDirectory {
     param([string]$RequestedOutputDir, [string]$RepoRoot)
     if ([string]::IsNullOrWhiteSpace($RequestedOutputDir)) {
-        return (Join-Path $RepoRoot "target\release-artifacts\windows")
+        return ConvertTo-FullPath (Join-Path $RepoRoot "target\release-artifacts\windows")
     }
-    return $RequestedOutputDir
+    # Normalize once, before copying or hashing: a relative or
+    # dot-segment-laden -OutputDir must become the same absolute
+    # root the artifact $FullName values are measured against.
+    return ConvertTo-FullPath $RequestedOutputDir
 }
 
 function Initialize-CargoTargetDir {

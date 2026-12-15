@@ -208,6 +208,8 @@ struct ExistingTask {
     run_level: String,
     has_logon_trigger: bool,
     execution_time_limit: String,
+    disallow_start_if_on_batteries: String,
+    stop_if_going_on_batteries: String,
 }
 
 /// Whether a registration check found our exact task in place.
@@ -364,6 +366,10 @@ fn parse_task_xml(xml: &str) -> Option<ExistingTask> {
         run_level: xml_element_text(xml, "RunLevel").unwrap_or_default(),
         has_logon_trigger: xml.contains("<LogonTrigger"),
         execution_time_limit: xml_element_text(xml, "ExecutionTimeLimit").unwrap_or_default(),
+        disallow_start_if_on_batteries: xml_element_text(xml, "DisallowStartIfOnBatteries")
+            .unwrap_or_default(),
+        stop_if_going_on_batteries: xml_element_text(xml, "StopIfGoingOnBatteries")
+            .unwrap_or_default(),
     })
 }
 
@@ -414,33 +420,18 @@ fn is_missing_task_output(output: &TaskCommandOutput) -> bool {
 
 /// Whether an existing task's executable is exactly the plan's daemon
 /// binary (case- and separator-insensitive). This is the identity check
-/// that scopes every write to registrations that are ours.
-///
-/// One deliberate relaxation: when the scheduler's console code page
-/// cannot represent a non-ASCII install-path character, the child
-/// process itself replaces that character with `?` before we ever see
-/// the bytes, so no decoding can restore it. An observed `?` (or the
-/// lossy-decoder replacement) therefore matches exactly one expected
-/// character, but only where the expected character is non-ASCII —
-/// every ASCII character, including the full `sweeper-daemon.exe`
-/// basename, must still match exactly, and lengths must be equal.
+/// that scopes every write to registrations that are ours, so it is
+/// exact only: a character the scheduler output could not represent
+/// (observed as `?` or a lossy-decoder replacement) never proves
+/// identity — a stored path in a literal-`�` directory is a different
+/// path from one in a `café` directory, and treating them as ours
+/// would let registration/removal overwrite or delete a foreign task.
+/// Such a task fails closed as foreign; the lossy-tolerant decoding
+/// in [`decode_scheduler_output`] remains for output readability and
+/// legitimate non-ASCII paths still match exactly when the scheduler
+/// output preserves them (UTF-16 XML or a capable code page).
 fn task_command_is_ours(existing: &ExistingTask, plan: &AutostartPlan) -> bool {
-    let observed = normalize_path(&existing.command);
-    let expected = normalize_path(&plan.daemon_exe.to_string_lossy());
-    if observed == expected {
-        return true;
-    }
-    let observed: Vec<char> = observed.chars().collect();
-    let expected: Vec<char> = expected.chars().collect();
-    observed.len() == expected.len()
-        && observed
-            .iter()
-            .zip(expected.iter())
-            .all(|(got, want)| got == want || (is_lossy_placeholder(*got) && !want.is_ascii()))
-}
-
-fn is_lossy_placeholder(ch: char) -> bool {
-    ch == '?' || ch == '\u{FFFD}'
+    normalize_path(&existing.command) == normalize_path(&plan.daemon_exe.to_string_lossy())
 }
 
 fn normalize_path(raw: &str) -> String {
@@ -465,9 +456,12 @@ fn xml_escape_text(text: &str) -> String {
 
 /// The task definition registered for a plan: ONLOGON trigger,
 /// LeastPrivilege principal for the plan's user, our daemon executable
-/// as the single command, and `ExecutionTimeLimit PT0S` (unlimited) —
+/// as the single command, `ExecutionTimeLimit PT0S` (unlimited) —
 /// `schtasks /Create` flags cannot express an execution limit, and the
-/// schema-default 72-hour limit would stop the daemon mid-session.
+/// schema-default 72-hour limit would stop the daemon mid-session —
+/// and both battery settings `false`: MS-TSCH §2.5.4.4 defaults a task
+/// to not starting on batteries, and a per-user logon daemon must run
+/// regardless of power source (the user can still stop the service).
 fn task_xml_definition(plan: &AutostartPlan) -> String {
     let command = xml_escape_text(&plan.daemon_exe.display().to_string());
     let uri = xml_escape_text(&format!("\\{}", plan.task_name));
@@ -481,6 +475,8 @@ fn task_xml_definition(plan: &AutostartPlan) -> String {
          <RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\
          <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\
          <Enabled>true</Enabled><ExecutionTimeLimit>{EXECUTION_TIME_LIMIT}</ExecutionTimeLimit>\
+         <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\
+         <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\
          </Settings>\
          <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\
          <Actions Context=\"Author\"><Exec><Command>{command}</Command></Exec></Actions>\
@@ -535,10 +531,23 @@ fn has_unlimited_execution_time(existing: &ExistingTask) -> bool {
         .eq_ignore_ascii_case(EXECUTION_TIME_LIMIT)
 }
 
+/// Whether the existing task may start on batteries and keeps running
+/// when power switches to batteries (both settings explicitly `false`;
+/// absent elements default to the scheduler's disallow/stop behavior).
+fn allows_battery_power(existing: &ExistingTask) -> bool {
+    existing
+        .disallow_start_if_on_batteries
+        .eq_ignore_ascii_case("false")
+        && existing
+            .stop_if_going_on_batteries
+            .eq_ignore_ascii_case("false")
+}
+
 /// Read back a just-created task and require the exact registration
-/// (ours, LeastPrivilege, ONLOGON, unlimited execution time). Any
-/// read-back that is missing, unqueryable, foreign, or drifted in any
-/// one of those predicates fails registration closed.
+/// (ours, LeastPrivilege, ONLOGON, unlimited execution time, battery
+/// start/continue allowed). Any read-back that is missing,
+/// unqueryable, foreign, or drifted in any one of those predicates
+/// fails registration closed.
 fn verify_registered_task(
     runner: &dyn TaskRunner,
     plan: &AutostartPlan,
@@ -557,6 +566,9 @@ fn verify_registered_task(
         return Err(AutostartError::RegisterFailed);
     }
     if !has_unlimited_execution_time(&existing) {
+        return Err(AutostartError::RegisterFailed);
+    }
+    if !allows_battery_power(&existing) {
         return Err(AutostartError::RegisterFailed);
     }
     Ok(())
@@ -638,7 +650,8 @@ pub fn autostart_status(
         && existing.has_logon_trigger
         && existing
             .execution_time_limit
-            .eq_ignore_ascii_case(EXECUTION_TIME_LIMIT);
+            .eq_ignore_ascii_case(EXECUTION_TIME_LIMIT)
+        && allows_battery_power(&existing);
     Ok(if exact {
         AutostartStatus::Registered
     } else {
@@ -774,7 +787,7 @@ mod tests {
             "<TimeTrigger><StartBoundary>2026-01-01T00:00:00</StartBoundary></TimeTrigger>"
         };
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task><Principals><Principal><RunLevel>{run_level}</RunLevel></Principal></Principals><Settings><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings><Triggers>{trigger}</Triggers><Actions><Exec><Command>{command}</Command></Exec></Actions></Task>"
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task><Principals><Principal><RunLevel>{run_level}</RunLevel></Principal></Principals><Settings><ExecutionTimeLimit>PT0S</ExecutionTimeLimit><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries></Settings><Triggers>{trigger}</Triggers><Actions><Exec><Command>{command}</Command></Exec></Actions></Task>"
         )
     }
 
@@ -841,6 +854,14 @@ mod tests {
         let xml = task_xml_definition(&plan);
         assert!(
             xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"),
             "{xml}"
         );
         assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"), "{xml}");
@@ -942,6 +963,34 @@ mod tests {
             Err(AutostartError::RegisterFailed)
         );
 
+        // A read-back that disallows battery start (or stops on
+        // batteries) is drift: the daemon would not start at a
+        // battery-powered logon even though registration "succeeded".
+        for drifted in [
+            xml_for(&command, "LeastPrivilege", true).replace(
+                "<DisallowStartIfOnBatteries>false",
+                "<DisallowStartIfOnBatteries>true",
+            ),
+            xml_for(&command, "LeastPrivilege", true).replace(
+                "<StopIfGoingOnBatteries>false",
+                "<StopIfGoingOnBatteries>true",
+            ),
+            xml_for(&command, "LeastPrivilege", true).replace(
+                "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+                "",
+            ),
+        ] {
+            let battery = FakeRunner {
+                create_ok: true,
+                post_create_xml: Some(drifted),
+                ..FakeRunner::query_missing()
+            };
+            assert_eq!(
+                register_autostart(&battery, &plan),
+                Err(AutostartError::RegisterFailed)
+            );
+        }
+
         // Read-back missing entirely (creation reported success but the
         // task cannot be queried back) also fails closed.
         let vanished = FakeRunner {
@@ -1015,6 +1064,16 @@ mod tests {
             autostart_status(&limited, &plan),
             Ok(AutostartStatus::Foreign)
         );
+        // Battery-disallowing settings are drift too, not registered.
+        let xml = xml_for(&exe.display().to_string(), "LeastPrivilege", true).replace(
+            "<DisallowStartIfOnBatteries>false",
+            "<DisallowStartIfOnBatteries>true",
+        );
+        let battery = FakeRunner::with_xml(&xml);
+        assert_eq!(
+            autostart_status(&battery, &plan),
+            Ok(AutostartStatus::Foreign)
+        );
     }
 
     #[test]
@@ -1036,6 +1095,8 @@ mod tests {
         assert_eq!(parsed.command, "C:\\Sweeper\\sweeper-daemon.exe");
         assert_eq!(parsed.run_level, "LeastPrivilege");
         assert_eq!(parsed.execution_time_limit, "PT0S");
+        assert_eq!(parsed.disallow_start_if_on_batteries, "false");
+        assert_eq!(parsed.stop_if_going_on_batteries, "false");
         assert!(parsed.has_logon_trigger);
         assert_eq!(parse_task_xml("not xml at all"), None);
     }
@@ -1054,23 +1115,49 @@ mod tests {
         assert_eq!(parsed.command, exe.display().to_string());
     }
 
+    /// Round-4 (#201): identity is exact. A scheduler output that
+    /// replaced a non-ASCII character with `?` (or a lossy U+FFFD)
+    /// never proves the task is ours — the previous tolerance test
+    /// asserted the criticized behavior (a `caf�` task accepted as
+    /// the `café` install, then overwritten/deleted). Legitimate
+    /// non-ASCII paths still match when the output preserves them.
     #[test]
-    fn status_recognizes_own_task_when_codepage_replaced_non_ascii_with_question_mark() {
+    fn undecodable_non_ascii_command_is_foreign_never_ours() {
         let (_dir, exe) = temp_daemon_exe_in("caf\u{00E9}");
         let plan = test_plan(&exe);
-        let mangled = exe.display().to_string().replace('\u{00E9}', "?");
-        let runner = FakeRunner::with_xml(&xml_for(&mangled, "LeastPrivilege", true));
+        // Exact non-ASCII path (UTF-16 XML / capable code page): ours.
+        let exact =
+            FakeRunner::with_xml(&xml_for(&exe.display().to_string(), "LeastPrivilege", true));
         assert_eq!(
-            autostart_status(&runner, &plan),
+            autostart_status(&exact, &plan),
             Ok(AutostartStatus::Registered)
         );
-        // A foreign path differing at an ASCII position is still foreign.
-        let foreign_mangled = mangled.replace("sweeper-daemon", "sweeper-daemo?");
-        let foreign = FakeRunner::with_xml(&xml_for(&foreign_mangled, "LeastPrivilege", true));
-        assert_eq!(
-            autostart_status(&foreign, &plan),
-            Ok(AutostartStatus::Foreign)
-        );
+        for placeholder in ["?", "\u{FFFD}"] {
+            let mangled = exe.display().to_string().replace('\u{00E9}', placeholder);
+            let runner = FakeRunner::with_xml(&xml_for(&mangled, "LeastPrivilege", true));
+            assert_eq!(
+                autostart_status(&runner, &plan),
+                Ok(AutostartStatus::Foreign),
+                "placeholder {placeholder:?} must not prove identity"
+            );
+            // And no ownership-affecting write may proceed against it.
+            assert_eq!(
+                unregister_autostart(&runner, &plan),
+                Err(AutostartError::ForeignTask)
+            );
+            assert_eq!(
+                register_autostart(&runner, &plan),
+                Err(AutostartError::ForeignTask)
+            );
+            assert_eq!(
+                runner.verbs(),
+                vec![
+                    "/Query".to_string(),
+                    "/Query".to_string(),
+                    "/Query".to_string()
+                ]
+            );
+        }
     }
 
     #[test]

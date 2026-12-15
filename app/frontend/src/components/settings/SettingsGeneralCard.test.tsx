@@ -52,4 +52,34 @@ describe('SettingsGeneralCard retention input', () => {
     fireEvent.blur(input);
     expect(screen.getByTestId('retention-days').textContent).toBe('3650');
   });
+
+  // Round 4 (#201): transient editing text must stay out of the
+  // shared draft — another in-flight save reads the draft, and an
+  // unnormalized value there (empty, fractional, over-range) is
+  // rejected by the backend after the folder input was cleared.
+  // The draft keeps the last normalized value until blur publishes.
+  it('does not publish unnormalized editing text to the shared draft', () => {
+    render(<Harness />);
+    const input = screen.getByLabelText('Report and audit retention days') as HTMLInputElement;
+    const draftValue = () => screen.getByTestId('retention-days').textContent;
+
+    fireEvent.change(input, { target: { value: '' } });
+    expect(draftValue()).toBe('30');
+    fireEvent.change(input, { target: { value: '2.5' } });
+    expect(input.value).toBe('2.5');
+    expect(draftValue()).toBe('30');
+    fireEvent.blur(input);
+    // Blur publishes the normalized (truncated) value only.
+    expect(draftValue()).toBe('2');
+
+    fireEvent.change(input, { target: { value: '99999' } });
+    expect(draftValue()).toBe('2');
+    fireEvent.blur(input);
+    expect(draftValue()).toBe('3650');
+
+    fireEvent.change(input, { target: { value: '45' } });
+    expect(draftValue()).toBe('3650');
+    fireEvent.blur(input);
+    expect(draftValue()).toBe('45');
+  });
 });

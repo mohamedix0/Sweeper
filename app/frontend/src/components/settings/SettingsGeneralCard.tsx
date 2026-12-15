@@ -59,12 +59,14 @@ function RetentionDaysRow(props: { draft: Settings; setDraft: (s: Settings) => v
   // bounds are applied on blur, not forced into the input mid-edit.
   const [editing, setEditing] = useState<string | null>(null);
   const value = editing ?? String(draft.reportRetentionDays ?? 30);
+  // Raw editing text stays component-local: the shared draft only
+  // ever receives the normalized value published on blur (truncated
+  // to the 1–3650 range, or the 30 default). Streaming transient
+  // text (empty, `2.5`, over-range) into the draft would let another
+  // in-flight save submit an unnormalized retention the backend
+  // rejects before validation runs.
   const onChange = (raw: string) => {
     setEditing(raw);
-    const parsed = Number(raw);
-    if (raw.trim() !== '' && Number.isFinite(parsed)) {
-      setDraft({ ...draft, reportRetentionDays: parsed });
-    }
   };
   const onBlur = () => {
     if (editing === null) return;

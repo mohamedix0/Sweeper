@@ -19,8 +19,35 @@
 ; A daemon stopped this way records its interrupted jobs on next
 ; startup (ADR 0012), exactly like any other abrupt exit. Deleting
 ; the scheduled task alone never stops a running program.
+;
+; Upgrade restart (#201 round 4): stopping the daemon for the upgrade
+; must not leave it down until the next logon. PREINSTALL therefore
+; probes Restart Manager for a running daemon from THIS directory
+; (the same signal `CheckIfAppIsRunning` uses: RmGetList reporting
+; ERROR_MORE_DATA means a process locks the file) and records the
+; result in $SweeperDaemonWasRunning. POSTINSTALL, after the
+; registration step succeeds, starts the daemon again only when that
+; probe saw it running — a fresh install (nothing was running) keeps
+; the logon-only behavior, and the uninstall path never restarts.
+; The probe is read-only (RmGetList without RmShutdown); the only
+; stop mechanism remains the template's existing Restart Manager
+; prompt in `CheckIfAppIsRunning`.
+
+Var SweeperDaemonWasRunning
 
 !macro NSIS_HOOK_PREINSTALL
+  StrCpy $SweeperDaemonWasRunning "0"
+  !insertmacro RestartManager_StartSession $R0
+  ${If} $R0 != ""
+    !insertmacro RestartManager_RegisterFile $R0 "$INSTDIR\sweeper-daemon.exe"
+    ${If} $0 = 0
+      System::Call 'RSTRTMGR::RmGetList(p R0, *i .r1, *i .r2, p 0, *i .r3) i .r0'
+      ${If} $0 = ${ERROR_MORE_DATA}
+        StrCpy $SweeperDaemonWasRunning "1"
+      ${EndIf}
+    ${EndIf}
+    !insertmacro RestartManager_EndSession $R0
+  ${EndIf}
   !insertmacro CheckIfAppIsRunning "$INSTDIR\sweeper-daemon.exe" "Sweeper daemon"
 !macroend
 
@@ -29,7 +56,14 @@
   ExecWait `"$INSTDIR\sweeper-daemon.exe" --register-autostart` $0
   StrCmp $0 "0" sweeper_autostart_registered
     DetailPrint "Sweeper daemon autostart registration returned $0; the daemon can still be started manually."
+    Goto sweeper_autostart_done
   sweeper_autostart_registered:
+  StrCmp $SweeperDaemonWasRunning "1" sweeper_daemon_restart
+    Goto sweeper_autostart_done
+  sweeper_daemon_restart:
+    DetailPrint "Restarting Sweeper daemon stopped for this upgrade..."
+    Exec `"$INSTDIR\sweeper-daemon.exe"`
+  sweeper_autostart_done:
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL

@@ -214,4 +214,37 @@ fn nsis_hooks_register_and_unregister_autostart() {
         !hooks.contains("/RU "),
         "never an elevated run level: {hooks}"
     );
+    // Round 4 (#201): an upgrade that stopped the daemon for the
+    // file replacement must restart it in POSTINSTALL (after a
+    // successful registration) instead of leaving it down until the
+    // next logon. PREINSTALL records whether the daemon was running
+    // (Restart Manager probe); POSTINSTALL restarts only then, and
+    // the uninstall path never restarts.
+    assert!(
+        hooks.contains("SweeperDaemonWasRunning"),
+        "running-state probe result: {hooks}"
+    );
+    assert!(
+        hooks.contains("RmGetList"),
+        "Restart Manager probe: {hooks}"
+    );
+    let postinstall = hooks
+        .split("NSIS_HOOK_POSTINSTALL")
+        .nth(1)
+        .expect("postinstall macro")
+        .split("NSIS_HOOK_PREUNINSTALL")
+        .next()
+        .expect("postinstall section");
+    assert!(
+        postinstall.contains("Exec `\"$INSTDIR\\sweeper-daemon.exe\"`"),
+        "postinstall restarts the daemon: {postinstall}"
+    );
+    let preuninstall = hooks
+        .split("NSIS_HOOK_PREUNINSTALL")
+        .nth(1)
+        .expect("preuninstall macro");
+    assert!(
+        !preuninstall.contains("Exec `\"$INSTDIR\\sweeper-daemon.exe\"`"),
+        "uninstall stays stop-only, never restarts: {preuninstall}"
+    );
 }

@@ -131,6 +131,14 @@ const OUTCOME_REASONS: &[&str] = &[
     "target_root",
     "cloud_placeholder",
     "skipped",
+    // Execution revalidation against current settings/knowledge
+    // (`check_classification` family in `jobs::execution`).
+    "target_disabled",
+    "custom_path_invalid",
+    "unknown_category",
+    // Worktree-run mapping of a delete-failed outcome
+    // (`mapped_tree_outcome` in `jobs::worktree_run`).
+    "access_denied",
 ];
 
 /// Whether `raw` is a minted handle body: exactly 32 lowercase hex
@@ -144,6 +152,19 @@ fn is_minted_hex_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Job and pairing handles the stores currently know are real
+/// (minted by the create paths and still present). An identity in a
+/// stored audit record counts only when it is minted-shaped AND in
+/// the matching trusted set: pairing codes are minted with the same
+/// `random_hex(16)` shape as pairing/job ids, so shape alone cannot
+/// distinguish a live code handcrafted into an audit record from a
+/// real handle — membership in the trusted set can.
+#[derive(Debug, Default)]
+struct TrustedHandles {
+    job_ids: std::collections::HashSet<String>,
+    pairing_ids: std::collections::HashSet<String>,
+}
+
 /// Raw text fields of one stored audit record, bundled so the
 /// projection helpers below take a single field view instead of one
 /// string parameter per field.
@@ -154,6 +175,7 @@ struct AuditFieldView<'a> {
     pairing_id: &'a str,
     item_id: Option<&'a str>,
     outcome: Option<&'a str>,
+    trusted: &'a TrustedHandles,
 }
 
 impl AuditFieldView<'_> {
@@ -172,20 +194,26 @@ impl AuditFieldView<'_> {
         self.outcome.and_then(clean_outcome)
     }
 
-    /// Job identity projection: minted 32-hex ids, plus the
-    /// store-level maintenance sentinels (`retention`,
-    /// `audit-history`); anything else is withheld.
+    /// Job identity projection: 32-hex ids the job store actually
+    /// knows, plus the store-level maintenance sentinels
+    /// (`retention`, `audit-history`); anything else — including a
+    /// minted-shaped value (e.g. a pairing code) no known job owns —
+    /// is withheld.
     fn cleaned_job_id(&self) -> Option<String> {
         let raw = self.job_id;
-        (is_minted_hex_id(raw) || matches!(raw, "retention" | "audit-history"))
-            .then(|| raw.to_string())
+        (matches!(raw, "retention" | "audit-history")
+            || (is_minted_hex_id(raw) && self.trusted.job_ids.contains(raw)))
+        .then(|| raw.to_string())
     }
 
-    /// Pairing identity projection: minted 32-hex ids, plus the
-    /// `local-user` maintenance sentinel.
+    /// Pairing identity projection: 32-hex ids the pairing store
+    /// actually knows, plus the `local-user` maintenance sentinel.
+    /// A live pairing code placed in a handcrafted record is
+    /// minted-shaped but unknown as a pairing id, so it is withheld.
     fn cleaned_pairing_id(&self) -> Option<String> {
         let raw = self.pairing_id;
-        (is_minted_hex_id(raw) || raw == "local-user").then(|| raw.to_string())
+        (raw == "local-user" || (is_minted_hex_id(raw) && self.trusted.pairing_ids.contains(raw)))
+            .then(|| raw.to_string())
     }
 
     /// Item identity projection: the daemon mints `item-<32 lowercase
@@ -214,7 +242,7 @@ fn clean_outcome(raw: &str) -> Option<String> {
     }
 }
 
-fn job_entry_dto(event: &JobAuditEvent) -> AuditReviewEntryDto {
+fn job_entry_dto(event: &JobAuditEvent, trusted: &TrustedHandles) -> AuditReviewEntryDto {
     let view = AuditFieldView {
         event: &event.event,
         event_allowlist: JOB_EVENTS,
@@ -222,6 +250,7 @@ fn job_entry_dto(event: &JobAuditEvent) -> AuditReviewEntryDto {
         pairing_id: &event.pairing_id,
         item_id: event.item_id.as_deref(),
         outcome: event.outcome.as_deref(),
+        trusted,
     };
     AuditReviewEntryDto {
         source: "job".to_string(),
@@ -234,7 +263,7 @@ fn job_entry_dto(event: &JobAuditEvent) -> AuditReviewEntryDto {
     }
 }
 
-fn pairing_entry_dto(entry: &PairingAuditEntry) -> AuditReviewEntryDto {
+fn pairing_entry_dto(entry: &PairingAuditEntry, trusted: &TrustedHandles) -> AuditReviewEntryDto {
     let view = AuditFieldView {
         event: &entry.event,
         event_allowlist: PAIRING_EVENTS,
@@ -242,6 +271,7 @@ fn pairing_entry_dto(entry: &PairingAuditEntry) -> AuditReviewEntryDto {
         pairing_id: &entry.pairing_id,
         item_id: None,
         outcome: None,
+        trusted,
     };
     AuditReviewEntryDto {
         source: "pairing".to_string(),
@@ -288,12 +318,33 @@ pub fn list_audit_history<C: Clock>(
 ) -> Result<Vec<AuditReviewEntryDto>, ContractError> {
     let now = state.clock.now_unix_secs();
     purge_before_review(state, now);
+    // Trusted-handle sets for identity projection (#201 round 4): a
+    // store read that cannot be completed withholds every
+    // non-sentinel identity rather than falling back to shape alone
+    // (pairing codes share the minted 32-hex shape with real ids).
+    let trusted = TrustedHandles {
+        job_ids: state
+            .jobs
+            .list()
+            .map(|jobs| jobs.into_iter().map(|job| job.job_id).collect())
+            .unwrap_or_default(),
+        pairing_ids: state
+            .pairings
+            .list(now)
+            .map(|pairings| {
+                pairings
+                    .into_iter()
+                    .map(|pairing| pairing.pairing_id)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    };
     let mut entries: Vec<AuditReviewEntryDto> = state
         .jobs
         .audit_review_entries()
         .map_err(map_job_error)?
         .iter()
-        .map(job_entry_dto)
+        .map(|event| job_entry_dto(event, &trusted))
         .collect();
     entries.extend(
         state
@@ -301,7 +352,7 @@ pub fn list_audit_history<C: Clock>(
             .audit_entries()
             .map_err(map_pairing_error)?
             .iter()
-            .map(pairing_entry_dto),
+            .map(|entry| pairing_entry_dto(entry, &trusted)),
     );
     entries.sort_by_key(|entry| std::cmp::Reverse(entry.ts_unix_secs));
     entries.truncate(MAX_REVIEW_ENTRIES);
@@ -339,6 +390,15 @@ mod tests {
     const TEST_PAIRING_ID: &str = "fedcba9876543210fedcba9876543210";
     const TEST_ITEM_ID: &str = "item-aaaabbbbccccddddeeeeffff00001111";
 
+    /// Trusted sets holding the minted fixtures above as known
+    /// handles (the shape fixtures alone no longer suffice).
+    fn trusted_fixtures() -> TrustedHandles {
+        TrustedHandles {
+            job_ids: [TEST_JOB_ID.to_string()].into_iter().collect(),
+            pairing_ids: [TEST_PAIRING_ID.to_string()].into_iter().collect(),
+        }
+    }
+
     /// Seed one raw job audit event carrying canary secrets in every
     /// free-form field, then prove the DTO projection contains none of
     /// them while legitimate labels survive untouched.
@@ -353,7 +413,7 @@ mod tests {
             item_id: Some(canary.to_string()),
             outcome: Some(format!("deleted {canary}")),
         };
-        let dto = job_entry_dto(&poisoned);
+        let dto = job_entry_dto(&poisoned, &trusted_fixtures());
         let wire = serde_json::to_string(&dto).expect("serialize dto");
         assert!(!wire.contains("CANARY"), "canary must not cross: {wire}");
         assert!(
@@ -373,7 +433,7 @@ mod tests {
             item_id: Some(TEST_ITEM_ID.to_string()),
             outcome: Some("skipped:locked".to_string()),
         };
-        let dto = job_entry_dto(&clean);
+        let dto = job_entry_dto(&clean, &trusted_fixtures());
         assert_eq!(dto.event, "execution_item_outcome");
         assert_eq!(dto.outcome.as_deref(), Some("skipped:locked"));
         assert_eq!(dto.item_id.as_deref(), Some(TEST_ITEM_ID));
@@ -395,7 +455,7 @@ mod tests {
             item_id: Some(canary.clone()),
             outcome: Some(canary.clone()),
         };
-        let dto = job_entry_dto(&poisoned);
+        let dto = job_entry_dto(&poisoned, &trusted_fixtures());
         let wire = serde_json::to_string(&dto).expect("serialize dto");
         assert!(!wire.contains("deadbeef"), "canary must not cross: {wire}");
         assert_eq!(dto.event, "unknown_event");
@@ -413,7 +473,7 @@ mod tests {
             event: "pairing_created".to_string(),
             pairing_id: canary,
         };
-        let dto = pairing_entry_dto(&entry);
+        let dto = pairing_entry_dto(&entry, &trusted_fixtures());
         assert_eq!(dto.pairing_id, None);
     }
 
@@ -426,12 +486,91 @@ mod tests {
             event: "CANARY SECRET with spaces".to_string(),
             pairing_id: TEST_PAIRING_ID.to_string(),
         };
-        let dto = pairing_entry_dto(&entry);
+        let dto = pairing_entry_dto(&entry, &trusted_fixtures());
         let wire = serde_json::to_string(&dto).expect("serialize dto");
         assert!(!wire.contains("CANARY"), "canary must not cross: {wire}");
         assert_eq!(dto.event, "unknown_event");
         assert_eq!(dto.source, "pairing");
         assert_eq!(dto.pairing_id.as_deref(), Some(TEST_PAIRING_ID));
+    }
+
+    /// Every fixed `skipped:<reason>` / `failed:<reason>` producer
+    /// enumerated from `jobs::execution` revalidation and
+    /// `jobs::worktree_run` mapping must survive projection; a
+    /// produced-but-unlisted reason fails this test. Arbitrary text
+    /// stays rejected.
+    #[test]
+    fn fixed_producer_outcome_reasons_survive_projection() {
+        for reason in [
+            "target_disabled",
+            "custom_path_invalid",
+            "unknown_category",
+            "access_denied",
+        ] {
+            for status in ["skipped", "failed"] {
+                let outcome = format!("{status}:{reason}");
+                assert_eq!(
+                    clean_outcome(&outcome).as_deref(),
+                    Some(outcome.as_str()),
+                    "producer reason must be listed: {outcome}"
+                );
+            }
+        }
+        assert_eq!(clean_outcome("skipped:not_a_producer_reason"), None);
+        assert_eq!(clean_outcome("skipped:CANARY-SECRET"), None);
+    }
+
+    /// A pairing-code-shaped value (32 lowercase hex — the exact
+    /// shape `random_hex(16)` mints for both codes and ids) placed
+    /// in any job/pairing identity field of a handcrafted record is
+    /// withheld unless that exact handle is a known job/pairing id.
+    /// Valid trusted handles and the maintenance sentinels survive.
+    #[test]
+    fn pairing_code_shaped_identities_are_withheld_unless_trusted() {
+        let code_shaped = "deadbeef".repeat(4);
+        assert_eq!(code_shaped.len(), 32);
+        assert!(is_minted_hex_id(&code_shaped), "shape alone would pass");
+        let trusted = trusted_fixtures();
+        let job_event = JobAuditEvent {
+            ts_unix_secs: 11,
+            event: "execution_item_outcome".to_string(),
+            job_id: code_shaped.clone(),
+            pairing_id: code_shaped.clone(),
+            item_id: None,
+            outcome: Some("skipped:locked".to_string()),
+        };
+        let dto = job_entry_dto(&job_event, &trusted);
+        assert_eq!(dto.job_id, None, "code-shaped job id withheld");
+        assert_eq!(dto.pairing_id, None, "code-shaped pairing id withheld");
+        let entry = PairingAuditEntry {
+            ts_unix_secs: 12,
+            event: "pairing_created".to_string(),
+            pairing_id: code_shaped,
+        };
+        let dto = pairing_entry_dto(&entry, &trusted);
+        assert_eq!(dto.pairing_id, None, "code-shaped pairing id withheld");
+        // The same values pass once a store actually knows them.
+        let mut known = trusted_fixtures();
+        known
+            .job_ids
+            .insert("deadbeefdeadbeefdeadbeefdeadbeef".to_string());
+        known
+            .pairing_ids
+            .insert("deadbeefdeadbeefdeadbeefdeadbeef".to_string());
+        assert_eq!(
+            job_entry_dto(&job_event, &known).job_id.as_deref(),
+            Some("deadbeefdeadbeefdeadbeefdeadbeef")
+        );
+        // Sentinels survive with no trusted sets at all.
+        let empty = TrustedHandles::default();
+        let retention_event = JobAuditEvent {
+            job_id: "retention".to_string(),
+            pairing_id: "local-user".to_string(),
+            ..job_event.clone()
+        };
+        let dto = job_entry_dto(&retention_event, &empty);
+        assert_eq!(dto.job_id.as_deref(), Some("retention"));
+        assert_eq!(dto.pairing_id.as_deref(), Some("local-user"));
     }
 
     /// End-to-end command shape over an in-memory state: seeded job

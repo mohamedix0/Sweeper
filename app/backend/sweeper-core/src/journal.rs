@@ -835,6 +835,18 @@ mod tests {
             retire_job_items_file(&sub, valid).is_ok(),
             "missing file in empty dir is a no-op"
         );
+        // An absent items directory means the file is already gone:
+        // the same no-op success as a missing file in a present
+        // directory. An invalid name is still refused first.
+        let absent_dir = dir.path().join("no-such-items-dir");
+        assert!(
+            retire_job_items_file(&absent_dir, valid).is_ok(),
+            "absent items dir with a valid name is a no-op"
+        );
+        assert!(
+            retire_job_items_file(&absent_dir, "not-a-job.ndjson").is_err(),
+            "absent items dir does not soften name validation"
+        );
     }
 
     #[test]
