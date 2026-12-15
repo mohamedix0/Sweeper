@@ -24,6 +24,8 @@
 //! (`GIT_NO_LAZY_FETCH=1`) so partial-clone missing objects fail closed
 //! instead of fetching.
 
+mod activity;
+
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -65,23 +67,9 @@ pub struct GitRunner {
     executable: PathBuf,
     timeout: Duration,
     max_output_bytes: usize,
-    /// Resolved activity "now" for one discovery pass (#215): the
-    /// injected clock when configured, else the wall clock sampled
-    /// once here — never re-sampled per record, so one pass always
-    /// evaluates activity against a single instant.
-    activity_now_unix_secs: u64,
-    /// Inactivity threshold in days for this pass (#215).
-    worktree_inactivity_days: u32,
-}
-
-/// Wall-clock unix seconds for activity evaluation when no clock is
-/// injected; 0 (pre-epoch/system failure) makes every real
-/// timestamp future-dated, i.e. recent — the fail-safe direction.
-fn wall_now_unix_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|age| age.as_secs())
-        .unwrap_or(0)
+    /// Resolved activity clock for this pass (#215; see
+    /// [`activity::ActivityClock`]).
+    activity: activity::ActivityClock,
 }
 
 impl GitRunner {
@@ -91,21 +79,11 @@ impl GitRunner {
             executable: config.git_executable.clone(),
             timeout: config.timeout,
             max_output_bytes: config.max_output_bytes.max(1),
-            activity_now_unix_secs: config
-                .activity_now_unix_secs
-                .unwrap_or_else(wall_now_unix_secs),
-            worktree_inactivity_days: config.worktree_inactivity_days,
+            activity: activity::ActivityClock::resolve(
+                config.activity_now_unix_secs,
+                config.worktree_inactivity_days,
+            ),
         }
-    }
-
-    /// Activity "now" (unix seconds) resolved for this runner's pass.
-    pub(crate) fn activity_now_unix_secs(&self) -> u64 {
-        self.activity_now_unix_secs
-    }
-
-    /// Inactivity threshold (days) configured for this runner's pass.
-    pub(crate) fn worktree_inactivity_days(&self) -> u32 {
-        self.worktree_inactivity_days
     }
 
     /// Run one read-only plumbing query in `cwd` (the candidate path,

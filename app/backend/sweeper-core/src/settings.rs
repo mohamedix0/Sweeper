@@ -1068,37 +1068,52 @@ mod tests {
         );
     }
 
+    /// Shared case for the bounded day fields that follow the
+    /// `stale_project_days` pattern (default 30, bounds 1..=3650):
+    /// `{}` keeps the default silently, a valid value is kept
+    /// silently, and 0 / too-large / non-integer values reset to
+    /// the default with a warning naming the field. The camelCase
+    /// key must validate too.
+    fn assert_day_field_defaults_and_sanitizes(
+        snake_key: &str,
+        camel_key: &str,
+        valid_value: u32,
+        get: fn(&SweeperSettings) -> u32,
+    ) {
+        let loaded = SweeperSettings::parse_untrusted_json("{}");
+        assert_eq!(get(&loaded.settings), 30);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let valid_json = format!("{{\"{snake_key}\":{valid_value}}}");
+        let loaded = SweeperSettings::parse_untrusted_json(&valid_json);
+        assert_eq!(get(&loaded.settings), valid_value);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        for bad_value in ["0", "99999", "\"x\""] {
+            let bad = format!("{{\"{snake_key}\":{bad_value}}}");
+            let loaded = SweeperSettings::parse_untrusted_json(&bad);
+            assert_eq!(get(&loaded.settings), 30, "{bad}");
+            assert!(
+                loaded.warnings.iter().any(|w| w.contains(snake_key)),
+                "{bad} must warn: {:?}",
+                loaded.warnings
+            );
+        }
+        let bad_value = serde_json::json!({camel_key: 0});
+        assert!(
+            validate_settings_value(&bad_value).is_err(),
+            "camelCase key must validate too"
+        );
+    }
+
     /// #201: report/audit retention follows the `stale_project_days`
     /// pattern: default 30 days, valid values kept, out-of-bounds or
     /// non-integer values reset to the default with a warning.
     #[test]
     fn report_retention_days_defaults_and_sanitizes() {
-        let loaded = SweeperSettings::parse_untrusted_json("{}");
-        assert_eq!(loaded.settings.report_retention_days, 30);
-        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-        let loaded = SweeperSettings::parse_untrusted_json("{\"report_retention_days\":45}");
-        assert_eq!(loaded.settings.report_retention_days, 45);
-        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-        for bad in [
-            "{\"report_retention_days\":0}",
-            "{\"report_retention_days\":99999}",
-            "{\"report_retention_days\":\"x\"}",
-        ] {
-            let loaded = SweeperSettings::parse_untrusted_json(bad);
-            assert_eq!(loaded.settings.report_retention_days, 30, "{bad}");
-            assert!(
-                loaded
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("report_retention_days")),
-                "{bad} must warn: {:?}",
-                loaded.warnings
-            );
-        }
-        let bad_value = serde_json::json!({"reportRetentionDays": 0});
-        assert!(
-            validate_settings_value(&bad_value).is_err(),
-            "camelCase key must validate too"
+        assert_day_field_defaults_and_sanitizes(
+            "report_retention_days",
+            "reportRetentionDays",
+            45,
+            |s| s.report_retention_days,
         );
     }
 
@@ -1106,31 +1121,11 @@ mod tests {
     /// resets to the default — it never means "always inactive".
     #[test]
     fn worktree_inactivity_days_defaults_and_sanitizes() {
-        let loaded = SweeperSettings::parse_untrusted_json("{}");
-        assert_eq!(loaded.settings.worktree_inactivity_days, 30);
-        let loaded = SweeperSettings::parse_untrusted_json("{\"worktree_inactivity_days\":7}");
-        assert_eq!(loaded.settings.worktree_inactivity_days, 7);
-        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-        for bad in [
-            "{\"worktree_inactivity_days\":0}",
-            "{\"worktree_inactivity_days\":99999}",
-            "{\"worktree_inactivity_days\":\"x\"}",
-        ] {
-            let loaded = SweeperSettings::parse_untrusted_json(bad);
-            assert_eq!(loaded.settings.worktree_inactivity_days, 30, "{bad}");
-            assert!(
-                loaded
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("worktree_inactivity_days")),
-                "{bad} must warn: {:?}",
-                loaded.warnings
-            );
-        }
-        let bad_value = serde_json::json!({"worktreeInactivityDays": 0});
-        assert!(
-            validate_settings_value(&bad_value).is_err(),
-            "camelCase key must validate too"
+        assert_day_field_defaults_and_sanitizes(
+            "worktree_inactivity_days",
+            "worktreeInactivityDays",
+            7,
+            |s| s.worktree_inactivity_days,
         );
     }
 

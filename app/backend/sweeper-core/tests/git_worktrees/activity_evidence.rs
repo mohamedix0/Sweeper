@@ -93,6 +93,19 @@ struct ActivityFixture {
     /// `true`: tracking ref equals the feat tip (pushed-proven);
     /// `false`: tracking ref at the base commit (unpushed).
     pushed: bool,
+    /// Injected discovery "now" (unix seconds).
+    now_secs: u64,
+}
+
+/// Baseline pushed case: both signals at `ACTIVITY_SECS`, "now" as
+/// given. Cases mutate the fields they exercise.
+fn scenario(now_secs: u64) -> ActivityFixture {
+    ActivityFixture {
+        committer_secs: ACTIVITY_SECS,
+        index_secs: ACTIVITY_SECS,
+        pushed: true,
+        now_secs,
+    }
 }
 
 /// Build a repo whose clean `feat` linked worktree is merged into
@@ -166,126 +179,92 @@ fn assert_activity_key(
     assert_eq!(worktree_classification_key(rec), Some(expected_key));
 }
 
-#[test]
-fn proven_inactive_pushed_safe_merged_is_automatic() {
+/// Arrange one scenario, discover it under its injected clock, and
+/// assert classification code/key plus (when given) disposition.
+/// Skips entirely when Git is unavailable, like every case here.
+fn check_scenario(
+    spec: &ActivityFixture,
+    expected_code: &str,
+    expected_key: &'static str,
+    expected_disposition: Option<WorktreeDisposition>,
+) {
     if !allow_git() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = fixture_root(tmp.path(), "roots");
-    let (_repo, linked) = arrange_activity_repo(
-        &root,
-        &ActivityFixture {
-            committer_secs: ACTIVITY_SECS,
-            index_secs: ACTIVITY_SECS,
-            pushed: true,
-        },
+    let (_repo, linked) = arrange_activity_repo(&root, spec);
+    let rec = discover_linked(&root, &linked, spec.now_secs);
+    assert_activity_key(&rec, expected_code, expected_key);
+    if let Some(expected) = expected_disposition {
+        assert_eq!(worktree_disposition(&rec), expected);
+    }
+}
+
+#[test]
+fn proven_inactive_pushed_safe_merged_is_automatic() {
+    check_scenario(
+        &scenario(ACTIVITY_SECS + 31 * DAY_SECS),
+        "inactivity_proven",
+        SAFE_MERGED_KEY,
+        Some(WorktreeDisposition::Automatic),
     );
-    let rec = discover_linked(&root, &linked, ACTIVITY_SECS + 31 * DAY_SECS);
-    assert_activity_key(&rec, "inactivity_proven", SAFE_MERGED_KEY);
-    assert_eq!(worktree_disposition(&rec), WorktreeDisposition::Automatic);
 }
 
 #[test]
 fn exactly_at_threshold_is_proven_inactive() {
-    if !allow_git() {
-        return;
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = fixture_root(tmp.path(), "roots");
-    let (_repo, linked) = arrange_activity_repo(
-        &root,
-        &ActivityFixture {
-            committer_secs: ACTIVITY_SECS,
-            index_secs: ACTIVITY_SECS,
-            pushed: true,
-        },
+    check_scenario(
+        &scenario(ACTIVITY_SECS + 30 * DAY_SECS),
+        "inactivity_proven",
+        SAFE_MERGED_KEY,
+        Some(WorktreeDisposition::Automatic),
     );
-    let rec = discover_linked(&root, &linked, ACTIVITY_SECS + 30 * DAY_SECS);
-    assert_activity_key(&rec, "inactivity_proven", SAFE_MERGED_KEY);
-    assert_eq!(worktree_disposition(&rec), WorktreeDisposition::Automatic);
 }
 
 #[test]
 fn one_second_inside_threshold_is_recently_active() {
-    if !allow_git() {
-        return;
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = fixture_root(tmp.path(), "roots");
-    let (_repo, linked) = arrange_activity_repo(
-        &root,
-        &ActivityFixture {
-            committer_secs: ACTIVITY_SECS,
-            index_secs: ACTIVITY_SECS,
-            pushed: true,
-        },
-    );
-    let rec = discover_linked(&root, &linked, ACTIVITY_SECS + 30 * DAY_SECS - 1);
-    assert_activity_key(&rec, "recently_active", SAFE_MERGED_RECENTLY_ACTIVE_KEY);
-    assert_eq!(
-        worktree_disposition(&rec),
-        WorktreeDisposition::SensitiveConfirmation
+    check_scenario(
+        &scenario(ACTIVITY_SECS + 30 * DAY_SECS - 1),
+        "recently_active",
+        SAFE_MERGED_RECENTLY_ACTIVE_KEY,
+        Some(WorktreeDisposition::SensitiveConfirmation),
     );
 }
 
 #[test]
 fn future_dated_evidence_is_recently_active_never_inactive() {
-    if !allow_git() {
-        return;
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = fixture_root(tmp.path(), "roots");
-    let (_repo, linked) = arrange_activity_repo(
-        &root,
-        &ActivityFixture {
-            committer_secs: ACTIVITY_SECS,
-            index_secs: ACTIVITY_SECS,
-            pushed: true,
-        },
-    );
     // Injected now precedes both signals (clock skew): recent.
-    let rec = discover_linked(&root, &linked, ACTIVITY_SECS - 1);
-    assert_activity_key(&rec, "recently_active", SAFE_MERGED_RECENTLY_ACTIVE_KEY);
+    check_scenario(
+        &scenario(ACTIVITY_SECS - 1),
+        "recently_active",
+        SAFE_MERGED_RECENTLY_ACTIVE_KEY,
+        None,
+    );
 }
 
 #[test]
 fn recent_committer_time_wins_over_old_index() {
-    if !allow_git() {
-        return;
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = fixture_root(tmp.path(), "roots");
-    let (_repo, linked) = arrange_activity_repo(
-        &root,
-        &ActivityFixture {
-            committer_secs: ACTIVITY_SECS,
-            index_secs: ACTIVITY_SECS - 40 * DAY_SECS,
-            pushed: true,
-        },
-    );
     // Last activity is the MAX: the fresh committer time governs.
-    let rec = discover_linked(&root, &linked, ACTIVITY_SECS + DAY_SECS);
-    assert_activity_key(&rec, "recently_active", SAFE_MERGED_RECENTLY_ACTIVE_KEY);
+    let mut spec = scenario(ACTIVITY_SECS + DAY_SECS);
+    spec.index_secs = ACTIVITY_SECS - 40 * DAY_SECS;
+    check_scenario(
+        &spec,
+        "recently_active",
+        SAFE_MERGED_RECENTLY_ACTIVE_KEY,
+        None,
+    );
 }
 
 #[test]
 fn recent_index_time_wins_over_old_committer() {
-    if !allow_git() {
-        return;
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = fixture_root(tmp.path(), "roots");
-    let (_repo, linked) = arrange_activity_repo(
-        &root,
-        &ActivityFixture {
-            committer_secs: ACTIVITY_SECS - 40 * DAY_SECS,
-            index_secs: ACTIVITY_SECS,
-            pushed: true,
-        },
+    let mut spec = scenario(ACTIVITY_SECS + DAY_SECS);
+    spec.committer_secs = ACTIVITY_SECS - 40 * DAY_SECS;
+    check_scenario(
+        &spec,
+        "recently_active",
+        SAFE_MERGED_RECENTLY_ACTIVE_KEY,
+        None,
     );
-    let rec = discover_linked(&root, &linked, ACTIVITY_SECS + DAY_SECS);
-    assert_activity_key(&rec, "recently_active", SAFE_MERGED_RECENTLY_ACTIVE_KEY);
 }
 
 #[test]
@@ -295,14 +274,8 @@ fn symlinked_index_is_incomplete_evidence_never_automatic() {
     }
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = fixture_root(tmp.path(), "roots");
-    let (repo, linked) = arrange_activity_repo(
-        &root,
-        &ActivityFixture {
-            committer_secs: ACTIVITY_SECS,
-            index_secs: ACTIVITY_SECS,
-            pushed: true,
-        },
-    );
+    let spec = scenario(ACTIVITY_SECS + 365 * DAY_SECS);
+    let (repo, linked) = arrange_activity_repo(&root, &spec);
     // Replace the index with a symlink to the moved real index:
     // Git still reads clean state through it, but activity
     // evidence must fail closed (link points are never followed).
@@ -313,7 +286,7 @@ fn symlinked_index_is_incomplete_evidence_never_automatic() {
         std::fs::rename(&moved, &index).expect("restore index");
         return; // Symlink creation unavailable in this environment.
     }
-    let rec = discover_linked(&root, &linked, ACTIVITY_SECS + 365 * DAY_SECS);
+    let rec = discover_linked(&root, &linked, spec.now_secs);
     assert_activity_key(
         &rec,
         "inactivity_unproven",
@@ -327,24 +300,13 @@ fn symlinked_index_is_incomplete_evidence_never_automatic() {
 
 #[test]
 fn inactive_but_unpushed_stays_sensitive_with_unpushed_code() {
-    if !allow_git() {
-        return;
-    }
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let root = fixture_root(tmp.path(), "roots");
-    let (_repo, linked) = arrange_activity_repo(
-        &root,
-        &ActivityFixture {
-            committer_secs: ACTIVITY_SECS,
-            index_secs: ACTIVITY_SECS,
-            pushed: false,
-        },
-    );
     // Proven inactivity alone never suffices: unpushed dominates.
-    let rec = discover_linked(&root, &linked, ACTIVITY_SECS + 365 * DAY_SECS);
-    assert_activity_key(&rec, "unpushed_commits", SAFE_MERGED_UNPUSHED_KEY);
-    assert_eq!(
-        worktree_disposition(&rec),
-        WorktreeDisposition::SensitiveConfirmation
+    let mut spec = scenario(ACTIVITY_SECS + 365 * DAY_SECS);
+    spec.pushed = false;
+    check_scenario(
+        &spec,
+        "unpushed_commits",
+        SAFE_MERGED_UNPUSHED_KEY,
+        Some(WorktreeDisposition::SensitiveConfirmation),
     );
 }
