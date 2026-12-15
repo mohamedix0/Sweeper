@@ -791,25 +791,45 @@ mod tests {
         )
     }
 
-    #[test]
-    fn plan_rejects_relative_wrong_name_missing_and_quoted_paths() {
-        let (_dir, exe) = temp_daemon_exe();
-        assert!(plan_for_exe(&exe).is_ok());
+    fn assert_plan_accepts_generated_exe(exe: &Path) {
+        assert!(plan_for_exe(exe).is_ok());
+    }
+
+    fn assert_plan_rejects_relative_path() {
         assert_eq!(
             plan_for_exe(Path::new("sweeper-daemon.exe")),
             Err(AutostartError::InvalidExe)
         );
+    }
+
+    fn assert_plan_rejects_wrong_name(exe: &Path) {
         let wrong = exe.with_file_name("other.exe");
         std::fs::write(&wrong, b"x").expect("write");
         assert_eq!(plan_for_exe(&wrong), Err(AutostartError::InvalidExe));
+    }
+
+    fn assert_plan_rejects_missing_and_quoted(exe: &Path) {
         let missing = exe.with_file_name("missing").with_extension("exe");
         assert_eq!(plan_for_exe(&missing), Err(AutostartError::InvalidExe));
         let quoted = exe.with_file_name("sweeper\"daemon.exe");
         assert_eq!(plan_for_exe(&quoted), Err(AutostartError::InvalidExe));
+    }
+
+    fn assert_plan_rejects_invalid_sid(exe: &Path) {
         assert_eq!(
-            plan_for_exe_and_sid(&exe, "not-a-sid"),
+            plan_for_exe_and_sid(exe, "not-a-sid"),
             Err(AutostartError::InvalidExe)
         );
+    }
+
+    #[test]
+    fn plan_rejects_relative_wrong_name_missing_and_quoted_paths() {
+        let (_dir, exe) = temp_daemon_exe();
+        assert_plan_accepts_generated_exe(&exe);
+        assert_plan_rejects_relative_path();
+        assert_plan_rejects_wrong_name(&exe);
+        assert_plan_rejects_missing_and_quoted(&exe);
+        assert_plan_rejects_invalid_sid(&exe);
     }
 
     #[test]
@@ -818,6 +838,30 @@ mod tests {
         let plan = test_plan(&exe);
         assert_eq!(plan.task_name, format!("{TASK_NAME_PREFIX}{TEST_SID}"));
         assert_eq!(plan.user_sid, TEST_SID);
+    }
+
+    fn assert_register_call_sequence(calls: &[Vec<String>]) {
+        assert_eq!(calls.len(), 3, "query, create, read-back: {calls:?}");
+    }
+
+    fn assert_create_call_names_verb_and_task(create: &[String], plan: &AutostartPlan) {
+        assert!(create.iter().any(|a| a == "/Create"), "{create:?}");
+        assert!(create.iter().any(|a| a == &plan.task_name), "{create:?}");
+    }
+
+    fn assert_create_call_requests_xml_force(create: &[String]) {
+        assert!(create.iter().any(|a| a == "/XML"), "{create:?}");
+        assert!(create.iter().any(|a| a == "/F"), "{create:?}");
+    }
+
+    fn assert_temp_xml_removed(create: &[String]) {
+        // The XML definition handed to the scheduler carries the
+        // unlimited execution time and least-privilege principal.
+        let xml_arg = create
+            .iter()
+            .find(|a| a.ends_with(".ndjson"))
+            .expect("xml temp path argument");
+        assert!(!Path::new(xml_arg).exists(), "temp XML file removed");
     }
 
     #[test]
@@ -832,26 +876,14 @@ mod tests {
         };
         register_autostart(&runner, &plan).expect("register");
         let calls = runner.calls.borrow();
-        assert_eq!(calls.len(), 3, "query, create, read-back: {calls:?}");
+        assert_register_call_sequence(&calls);
         let create = &calls[1];
-        assert!(create.iter().any(|a| a == "/Create"), "{create:?}");
-        assert!(create.iter().any(|a| a == &plan.task_name), "{create:?}");
-        assert!(create.iter().any(|a| a == "/XML"), "{create:?}");
-        assert!(create.iter().any(|a| a == "/F"), "{create:?}");
-        // The XML definition handed to the scheduler carries the
-        // unlimited execution time and least-privilege principal.
-        let xml_arg = create
-            .iter()
-            .find(|a| a.ends_with(".ndjson"))
-            .expect("xml temp path argument");
-        assert!(!Path::new(xml_arg).exists(), "temp XML file removed");
+        assert_create_call_names_verb_and_task(create, &plan);
+        assert_create_call_requests_xml_force(create);
+        assert_temp_xml_removed(create);
     }
 
-    #[test]
-    fn task_xml_definition_sets_unlimited_least_privilege_for_our_user() {
-        let (_dir, exe) = temp_daemon_exe();
-        let plan = test_plan(&exe);
-        let xml = task_xml_definition(&plan);
+    fn assert_xml_sets_unlimited_time_and_battery(xml: &str) {
         assert!(
             xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"),
             "{xml}"
@@ -864,6 +896,9 @@ mod tests {
             xml.contains("<StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>"),
             "{xml}"
         );
+    }
+
+    fn assert_xml_sets_least_privilege_for_user(xml: &str, plan: &AutostartPlan) {
         assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"), "{xml}");
         assert!(
             xml.contains(&format!("<UserId>{TEST_SID}</UserId>")),
@@ -873,12 +908,25 @@ mod tests {
             xml.contains(&format!("<URI>\\{}</URI>", plan.task_name)),
             "{xml}"
         );
+    }
+
+    fn assert_xml_sets_logon_trigger_and_command(xml: &str, exe: &Path) {
         assert!(xml.contains("<LogonTrigger>"), "{xml}");
         let escaped = xml_escape_text(&exe.display().to_string());
         assert!(
             xml.contains(&format!("<Command>{escaped}</Command>")),
             "{xml}"
         );
+    }
+
+    #[test]
+    fn task_xml_definition_sets_unlimited_least_privilege_for_our_user() {
+        let (_dir, exe) = temp_daemon_exe();
+        let plan = test_plan(&exe);
+        let xml = task_xml_definition(&plan);
+        assert_xml_sets_unlimited_time_and_battery(&xml);
+        assert_xml_sets_least_privilege_for_user(&xml, &plan);
+        assert_xml_sets_logon_trigger_and_command(&xml, &exe);
     }
 
     #[test]
@@ -912,6 +960,66 @@ mod tests {
         );
     }
 
+    fn readback_runner(post_create_xml: Option<String>) -> FakeRunner {
+        FakeRunner {
+            create_ok: true,
+            post_create_xml,
+            ..FakeRunner::query_missing()
+        }
+    }
+
+    fn assert_register_fails_on_readback(runner: &FakeRunner, plan: &AutostartPlan) {
+        assert_eq!(
+            register_autostart(runner, plan),
+            Err(AutostartError::RegisterFailed)
+        );
+    }
+
+    /// Read-back drift truth table for `verify_registered_task`: each
+    /// row is a read-back XML (or `None` for a vanished task) that
+    /// creation claims succeeded yet must fail exact registration.
+    fn drifted_readback_cases(command: &str) -> Vec<Option<String>> {
+        let own = || xml_for(command, "LeastPrivilege", true);
+        vec![
+            // Foreign read-back: another program's command.
+            Some(xml_for("C:\\Other\\thing.exe", "LeastPrivilege", true)),
+            // Elevated run level instead of least privilege.
+            Some(xml_for(command, "HighestAvailable", true)),
+            // No ONLOGON trigger.
+            Some(xml_for(command, "LeastPrivilege", false)),
+            // Finite PT72H execution limit instead of unlimited.
+            Some(own().replace("PT0S", "PT72H")),
+            // Battery drift: disallows start on batteries.
+            Some(own().replace(
+                "<DisallowStartIfOnBatteries>false",
+                "<DisallowStartIfOnBatteries>true",
+            )),
+            // Battery drift: stops when going on batteries.
+            Some(own().replace(
+                "<StopIfGoingOnBatteries>false",
+                "<StopIfGoingOnBatteries>true",
+            )),
+            // Battery drift: battery settings element removed.
+            Some(own().replace(
+                "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
+                "",
+            )),
+            // Vanished read-back: creation reported success but the
+            // task cannot be queried back; fails closed.
+            None,
+        ]
+    }
+
+    fn assert_drifted_readbacks_fail(plan: &AutostartPlan, command: &str) {
+        // A read-back that disallows battery start (or stops on
+        // batteries) is drift: the daemon would not start at a
+        // battery-powered logon even though registration "succeeded".
+        for readback in drifted_readback_cases(command) {
+            let runner = readback_runner(readback);
+            assert_register_fails_on_readback(&runner, plan);
+        }
+    }
+
     /// Read-back truth table for `verify_registered_task`: creation
     /// succeeds, but a read-back task that is foreign, drifted in run
     /// level, missing the ONLOGON trigger, or carrying a finite
@@ -920,105 +1028,23 @@ mod tests {
     fn register_fails_when_readback_is_not_exact_registration() {
         let (_dir, exe) = temp_daemon_exe();
         let plan = test_plan(&exe);
-        let command = exe.display().to_string();
-
-        let foreign = FakeRunner {
-            create_ok: true,
-            post_create_xml: Some(xml_for("C:\\Other\\thing.exe", "LeastPrivilege", true)),
-            ..FakeRunner::query_missing()
-        };
-        assert_eq!(
-            register_autostart(&foreign, &plan),
-            Err(AutostartError::RegisterFailed)
-        );
-
-        let elevated = FakeRunner {
-            create_ok: true,
-            post_create_xml: Some(xml_for(&command, "HighestAvailable", true)),
-            ..FakeRunner::query_missing()
-        };
-        assert_eq!(
-            register_autostart(&elevated, &plan),
-            Err(AutostartError::RegisterFailed)
-        );
-
-        let no_logon = FakeRunner {
-            create_ok: true,
-            post_create_xml: Some(xml_for(&command, "LeastPrivilege", false)),
-            ..FakeRunner::query_missing()
-        };
-        assert_eq!(
-            register_autostart(&no_logon, &plan),
-            Err(AutostartError::RegisterFailed)
-        );
-
-        let limited_time = xml_for(&command, "LeastPrivilege", true).replace("PT0S", "PT72H");
-        let finite = FakeRunner {
-            create_ok: true,
-            post_create_xml: Some(limited_time),
-            ..FakeRunner::query_missing()
-        };
-        assert_eq!(
-            register_autostart(&finite, &plan),
-            Err(AutostartError::RegisterFailed)
-        );
-
-        // A read-back that disallows battery start (or stops on
-        // batteries) is drift: the daemon would not start at a
-        // battery-powered logon even though registration "succeeded".
-        for drifted in [
-            xml_for(&command, "LeastPrivilege", true).replace(
-                "<DisallowStartIfOnBatteries>false",
-                "<DisallowStartIfOnBatteries>true",
-            ),
-            xml_for(&command, "LeastPrivilege", true).replace(
-                "<StopIfGoingOnBatteries>false",
-                "<StopIfGoingOnBatteries>true",
-            ),
-            xml_for(&command, "LeastPrivilege", true).replace(
-                "<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>",
-                "",
-            ),
-        ] {
-            let battery = FakeRunner {
-                create_ok: true,
-                post_create_xml: Some(drifted),
-                ..FakeRunner::query_missing()
-            };
-            assert_eq!(
-                register_autostart(&battery, &plan),
-                Err(AutostartError::RegisterFailed)
-            );
-        }
-
-        // Read-back missing entirely (creation reported success but the
-        // task cannot be queried back) also fails closed.
-        let vanished = FakeRunner {
-            create_ok: true,
-            ..FakeRunner::query_missing()
-        };
-        assert_eq!(
-            register_autostart(&vanished, &plan),
-            Err(AutostartError::RegisterFailed)
-        );
+        assert_drifted_readbacks_fail(&plan, &exe.display().to_string());
     }
 
-    #[test]
-    fn unregister_removes_only_our_task() {
-        let (_dir, exe) = temp_daemon_exe();
-        let plan = test_plan(&exe);
-        let own =
-            FakeRunner::with_xml(&xml_for(&exe.display().to_string(), "LeastPrivilege", true));
-        assert_eq!(unregister_autostart(&own, &plan), Ok(true));
+    fn assert_unregister_own_task(plan: &AutostartPlan, command: &str) {
+        let own = FakeRunner::with_xml(&xml_for(command, "LeastPrivilege", true));
+        assert_eq!(unregister_autostart(&own, plan), Ok(true));
         assert_eq!(
             own.verbs(),
             vec!["/Query".to_string(), "/Delete".to_string()]
         );
+    }
 
+    fn assert_unregister_refuses_foreign(plan: &AutostartPlan) {
         let foreign =
             FakeRunner::with_xml(&xml_for("C:\\Other\\thing.exe", "LeastPrivilege", true));
         assert_eq!(
-            unregister_autostart(&foreign, &plan),
+            unregister_autostart(&foreign, plan),
             Err(AutostartError::ForeignTask)
         );
         assert_eq!(
@@ -1026,54 +1052,67 @@ mod tests {
             vec!["/Query".to_string()],
             "no delete attempted"
         );
+    }
 
+    fn assert_unregister_missing_is_noop(plan: &AutostartPlan) {
         let missing = FakeRunner::query_missing();
-        assert_eq!(unregister_autostart(&missing, &plan), Ok(false));
+        assert_eq!(unregister_autostart(&missing, plan), Ok(false));
         assert_eq!(missing.verbs(), vec!["/Query".to_string()]);
+    }
+
+    #[test]
+    fn unregister_removes_only_our_task() {
+        let (_dir, exe) = temp_daemon_exe();
+        let plan = test_plan(&exe);
+        assert_unregister_own_task(&plan, &exe.display().to_string());
+        assert_unregister_refuses_foreign(&plan);
+        assert_unregister_missing_is_noop(&plan);
+    }
+
+    fn assert_status_registered_for_own(plan: &AutostartPlan, command: &str) {
+        let own = FakeRunner::with_xml(&xml_for(command, "LeastPrivilege", true));
+        assert_eq!(
+            autostart_status(&own, plan),
+            Ok(AutostartStatus::Registered)
+        );
+    }
+
+    fn assert_status_not_registered_when_missing(plan: &AutostartPlan) {
+        let missing = FakeRunner::query_missing();
+        assert_eq!(
+            autostart_status(&missing, plan),
+            Ok(AutostartStatus::NotRegistered)
+        );
+    }
+
+    fn assert_status_foreign_for_drifted_xmls(plan: &AutostartPlan, command: &str) {
+        let own = || xml_for(command, "LeastPrivilege", true);
+        for xml in [
+            // Missing the ONLOGON trigger is drift, not registered.
+            xml_for(command, "LeastPrivilege", false),
+            // A 72-hour (default) execution limit is drift, not registered.
+            own().replace("PT0S", "PT72H"),
+            // Battery-disallowing settings are drift too, not registered.
+            own().replace(
+                "<DisallowStartIfOnBatteries>false",
+                "<DisallowStartIfOnBatteries>true",
+            ),
+        ] {
+            let runner = FakeRunner::with_xml(&xml);
+            assert_eq!(
+                autostart_status(&runner, plan),
+                Ok(AutostartStatus::Foreign)
+            );
+        }
     }
 
     #[test]
     fn status_distinguishes_registered_missing_and_foreign() {
         let (_dir, exe) = temp_daemon_exe();
         let plan = test_plan(&exe);
-        let own =
-            FakeRunner::with_xml(&xml_for(&exe.display().to_string(), "LeastPrivilege", true));
-        assert_eq!(
-            autostart_status(&own, &plan),
-            Ok(AutostartStatus::Registered)
-        );
-        let missing = FakeRunner::query_missing();
-        assert_eq!(
-            autostart_status(&missing, &plan),
-            Ok(AutostartStatus::NotRegistered)
-        );
-        let drifted = FakeRunner::with_xml(&xml_for(
-            &exe.display().to_string(),
-            "LeastPrivilege",
-            false,
-        ));
-        assert_eq!(
-            autostart_status(&drifted, &plan),
-            Ok(AutostartStatus::Foreign)
-        );
-        // A 72-hour (default) execution limit is drift, not registered.
-        let xml =
-            xml_for(&exe.display().to_string(), "LeastPrivilege", true).replace("PT0S", "PT72H");
-        let limited = FakeRunner::with_xml(&xml);
-        assert_eq!(
-            autostart_status(&limited, &plan),
-            Ok(AutostartStatus::Foreign)
-        );
-        // Battery-disallowing settings are drift too, not registered.
-        let xml = xml_for(&exe.display().to_string(), "LeastPrivilege", true).replace(
-            "<DisallowStartIfOnBatteries>false",
-            "<DisallowStartIfOnBatteries>true",
-        );
-        let battery = FakeRunner::with_xml(&xml);
-        assert_eq!(
-            autostart_status(&battery, &plan),
-            Ok(AutostartStatus::Foreign)
-        );
+        assert_status_registered_for_own(&plan, &exe.display().to_string());
+        assert_status_not_registered_when_missing(&plan);
+        assert_status_foreign_for_drifted_xmls(&plan, &exe.display().to_string());
     }
 
     #[test]
@@ -1088,17 +1127,29 @@ mod tests {
         assert_eq!(unregister_autostart(&runner, &plan), Ok(false));
     }
 
+    fn assert_parsed_task_identity(parsed: &ExistingTask) {
+        assert_eq!(parsed.command, "C:\\Sweeper\\sweeper-daemon.exe");
+        assert_eq!(parsed.run_level, "LeastPrivilege");
+    }
+
+    fn assert_parsed_task_settings(parsed: &ExistingTask) {
+        assert_eq!(parsed.execution_time_limit, "PT0S");
+        assert_eq!(parsed.disallow_start_if_on_batteries, "false");
+        assert_eq!(parsed.stop_if_going_on_batteries, "false");
+    }
+
+    fn assert_parsed_task_trigger(parsed: &ExistingTask) {
+        assert!(parsed.has_logon_trigger);
+        assert_eq!(parse_task_xml("not xml at all"), None);
+    }
+
     #[test]
     fn parse_task_xml_extracts_command_level_and_trigger() {
         let xml = xml_for("C:\\Sweeper\\sweeper-daemon.exe", "LeastPrivilege", true);
         let parsed = parse_task_xml(&xml).expect("parse");
-        assert_eq!(parsed.command, "C:\\Sweeper\\sweeper-daemon.exe");
-        assert_eq!(parsed.run_level, "LeastPrivilege");
-        assert_eq!(parsed.execution_time_limit, "PT0S");
-        assert_eq!(parsed.disallow_start_if_on_batteries, "false");
-        assert_eq!(parsed.stop_if_going_on_batteries, "false");
-        assert!(parsed.has_logon_trigger);
-        assert_eq!(parse_task_xml("not xml at all"), None);
+        assert_parsed_task_identity(&parsed);
+        assert_parsed_task_settings(&parsed);
+        assert_parsed_task_trigger(&parsed);
     }
 
     #[test]
@@ -1121,49 +1172,75 @@ mod tests {
     /// asserted the criticized behavior (a `caf�` task accepted as
     /// the `café` install, then overwritten/deleted). Legitimate
     /// non-ASCII paths still match when the output preserves them.
-    #[test]
-    fn undecodable_non_ascii_command_is_foreign_never_ours() {
-        let (_dir, exe) = temp_daemon_exe_in("caf\u{00E9}");
-        let plan = test_plan(&exe);
+    fn assert_exact_non_ascii_command_is_ours(plan: &AutostartPlan, command: &str) {
         // Exact non-ASCII path (UTF-16 XML / capable code page): ours.
-        let exact =
-            FakeRunner::with_xml(&xml_for(&exe.display().to_string(), "LeastPrivilege", true));
+        let exact = FakeRunner::with_xml(&xml_for(command, "LeastPrivilege", true));
         assert_eq!(
-            autostart_status(&exact, &plan),
+            autostart_status(&exact, plan),
             Ok(AutostartStatus::Registered)
         );
+    }
+
+    fn assert_mangled_status_is_foreign(
+        runner: &FakeRunner,
+        plan: &AutostartPlan,
+        placeholder: &str,
+    ) {
+        assert_eq!(
+            autostart_status(runner, plan),
+            Ok(AutostartStatus::Foreign),
+            "placeholder {placeholder:?} must not prove identity"
+        );
+    }
+
+    fn assert_mangled_task_cannot_be_unregistered(runner: &FakeRunner, plan: &AutostartPlan) {
+        assert_eq!(
+            unregister_autostart(runner, plan),
+            Err(AutostartError::ForeignTask)
+        );
+    }
+
+    fn assert_mangled_task_cannot_be_reregistered(runner: &FakeRunner, plan: &AutostartPlan) {
+        assert_eq!(
+            register_autostart(runner, plan),
+            Err(AutostartError::ForeignTask)
+        );
+    }
+
+    fn assert_mangled_task_only_queried(runner: &FakeRunner) {
+        assert_eq!(
+            runner.verbs(),
+            vec![
+                "/Query".to_string(),
+                "/Query".to_string(),
+                "/Query".to_string()
+            ]
+        );
+    }
+
+    fn assert_mangled_non_ascii_forms_are_foreign(plan: &AutostartPlan, command: &str) {
         for placeholder in ["?", "\u{FFFD}"] {
-            let mangled = exe.display().to_string().replace('\u{00E9}', placeholder);
+            let mangled = command.replace('\u{00E9}', placeholder);
             let runner = FakeRunner::with_xml(&xml_for(&mangled, "LeastPrivilege", true));
-            assert_eq!(
-                autostart_status(&runner, &plan),
-                Ok(AutostartStatus::Foreign),
-                "placeholder {placeholder:?} must not prove identity"
-            );
+            assert_mangled_status_is_foreign(&runner, plan, placeholder);
             // And no ownership-affecting write may proceed against it.
-            assert_eq!(
-                unregister_autostart(&runner, &plan),
-                Err(AutostartError::ForeignTask)
-            );
-            assert_eq!(
-                register_autostart(&runner, &plan),
-                Err(AutostartError::ForeignTask)
-            );
-            assert_eq!(
-                runner.verbs(),
-                vec![
-                    "/Query".to_string(),
-                    "/Query".to_string(),
-                    "/Query".to_string()
-                ]
-            );
+            assert_mangled_task_cannot_be_unregistered(&runner, plan);
+            assert_mangled_task_cannot_be_reregistered(&runner, plan);
+            assert_mangled_task_only_queried(&runner);
         }
     }
 
     #[test]
-    fn decode_scheduler_output_handles_utf16_and_legacy_codepage_bytes() {
+    fn undecodable_non_ascii_command_is_foreign_never_ours() {
+        let (_dir, exe) = temp_daemon_exe_in("caf\u{00E9}");
+        let plan = test_plan(&exe);
+        let command = exe.display().to_string();
+        assert_exact_non_ascii_command_is_ours(&plan, &command);
+        assert_mangled_non_ascii_forms_are_foreign(&plan, &command);
+    }
+
+    fn assert_utf16_scheduler_output_decodes(xml: &str) {
         // UTF-16LE with BOM (scheduler XML redirection shape), é survives.
-        let xml = "<Command>C:\\Users\\Alice\\caf\u{00E9}\\sweeper-daemon.exe</Command>";
         let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
         for unit in xml.encode_utf16() {
             utf16.extend_from_slice(&unit.to_le_bytes());
@@ -1172,6 +1249,9 @@ mod tests {
         // BOM-less UTF-16LE.
         let bare: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(decode_scheduler_output(&bare), xml);
+    }
+
+    fn assert_legacy_codepage_scheduler_output_decodes() {
         // CP1252 single-byte é (0xE9) is not valid UTF-8.
         assert_eq!(
             decode_scheduler_output(b"C:\\Users\\Alice\\caf\xE9\\x"),
@@ -1179,6 +1259,13 @@ mod tests {
         );
         // Plain ASCII/UTF-8 passes through.
         assert_eq!(decode_scheduler_output(b"ERROR: nope"), "ERROR: nope");
+    }
+
+    #[test]
+    fn decode_scheduler_output_handles_utf16_and_legacy_codepage_bytes() {
+        let xml = "<Command>C:\\Users\\Alice\\caf\u{00E9}\\sweeper-daemon.exe</Command>";
+        assert_utf16_scheduler_output_decodes(xml);
+        assert_legacy_codepage_scheduler_output_decodes();
     }
 
     #[test]

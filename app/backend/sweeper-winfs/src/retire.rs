@@ -92,14 +92,25 @@ pub fn retire_sweeper_log_file(logs_dir: &Path, file_name: &str) -> Result<()> {
 }
 
 fn is_valid_sweeper_log_file_name(file_name: &str) -> bool {
-    if file_name.is_empty()
-        || file_name.contains('/')
-        || file_name.contains('\\')
-        || file_name.contains("..")
-    {
+    if file_name.is_empty() {
+        return false;
+    }
+    if has_path_separator_or_traversal(file_name) {
         return false;
     }
     is_sweeper_journal_log_name(file_name)
+}
+
+/// A retirement target name must be a bare file name: no path
+/// separators and no parent-directory traversal sequence anywhere.
+fn has_path_separator_or_traversal(file_name: &str) -> bool {
+    if file_name.contains('/') {
+        return true;
+    }
+    if file_name.contains('\\') {
+        return true;
+    }
+    file_name.contains("..")
 }
 
 /// Retire (delete) one Sweeper job-report items file within `items_dir`

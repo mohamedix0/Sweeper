@@ -242,19 +242,44 @@ fn clean_outcome(raw: &str) -> Option<String> {
     }
 }
 
-fn job_entry_dto(event: &JobAuditEvent, trusted: &TrustedHandles) -> AuditReviewEntryDto {
-    let view = AuditFieldView {
-        event: &event.event,
-        event_allowlist: JOB_EVENTS,
-        job_id: &event.job_id,
-        pairing_id: &event.pairing_id,
-        item_id: event.item_id.as_deref(),
-        outcome: event.outcome.as_deref(),
-        trusted,
-    };
+impl<'a> AuditFieldView<'a> {
+    fn for_job(event: &'a JobAuditEvent, trusted: &'a TrustedHandles) -> Self {
+        Self {
+            event: &event.event,
+            event_allowlist: JOB_EVENTS,
+            job_id: &event.job_id,
+            pairing_id: &event.pairing_id,
+            item_id: event.item_id.as_deref(),
+            outcome: event.outcome.as_deref(),
+            trusted,
+        }
+    }
+
+    fn for_pairing(entry: &'a PairingAuditEntry, trusted: &'a TrustedHandles) -> Self {
+        Self {
+            event: &entry.event,
+            event_allowlist: PAIRING_EVENTS,
+            job_id: "",
+            pairing_id: &entry.pairing_id,
+            item_id: None,
+            outcome: None,
+            trusted,
+        }
+    }
+}
+
+/// Shared projection: every source's DTO is built from its cleaned
+/// field view the same way. A pairing view carries an empty job id
+/// and no item/outcome, so those projections are `None` exactly as
+/// the pairing-specific construction produced before.
+fn audit_entry_dto(
+    source: &str,
+    ts_unix_secs: u64,
+    view: &AuditFieldView<'_>,
+) -> AuditReviewEntryDto {
     AuditReviewEntryDto {
-        source: "job".to_string(),
-        ts_unix_secs: U64String(event.ts_unix_secs),
+        source: source.to_string(),
+        ts_unix_secs: U64String(ts_unix_secs),
         event: view.cleaned_event(),
         job_id: view.cleaned_job_id(),
         pairing_id: view.cleaned_pairing_id(),
@@ -263,25 +288,20 @@ fn job_entry_dto(event: &JobAuditEvent, trusted: &TrustedHandles) -> AuditReview
     }
 }
 
+fn job_entry_dto(event: &JobAuditEvent, trusted: &TrustedHandles) -> AuditReviewEntryDto {
+    audit_entry_dto(
+        "job",
+        event.ts_unix_secs,
+        &AuditFieldView::for_job(event, trusted),
+    )
+}
+
 fn pairing_entry_dto(entry: &PairingAuditEntry, trusted: &TrustedHandles) -> AuditReviewEntryDto {
-    let view = AuditFieldView {
-        event: &entry.event,
-        event_allowlist: PAIRING_EVENTS,
-        job_id: "",
-        pairing_id: &entry.pairing_id,
-        item_id: None,
-        outcome: None,
-        trusted,
-    };
-    AuditReviewEntryDto {
-        source: "pairing".to_string(),
-        ts_unix_secs: U64String(entry.ts_unix_secs),
-        event: view.cleaned_event(),
-        job_id: None,
-        pairing_id: view.cleaned_pairing_id(),
-        item_id: None,
-        outcome: None,
-    }
+    audit_entry_dto(
+        "pairing",
+        entry.ts_unix_secs,
+        &AuditFieldView::for_pairing(entry, trusted),
+    )
 }
 
 /// The user's retention window in seconds, from validated settings.
