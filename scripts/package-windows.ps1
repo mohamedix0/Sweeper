@@ -178,7 +178,33 @@ function Invoke-SignExe {
 # collapse any remaining dot segments.
 function ConvertTo-FullPath {
     param([string]$PathValue)
+    # Reject non-filesystem PSDrive input before resolution: PowerShell
+    # strips the provider prefix (e.g. 'Env:\FOO' becomes 'FOO'), so
+    # feeding that to .NET GetFullPath would silently misanchor it
+    # under the process current directory instead of its provider.
+    if (-not [string]::IsNullOrEmpty($PathValue)) {
+        $driveMatch = [regex]::Match($PathValue, '^([A-Za-z0-9_]+):')
+        if ($driveMatch.Success) {
+            $driveName = $driveMatch.Groups[1].Value
+            $drive = Get-PSDrive -Name $driveName -ErrorAction SilentlyContinue
+            if ($null -eq $drive) {
+                throw "Input path '$PathValue' specifies unknown PSDrive '$driveName'; refusing to resolve a non-filesystem path as a filesystem path."
+            }
+            if ($drive.Provider.Name -ne 'FileSystem') {
+                throw "Input path '$PathValue' uses PSDrive '$driveName' whose provider '$($drive.Provider.Name)' is not 'FileSystem'; refusing to resolve a non-filesystem path as a filesystem path."
+            }
+        }
+    }
     $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PathValue)
+    # Defence in depth: PS resolution of a filesystem input yields a
+    # fully qualified drive-absolute or UNC path. Anything else (e.g.
+    # a relative input resolved under a non-filesystem location)
+    # would be misanchored by GetFullPath, so fail closed.
+    # (Path.IsPathFullyQualified is unavailable on .NET Framework.)
+    $isFullyQualified = ($resolved -match '^[A-Za-z]:[/\\]') -or ($resolved -match '^[/\\]{2}[^/\\]+[/\\][^/\\]+')
+    if (-not $isFullyQualified) {
+        throw "Input path '$PathValue' resolved to '$resolved', which is not a fully qualified filesystem path; refusing to resolve it as a filesystem path."
+    }
     return [System.IO.Path]::GetFullPath($resolved)
 }
 
