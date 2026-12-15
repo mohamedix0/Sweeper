@@ -165,6 +165,36 @@ struct TrustedHandles {
     pairing_ids: std::collections::HashSet<String>,
 }
 
+/// Identity/outcome fields of one stored audit record, bundled so
+/// `AuditFieldView::from_parts` stays within four parameters. The
+/// `Default` values (`""` job id, no item/outcome) are exactly what
+/// the pairing projection has always carried.
+#[derive(Default)]
+struct AuditIds<'a> {
+    job_id: &'a str,
+    pairing_id: &'a str,
+    item_id: Option<&'a str>,
+    outcome: Option<&'a str>,
+}
+
+impl<'a> AuditIds<'a> {
+    fn job(event: &'a JobAuditEvent) -> Self {
+        Self {
+            job_id: &event.job_id,
+            pairing_id: &event.pairing_id,
+            item_id: event.item_id.as_deref(),
+            outcome: event.outcome.as_deref(),
+        }
+    }
+
+    fn pairing(pairing_id: &'a str) -> Self {
+        Self {
+            pairing_id,
+            ..Self::default()
+        }
+    }
+}
+
 /// Raw text fields of one stored audit record, bundled so the
 /// projection helpers below take a single field view instead of one
 /// string parameter per field.
@@ -243,28 +273,37 @@ fn clean_outcome(raw: &str) -> Option<String> {
 }
 
 impl<'a> AuditFieldView<'a> {
-    fn for_job(event: &'a JobAuditEvent, trusted: &'a TrustedHandles) -> Self {
+    /// The single construction path for both projections: the only
+    /// `AuditFieldView` literal. `for_job` / `for_pairing` supply
+    /// their event allow-list and id bundle and delegate here.
+    fn from_parts(
+        event: &'a str,
+        event_allowlist: &'a [&'a str],
+        ids: AuditIds<'a>,
+        trusted: &'a TrustedHandles,
+    ) -> Self {
         Self {
-            event: &event.event,
-            event_allowlist: JOB_EVENTS,
-            job_id: &event.job_id,
-            pairing_id: &event.pairing_id,
-            item_id: event.item_id.as_deref(),
-            outcome: event.outcome.as_deref(),
+            event,
+            event_allowlist,
+            job_id: ids.job_id,
+            pairing_id: ids.pairing_id,
+            item_id: ids.item_id,
+            outcome: ids.outcome,
             trusted,
         }
     }
 
+    fn for_job(event: &'a JobAuditEvent, trusted: &'a TrustedHandles) -> Self {
+        Self::from_parts(&event.event, JOB_EVENTS, AuditIds::job(event), trusted)
+    }
+
     fn for_pairing(entry: &'a PairingAuditEntry, trusted: &'a TrustedHandles) -> Self {
-        Self {
-            event: &entry.event,
-            event_allowlist: PAIRING_EVENTS,
-            job_id: "",
-            pairing_id: &entry.pairing_id,
-            item_id: None,
-            outcome: None,
+        Self::from_parts(
+            &entry.event,
+            PAIRING_EVENTS,
+            AuditIds::pairing(&entry.pairing_id),
             trusted,
-        }
+        )
     }
 }
 
