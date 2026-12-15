@@ -47,11 +47,13 @@ mod pending;
 mod profile;
 mod progress;
 mod projection;
+mod retention;
 mod singleton;
 mod store;
 mod terminal;
 mod worktree_run;
 
+pub use audit::JobAuditEvent;
 pub use coordination::{
     item_in_scope, scan_coalesce_key, scope_covers_job, scope_covers_profile, ConflictsLookupQuery,
     ItemConflict, LeaseInfo, LeaseLookupQuery, LeaseScope, PrincipalScope, SetPrincipalScopeParams,
@@ -88,6 +90,7 @@ pub use projection::{
     decision_submission_json, item_execution_json, job_json, minimized_item_json,
     plan_execution_json, plan_version_json, trust_rule_json,
 };
+pub use retention::{retention_secs, RetentionPurgeReport};
 pub use singleton::DaemonSingletonGuard;
 pub use store::JobStore;
 #[cfg(test)]

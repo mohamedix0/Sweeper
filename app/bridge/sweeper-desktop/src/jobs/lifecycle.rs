@@ -39,16 +39,36 @@ pub(crate) fn bounded_lock_deadline(lock_deadline: Option<Instant>) -> Instant {
 }
 
 /// Move every still-active job to `Interrupted`; `true` when any changed.
+/// Each interruption is audit-recorded (#201): the job is terminally
+/// interrupted, never blindly resumed, and the marker event is what a
+/// later audit review shows for the unfinished work.
 fn interrupt_active_jobs(state: &mut JobsState, now: u64) -> bool {
-    let mut dirty = false;
+    let targets: Vec<(String, String)> = state
+        .jobs
+        .iter()
+        .filter(|job| job.status.is_active())
+        .map(|job| (job.job_id.clone(), job.pairing_id.clone()))
+        .collect();
     for job in &mut state.jobs {
         if job.status.is_active() {
             job.status = JobStatus::Interrupted;
             job.updated_at_unix_secs = now;
-            dirty = true;
         }
     }
-    dirty
+    for (job_id, pairing_id) in &targets {
+        super::audit::record_event(
+            state,
+            super::audit::AuditEventInput {
+                now,
+                event: "scan_job_interrupted",
+                job_id,
+                pairing_id,
+                item_id: None,
+                outcome: Some("interrupted"),
+            },
+        );
+    }
+    !targets.is_empty()
 }
 
 /// Startup-sweep probe of a claim's owner instance.

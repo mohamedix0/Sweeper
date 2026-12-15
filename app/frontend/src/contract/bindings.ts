@@ -68,7 +68,7 @@ async explainItem(args: { itemId: string }) : Promise<Result<{ itemId: string; t
     else return { status: "error", error: e  as any };
 }
 },
-async getSettings() : Promise<Result<{ enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; gitWorktreeRoots?: string[]; staleProjectDays: number; warnings?: string[] }, ContractError>> {
+async getSettings() : Promise<Result<{ enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; gitWorktreeRoots?: string[]; staleProjectDays: number; reportRetentionDays?: number; warnings?: string[] }, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_settings") };
 } catch (e) {
@@ -76,7 +76,7 @@ async getSettings() : Promise<Result<{ enableTier1: boolean; enableTier2: boolea
     else return { status: "error", error: e  as any };
 }
 },
-async updateSettings(args: { settings: { enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; gitWorktreeRoots?: string[]; staleProjectDays: number; warnings?: string[] } }) : Promise<Result<{ enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; gitWorktreeRoots?: string[]; staleProjectDays: number; warnings?: string[] }, ContractError>> {
+async updateSettings(args: { settings: { enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; gitWorktreeRoots?: string[]; staleProjectDays: number; reportRetentionDays?: number; warnings?: string[] } }) : Promise<Result<{ enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; gitWorktreeRoots?: string[]; staleProjectDays: number; reportRetentionDays?: number; warnings?: string[] }, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("update_settings", args) };
 } catch (e) {
@@ -287,6 +287,22 @@ async discoverGitWorktrees() : Promise<Result<{ worktrees: WorktreeDto[]; warnin
 async validateWorktreeRoot(args: { path: string }) : Promise<Result<{ path: string; allowed: boolean; reason: string }, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("validate_worktree_root", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listAuditHistory() : Promise<Result<({ source: string; tsUnixSecs: string; event: string; jobId: string | null; pairingId: string | null; itemId: string | null; outcome: string | null })[], ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_audit_history") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async clearAuditHistory() : Promise<Result<{ clearedJobEvents: string; clearedPairingEvents: string }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("clear_audit_history") };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };

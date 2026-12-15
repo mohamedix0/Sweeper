@@ -7,6 +7,7 @@ import { buildConfigApi, defaultSettings } from './configOps';
 import { buildDecisionApi } from './decisionOps';
 import { buildWorktreeApi } from './worktreeOps';
 import { buildJobApi } from './jobOps';
+import { buildAuditApi } from './auditOps';
 import { buildPairingApi } from './pairingOps';
 import { buildTestApi } from './testOps';
 import type { AnalyzerSessionState, PreviewState, RevalidationEntry, ScanSessionState } from './types';
@@ -34,6 +35,7 @@ export function createMockController(): SweeperClient & {
   seedScanJob: (job: import('./types').MockJob) => void;
   seedTrustRule: (rule: import('../client').TrustRule) => void;
   seedPendingNotification: (pending: import('../client').PendingNotification) => void;
+  seedAuditHistory: (entries: import('../client').AuditReviewEntry[]) => void;
   setScanJobStatus: (jobId: string, status: import('./types').MockJob['status']) => void;
   reset: () => void;
 } {
@@ -54,6 +56,7 @@ export function createMockController(): SweeperClient & {
     logs: defaultSeedLogs({ nowMs: state.nowMs }),
     pairings: [],
     jobs: [],
+    auditHistory: [],
     trustRules: [],
     pendingNotifications: [],
     planExecutions: new Map(),
@@ -62,5 +65,5 @@ export function createMockController(): SweeperClient & {
       state.settingsGeneration += 1;
     },
   };
-  return { ...buildScanAnalyzerApi(ctx), ...buildPreviewApi(ctx), ...buildCleanApi(ctx), ...buildConfigApi(ctx), ...buildPairingApi(ctx), ...buildJobApi(ctx), ...buildDecisionApi(ctx), ...buildWorktreeApi(ctx), ...buildTestApi(ctx) };
+  return { ...buildScanAnalyzerApi(ctx), ...buildPreviewApi(ctx), ...buildCleanApi(ctx), ...buildConfigApi(ctx), ...buildPairingApi(ctx), ...buildJobApi(ctx), ...buildAuditApi(ctx), ...buildDecisionApi(ctx), ...buildWorktreeApi(ctx), ...buildTestApi(ctx) };
 }

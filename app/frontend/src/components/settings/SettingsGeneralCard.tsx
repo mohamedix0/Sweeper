@@ -50,6 +50,16 @@ export function SettingsGeneralCard(props: {
         </div>
         <div className="settings-list-row">
           <div className="settings-row-copy">
+            <h3><label htmlFor="report-retention-days">Report &amp; audit retention</label></h3>
+            <p>Agent reports and local audit history older than this are purged automatically. Unresolved items are never purged.</p>
+          </div>
+          <div className="settings-row-control numeric-control">
+            <input id="report-retention-days" className="compact-number" type="number" min={1} value={draft.reportRetentionDays ?? 30} onChange={(e) => setDraft({ ...draft, reportRetentionDays: Number(e.target.value || 30) })} disabled={inputsDisabled} aria-label="Report and audit retention days" />
+            <span className="unit-suffix">days</span>
+          </div>
+        </div>
+        <div className="settings-list-row">
+          <div className="settings-row-copy">
             <h3>Appearance</h3>
             <p>Choose how Sweeper looks on this device.</p>
           </div>

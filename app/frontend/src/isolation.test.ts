@@ -80,6 +80,8 @@ const VALID_ARGUMENTS: Record<string, unknown> = {
   execute_scan_job_plan: { jobId: 'job-1', planVersion: '1', idempotencyKey: 'exec-1' },
   discover_git_worktrees: {},
   validate_worktree_root: { path: 'some-path' },
+  list_audit_history: {},
+  clear_audit_history: {},
 };
 
 /** Command names generated into bindings.ts (the contract's IPC surface). */

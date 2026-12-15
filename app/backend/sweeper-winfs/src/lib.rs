@@ -1258,6 +1258,91 @@ pub fn retire_sweeper_log_file(logs_dir: &Path, file_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Retire (delete) one Sweeper job-report items file within `items_dir`
+/// (#201 retention purge).
+///
+/// Strictly scoped maintenance helper, sibling of
+/// [`retire_sweeper_log_file`]: only files named `<32 lowercase hex>.ndjson`
+/// (the exact shape the job store mints) directly inside the inspected,
+/// non-Link-Point items directory are eligible. Anything else — traversal,
+/// foreign names, directories, reparse points, or a target escaping the
+/// directory — is refused. A missing file is a no-op success.
+pub fn retire_sweeper_job_items_file(items_dir: &Path, file_name: &str) -> Result<()> {
+    if !is_sweeper_job_items_name(file_name) {
+        return Err(WinfsError::Win32 {
+            context: "retire_sweeper_job_items_file(validate file_name)",
+            code: ERROR_INVALID_PARAMETER,
+        });
+    }
+    let dir_handle = open_for_inspection(items_dir)?;
+    let inspection = inspect_handle(&dir_handle)?;
+    if (inspection.attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
+        || matches!(inspection.reparse, ReparseTagClass::LinkPoint)
+    {
+        return Err(WinfsError::Win32 {
+            context: "retire_sweeper_job_items_file(validate items_dir)",
+            code: ERROR_INVALID_PARAMETER,
+        });
+    }
+    let final_dir = PathBuf::from(strip_extended_prefix(&inspection.final_path));
+    let target_path = final_dir.join(file_name);
+    let file_handle = match open_for_inspection(&target_path) {
+        Ok(h) => h,
+        Err(WinfsError::Win32 { code, .. }) if is_not_found(code) => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let file_inspection = inspect_handle(&file_handle)?;
+    if (file_inspection.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
+        || !matches!(file_inspection.reparse, ReparseTagClass::NotReparse)
+    {
+        return Err(WinfsError::Win32 {
+            context: "retire_sweeper_job_items_file(validate target file)",
+            code: ERROR_INVALID_PARAMETER,
+        });
+    }
+    if !is_path_direct_child_of_dir(
+        &strip_extended_prefix(&file_inspection.final_path),
+        &final_dir,
+    ) {
+        return Err(WinfsError::Win32 {
+            context: "retire_sweeper_job_items_file(validate containment)",
+            code: ERROR_INVALID_PARAMETER,
+        });
+    }
+    drop(file_handle);
+    let wide = to_wide(&target_path);
+    // SAFETY: `wide` is a NUL-terminated UTF-16 path buffer for a validated
+    // Sweeper-owned items file directly inside the inspected items
+    // directory. This is maintenance-only retention retirement and does not
+    // implement general `Clean` target deletion semantics.
+    let ok = unsafe { DeleteFileW(wide.as_ptr()) };
+    if ok == 0 {
+        // SAFETY: `GetLastError` is called immediately after a failed Win32
+        // API call on this thread to retrieve its thread-local error code.
+        // No pointers are dereferenced and no invariants beyond the
+        // preceding FFI call's contract are relied on.
+        let err = unsafe { GetLastError() };
+        if is_not_found(err) {
+            return Ok(());
+        }
+        return Err(WinfsError::Win32 {
+            context: "DeleteFileW(retire_sweeper_job_items_file)",
+            code: err,
+        });
+    }
+    Ok(())
+}
+
+fn is_sweeper_job_items_name(file_name: &str) -> bool {
+    let Some(stem) = file_name.strip_suffix(".ndjson") else {
+        return false;
+    };
+    stem.len() == 32
+        && stem
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 fn is_sweeper_journal_log_name(file_name: &str) -> bool {
     // Both Clean journals and scan summary logs participate in rotation.
     // `is_activity_log_file` counts names case-insensitively for retention, so

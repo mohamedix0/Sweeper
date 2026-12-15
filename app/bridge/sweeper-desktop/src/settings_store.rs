@@ -180,6 +180,7 @@ fn to_dto(settings: &SweeperSettings) -> SettingsDto {
         custom_paths: settings.custom_paths.clone(),
         git_worktree_roots: settings.git_worktree_roots.clone(),
         stale_project_days: settings.stale_project_days,
+        report_retention_days: settings.report_retention_days,
         // Diagnostics are attached by the command layer, which is the only
         // place that owns the store lock when the response is built (#146).
         warnings: Vec::new(),

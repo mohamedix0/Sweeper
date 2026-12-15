@@ -5,6 +5,7 @@
 #![warn(missing_docs)]
 
 pub mod agent_schedule;
+pub mod autostart;
 pub mod clean_gate;
 pub mod clock;
 pub mod close_gate;

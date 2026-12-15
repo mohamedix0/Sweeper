@@ -1,4 +1,4 @@
-import type { ContractError, PendingNotification, TrustRule } from '../client';
+import type { AuditReviewEntry, ContractError, PendingNotification, TrustRule } from '../client';
 import { defaultSeedLogs } from './data';
 import type { MockCtx, MockJob } from './types';
 import { defaultSettings } from './configOps';
@@ -20,6 +20,7 @@ export function resetMockCtx(ctx: MockCtx) {
   ctx.revalidation.clear();
   ctx.pairings.length = 0;
   ctx.jobs.length = 0;
+  ctx.auditHistory = [];
   ctx.trustRules = [];
   ctx.pendingNotifications = [];
   ctx.planExecutions.clear();
@@ -55,6 +56,9 @@ export function buildTestApi(ctx: MockCtx) {
     },
     seedPendingNotification(pending: PendingNotification) {
       ctx.pendingNotifications.push({ ...pending });
+    },
+    seedAuditHistory(entries: AuditReviewEntry[]) {
+      ctx.auditHistory = entries.map((entry) => ({ ...entry }));
     },
     // Mock-only transition seam for E2E cache-refresh coverage: flips a
     // seeded job's status in place (Running -> Completed) so the real

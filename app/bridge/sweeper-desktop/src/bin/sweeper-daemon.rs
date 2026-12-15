@@ -17,15 +17,35 @@
 //! - `SWEEPER_DAEMON_STATE`: state file path (default:
 //!   `%APPDATA%\Sweeper\daemon-state.json`). Resolved through the same
 //!   shared helper the GUI uses, so an override applies to both sides.
+//!
+//! Autostart administration (#201) is explicit and per-user:
+//! - `--register-autostart`: register the ONLOGON/LIMITED scheduler task
+//!   for this executable (refused when a same-named task points at a
+//!   different executable). The installer invokes this after copying
+//!   files; it never elevates.
+//! - `--unregister-autostart`: remove the task, but only when it is
+//!   provably ours. The installer invokes this before uninstalling.
+//! - `--autostart-status`: print `registered` / `not-registered` /
+//!   `foreign` (exit 1 only for foreign).
+//! - `--autostart-plan`: print the validated plan (task name + daemon
+//!   executable path) without touching the scheduler. Tests use this.
+//!
+//! On serving startup the daemon also runs retention maintenance
+//! (#201): jobs left active are marked Interrupted and old audited
+//! history expires per the settings retention window.
 
 use std::net::TcpListener;
 use std::sync::Arc;
 
+use sweeper_desktop::autostart::{
+    autostart_status, plan_for_exe, register_autostart, unregister_autostart, AutostartError,
+    AutostartStatus, SchtasksRunner,
+};
 use sweeper_desktop::clock::Clock;
 use sweeper_desktop::daemon::{
     configured_settings_provider, production_scan_runner, serve, DaemonService, JobComponents,
 };
-use sweeper_desktop::jobs::JobStore;
+use sweeper_desktop::jobs::{retention_secs, JobStore};
 use sweeper_desktop::pairing::PairingStore;
 use sweeper_desktop::SystemClock;
 
@@ -53,7 +73,94 @@ fn daemon_port() -> u16 {
     }
 }
 
+/// The validated autostart plan for this running executable.
+fn current_plan() -> Result<sweeper_desktop::autostart::AutostartPlan, AutostartError> {
+    let exe = std::env::current_exe().map_err(|_| AutostartError::InvalidExe)?;
+    plan_for_exe(&exe)
+}
+
+/// Handle one explicit autostart-administration flag, if present.
+/// Returns the process exit code to use; `None` means serve normally.
+/// Unknown flags keep the historical behavior (ignored, serve).
+fn autostart_cli() -> Option<i32> {
+    let arg = std::env::args().skip(1).find(|a| a.starts_with("--"))?;
+    let plan = match current_plan() {
+        Ok(plan) => plan,
+        Err(error) => {
+            eprintln!("sweeper-daemon: autostart plan invalid: {error}");
+            return Some(1);
+        }
+    };
+    let runner = SchtasksRunner;
+    match arg.as_str() {
+        "--autostart-plan" => {
+            println!(
+                "sweeper-daemon autostart plan task={} exe={}",
+                plan.task_name,
+                plan.daemon_exe.display()
+            );
+            Some(0)
+        }
+        "--register-autostart" => match register_autostart(&runner, &plan) {
+            Ok(()) => {
+                println!("sweeper-daemon autostart registered");
+                Some(0)
+            }
+            Err(error) => {
+                eprintln!("sweeper-daemon: autostart registration failed: {error}");
+                Some(1)
+            }
+        },
+        "--unregister-autostart" => match unregister_autostart(&runner, &plan) {
+            Ok(true) => {
+                println!("sweeper-daemon autostart removed");
+                Some(0)
+            }
+            Ok(false) => {
+                println!("sweeper-daemon autostart not present");
+                Some(0)
+            }
+            Err(error) => {
+                eprintln!("sweeper-daemon: autostart removal failed: {error}");
+                Some(1)
+            }
+        },
+        "--autostart-status" => match autostart_status(&runner, &plan) {
+            Ok(AutostartStatus::Registered) => {
+                println!("sweeper-daemon autostart registered");
+                Some(0)
+            }
+            Ok(AutostartStatus::NotRegistered) => {
+                println!("sweeper-daemon autostart not-registered");
+                Some(0)
+            }
+            Ok(AutostartStatus::Foreign) => {
+                println!("sweeper-daemon autostart foreign");
+                Some(1)
+            }
+            Err(error) => {
+                eprintln!("sweeper-daemon: autostart status failed: {error}");
+                Some(1)
+            }
+        },
+        _ => None,
+    }
+}
+
+/// Retention window from the shared settings file (validated loader;
+/// the default when no settings path resolves).
+fn configured_retention_secs() -> u64 {
+    let days = sweeper_desktop::settings_store::configured_settings_path()
+        .map(|path| sweeper_core::settings::SweeperSettings::load_untrusted(&path))
+        .map(|loaded| loaded.settings.report_retention_days)
+        .unwrap_or(sweeper_core::settings::DEFAULT_REPORT_RETENTION_DAYS);
+    retention_secs(days)
+}
+
 fn main() {
+    if let Some(code) = autostart_cli() {
+        std::process::exit(code);
+    }
     let port = daemon_port();
     // Fail fast when no durable state path can be derived: never fall back
     // to a CWD-relative file, which would silently diverge from the GUI.
@@ -88,6 +195,25 @@ fn main() {
     {
         eprintln!("sweeper-daemon: cannot initialize scan job state");
         std::process::exit(1);
+    }
+    // Retention maintenance (#201): expired terminal jobs/plans and
+    // audit entries purge under the same lock discipline as every other
+    // store write. Best effort: a purge failure is reported on stderr
+    // (fixed text) and never blocks serving.
+    let retention = configured_retention_secs();
+    let now = clock.now_unix_secs();
+    if let Ok(report) = jobs.purge_expired(now, retention) {
+        if report.purged_jobs > 0 || report.purged_audit_events > 0 {
+            eprintln!(
+                "sweeper-daemon: retention purge removed {} job(s), {} audit event(s)",
+                report.purged_jobs, report.purged_audit_events
+            );
+        }
+    } else {
+        eprintln!("sweeper-daemon: retention purge failed; continuing");
+    }
+    if let Err(error) = store.purge_audit_expired(now, retention) {
+        eprintln!("sweeper-daemon: pairing audit retention purge failed: {error}");
     }
     let service = DaemonService::with_job_components(
         store,

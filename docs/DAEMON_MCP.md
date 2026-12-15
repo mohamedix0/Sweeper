@@ -200,6 +200,33 @@ below a threshold). Answers resolve through the same typed consent
 operation the local setup path applies, so bundle output
 round-trips unchanged into the stored schedule.
 
+## Installation, autostart, and retention (#201)
+
+The NSIS installer (`currentUser` mode — no administrator rights)
+ships `sweeper-daemon.exe` and `sweeper-stdio-bridge.exe` beside the
+GUI and, through its install hooks, runs
+`sweeper-daemon --register-autostart`. That registers one per-user
+Task Scheduler task (`SweeperDaemon`, ONLOGON trigger, LIMITED run
+level) for the installed daemon binary and refuses to overwrite a
+same-named task that points at a different executable. Uninstall
+runs `--unregister-autostart` first, which removes the task only
+when it is provably ours. After logon the daemon is therefore
+already serving on loopback and a paired host connects exactly as
+above — no GUI launch needed, and authentication is unchanged.
+Useful checks (no scheduler writes): `--autostart-plan` prints the
+validated plan, `--autostart-status` prints `registered`,
+`not-registered`, or `foreign`.
+
+On startup the daemon marks jobs left active by a previous process
+`Interrupted` (audited, never blindly resumed) and runs retention
+maintenance: terminal reports/plans and audit entries older than
+`report_retention_days` (default 30) purge under the store locks —
+never jobs with unresolved pending notifications or in-progress
+executions. The GUI audit review (`list_audit_history`-backed
+surface in Agent Pairings) shows sanitized outcome/decision entries
+from both local stores and offers an explicit clear of local audit
+history; neither listing nor clearing exists on the MCP surface.
+
 ## Disconnects, revocation, and re-pairing
 
 - Client disconnects never lose work: scan jobs run on daemon worker

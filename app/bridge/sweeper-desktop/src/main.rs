@@ -4,14 +4,14 @@
 //! Sweeper desktop binary (Tauri 2 shell).
 
 use sweeper_contract::{
-    AgentSettingsDto, AgentSetupBundleDto, AnalyzerProgressEvent, CleanProgressEvent,
-    CloseReadyResultDto, CloseRequestDto, ConfigureAgentScheduleParams, ContractError,
-    CreatePairingResponse, ElevationStatusDto, ExecuteCleanResponse, ExplainItemResponse,
-    LogMetadataDto, LogReadResponse, PairingDto, PendingNotificationDto, PlanExecutionDto,
-    PreviewCleanResponse, PreviewConfirmationsDto, RelaunchResultDto, ScanJobDto,
-    ScanProgressEvent, ScanReportPageDto, ScanResultsDto, SettingsDto, StartAnalyzerResponse,
-    StartScanResponse, TierDto, TrustRuleDto, ValidateCustomPathResponse,
-    ValidateWorktreeRootResponse, WorktreeDiscoveryDto,
+    AgentSettingsDto, AgentSetupBundleDto, AnalyzerProgressEvent, AuditClearResultDto,
+    AuditReviewEntryDto, CleanProgressEvent, CloseReadyResultDto, CloseRequestDto,
+    ConfigureAgentScheduleParams, ContractError, CreatePairingResponse, ElevationStatusDto,
+    ExecuteCleanResponse, ExplainItemResponse, LogMetadataDto, LogReadResponse, PairingDto,
+    PendingNotificationDto, PlanExecutionDto, PreviewCleanResponse, PreviewConfirmationsDto,
+    RelaunchResultDto, ScanJobDto, ScanProgressEvent, ScanReportPageDto, ScanResultsDto,
+    SettingsDto, StartAnalyzerResponse, StartScanResponse, TierDto, TrustRuleDto,
+    ValidateCustomPathResponse, ValidateWorktreeRootResponse, WorktreeDiscoveryDto,
 };
 use sweeper_desktop::close_gate::{CloseApproval, CloseDecision, CloseRequest};
 use sweeper_desktop::{commands_impl, AppState, SystemClock};
@@ -354,6 +354,24 @@ async fn resolve_pending_notification(
     .await
 }
 
+/// List sanitized local audit history (#201): outcomes and decisions
+/// only, from the job and pairing stores; nothing secret crosses.
+#[tauri::command]
+async fn list_audit_history(
+    state: tauri::State<'_, AppState<SystemClock>>,
+) -> Result<Vec<AuditReviewEntryDto>, ContractError> {
+    run_blocking(state, commands_impl::list_audit_history).await
+}
+
+/// Clear local audit history (#201): the explicit local-user action,
+/// scoped to audit entries in both local stores.
+#[tauri::command]
+async fn clear_audit_history(
+    state: tauri::State<'_, AppState<SystemClock>>,
+) -> Result<AuditClearResultDto, ContractError> {
+    run_blocking(state, commands_impl::clear_audit_history).await
+}
+
 /// Execute a decided plan locally (#194). Handles, plan version, and an
 /// idempotency key only; never a path.
 #[tauri::command]
@@ -498,6 +516,8 @@ fn main() {
             list_pending_notifications,
             resolve_pending_notification,
             execute_scan_job_plan,
+            list_audit_history,
+            clear_audit_history,
             discover_git_worktrees,
             validate_worktree_root,
             list_logs,

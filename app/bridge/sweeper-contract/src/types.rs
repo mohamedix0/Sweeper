@@ -418,6 +418,10 @@ pub struct SettingsDto {
     pub git_worktree_roots: Vec<String>,
     /// Project staleness threshold in days for Tier 3 stale Rust `target/` and `node_modules` discovery.
     pub stale_project_days: u32,
+    /// Retention window in days for durable agent scan reports/plans and
+    /// local audit history (#201; default 30, bounded 1..=3650 in core).
+    #[serde(default)]
+    pub report_retention_days: u32,
     /// Non-fatal sanitization warnings from the last load/parse (#146).
     ///
     /// Diagnostic only: this field is never trusted as input and is regenerated
@@ -439,6 +443,7 @@ impl Default for SettingsDto {
             custom_paths: Vec::new(),
             git_worktree_roots: Vec::new(),
             stale_project_days: 30,
+            report_retention_days: 30,
             warnings: Vec::new(),
         }
     }
@@ -995,6 +1000,42 @@ pub struct ValidateWorktreeRootResponse {
     pub allowed: bool,
     /// Human-safe reason/verdict text.
     pub reason: String,
+}
+
+/// One sanitized entry of the local audit review (#201): outcomes and
+/// decisions only. Event/outcome/identity fields are allow-list-shaped at
+/// the projection boundary — credentials, tokens, paths, and free-form
+/// parameters never cross into this DTO.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditReviewEntryDto {
+    /// Which local store recorded the event (`job` or `pairing`).
+    pub source: String,
+    /// Event timestamp as unix seconds (decimal string).
+    pub ts_unix_secs: U64String,
+    /// Fixed audit event name (allow-list shaped; otherwise `unknown_event`).
+    pub event: String,
+    /// Job handle the event concerns, when applicable.
+    pub job_id: Option<String>,
+    /// Pairing handle the event concerns, when applicable.
+    pub pairing_id: Option<String>,
+    /// Report item the event concerns, when applicable.
+    pub item_id: Option<String>,
+    /// Recorded outcome label (`deleted`, `skipped:<code>`, a decision
+    /// label, …) when the event records one.
+    pub outcome: Option<String>,
+}
+
+/// Result of explicitly clearing local audit history (#201): how many
+/// entries each local store dropped. The clear itself is recorded as one
+/// fresh marker event per store, so the counts exclude the marker.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AuditClearResultDto {
+    /// Job-store audit entries removed (decimal string).
+    pub cleared_job_events: U64String,
+    /// Pairing-store audit entries removed (decimal string).
+    pub cleared_pairing_events: U64String,
 }
 
 /// Structured contract error variants (no internal paths or stack traces).

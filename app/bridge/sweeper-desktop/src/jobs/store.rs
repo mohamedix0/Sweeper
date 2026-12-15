@@ -198,6 +198,27 @@ impl JobStore {
         );
     }
 
+    /// Test-only locked-state mutation seam for retention tests (#201):
+    /// runs `f` inside the same exclusive transaction shape as production
+    /// so guards can be seeded (pending notifications, in-progress
+    /// executions) without a second store surface.
+    #[cfg(test)]
+    pub(crate) fn with_locked_state_for_test(
+        &self,
+        f: impl FnOnce(&mut JobsState),
+    ) -> Result<(), JobError> {
+        self.with_locked_state(
+            LockedStateContext {
+                exclusive: true,
+                lock_deadline: None,
+            },
+            |state| {
+                f(state);
+                (Ok(()), true)
+            },
+        )
+    }
+
     pub(crate) fn consume_injected_complete_failure(&self) -> bool {
         Self::consume_injected_failure(&self.injected_complete_failures)
     }

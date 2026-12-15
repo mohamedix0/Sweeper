@@ -37,6 +37,7 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
+    "externalBin": ["binaries/sweeper-daemon", "binaries/sweeper-stdio-bridge"],
     "publisher": "Sweeper Contributors",
     "shortDescription": "Safety-first Windows desktop disk cleaner.",
     "longDescription": "Sweeper discovers reclaimable space on Windows, explains each target, and removes only confirmed items using safety-first validation and handle-based deletion.",
@@ -49,7 +50,9 @@
     ],
     "windows": {
       "nsis": {
-        "displayLanguageSelector": false
+        "displayLanguageSelector": false,
+        "installMode": "currentUser",
+        "installerHooks": "./windows/hooks.nsh"
       }
     }
   }

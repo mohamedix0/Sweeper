@@ -7,19 +7,26 @@ use serde::{Deserialize, Serialize};
 use super::model::StoredJob;
 use super::store::JobsState;
 
+/// One persisted job-store audit record. Fields are fixed labels and
+/// opaque handles only — never credentials, paths, or free-form detail.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub(crate) struct JobAuditEvent {
-    pub(crate) ts_unix_secs: u64,
-    pub(crate) event: String,
-    pub(crate) job_id: String,
-    pub(crate) pairing_id: String,
+pub struct JobAuditEvent {
+    /// Event timestamp (unix seconds).
+    pub ts_unix_secs: u64,
+    /// Fixed event name.
+    pub event: String,
+    /// Job handle the event concerns (empty/`audit-history` for
+    /// store-level maintenance events, #201).
+    pub job_id: String,
+    /// Pairing the event concerns (`local-user` for local actions).
+    pub pairing_id: String,
     /// Item the event concerns (#194 decision/execution outcomes).
     #[serde(default)]
-    pub(crate) item_id: Option<String>,
+    pub item_id: Option<String>,
     /// Per-item outcome label when the event records one (`deleted`,
     /// `skipped:<reason>`, `failed:<reason>`).
     #[serde(default)]
-    pub(crate) outcome: Option<String>,
+    pub outcome: Option<String>,
 }
 
 /// Parameters for one decision/execution audit event (the non-state

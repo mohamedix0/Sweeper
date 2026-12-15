@@ -37,6 +37,8 @@ node_modules/
 
 # Tauri
 /app/bridge/sweeper-desktop/gen/
+# Staged sidecar binaries for externalBin packaging (built by scripts/package-windows.ps1)
+/app/bridge/sweeper-desktop/binaries/
 
 # Logs, local state, secrets
 *.log

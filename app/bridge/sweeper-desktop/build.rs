@@ -10,6 +10,9 @@ fn main() {
     println!("cargo:rerun-if-changed=capabilities");
     println!("cargo:rerun-if-changed=isolation");
     println!("cargo:rerun-if-changed={}", frontend_dist.display());
+    // Both configs (real and the no-dist stub override, which merges over
+    // the real tauri.conf.json) validate externalBin paths exist.
+    stage_missing_sidecar_placeholders(&manifest_dir);
 
     if frontend_dist.exists() {
         println!("cargo:rustc-cfg=has_frontend_dist");
@@ -96,6 +99,29 @@ fn main() {
         std::fs::read_to_string(&stub_config_path).expect("read stub tauri config");
     std::env::set_var("TAURI_CONFIG", stub_config_json);
     tauri_build::build();
+}
+
+/// `externalBin` sidecars (#201) must exist before `tauri_build`
+/// validates the bundle config, but clean checkouts (and plain
+/// `cargo test`) have not staged real release binaries. Create empty
+/// placeholder files ONLY where missing so compilation can proceed;
+/// `scripts/package-windows.ps1` overwrites them with the real,
+/// freshly built daemon/bridge binaries (and verifies the hashes)
+/// before the bundler runs. Existing files are never touched.
+fn stage_missing_sidecar_placeholders(manifest_dir: &Path) {
+    let Ok(triple) = std::env::var("TARGET") else {
+        return;
+    };
+    let bin_dir = manifest_dir.join("binaries");
+    if std::fs::create_dir_all(&bin_dir).is_err() {
+        return;
+    }
+    for name in ["sweeper-daemon", "sweeper-stdio-bridge"] {
+        let path = bin_dir.join(format!("{name}-{triple}.exe"));
+        if !path.exists() {
+            let _ = std::fs::write(&path, b"");
+        }
+    }
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {

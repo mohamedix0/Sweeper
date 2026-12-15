@@ -43,6 +43,8 @@ const ALLOWED_COMMANDS = new Set([
   'execute_scan_job_plan',
   'discover_git_worktrees',
   'validate_worktree_root',
+  'list_audit_history',
+  'clear_audit_history',
 ]);
 
 // Tauri's event-plugin messages carry progress events emitted by the backend.
@@ -152,6 +154,8 @@ const ARGUMENT_SHAPES = {
   },
   discover_git_worktrees: {},
   validate_worktree_root: { path: isString },
+  list_audit_history: {},
+  clear_audit_history: {},
 };
 
 function hasValidArguments(cmd, payload) {

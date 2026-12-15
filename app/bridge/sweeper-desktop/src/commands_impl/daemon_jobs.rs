@@ -169,7 +169,14 @@ fn job_dto_with_version(
 }
 
 /// `list_scan_jobs` implementation. Newest first; never includes paths.
+/// Retention maintenance runs first (#201): expired terminal jobs purge
+/// (best effort — a purge failure never hides the live list), so the GUI
+/// only ever shows reports inside the user's retention window.
 pub fn list_scan_jobs<C: Clock>(state: &AppState<C>) -> Result<Vec<ScanJobDto>, ContractError> {
+    let _ = state.jobs.purge_expired(
+        state.clock.now_unix_secs(),
+        super::daemon_audit::retention_secs(state),
+    );
     state
         .jobs
         .list()

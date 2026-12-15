@@ -70,6 +70,38 @@ function Find-SignTool {
     return $null
 }
 
+function Get-HostTriple {
+    $line = (& rustc -vV | Where-Object { $_ -match '^host:' } | Select-Object -First 1)
+    if (-not $line) { throw "Could not determine the Rust host triple from 'rustc -vV'." }
+    return (($line -replace '^host:\s*', '').Trim())
+}
+
+# Stage the daemon + stdio-bridge sidecars where the Tauri bundler looks
+# for externalBin entries (binaries/<name>-<host-triple>.exe beside
+# tauri.conf.json). The staged files are build artifacts only (gitignored).
+function Stage-SidecarBinaries {
+    param([string]$DesktopDir, [string]$ReleaseDir)
+    $triple = Get-HostTriple
+    $binDir = Join-Path $DesktopDir "binaries"
+    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+    foreach ($name in @("sweeper-daemon", "sweeper-stdio-bridge")) {
+        $src = Join-Path $ReleaseDir "$name.exe"
+        if (-not (Test-Path -LiteralPath $src)) {
+            throw "Sidecar binary not found after build: $src"
+        }
+        $dest = Join-Path $binDir "$name-$triple.exe"
+        Copy-Item -LiteralPath $src -Destination $dest -Force
+        # Prove the staged file is the real build output, not a placeholder
+        # build.rs may have created for compile-time config validation.
+        $srcHash = (Get-FileHash -LiteralPath $src -Algorithm SHA256).Hash
+        $destHash = (Get-FileHash -LiteralPath $dest -Algorithm SHA256).Hash
+        if ($srcHash -ne $destHash) {
+            throw "Staged sidecar hash mismatch (placeholder not overwritten?): $dest"
+        }
+        Write-Host "Staged sidecar: $dest"
+    }
+}
+
 function Get-TauriConf([string]$RepoRoot) {
     $confPath = Join-Path $RepoRoot "app\bridge\sweeper-desktop\tauri.conf.json"
     if (-not (Test-Path -LiteralPath $confPath)) {
@@ -229,6 +261,10 @@ if (-not $SkipFrontendInstall) {
 Write-Step "Building standalone desktop release binary (--locked)"
 Invoke-Checked -FilePath "cargo" -Arguments @("build", "--manifest-path", $manifestPath, "--package", "sweeper-desktop", "--release", "--locked") -ErrorMessage "cargo build (sweeper-desktop release) failed"
 
+Write-Step "Building daemon + stdio-bridge sidecar release binaries (--locked)"
+Invoke-Checked -FilePath "cargo" -Arguments @("build", "--manifest-path", $manifestPath, "--package", "sweeper-desktop", "--bin", "sweeper-daemon", "--bin", "sweeper-stdio-bridge", "--release", "--locked") -ErrorMessage "cargo build (daemon sidecars release) failed"
+Stage-SidecarBinaries -DesktopDir $desktopDir -ReleaseDir (Join-Path $env:CARGO_TARGET_DIR "release")
+
 $tauriCmd = $null
 $nsisPath = Get-MakensisPath
 if (-not $StandaloneOnly) {
@@ -272,6 +308,17 @@ $standaloneName = "$productName-$version-windows-x64-standalone.exe"
 $copiedStandalone = Copy-IfExists -Source $standaloneSrc -DestinationDir $OutputDir -DestinationName $standaloneName
 if (-not $copiedStandalone) { throw "Failed to copy standalone executable to output directory." }
 Write-Host "Standalone artifact: $copiedStandalone"
+
+# Daemon + stdio-bridge standalone artifacts (#201): the same binaries the
+# NSIS installer ships as sidecars and registers for per-user autostart.
+foreach ($sidecar in @(
+    @{ Src = (Join-Path $releaseDir "sweeper-daemon.exe"); Name = "$productName-$version-windows-x64-daemon.exe" },
+    @{ Src = (Join-Path $releaseDir "sweeper-stdio-bridge.exe"); Name = "$productName-$version-windows-x64-stdio-bridge.exe" }
+)) {
+    $copiedSidecar = Copy-IfExists -Source $sidecar.Src -DestinationDir $OutputDir -DestinationName $sidecar.Name
+    if (-not $copiedSidecar) { throw "Failed to copy sidecar artifact: $($sidecar.Src)" }
+    Write-Host "Sidecar artifact: $copiedSidecar"
+}
 
 if (-not $StandaloneOnly) {
     if (-not (Test-Path -LiteralPath $bundleNsisDir)) {

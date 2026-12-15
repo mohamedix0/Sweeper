@@ -58,6 +58,8 @@ function clientFor(result: StartAnalyzerResult): SweeperClient {
     executeScanJobPlan: async () => { throw new Error('no plan execution in this fixture'); },
     discoverGitWorktrees: async () => ({ worktrees: [], warnings: [] }),
     validateWorktreeRoot: async (path: string) => ({ path, allowed: true, reason: 'ok' }),
+    listAuditHistory: async () => [],
+    clearAuditHistory: async () => ({ clearedJobEvents: '0', clearedPairingEvents: '0' }),
   };
 }
 

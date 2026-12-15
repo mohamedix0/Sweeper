@@ -15,6 +15,7 @@ export function defaultSettings(): Settings {
     customPaths: [],
     gitWorktreeRoots: [],
     staleProjectDays: 30,
+    reportRetentionDays: 30,
   };
 }
 
@@ -38,6 +39,7 @@ function normalizeUpdatedSettings(settings: Settings): Settings {
   return {
     ...settings,
     enableElevationTargets: settings.enableElevationTargets ?? false,
+    reportRetentionDays: settings.reportRetentionDays ?? 30,
     customPaths: [...(settings.customPaths ?? [])],
     gitWorktreeRoots: [...(settings.gitWorktreeRoots ?? [])],
   };

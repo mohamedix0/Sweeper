@@ -104,6 +104,8 @@ fn register_types(type_map: &mut TypeCollection) {
     let _ = <WorktreeDto as NamedType>::definition_named_data_type(type_map);
     let _ = <WorktreeDiscoveryDto as NamedType>::definition_named_data_type(type_map);
     let _ = <ValidateWorktreeRootResponse as NamedType>::definition_named_data_type(type_map);
+    let _ = <AuditReviewEntryDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <AuditClearResultDto as NamedType>::definition_named_data_type(type_map);
 }
 
 fn strip_specta_typescript_headers(s: &str) -> String {
@@ -140,6 +142,7 @@ fn render_commands(
     commands.extend(daemon_job_commands(cfg, type_map)?);
     commands.extend(daemon_decision_commands(cfg, type_map)?);
     commands.extend(git_worktree_commands(cfg, type_map)?);
+    commands.extend(daemon_audit_commands(cfg, type_map)?);
     Ok(format!(
         "export const commands = {{\n{}\n}}",
         commands.join(",\n")
@@ -450,6 +453,29 @@ fn daemon_job_commands(
                 "cancel_scan_job",
                 ("job_id", Some(ArgTy::Str)),
             ),
+        )?,
+    ])
+}
+
+// Local audit review and clear (#201): GUI-only. Lists sanitized outcome /
+// decision entries from the job and pairing stores and clears local audit
+// history on explicit user action. No command accepts a path or a secret.
+fn daemon_audit_commands(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(vec![
+        cmd_noarg::<Vec<AuditReviewEntryDto>>(
+            cfg,
+            type_map,
+            "listAuditHistory",
+            "list_audit_history",
+        )?,
+        cmd_noarg::<AuditClearResultDto>(
+            cfg,
+            type_map,
+            "clearAuditHistory",
+            "clear_audit_history",
         )?,
     ])
 }
