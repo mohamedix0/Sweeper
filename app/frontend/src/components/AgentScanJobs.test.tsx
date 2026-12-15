@@ -169,6 +169,66 @@ describe('AgentScanJobs', () => {
     expect(screen.getAllByText(/\(partial\)/)).toHaveLength(1);
   });
 
+  it('shows preserved discovery warnings on an empty category with no skips', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({
+      status: 'Completed',
+      totalItemCount: '0',
+      categories: [
+        {
+          category: 'git-worktree',
+          label: 'Git worktree',
+          risk: 'Safe',
+          sizeBytes: '0',
+          itemCount: '0',
+          skippedCount: '0',
+          skipReasonCodes: ['discovery_incomplete'],
+        },
+      ],
+    });
+    render(
+      <AgentScanJobs
+        client={clientWith({ listScanJobs: vi.fn(async () => [completed]) })}
+      />,
+    );
+
+    // The preserved warning is visible in the category summary even
+    // though nothing was skipped and no items were found.
+    expect(await screen.findByText(/discovery_incomplete/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /view report/i }));
+    expect(await screen.findByText('No report items.')).toBeTruthy();
+    expect(screen.getByText(/discovery_incomplete/)).toBeTruthy();
+  });
+
+  it('keeps the bare empty state for a complete empty scan with no warning codes', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({
+      status: 'Completed',
+      totalItemCount: '0',
+      categories: [
+        {
+          category: 'git-worktree',
+          label: 'Git worktree',
+          risk: 'Safe',
+          sizeBytes: '0',
+          itemCount: '0',
+          skippedCount: '0',
+          skipReasonCodes: [],
+        },
+      ],
+    });
+    render(
+      <AgentScanJobs
+        client={clientWith({ listScanJobs: vi.fn(async () => [completed]) })}
+      />,
+    );
+
+    expect(await screen.findByText(/Git worktree/)).toBeTruthy();
+    await user.click(screen.getByRole('button', { name: /view report/i }));
+    expect(await screen.findByText('No report items.')).toBeTruthy();
+    expect(screen.queryByText(/discovery_incomplete/)).toBeNull();
+  });
+
   it('loads the next report page via nextCursor and hides the control at the end', async () => {
     const user = userEvent.setup();
     const completed = makeJob({ status: 'Completed', totalItemCount: '51' });

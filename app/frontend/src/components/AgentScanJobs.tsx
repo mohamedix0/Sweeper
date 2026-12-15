@@ -271,7 +271,10 @@ function JobCategorySummaries(props: { job: ScanJob }) {
           <span>{category.label}</span>{' '}
           <span>{category.risk}</span>{' '}
           <span>{formatBytes({ bytes: category.sizeBytes })}</span>{' '}
-          <span>{category.itemCount} items</span>
+          <span>{category.itemCount} items</span>{' '}
+          {category.skipReasonCodes.length > 0 ? (
+            <span>({category.skipReasonCodes.join(', ')})</span>
+          ) : null}
         </li>
       ))}
     </ul>
