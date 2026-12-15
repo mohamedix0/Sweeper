@@ -401,6 +401,15 @@ fn default_report_retention_days() -> u32 {
     DEFAULT_REPORT_RETENTION_DAYS
 }
 
+/// Default `worktree_inactivity_days` when a client omits the field (#215).
+/// Mirrors `sweeper_core::settings::DEFAULT_WORKTREE_INACTIVITY_DAYS`; the
+/// contract crate deliberately does not depend on core, so keep in sync.
+pub const DEFAULT_WORKTREE_INACTIVITY_DAYS: u32 = 30;
+
+fn default_worktree_inactivity_days() -> u32 {
+    DEFAULT_WORKTREE_INACTIVITY_DAYS
+}
+
 /// Settings DTO (validated, safe defaults on invalid input at bridge layer).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -431,6 +440,10 @@ pub struct SettingsDto {
     /// local audit history (#201; default 30, bounded 1..=3650 in core).
     #[serde(default = "default_report_retention_days")]
     pub report_retention_days: u32,
+    /// Inactivity threshold in days for attached Safe Merged Git
+    /// worktrees (#215; default 30, bounded 1..=3650 in core).
+    #[serde(default = "default_worktree_inactivity_days")]
+    pub worktree_inactivity_days: u32,
     /// Non-fatal sanitization warnings from the last load/parse (#146).
     ///
     /// Diagnostic only: this field is never trusted as input and is regenerated
@@ -453,6 +466,7 @@ impl Default for SettingsDto {
             git_worktree_roots: Vec::new(),
             stale_project_days: 30,
             report_retention_days: DEFAULT_REPORT_RETENTION_DAYS,
+            worktree_inactivity_days: DEFAULT_WORKTREE_INACTIVITY_DAYS,
             warnings: Vec::new(),
         }
     }

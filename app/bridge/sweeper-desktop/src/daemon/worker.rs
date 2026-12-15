@@ -214,9 +214,17 @@ fn worktree_terminal_outcome(worker: &ScanWorker<'_>) -> (JobOutcome, JobProgres
     if worker.cancel.load(Ordering::Relaxed) || worker.jobs.is_cancel_requested(worker.job_id) {
         return (JobOutcome::Cancelled, JobProgress::default());
     }
+    // #215: activity evidence is evaluated against this worker's
+    // injected clock and the sanitized inactivity threshold from
+    // settings, never the wall clock inside core logic.
+    let inspection_config = sweeper_core::git_worktrees::GitInspectionConfig {
+        worktree_inactivity_days: worker.settings.worktree_inactivity_days,
+        activity_now_unix_secs: Some((worker.now)()),
+        ..sweeper_core::git_worktrees::GitInspectionConfig::default()
+    };
     let discovery = sweeper_core::git_worktrees::discover_worktrees_in_roots_cancellable(
         &worker.settings.git_worktree_roots,
-        &sweeper_core::git_worktrees::GitInspectionConfig::default(),
+        &inspection_config,
         &worker.cancel,
     );
     if worker.cancel.load(Ordering::Relaxed) || worker.jobs.is_cancel_requested(worker.job_id) {

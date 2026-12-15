@@ -12,6 +12,8 @@
 
 #![allow(clippy::disallowed_methods)] // Test-only fixture setup (arranging a prunable worktree deletes its checkout); production removal stays enforced in core::remover.
 
+#[path = "git_worktrees/activity_evidence.rs"]
+mod activity_evidence;
 #[path = "git_worktrees/cleanup.rs"]
 mod cleanup;
 #[path = "git_worktrees/discovery_roots.rs"]

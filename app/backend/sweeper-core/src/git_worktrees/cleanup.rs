@@ -5,15 +5,18 @@
 //! between discovery classification and the handle-based remover:
 //! immediately before a linked worktree may be removed, the target is
 //! re-discovered from its repository and must STILL carry exactly its
-//! scan-time classification key (a sensitive key for
+//! scan-time classification key (the automatic `safe_merged` key
+//! for attached Safe Merged worktrees with BOTH pushed evidence
+//! and proven inactivity (#215), a sensitive key for
 //! likely-merged/detached/unmerged/merge-uncertain clean worktrees
-//! and, since #214, for every attached Safe Merged worktree —
+//! and for attached Safe Merged worktrees by evidence state —
 //! `safe_merged_unpushed` / `safe_merged_upstream_unverified` /
-//! `safe_merged_inactivity_unproven`, by pushed-evidence state) with
-//! the same branch. Any drift — dirty, locked, new commits, a
-//! replaced checkout, broken linkage, a change between sensitive
-//! states, or pushed<->unpushed drift — fails closed with a fixed
-//! skip code and nothing is removed.
+//! `safe_merged_recently_active` /
+//! `safe_merged_inactivity_unproven`) with the same branch. Any
+//! drift — dirty, locked, new commits, a replaced checkout, broken
+//! linkage, a change between sensitive states, pushed<->unpushed
+//! drift, or activity drift (recent<->inactive) — fails closed
+//! with a fixed skip code and nothing is removed.
 //!
 //! The scoped Git metadata cleanup target is DERIVED, never taken
 //! from caller input as a path: the worktree's `.git` pointer file
@@ -61,25 +64,88 @@ pub const SAFE_MERGED_UNPUSHED_KEY: &str = "safe_merged_unpushed";
 /// any resolution/query incompleteness) (#214, fail-closed).
 pub const SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY: &str = "safe_merged_upstream_unverified";
 /// Revalidation key for an attached Safe Merged worktree with proven
-/// pushed evidence but unproven inactivity (#214 interim posture:
-/// automatic cleanup is suspended until recency evidence exists).
+/// pushed evidence but unproven inactivity (#214 interim posture;
+/// retained for missing/incomplete activity evidence under #215).
 pub const SAFE_MERGED_INACTIVITY_UNPROVEN_KEY: &str = "safe_merged_inactivity_unproven";
+/// Revalidation key for an attached Safe Merged worktree with proven
+/// pushed evidence but complete activity evidence inside the
+/// inactivity threshold (#215: recently active).
+pub const SAFE_MERGED_RECENTLY_ACTIVE_KEY: &str = "safe_merged_recently_active";
+
+/// Activity state of one attached Safe Merged worktree (#215),
+/// evaluated against an injected clock — never the wall clock
+/// inside this logic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeActivity {
+    /// Complete evidence proves the last activity is at least the
+    /// threshold in the past.
+    ProvenInactive,
+    /// Complete evidence places the last activity inside the
+    /// threshold (or in the future — clock skew reads as recent,
+    /// never as inactive).
+    RecentlyActive,
+    /// Evidence missing/incomplete, or the threshold itself is
+    /// unusable (0 or overflow): inactivity is NOT proven.
+    Unproven,
+}
+
+/// Evaluate activity from the last-activity timestamp and the
+/// injected `now`. Fail-closed in every doubtful case: missing
+/// evidence, a zero/overflow threshold, and future-dated evidence
+/// can never read as proven inactive. Exactly-at-threshold counts
+/// as proven inactive (`now - last >= threshold`).
+pub fn worktree_activity_state(
+    last_activity_unix_secs: Option<u64>,
+    now_unix_secs: u64,
+    threshold_days: u32,
+) -> WorktreeActivity {
+    let Some(last) = last_activity_unix_secs else {
+        return WorktreeActivity::Unproven;
+    };
+    if threshold_days == 0 {
+        // A zero threshold would make every timestamp "inactive";
+        // inactivity is a safety proof with no disabling value.
+        return WorktreeActivity::Unproven;
+    }
+    let Some(threshold_secs) = u64::from(threshold_days).checked_mul(86_400) else {
+        return WorktreeActivity::Unproven;
+    };
+    if last > now_unix_secs {
+        return WorktreeActivity::RecentlyActive;
+    }
+    match now_unix_secs.checked_sub(last) {
+        Some(age) if age >= threshold_secs => WorktreeActivity::ProvenInactive,
+        Some(_) => WorktreeActivity::RecentlyActive,
+        None => WorktreeActivity::Unproven,
+    }
+}
+
+/// The determining reason code discovery emits for one activity
+/// state (#215). Codes are the scan-time evidence the exact
+/// revalidation keys derive from, exactly like pushed evidence.
+pub fn activity_reason_code(state: WorktreeActivity) -> &'static str {
+    match state {
+        WorktreeActivity::ProvenInactive => "inactivity_proven",
+        WorktreeActivity::RecentlyActive => "recently_active",
+        WorktreeActivity::Unproven => "inactivity_unproven",
+    }
+}
 
 /// How a discovered worktree may enter cleanup (#198, ADR 0011):
-/// directly merged attached worktrees were automatic (#197); since
-/// #214 automatic cleanup is SUSPENDED for attached Safe Merged
-/// worktrees (pushed evidence is now proven fail-closed, but
-/// inactivity still cannot be proven — see ADR 0011), so every code
-/// path currently maps them to sensitive. The `Automatic` variant
-/// and its machinery stay intact for the future re-enable, when
-/// automatic will require BOTH pushed evidence and proven
-/// inactivity. Likely merged, detached, unmerged/unpushed, and
-/// otherwise merge-uncertain clean linked worktrees are sensitive
-/// and require confirmation; every other state is blocked.
+/// directly merged attached worktrees were automatic (#197);
+/// #214 suspended that (pushed evidence proven fail-closed, but
+/// inactivity unprovable); #215 re-enables `Automatic` for the
+/// subset with BOTH pushed evidence proven AND inactivity proven
+/// beyond the policy threshold — neither alone suffices. Likely
+/// merged, detached, unmerged/unpushed, recently active,
+/// inactivity-unproven, and otherwise merge-uncertain clean linked
+/// worktrees are sensitive and require confirmation; every other
+/// state is blocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorktreeDisposition {
-    /// Clean, unlocked, attached, directly merged: the #197 path.
-    /// Suspended since #214 (see enum docs); retained for re-enable.
+    /// Clean, unlocked, attached, directly merged, pushed-proven,
+    /// and proven inactive (#215): the #197 path, re-enabled for
+    /// that subset only.
     Automatic,
     /// Clean and unlocked, but the merge evidence is heuristic,
     /// absent, or detached: GUI confirmation unless the trust
@@ -119,6 +185,7 @@ pub fn sensitive_key_from_codes(codes: &[String]) -> Option<&'static str> {
         ("merge_evidence_incomplete", UNCERTAIN_MERGE_INCOMPLETE_KEY),
         ("unpushed_commits", SAFE_MERGED_UNPUSHED_KEY),
         ("upstream_unverified", SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY),
+        ("recently_active", SAFE_MERGED_RECENTLY_ACTIVE_KEY),
         ("inactivity_unproven", SAFE_MERGED_INACTIVITY_UNPROVEN_KEY),
     ];
     for (code, key) in single_code_keys {
@@ -149,21 +216,31 @@ pub fn worktree_classification_key(record: &WorktreeRecord) -> Option<&'static s
     }
 }
 
-/// Exact key for an attached Safe Merged record (#214). Discovery
-/// always emits exactly one pushed-evidence code (`unpushed_commits`,
-/// `upstream_unverified`, or `inactivity_unproven` for the
-/// pushed-proven interim state), each mapping to its own sensitive
-/// key. A record carrying none of them (legacy/fabricated evidence)
-/// has unknown upstream state and fails closed to the unverified
-/// key — never the automatic `safe_merged` key, which no current
-/// evidence can produce. The automatic key is retained solely for
-/// the future re-enable (pushed evidence AND proven inactivity).
+/// Exact key for an attached Safe Merged record (#214 pushed
+/// evidence, #215 activity evidence). Discovery emits exactly one
+/// determining code: `unpushed_commits` / `upstream_unverified`
+/// (sensitive), or — only when pushed evidence is proven — one
+/// activity code: `inactivity_proven` (automatic), `recently_active`
+/// or `inactivity_unproven` (sensitive). Precedence is fail-safe:
+/// any unpushed/unverified/recent/unproven code outranks a proven
+/// code, so fabricated combinations can never read automatic. A
+/// record carrying none of them (legacy/fabricated evidence) has
+/// unknown upstream state and fails closed to the unverified key.
 fn attached_safe_merged_key(codes: &[String]) -> &'static str {
     if has_code(codes, "unpushed_commits") {
         return SAFE_MERGED_UNPUSHED_KEY;
     }
-    if has_code(codes, "inactivity_unproven") && !has_code(codes, "upstream_unverified") {
+    if has_code(codes, "upstream_unverified") {
+        return SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY;
+    }
+    if has_code(codes, "recently_active") {
+        return SAFE_MERGED_RECENTLY_ACTIVE_KEY;
+    }
+    if has_code(codes, "inactivity_unproven") {
         return SAFE_MERGED_INACTIVITY_UNPROVEN_KEY;
+    }
+    if has_code(codes, "inactivity_proven") {
+        return SAFE_MERGED_KEY;
     }
     SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY
 }
@@ -184,10 +261,10 @@ pub fn worktree_disposition(record: &WorktreeRecord) -> WorktreeDisposition {
         return WorktreeDisposition::Blocked;
     }
     match key {
-        // Retained for the future re-enable: no current evidence
-        // produces SAFE_MERGED_KEY (attached Safe Merged records now
-        // carry a pushed-evidence sensitive key), so this arm is
-        // unreachable in the interim posture by construction.
+        // Only pushed-proven + inactivity-proven records produce
+        // SAFE_MERGED_KEY (#215, by construction in
+        // `attached_safe_merged_key`); every other evidence state
+        // is its own sensitive key.
         Some(SAFE_MERGED_KEY) => WorktreeDisposition::Automatic,
         Some(_) => WorktreeDisposition::SensitiveConfirmation,
         None => WorktreeDisposition::Blocked,
@@ -558,6 +635,116 @@ mod tests {
         assert_eq!(
             worktree_classification_key(&rec),
             Some(SAFE_MERGED_INACTIVITY_UNPROVEN_KEY)
+        );
+    }
+
+    #[test]
+    fn attached_safe_merged_proven_inactive_is_automatic() {
+        // #215: pushed-proven + inactivity-proven is the ONLY
+        // automatic attached state.
+        let rec = record(
+            WorktreeClassification::SafeMerged,
+            Some("feat"),
+            &["branch_merged_into_default", "inactivity_proven"],
+        );
+        assert_eq!(worktree_disposition(&rec), WorktreeDisposition::Automatic);
+        assert_eq!(worktree_classification_key(&rec), Some(SAFE_MERGED_KEY));
+    }
+
+    #[test]
+    fn attached_safe_merged_recently_active_is_sensitive() {
+        let rec = record(
+            WorktreeClassification::SafeMerged,
+            Some("feat"),
+            &["branch_merged_into_default", "recently_active"],
+        );
+        assert_eq!(
+            worktree_disposition(&rec),
+            WorktreeDisposition::SensitiveConfirmation
+        );
+        assert_eq!(
+            worktree_classification_key(&rec),
+            Some(SAFE_MERGED_RECENTLY_ACTIVE_KEY)
+        );
+        assert_eq!(
+            sensitive_key_from_codes(&rec.reason_codes),
+            Some(SAFE_MERGED_RECENTLY_ACTIVE_KEY)
+        );
+    }
+
+    #[test]
+    fn activity_codes_never_override_pushed_or_unproven_codes() {
+        // Fabricated combinations fail safe: pushed-evidence and
+        // unproven/recent codes outrank `inactivity_proven`.
+        let cases = [
+            (
+                record(
+                    WorktreeClassification::SafeMerged,
+                    Some("feat"),
+                    &["inactivity_proven", "unpushed_commits"],
+                ),
+                SAFE_MERGED_UNPUSHED_KEY,
+            ),
+            (
+                record(
+                    WorktreeClassification::SafeMerged,
+                    Some("feat"),
+                    &["inactivity_proven", "recently_active"],
+                ),
+                SAFE_MERGED_RECENTLY_ACTIVE_KEY,
+            ),
+            (
+                record(
+                    WorktreeClassification::SafeMerged,
+                    Some("feat"),
+                    &["inactivity_proven", "upstream_unverified"],
+                ),
+                SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
+            ),
+        ];
+        for (rec, expected_key) in &cases {
+            assert_eq!(
+                worktree_disposition(rec),
+                WorktreeDisposition::SensitiveConfirmation,
+                "{rec:?}"
+            );
+            assert_eq!(worktree_classification_key(rec), Some(*expected_key));
+        }
+    }
+
+    #[test]
+    fn activity_state_boundaries_with_injected_clock() {
+        let now = 1_800_000_000_u64;
+        let threshold_secs = 30 * 86_400_u64;
+        // Exactly at the threshold: proven inactive.
+        assert_eq!(
+            worktree_activity_state(Some(now - threshold_secs), now, 30),
+            WorktreeActivity::ProvenInactive
+        );
+        // One second inside the threshold: recent.
+        assert_eq!(
+            worktree_activity_state(Some(now - threshold_secs + 1), now, 30),
+            WorktreeActivity::RecentlyActive
+        );
+        // Future-dated evidence (clock skew): recent, never inactive.
+        assert_eq!(
+            worktree_activity_state(Some(now + 1), now, 30),
+            WorktreeActivity::RecentlyActive
+        );
+        // Missing evidence and a zero threshold never prove inactivity.
+        assert_eq!(
+            worktree_activity_state(None, now, 30),
+            WorktreeActivity::Unproven
+        );
+        assert_eq!(
+            worktree_activity_state(Some(0), now, 0),
+            WorktreeActivity::Unproven
+        );
+        // The largest u32 threshold is simply never reached by a
+        // real age — recent, never (incorrectly) proven inactive.
+        assert_eq!(
+            worktree_activity_state(Some(0), now, u32::MAX),
+            WorktreeActivity::RecentlyActive
         );
     }
 

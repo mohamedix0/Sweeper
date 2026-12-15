@@ -16,13 +16,21 @@ use crate::AppState;
 pub fn discover_git_worktrees<C: Clock>(
     state: &AppState<C>,
 ) -> Result<WorktreeDiscoveryDto, ContractError> {
-    let roots = {
+    let (roots, inactivity_days) = {
         let store = state.settings.lock().map_err(|_| ContractError::Internal {
             reason: "settings unavailable".into(),
         })?;
-        store.core().git_worktree_roots
+        let core = store.core();
+        (core.git_worktree_roots, core.worktree_inactivity_days)
     };
-    let discovery = discover_worktrees_in_roots(&roots, &GitInspectionConfig::default());
+    // #215: the read-only view classifies activity with the same
+    // injected clock seam and settings threshold as a daemon scan.
+    let config = GitInspectionConfig {
+        worktree_inactivity_days: inactivity_days,
+        activity_now_unix_secs: Some(state.clock.now_unix_secs()),
+        ..GitInspectionConfig::default()
+    };
+    let discovery = discover_worktrees_in_roots(&roots, &config);
     Ok(WorktreeDiscoveryDto {
         worktrees: discovery.worktrees.iter().map(worktree_dto).collect(),
         warnings: discovery.warnings,

@@ -181,6 +181,7 @@ fn to_dto(settings: &SweeperSettings) -> SettingsDto {
         git_worktree_roots: settings.git_worktree_roots.clone(),
         stale_project_days: settings.stale_project_days,
         report_retention_days: settings.report_retention_days,
+        worktree_inactivity_days: settings.worktree_inactivity_days,
         // Diagnostics are attached by the command layer, which is the only
         // place that owns the store lock when the response is built (#146).
         warnings: Vec::new(),
@@ -203,6 +204,10 @@ fn scan_affecting_changed(old: &SweeperSettings, new: &SweeperSettings) -> bool 
         || old.min_age_hours != new.min_age_hours
         || old.custom_paths != new.custom_paths
         || old.stale_project_days != new.stale_project_days
+        // #215: the inactivity threshold changes attached Safe
+        // Merged activity classification, so it is scan-affecting
+        // exactly like the stale-project window.
+        || old.worktree_inactivity_days != new.worktree_inactivity_days
 }
 
 /// Whether the change alters what an `Analyzer` run produces, and therefore

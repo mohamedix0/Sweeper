@@ -10,6 +10,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
+mod activity;
 mod admin;
 mod classify;
 mod default_branch;

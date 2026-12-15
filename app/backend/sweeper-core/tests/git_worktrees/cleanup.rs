@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use super::support::*;
 use sweeper_core::git_worktrees::{
     revalidate_safe_merged_worktree, revalidate_worktree_cleanup, GitInspectionConfig,
-    WorktreeCleanupTarget, LIKELY_MERGED_KEY, SAFE_MERGED_INACTIVITY_UNPROVEN_KEY, SAFE_MERGED_KEY,
+    WorktreeCleanupTarget, LIKELY_MERGED_KEY, SAFE_MERGED_KEY, SAFE_MERGED_RECENTLY_ACTIVE_KEY,
     SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
 };
 use sweeper_core::remover::{
@@ -366,8 +366,9 @@ fn likely_merged_dirty_drift_skips_as_dirty() {
 }
 
 /// Pushed<->unpushed drift (#214): an approval taken while pushed
-/// (inactivity-unproven key) must skip once the upstream tracking
-/// ref no longer contains HEAD — stale approvals never execute.
+/// (fresh-fixture recently-active key, #215) must skip once the
+/// upstream tracking ref no longer contains HEAD — stale approvals
+/// never execute.
 #[test]
 fn pushed_to_unpushed_drift_skips_stale_approval() {
     if !allow_git() {
@@ -392,10 +393,10 @@ fn pushed_to_unpushed_drift_skips_stale_approval() {
     );
     let ready = revalidate_worktree_cleanup(
         &target(&repo, &linked),
-        SAFE_MERGED_INACTIVITY_UNPROVEN_KEY,
+        SAFE_MERGED_RECENTLY_ACTIVE_KEY,
         &GitInspectionConfig::default(),
     )
-    .expect("pushed merged worktree revalidates under the inactivity key");
+    .expect("pushed merged worktree revalidates under the recently-active key");
     assert!(ready.admin_dir.exists(), "registration derived");
     // Upstream tracking ref falls behind HEAD: now unpushed.
     let base_tip = git(&repo, &["rev-parse", "feat^"]);
@@ -405,7 +406,7 @@ fn pushed_to_unpushed_drift_skips_stale_approval() {
     );
     let err = revalidate_worktree_cleanup(
         &target(&repo, &linked),
-        SAFE_MERGED_INACTIVITY_UNPROVEN_KEY,
+        SAFE_MERGED_RECENTLY_ACTIVE_KEY,
         &GitInspectionConfig::default(),
     )
     .expect_err("pushed->unpushed drift must not revalidate");
