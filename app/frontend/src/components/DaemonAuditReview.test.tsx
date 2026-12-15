@@ -17,6 +17,26 @@ function entry(overrides: Partial<AuditReviewEntry> = {}): AuditReviewEntry {
   };
 }
 
+/** Render with `client`, wait for the seeded row, then click through the clear confirmation. */
+async function renderAndConfirmClear(client: SweeperClient): Promise<void> {
+  const user = userEvent.setup();
+  render(<DaemonAuditReview client={client} />);
+  await waitFor(() => {
+    expect(screen.getByText(/execution_item_outcome/)).toBeTruthy();
+  });
+  await user.click(screen.getByRole('button', { name: 'Clear local audit history' }));
+  await user.click(screen.getByRole('button', { name: 'Confirm clear audit history' }));
+}
+
+/** Assert the post-clear failure state: error shown, stale rows gone, snapshot unavailable. */
+async function expectSnapshotInvalidated(): Promise<void> {
+  await waitFor(() => {
+    expect(screen.getByText(/failed to persist scan jobs/)).toBeTruthy();
+  });
+  expect(screen.queryByText(/execution_item_outcome/)).toBeNull();
+  expect(screen.getByText(/Audit history unavailable/)).toBeTruthy();
+}
+
 function auditClient(overrides: Partial<SweeperClient>): SweeperClient {
   return {
     listAuditHistory: vi.fn(async () => [entry()]),
@@ -109,41 +129,21 @@ describe('DaemonAuditReview', () => {
   });
 
   it('invalidates the snapshot when the post-clear reload fails', async () => {
-    const user = userEvent.setup();
     const clear = vi.fn(async () => ({ clearedJobEvents: '3', clearedPairingEvents: '2' }));
     const list = vi
       .fn()
       .mockResolvedValueOnce([entry()])
       .mockRejectedValue({ code: 'internal', details: { reason: 'failed to persist scan jobs' } });
-    render(<DaemonAuditReview client={auditClient({ clearAuditHistory: clear, listAuditHistory: list })} />);
-    await waitFor(() => {
-      expect(screen.getByText(/execution_item_outcome/)).toBeTruthy();
-    });
-    await user.click(screen.getByRole('button', { name: 'Clear local audit history' }));
-    await user.click(screen.getByRole('button', { name: 'Confirm clear audit history' }));
-    await waitFor(() => {
-      expect(screen.getByText(/failed to persist scan jobs/)).toBeTruthy();
-    });
-    expect(screen.queryByText(/execution_item_outcome/)).toBeNull();
-    expect(screen.getByText(/Audit history unavailable/)).toBeTruthy();
+    await renderAndConfirmClear(auditClient({ clearAuditHistory: clear, listAuditHistory: list }));
+    await expectSnapshotInvalidated();
   });
 
   it('invalidates the snapshot when the clear itself errors (partial clear)', async () => {
-    const user = userEvent.setup();
     const clear = vi.fn(async () => {
       throw { code: 'internal', details: { reason: 'failed to persist scan jobs' } };
     });
-    render(<DaemonAuditReview client={auditClient({ clearAuditHistory: clear })} />);
-    await waitFor(() => {
-      expect(screen.getByText(/execution_item_outcome/)).toBeTruthy();
-    });
-    await user.click(screen.getByRole('button', { name: 'Clear local audit history' }));
-    await user.click(screen.getByRole('button', { name: 'Confirm clear audit history' }));
-    await waitFor(() => {
-      expect(screen.getByText(/failed to persist scan jobs/)).toBeTruthy();
-    });
-    expect(screen.queryByText(/execution_item_outcome/)).toBeNull();
-    expect(screen.getByText(/Audit history unavailable/)).toBeTruthy();
+    await renderAndConfirmClear(auditClient({ clearAuditHistory: clear }));
+    await expectSnapshotInvalidated();
   });
 
   it('surfaces list failures as a dismissible alert', async () => {

@@ -125,8 +125,8 @@ function Assert-WinfsGatedFunction([string]$winfsLib, [string]$fnName, [string]$
 function Invoke-CheckWinfsBounds {
   $winfsLib = Join-Path $repoRoot 'app\backend\sweeper-winfs\src\lib.rs'
   $winfsRetire = Join-Path $repoRoot 'app\backend\sweeper-winfs\src\retire.rs'
-  Assert-SelectStringCount $winfsRetire '\bDeleteFileW\b' 5 "Expected exactly 5 DeleteFileW occurrences in app/backend/sweeper-winfs/src/retire.rs (import, call + context string in each of retire_sweeper_log_file and retire_sweeper_job_items_file)."
-  Assert-SelectStringCount $winfsRetire 'unsafe\s*\{\s*DeleteFileW\(' 2 "Expected exactly 2 raw DeleteFileW API call sites in app/backend/sweeper-winfs/src/retire.rs."
+  Assert-SelectStringCount $winfsRetire '\bDeleteFileW\b' 4 "Expected exactly 4 DeleteFileW occurrences in app/backend/sweeper-winfs/src/retire.rs (import, the single shared retirement call, and one DeleteFileW(retire_...) context string in each public wrapper)."
+  Assert-SelectStringCount $winfsRetire 'unsafe\s*\{\s*DeleteFileW\(' 1 "Expected exactly 1 raw DeleteFileW API call site in app/backend/sweeper-winfs/src/retire.rs (the shared retirement helper both wrappers delegate to)."
   Assert-SelectStringCount $winfsRetire 'pub fn retire_sweeper_log_file' 1 "Expected retire_sweeper_log_file to exist in app/backend/sweeper-winfs/src/retire.rs."
   Assert-SelectStringCount $winfsRetire 'DeleteFileW\(retire_sweeper_log_file\)' 1 "Expected DeleteFileW usage to be scoped to retire_sweeper_log_file context."
   Assert-SelectStringCount $winfsRetire 'pub fn retire_sweeper_job_items_file' 1 "Expected retire_sweeper_job_items_file to exist in app/backend/sweeper-winfs/src/retire.rs."

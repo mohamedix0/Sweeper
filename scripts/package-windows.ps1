@@ -284,37 +284,60 @@ function Invoke-FrontendStage {
     }
 }
 
+function Assert-NsisBundlePrerequisites {
+    param(
+        $TauriCmd,
+        [string]$NsisPath
+    )
+    if (-not $TauriCmd) {
+        throw "Tauri CLI is required for default packaging mode (NSIS installer) but was not found. Install @tauri-apps/cli/cargo-tauri or run with -StandaloneOnly for standalone-only packaging."
+    }
+    if (-not $NsisPath) {
+        throw "NSIS (makensis.exe) is required for default packaging mode but was not found on PATH or in standard install locations. Install NSIS or run with -StandaloneOnly."
+    }
+}
+
+function Invoke-NsisBundleBuild {
+    param(
+        [string]$DesktopDir,
+        $TauriCmd
+    )
+    Write-Step "Building NSIS bundle via Tauri CLI (--bundles nsis, --no-sign, --ci, --locked) from sweeper-desktop directory"
+    # Tauri v2 CLI discovers tauri.conf.json/Cargo.toml from cwd; --manifest-path/--config are not accepted for `tauri build`.
+    Push-Location $DesktopDir
+    try {
+        $tauriArgs = @()
+        $tauriArgs += $TauriCmd.PrefixArgs
+        $tauriArgs += @("build", "--bundles", "nsis", "--no-sign", "--ci", "--", "--locked")
+        Invoke-Checked -FilePath $TauriCmd.FilePath -Arguments $tauriArgs -ErrorMessage "Tauri NSIS bundle build failed"
+    } finally {
+        Pop-Location
+    }
+}
+
+function Write-StandaloneNsisSkip {
+    param(
+        $TauriCmd,
+        [string]$NsisPath
+    )
+    Write-Step "Standalone-only mode requested (-StandaloneOnly): skipping NSIS bundle generation"
+    if (-not $TauriCmd) { Write-Host "Tauri CLI: not detected (not required in -StandaloneOnly mode)." }
+    if (-not $NsisPath) { Write-Host "NSIS (makensis): not detected (not required in -StandaloneOnly mode)." }
+}
+
 function Invoke-NsisBundleStage {
     param(
         [switch]$StandaloneOnly,
         [string]$DesktopDir
     )
-    $tauriCmd = $null
     $nsisPath = Get-MakensisPath
-    if (-not $StandaloneOnly) {
-        $tauriCmd = Get-CargoTauriCommand
-        if (-not $tauriCmd) {
-            throw "Tauri CLI is required for default packaging mode (NSIS installer) but was not found. Install @tauri-apps/cli/cargo-tauri or run with -StandaloneOnly for standalone-only packaging."
-        }
-        if (-not $nsisPath) {
-            throw "NSIS (makensis.exe) is required for default packaging mode but was not found on PATH or in standard install locations. Install NSIS or run with -StandaloneOnly."
-        }
-        Write-Step "Building NSIS bundle via Tauri CLI (--bundles nsis, --no-sign, --ci, --locked) from sweeper-desktop directory"
-        # Tauri v2 CLI discovers tauri.conf.json/Cargo.toml from cwd; --manifest-path/--config are not accepted for `tauri build`.
-        Push-Location $DesktopDir
-        try {
-            $tauriArgs = @()
-            $tauriArgs += $tauriCmd.PrefixArgs
-            $tauriArgs += @("build", "--bundles", "nsis", "--no-sign", "--ci", "--", "--locked")
-            Invoke-Checked -FilePath $tauriCmd.FilePath -Arguments $tauriArgs -ErrorMessage "Tauri NSIS bundle build failed"
-        } finally {
-            Pop-Location
-        }
-    } else {
-        Write-Step "Standalone-only mode requested (-StandaloneOnly): skipping NSIS bundle generation"
-        if (-not $tauriCmd) { Write-Host "Tauri CLI: not detected (not required in -StandaloneOnly mode)." }
-        if (-not $nsisPath) { Write-Host "NSIS (makensis): not detected (not required in -StandaloneOnly mode)." }
+    if ($StandaloneOnly) {
+        Write-StandaloneNsisSkip -TauriCmd $null -NsisPath $nsisPath
+        return
     }
+    $tauriCmd = Get-CargoTauriCommand
+    Assert-NsisBundlePrerequisites -TauriCmd $tauriCmd -NsisPath $nsisPath
+    Invoke-NsisBundleBuild -DesktopDir $DesktopDir -TauriCmd $tauriCmd
 }
 
 function Reset-OutputDirectory {
@@ -366,23 +389,19 @@ function Copy-StandaloneArtifacts {
 
 function Invoke-InstallerArtifactStage {
     param(
-        [switch]$StandaloneOnly,
-        [string]$BundleNsisDir,
-        [string]$OutputDir,
-        [string]$ProductName,
-        [string]$Version
+        [pscustomobject]$Stage
     )
-    if (-not $StandaloneOnly) {
-        if (-not (Test-Path -LiteralPath $BundleNsisDir)) {
-            throw "NSIS bundle output directory not found: $BundleNsisDir"
+    if (-not $Stage.StandaloneOnly) {
+        if (-not (Test-Path -LiteralPath $Stage.BundleNsisDir)) {
+            throw "NSIS bundle output directory not found: $($Stage.BundleNsisDir)"
         }
-        $nsisInstallers = @(Get-ChildItem -LiteralPath $BundleNsisDir -File -Filter *.exe | Sort-Object LastWriteTime -Descending)
+        $nsisInstallers = @(Get-ChildItem -LiteralPath $Stage.BundleNsisDir -File -Filter *.exe | Sort-Object LastWriteTime -Descending)
         if (-not $nsisInstallers -or $nsisInstallers.Count -eq 0) {
-            throw "No NSIS installer .exe produced in $BundleNsisDir"
+            throw "No NSIS installer .exe produced in $($Stage.BundleNsisDir)"
         }
         $installerSrc = $nsisInstallers[0].FullName
-        $installerName = "$ProductName-$Version-windows-x64-nsis-setup.exe"
-        $copiedInstaller = Copy-IfExists -Source $installerSrc -DestinationDir $OutputDir -DestinationName $installerName
+        $installerName = "$($Stage.ProductName)-$($Stage.Version)-windows-x64-nsis-setup.exe"
+        $copiedInstaller = Copy-IfExists -Source $installerSrc -DestinationDir $Stage.OutputDir -DestinationName $installerName
         if (-not $copiedInstaller) { throw "Failed to copy NSIS installer to output directory." }
         Write-Host "NSIS installer artifact: $copiedInstaller"
     }
@@ -441,7 +460,14 @@ function Invoke-PackagingMain {
     $releaseDir = Join-Path $env:CARGO_TARGET_DIR "release"
     $bundleNsisDir = Join-Path $env:CARGO_TARGET_DIR "release\bundle\nsis"
     Copy-StandaloneArtifacts -OutputDir $outputDir -ReleaseDir $releaseDir -ProductName $productName -Version $version
-    Invoke-InstallerArtifactStage -StandaloneOnly:$StandaloneOnly -BundleNsisDir $bundleNsisDir -OutputDir $outputDir -ProductName $productName -Version $version
+    $installerStage = [pscustomobject]@{
+        StandaloneOnly = $StandaloneOnly.IsPresent
+        BundleNsisDir  = $bundleNsisDir
+        OutputDir      = $outputDir
+        ProductName    = $productName
+        Version        = $version
+    }
+    Invoke-InstallerArtifactStage -Stage $installerStage
 
     Invoke-ArtifactSigning -OutputDir $outputDir
 

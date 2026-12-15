@@ -144,14 +144,56 @@ fn is_minted_hex_id(raw: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Event projection: only explicit producer event names pass
-/// (per-source allow-list); anything else — free-form text, secrets,
-/// token-shaped labels — collapses to `unknown_event`.
-fn clean_event(raw: &str, allowlist: &[&str]) -> String {
-    if allowlist.contains(&raw) {
-        raw.to_string()
-    } else {
-        "unknown_event".to_string()
+/// Raw text fields of one stored audit record, bundled so the
+/// projection helpers below take a single field view instead of one
+/// string parameter per field.
+struct AuditFieldView<'a> {
+    event: &'a str,
+    event_allowlist: &'a [&'a str],
+    job_id: &'a str,
+    pairing_id: &'a str,
+    item_id: Option<&'a str>,
+    outcome: Option<&'a str>,
+}
+
+impl AuditFieldView<'_> {
+    /// Event projection: only explicit producer event names pass
+    /// (per-source allow-list); anything else — free-form text,
+    /// secrets, token-shaped labels — collapses to `unknown_event`.
+    fn cleaned_event(&self) -> String {
+        if self.event_allowlist.contains(&self.event) {
+            self.event.to_string()
+        } else {
+            "unknown_event".to_string()
+        }
+    }
+
+    fn cleaned_outcome(&self) -> Option<String> {
+        self.outcome.and_then(clean_outcome)
+    }
+
+    /// Job identity projection: minted 32-hex ids, plus the
+    /// store-level maintenance sentinels (`retention`,
+    /// `audit-history`); anything else is withheld.
+    fn cleaned_job_id(&self) -> Option<String> {
+        let raw = self.job_id;
+        (is_minted_hex_id(raw) || matches!(raw, "retention" | "audit-history"))
+            .then(|| raw.to_string())
+    }
+
+    /// Pairing identity projection: minted 32-hex ids, plus the
+    /// `local-user` maintenance sentinel.
+    fn cleaned_pairing_id(&self) -> Option<String> {
+        let raw = self.pairing_id;
+        (is_minted_hex_id(raw) || raw == "local-user").then(|| raw.to_string())
+    }
+
+    /// Item identity projection: the daemon mints `item-<32 lowercase
+    /// hex>` report-item handles; anything else is withheld.
+    fn cleaned_item_id(&self) -> Option<String> {
+        let raw = self.item_id?;
+        let body = raw.strip_prefix("item-")?;
+        is_minted_hex_id(body).then(|| raw.to_string())
     }
 }
 
@@ -172,45 +214,41 @@ fn clean_outcome(raw: &str) -> Option<String> {
     }
 }
 
-/// Job identity projection: minted 32-hex ids, plus the store-level
-/// maintenance sentinels (`retention`, `audit-history`); anything else
-/// is withheld.
-fn clean_job_id(raw: &str) -> Option<String> {
-    (is_minted_hex_id(raw) || matches!(raw, "retention" | "audit-history")).then(|| raw.to_string())
-}
-
-/// Pairing identity projection: minted 32-hex ids, plus the
-/// `local-user` maintenance sentinel.
-fn clean_pairing_id(raw: &str) -> Option<String> {
-    (is_minted_hex_id(raw) || raw == "local-user").then(|| raw.to_string())
-}
-
-/// Item identity projection: the daemon mints `item-<32 lowercase hex>`
-/// report-item handles; anything else is withheld.
-fn clean_item_id(raw: &str) -> Option<String> {
-    let body = raw.strip_prefix("item-")?;
-    is_minted_hex_id(body).then(|| raw.to_string())
-}
-
 fn job_entry_dto(event: &JobAuditEvent) -> AuditReviewEntryDto {
+    let view = AuditFieldView {
+        event: &event.event,
+        event_allowlist: JOB_EVENTS,
+        job_id: &event.job_id,
+        pairing_id: &event.pairing_id,
+        item_id: event.item_id.as_deref(),
+        outcome: event.outcome.as_deref(),
+    };
     AuditReviewEntryDto {
         source: "job".to_string(),
         ts_unix_secs: U64String(event.ts_unix_secs),
-        event: clean_event(&event.event, JOB_EVENTS),
-        job_id: clean_job_id(&event.job_id),
-        pairing_id: clean_pairing_id(&event.pairing_id),
-        item_id: event.item_id.as_deref().and_then(clean_item_id),
-        outcome: event.outcome.as_deref().and_then(clean_outcome),
+        event: view.cleaned_event(),
+        job_id: view.cleaned_job_id(),
+        pairing_id: view.cleaned_pairing_id(),
+        item_id: view.cleaned_item_id(),
+        outcome: view.cleaned_outcome(),
     }
 }
 
 fn pairing_entry_dto(entry: &PairingAuditEntry) -> AuditReviewEntryDto {
+    let view = AuditFieldView {
+        event: &entry.event,
+        event_allowlist: PAIRING_EVENTS,
+        job_id: "",
+        pairing_id: &entry.pairing_id,
+        item_id: None,
+        outcome: None,
+    };
     AuditReviewEntryDto {
         source: "pairing".to_string(),
         ts_unix_secs: U64String(entry.ts_unix_secs),
-        event: clean_event(&entry.event, PAIRING_EVENTS),
+        event: view.cleaned_event(),
         job_id: None,
-        pairing_id: clean_pairing_id(&entry.pairing_id),
+        pairing_id: view.cleaned_pairing_id(),
         item_id: None,
         outcome: None,
     }

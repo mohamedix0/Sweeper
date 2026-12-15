@@ -84,43 +84,16 @@ fn is_plain_file(inspection: &HandleInspection) -> bool {
 /// Only files whose names match Sweeper activity-log naming (`clean-*.jsonl` or
 /// `scan-*.jsonl`) are eligible.
 pub fn retire_sweeper_log_file(logs_dir: &Path, file_name: &str) -> Result<()> {
-    if !is_valid_sweeper_log_file_name(file_name) {
-        return Err(invalid_parameter(
-            "retire_sweeper_log_file(validate file_name)",
-        ));
-    }
-    let final_dir = validated_final_dir(logs_dir, "retire_sweeper_log_file(validate logs_dir)")?;
-    let target_path = final_dir.join(file_name);
-    let Some(file_handle) = open_target_if_present(&target_path)? else {
-        return Ok(());
-    };
-    validate_target_file(
-        &file_handle,
-        &final_dir,
-        "retire_sweeper_log_file(validate target file)",
-        "retire_sweeper_log_file(validate containment)",
-    )?;
-    drop(file_handle);
-
-    let wide = to_wide(&target_path);
-    // SAFETY: `wide` is a NUL-terminated UTF-16 path buffer for a validated Sweeper-owned log file
-    // directly inside the inspected logs directory. This is maintenance-only log rotation and does not
-    // implement general `Clean` target deletion semantics.
-    let ok = unsafe { DeleteFileW(wide.as_ptr()) };
-    if ok == 0 {
-        // SAFETY: `GetLastError` is called immediately after a failed Win32 API call on this thread
-        // to retrieve its thread-local error code. No pointers are dereferenced and no invariants
-        // beyond the preceding FFI call's contract are relied on.
-        let err = unsafe { GetLastError() };
-        if is_not_found(err) {
-            return Ok(());
-        }
-        return Err(WinfsError::Win32 {
-            context: "DeleteFileW(retire_sweeper_log_file)",
-            code: err,
-        });
-    }
-    Ok(())
+    retire_sweeper_file(&RetirementRequest {
+        dir: logs_dir,
+        file_name,
+        is_valid_name: is_valid_sweeper_log_file_name,
+        name_context: "retire_sweeper_log_file(validate file_name)",
+        dir_context: "retire_sweeper_log_file(validate logs_dir)",
+        target_context: "retire_sweeper_log_file(validate target file)",
+        containment_context: "retire_sweeper_log_file(validate containment)",
+        delete_context: "DeleteFileW(retire_sweeper_log_file)",
+    })
 }
 
 fn is_valid_sweeper_log_file_name(file_name: &str) -> bool {
@@ -149,32 +122,63 @@ fn is_valid_sweeper_log_file_name(file_name: &str) -> bool {
 /// foreign names, directories, reparse points, or a target escaping the
 /// directory — is refused. A missing file is a no-op success.
 pub fn retire_sweeper_job_items_file(items_dir: &Path, file_name: &str) -> Result<()> {
-    if !is_sweeper_job_items_name(file_name) {
-        return Err(invalid_parameter(
-            "retire_sweeper_job_items_file(validate file_name)",
-        ));
+    retire_sweeper_file(&RetirementRequest {
+        dir: items_dir,
+        file_name,
+        is_valid_name: is_sweeper_job_items_name,
+        name_context: "retire_sweeper_job_items_file(validate file_name)",
+        dir_context: "retire_sweeper_job_items_file(validate items_dir)",
+        target_context: "retire_sweeper_job_items_file(validate target file)",
+        containment_context: "retire_sweeper_job_items_file(validate containment)",
+        delete_context: "DeleteFileW(retire_sweeper_job_items_file)",
+    })
+}
+
+/// One scoped retirement: the directory to inspect, the exact file-name
+/// shape validator, and the fixed error contexts each refusal carries.
+/// The two public wrappers differ only in these fields.
+struct RetirementRequest<'a> {
+    dir: &'a Path,
+    file_name: &'a str,
+    is_valid_name: fn(&str) -> bool,
+    name_context: &'static str,
+    dir_context: &'static str,
+    target_context: &'static str,
+    containment_context: &'static str,
+    delete_context: &'static str,
+}
+
+/// Shared retirement pipeline for both public wrappers: validate the
+/// name shape, inspect the directory, re-validate the opened target
+/// from its handle, then delete the validated path. A missing file is
+/// a no-op success at every step.
+fn retire_sweeper_file(request: &RetirementRequest) -> Result<()> {
+    if !(request.is_valid_name)(request.file_name) {
+        return Err(invalid_parameter(request.name_context));
     }
-    let final_dir = validated_final_dir(
-        items_dir,
-        "retire_sweeper_job_items_file(validate items_dir)",
-    )?;
-    let target_path = final_dir.join(file_name);
+    let final_dir = validated_final_dir(request.dir, request.dir_context)?;
+    let target_path = final_dir.join(request.file_name);
     let Some(file_handle) = open_target_if_present(&target_path)? else {
         return Ok(());
     };
     validate_target_file(
         &file_handle,
         &final_dir,
-        "retire_sweeper_job_items_file(validate target file)",
-        "retire_sweeper_job_items_file(validate containment)",
+        request.target_context,
+        request.containment_context,
     )?;
     drop(file_handle);
+    delete_retirement_file(&target_path, request.delete_context)
+}
 
-    let wide = to_wide(&target_path);
+/// Delete one already-validated retirement target. `delete_context`
+/// names the public wrapper in the fixed error on failure.
+fn delete_retirement_file(target_path: &Path, delete_context: &'static str) -> Result<()> {
+    let wide = to_wide(target_path);
     // SAFETY: `wide` is a NUL-terminated UTF-16 path buffer for a validated
-    // Sweeper-owned items file directly inside the inspected items
-    // directory. This is maintenance-only retention retirement and does not
-    // implement general `Clean` target deletion semantics.
+    // Sweeper-owned file directly inside the inspected directory. This is
+    // maintenance-only retention retirement and does not implement general
+    // `Clean` target deletion semantics.
     let ok = unsafe { DeleteFileW(wide.as_ptr()) };
     if ok == 0 {
         // SAFETY: `GetLastError` is called immediately after a failed Win32
@@ -186,7 +190,7 @@ pub fn retire_sweeper_job_items_file(items_dir: &Path, file_name: &str) -> Resul
             return Ok(());
         }
         return Err(WinfsError::Win32 {
-            context: "DeleteFileW(retire_sweeper_job_items_file)",
+            context: delete_context,
             code: err,
         });
     }

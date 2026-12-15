@@ -522,25 +522,44 @@ fn retire_task_xml_temp_file(path: &Path) {
     let _ = sweeper_core::journal::retire_job_items_file(dir, name);
 }
 
+/// Whether the existing task carries the LIMITED run level, spelled
+/// `LeastPrivilege` in the `/XML` schema.
+fn has_least_privilege_run_level(existing: &ExistingTask) -> bool {
+    existing.run_level.eq_ignore_ascii_case("LeastPrivilege")
+}
+
+/// Whether the existing task has no execution time limit (`PT0S`).
+fn has_unlimited_execution_time(existing: &ExistingTask) -> bool {
+    existing
+        .execution_time_limit
+        .eq_ignore_ascii_case(EXECUTION_TIME_LIMIT)
+}
+
 /// Read back a just-created task and require the exact registration
-/// (ours, LeastPrivilege, ONLOGON, unlimited execution time).
+/// (ours, LeastPrivilege, ONLOGON, unlimited execution time). Any
+/// read-back that is missing, unqueryable, foreign, or drifted in any
+/// one of those predicates fails registration closed.
 fn verify_registered_task(
     runner: &dyn TaskRunner,
     plan: &AutostartPlan,
 ) -> Result<(), AutostartError> {
-    match query_task(runner, plan) {
-        Ok(Some(existing))
-            if is_ours(&existing, plan)
-                && existing.run_level.eq_ignore_ascii_case("LeastPrivilege")
-                && existing.has_logon_trigger
-                && existing
-                    .execution_time_limit
-                    .eq_ignore_ascii_case(EXECUTION_TIME_LIMIT) =>
-        {
-            Ok(())
-        }
-        _ => Err(AutostartError::RegisterFailed),
+    let existing = match query_task(runner, plan) {
+        Ok(Some(existing)) => existing,
+        _ => return Err(AutostartError::RegisterFailed),
+    };
+    if !is_ours(&existing, plan) {
+        return Err(AutostartError::RegisterFailed);
     }
+    if !has_least_privilege_run_level(&existing) {
+        return Err(AutostartError::RegisterFailed);
+    }
+    if !existing.has_logon_trigger {
+        return Err(AutostartError::RegisterFailed);
+    }
+    if !has_unlimited_execution_time(&existing) {
+        return Err(AutostartError::RegisterFailed);
+    }
+    Ok(())
 }
 
 /// Register the plan's task from its XML definition (see
@@ -869,6 +888,69 @@ mod tests {
                 "/Create".to_string(),
                 "/Query".to_string()
             ]
+        );
+    }
+
+    /// Read-back truth table for `verify_registered_task`: creation
+    /// succeeds, but a read-back task that is foreign, drifted in run
+    /// level, missing the ONLOGON trigger, or carrying a finite
+    /// execution limit must fail registration (never report success).
+    #[test]
+    fn register_fails_when_readback_is_not_exact_registration() {
+        let (_dir, exe) = temp_daemon_exe();
+        let plan = test_plan(&exe);
+        let command = exe.display().to_string();
+
+        let foreign = FakeRunner {
+            create_ok: true,
+            post_create_xml: Some(xml_for("C:\\Other\\thing.exe", "LeastPrivilege", true)),
+            ..FakeRunner::query_missing()
+        };
+        assert_eq!(
+            register_autostart(&foreign, &plan),
+            Err(AutostartError::RegisterFailed)
+        );
+
+        let elevated = FakeRunner {
+            create_ok: true,
+            post_create_xml: Some(xml_for(&command, "HighestAvailable", true)),
+            ..FakeRunner::query_missing()
+        };
+        assert_eq!(
+            register_autostart(&elevated, &plan),
+            Err(AutostartError::RegisterFailed)
+        );
+
+        let no_logon = FakeRunner {
+            create_ok: true,
+            post_create_xml: Some(xml_for(&command, "LeastPrivilege", false)),
+            ..FakeRunner::query_missing()
+        };
+        assert_eq!(
+            register_autostart(&no_logon, &plan),
+            Err(AutostartError::RegisterFailed)
+        );
+
+        let limited_time = xml_for(&command, "LeastPrivilege", true).replace("PT0S", "PT72H");
+        let finite = FakeRunner {
+            create_ok: true,
+            post_create_xml: Some(limited_time),
+            ..FakeRunner::query_missing()
+        };
+        assert_eq!(
+            register_autostart(&finite, &plan),
+            Err(AutostartError::RegisterFailed)
+        );
+
+        // Read-back missing entirely (creation reported success but the
+        // task cannot be queried back) also fails closed.
+        let vanished = FakeRunner {
+            create_ok: true,
+            ..FakeRunner::query_missing()
+        };
+        assert_eq!(
+            register_autostart(&vanished, &plan),
+            Err(AutostartError::RegisterFailed)
         );
     }
 
