@@ -622,6 +622,7 @@ fn replay_reads_and_denial_recovery_honor_original_deadline() {
         pairing_id: "pairing-b".to_string(),
         event: "scope_access_denied",
         now: 1700,
+        clear_generation: 0,
     });
     assert_eq!(store.retained_denial_count(), 1);
     let expired = std::time::Instant::now()

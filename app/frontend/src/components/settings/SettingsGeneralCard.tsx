@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import type { Settings } from '../../api/client';
 import type { Theme } from './useSettingsController';
 
@@ -53,6 +54,28 @@ function MinimumAgeRow(props: { draft: Settings; setDraft: (s: Settings) => void
 
 function RetentionDaysRow(props: { draft: Settings; setDraft: (s: Settings) => void; inputsDisabled?: boolean }) {
   const { draft, setDraft, inputsDisabled } = props;
+  // Transient editing text: clearing the field to type a replacement
+  // must stay empty while editing; the default (30) and the 1–3650
+  // bounds are applied on blur, not forced into the input mid-edit.
+  const [editing, setEditing] = useState<string | null>(null);
+  const value = editing ?? String(draft.reportRetentionDays ?? 30);
+  const onChange = (raw: string) => {
+    setEditing(raw);
+    const parsed = Number(raw);
+    if (raw.trim() !== '' && Number.isFinite(parsed)) {
+      setDraft({ ...draft, reportRetentionDays: parsed });
+    }
+  };
+  const onBlur = () => {
+    if (editing === null) return;
+    const parsed = Number(editing);
+    const committed =
+      editing.trim() !== '' && Number.isFinite(parsed)
+        ? Math.min(3650, Math.max(1, Math.trunc(parsed)))
+        : 30;
+    setDraft({ ...draft, reportRetentionDays: committed });
+    setEditing(null);
+  };
   return (
     <div className="settings-list-row">
       <div className="settings-row-copy">
@@ -60,7 +83,7 @@ function RetentionDaysRow(props: { draft: Settings; setDraft: (s: Settings) => v
         <p>Agent reports and local audit history older than this are purged automatically. Unresolved items are never purged.</p>
       </div>
       <div className="settings-row-control numeric-control">
-        <input id="report-retention-days" className="compact-number" type="number" min={1} value={draft.reportRetentionDays ?? 30} onChange={(e) => setDraft({ ...draft, reportRetentionDays: Number(e.target.value || 30) })} disabled={inputsDisabled} aria-label="Report and audit retention days" />
+        <input id="report-retention-days" className="compact-number" type="number" min={1} max={3650} value={value} onChange={(e) => onChange(e.target.value)} onBlur={onBlur} disabled={inputsDisabled} aria-label="Report and audit retention days" />
         <span className="unit-suffix">days</span>
       </div>
     </div>

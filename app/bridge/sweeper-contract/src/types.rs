@@ -392,6 +392,15 @@ pub struct RelaunchResultDto {
     pub launched: bool,
 }
 
+/// Default `report_retention_days` when a client omits the field (#201).
+/// Mirrors `sweeper_core::settings::DEFAULT_REPORT_RETENTION_DAYS`; the
+/// contract crate deliberately does not depend on core, so keep in sync.
+pub const DEFAULT_REPORT_RETENTION_DAYS: u32 = 30;
+
+fn default_report_retention_days() -> u32 {
+    DEFAULT_REPORT_RETENTION_DAYS
+}
+
 /// Settings DTO (validated, safe defaults on invalid input at bridge layer).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "camelCase")]
@@ -420,7 +429,7 @@ pub struct SettingsDto {
     pub stale_project_days: u32,
     /// Retention window in days for durable agent scan reports/plans and
     /// local audit history (#201; default 30, bounded 1..=3650 in core).
-    #[serde(default)]
+    #[serde(default = "default_report_retention_days")]
     pub report_retention_days: u32,
     /// Non-fatal sanitization warnings from the last load/parse (#146).
     ///
@@ -443,7 +452,7 @@ impl Default for SettingsDto {
             custom_paths: Vec::new(),
             git_worktree_roots: Vec::new(),
             stale_project_days: 30,
-            report_retention_days: 30,
+            report_retention_days: DEFAULT_REPORT_RETENTION_DAYS,
             warnings: Vec::new(),
         }
     }

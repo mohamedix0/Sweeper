@@ -74,11 +74,11 @@ Script: `scripts/package-windows.ps1` (builds frontend, `cargo build --manifest-
 
 | Mode | Command | Expected outputs (in `-OutputDir`, default `<repo-root>\target\release-artifacts\windows`) |
 |---|---|---|
-| Default (standalone + NSIS installer) | `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1` | `Sweeper-<version>-windows-x64-standalone.exe`, `Sweeper-<version>-windows-x64-daemon.exe`, `Sweeper-<version>-windows-x64-stdio-bridge.exe`, `Sweeper-<version>-windows-x64-nsis-setup.exe` (the installer ships the daemon/bridge as sidecars and registers the per-user autostart task, ADR 0012), `SHA256SUMS.txt` (sorted, LF, UTF-8 without BOM; verified by script) |
+| Default (standalone + NSIS installer) | `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1` | `Sweeper-<version>-windows-x64-standalone.exe`, `Sweeper-<version>-windows-x64-daemon/sweeper-daemon.exe` (canonical basename required by autostart plan validation), `Sweeper-<version>-windows-x64-stdio-bridge.exe`, `Sweeper-<version>-windows-x64-nsis-setup.exe` (the installer ships the daemon/bridge as sidecars and registers the per-user autostart task, ADR 0012), `SHA256SUMS.txt` (sorted by artifact path, LF, UTF-8 without BOM; verified by script) |
 | Standalone-only (local/dev environments without Tauri CLI/NSIS) | `powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1 -StandaloneOnly` | `Sweeper-<version>-windows-x64-standalone.exe`, `SHA256SUMS.txt` (no NSIS installer) |
 
 Supported script flags (as implemented): `-OutputDir <path>`, `-SkipFrontendInstall` (requires existing `app/frontend/dist/index.html`), `-StandaloneOnly`.
-CI requires **both** `.exe` artifacts plus `SHA256SUMS.txt` and uploads `target/release-artifacts/windows/*.exe` and `target/release-artifacts/windows/SHA256SUMS.txt`.
+CI requires **both** `.exe` artifacts plus `SHA256SUMS.txt` and uploads `target/release-artifacts/windows/*.exe`, `target/release-artifacts/windows/*/sweeper-daemon.exe`, and `target/release-artifacts/windows/SHA256SUMS.txt`.
 
 > **Honesty note:** Local packaging evidence is only equivalent to CI's packaging gate when run in **default mode** on a machine with Tauri CLI and NSIS available and producing/verifying both installer and standalone artifacts. `-StandaloneOnly` is acceptable for local standalone verification but does **not** replace the CI/NSIS packaging evidence.
 

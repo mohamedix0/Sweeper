@@ -206,8 +206,9 @@ The NSIS installer (`currentUser` mode — no administrator rights)
 ships `sweeper-daemon.exe` and `sweeper-stdio-bridge.exe` beside the
 GUI and, through its install hooks, runs
 `sweeper-daemon --register-autostart`. That registers one per-user
-Task Scheduler task (`SweeperDaemon`, ONLOGON trigger, LIMITED run
-level) for the installed daemon binary and refuses to overwrite a
+Task Scheduler task (`SweeperDaemon-<SID>`, ONLOGON trigger,
+LIMITED/LeastPrivilege run level, unlimited execution time) for the
+installed daemon binary and refuses to overwrite a
 same-named task that points at a different executable. Uninstall
 runs `--unregister-autostart` first, which removes the task only
 when it is provably ours. After logon the daemon is therefore

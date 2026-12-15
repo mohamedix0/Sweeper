@@ -141,6 +141,13 @@ struct DaemonState {
     pairings: Vec<StoredPairing>,
     #[serde(default)]
     audit: Vec<AuditEvent>,
+    /// Audit-clear generation (#201): bumped by every explicit clear
+    /// and persisted with the store, so retained denials captured
+    /// before a clear — in this or any other process — are dropped
+    /// inside the replay transaction instead of resurrecting cleared
+    /// history. Denials stamped with the current generation replay.
+    #[serde(default)]
+    audit_clear_generation: u64,
 }
 
 /// Result of a successful one-time-code redemption.
@@ -364,6 +371,10 @@ struct RetainedDenial {
     pairing_id: String,
     event: String,
     now: u64,
+    /// Audit-clear generation when this denial was retained (#201):
+    /// a flush whose stamp no longer matches the persisted generation
+    /// drops the event (captured before an explicit clear).
+    clear_generation: u64,
 }
 
 /// Bound on queued retained denials and on completed-attempt
@@ -548,6 +559,7 @@ impl PairingStore {
                         self.retain_denial_events(
                             &state.audit[audit_len_before.min(state.audit.len())..],
                             denial_attempt_id,
+                            state.audit_clear_generation,
                         );
                         return Err(error);
                     }
@@ -596,7 +608,12 @@ impl PairingStore {
     /// `retain_denial_if_absent` so the same attempt is still never
     /// queued twice — while distinct attempts (distinct ids) are
     /// always both queued, even with identical audit fields.
-    fn retain_denial_events(&self, events: &[AuditEvent], attempt_id: Option<u64>) {
+    fn retain_denial_events(
+        &self,
+        events: &[AuditEvent],
+        attempt_id: Option<u64>,
+        clear_generation: u64,
+    ) {
         for event in events {
             if event.event.starts_with("agent_roots_denied_")
                 || event.event == "trust_policy_write_denied"
@@ -606,9 +623,25 @@ impl PairingStore {
                     pairing_id: event.pairing_id.clone(),
                     event: event.event.clone(),
                     now: event.ts_unix_secs,
+                    clear_generation,
                 });
             }
         }
+    }
+
+    /// Current persisted audit-clear generation, read under the store
+    /// lock with a short bounded wait (this stamps a denial being
+    /// retained after a failed write; it must never stall the caller
+    /// behind a contended lock — e.g. a flush deliberately blocked on
+    /// the exclusive lock). `None` when the read itself fails: callers
+    /// then stamp 0, which any post-clear generation supersedes at
+    /// replay — the fail-safe direction for the clear contract.
+    fn current_clear_generation(&self) -> Option<u64> {
+        let deadline = Instant::now() + Duration::from_millis(100);
+        self.with_locked_state(false, Some(deadline), |state| {
+            (Ok(state.audit_clear_generation), false)
+        })
+        .ok()
     }
 
     /// Retain `denial` unless THIS attempt is already queued, owned
@@ -748,6 +781,7 @@ impl PairingStore {
                     lock_deadline,
                 },
                 denial.attempt_id,
+                Some(denial.clear_generation),
             ) {
                 Ok(()) => {
                     self.complete_in_flight_denial(denial.attempt_id);
@@ -1069,7 +1103,7 @@ impl PairingStore {
         &self,
         params: RecordDenialParams<'_>,
     ) -> Result<(), PairingError> {
-        self.record_denial_attempt(params, self.next_denial_attempt_id())
+        self.record_denial_attempt(params, self.next_denial_attempt_id(), None)
     }
 
     /// [`Self::record_agent_settings_denial`] for one known denial
@@ -1080,6 +1114,7 @@ impl PairingStore {
         &self,
         params: RecordDenialParams<'_>,
         attempt_id: u64,
+        expected_clear_generation: Option<u64>,
     ) -> Result<(), PairingError> {
         let RecordDenialParams {
             pairing_id,
@@ -1094,6 +1129,13 @@ impl PairingStore {
                 denial_attempt_id: Some(attempt_id),
             },
             |state| {
+                if expected_clear_generation.is_some_and(|gen| gen != state.audit_clear_generation)
+                {
+                    // Replay of a denial captured before an explicit
+                    // audit clear (this or another process): drop it
+                    // without writing so the flush drains the batch.
+                    return (Ok(()), false);
+                }
                 Self::record(state, now, event, pairing_id);
                 (Ok(()), true)
             },
@@ -1116,13 +1158,14 @@ impl PairingStore {
         // dedupe sees exactly this attempt, while a later distinct
         // attempt with identical fields keeps its own entry.
         let attempt_id = self.next_denial_attempt_id();
-        if let Err(error) = self.record_denial_attempt(params, attempt_id) {
+        if let Err(error) = self.record_denial_attempt(params, attempt_id, None) {
             eprintln!("agent-settings denied-access audit persist failed: {error}");
             self.retain_denial_if_absent(&RetainedDenial {
                 attempt_id,
                 pairing_id: params.pairing_id.to_string(),
                 event: params.event.to_string(),
                 now: params.now,
+                clear_generation: self.current_clear_generation().unwrap_or(0),
             });
         }
     }
@@ -3221,6 +3264,7 @@ mod tests {
                     pairing_id: "pairing-1".to_string(),
                     event: "agent_roots_denied_scope".to_string(),
                     now: 5_000 + index as u64,
+                    clear_generation: 0,
                 });
             }
         }
@@ -3230,12 +3274,14 @@ mod tests {
                 pairing_id: "pairing-1".to_string(),
                 event: "agent_roots_denied_scope".to_string(),
                 now: 1_200,
+                clear_generation: 0,
             },
             RetainedDenial {
                 attempt_id: 2,
                 pairing_id: "pairing-1".to_string(),
                 event: "agent_roots_denied_scope".to_string(),
                 now: 1_201,
+                clear_generation: 0,
             },
         ];
         store.requeue_in_flight_denials(&suffix);
@@ -3263,6 +3309,7 @@ mod tests {
             pairing_id: "pairing-1".to_string(),
             event: "agent_roots_denied_scope".to_string(),
             now: 1_200,
+            clear_generation: 0,
         };
         let empty = RetainedDenialState::default();
         assert!(

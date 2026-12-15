@@ -47,8 +47,21 @@ impl PairingStore {
         now: u64,
         retention_secs: u64,
     ) -> Result<usize, PairingError> {
+        self.purge_audit_expired_with_deadline(now, retention_secs, None)
+    }
+
+    /// [`Self::purge_audit_expired`] with a caller lock deadline: GUI
+    /// read paths pass their short polling budget so a contended store
+    /// fails this best-effort maintenance fast instead of delaying the
+    /// read by a fresh 10-second lock window.
+    pub fn purge_audit_expired_with_deadline(
+        &self,
+        now: u64,
+        retention_secs: u64,
+        lock_deadline: Option<std::time::Instant>,
+    ) -> Result<usize, PairingError> {
         let cutoff = now.saturating_sub(retention_secs);
-        self.with_locked_state(true, None, |state| {
+        self.with_locked_state(true, lock_deadline, |state| {
             let before = state.audit.len();
             state.audit.retain(|event| event.ts_unix_secs >= cutoff);
             let removed = before - state.audit.len();
@@ -68,6 +81,13 @@ impl PairingStore {
         let cleared = self.with_locked_state(true, None, |state| {
             let cleared = state.audit.len();
             state.audit.clear();
+            // Persisted generation bump: retained denials captured
+            // before this clear — in this process's queue/in-flight
+            // set or any other process's — are dropped at replay
+            // instead of resurrecting cleared history (#201). The
+            // local queue reset below is only the same-process fast
+            // path; the generation is the cross-process contract.
+            state.audit_clear_generation = state.audit_clear_generation.wrapping_add(1).max(1);
             Self::record(state, now, "audit_history_cleared", "local-user");
             (Ok(cleared), true)
         })?;
@@ -81,7 +101,7 @@ impl PairingStore {
 
 #[cfg(test)]
 mod tests {
-    use super::super::PairingStore;
+    use super::super::{PairingStore, RetainedDenial};
 
     /// #201: pairing audit history expires by the retention window and
     /// clears on explicit user action; pairings themselves are untouched.
@@ -112,5 +132,36 @@ mod tests {
         assert_eq!(entries[0].event, "audit_history_cleared");
         assert_eq!(entries[0].pairing_id, "local-user");
         assert_eq!(store.list(4_000).expect("pairings").len(), 1);
+    }
+
+    /// Cross-instance clear contract: a denial retained by one store
+    /// instance (the daemon) before another instance (the GUI) clears
+    /// must not resurrect cleared history when the daemon flushes; a
+    /// denial stamped with the post-clear generation replays.
+    #[test]
+    fn clear_generation_drops_pre_clear_retained_denials_across_instances() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-state.json");
+        let daemon = PairingStore::with_path(path.clone());
+        let gui = PairingStore::with_path(path);
+        let denial = |attempt_id: u64, clear_generation: u64| RetainedDenial {
+            attempt_id,
+            pairing_id: "pairing-1".to_string(),
+            event: "agent_roots_denied_scope".to_string(),
+            now: 100,
+            clear_generation,
+        };
+        daemon.retain_denial_if_absent(&denial(41, 0));
+        gui.clear_audit_history(200).expect("clear");
+        daemon.flush_retained_denials(None);
+        let entries = daemon.audit_entries().expect("entries");
+        assert_eq!(entries.len(), 1, "only the clear marker: {entries:?}");
+        assert_eq!(entries[0].event, "audit_history_cleared");
+
+        daemon.retain_denial_if_absent(&denial(42, 1));
+        daemon.flush_retained_denials(None);
+        let entries = daemon.audit_entries().expect("entries after replay");
+        assert_eq!(entries.len(), 2, "post-clear denial replays: {entries:?}");
+        assert_eq!(entries[1].event, "agent_roots_denied_scope");
     }
 }

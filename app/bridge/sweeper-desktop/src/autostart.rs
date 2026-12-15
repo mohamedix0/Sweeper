@@ -1,16 +1,25 @@
 //! Per-user daemon autostart registration (#201): a single Task
-//! Scheduler task (`SweeperDaemon`), ONLOGON trigger, LIMITED run level —
-//! never administrator, never HKLM. Registration and removal are
-//! identity-validated before anything is written: an existing task whose
-//! executable is not exactly our daemon binary is foreign and is refused
-//! (never overwritten, never deleted). All scheduler interaction goes
-//! through the injectable [`TaskRunner`] seam; tests use a fake runner
-//! and never touch the real scheduler.
+//! Scheduler task per user, ONLOGON trigger, LIMITED run level —
+//! never administrator, never HKLM. Task names are derived from the
+//! current user's SID (`SweeperDaemon-<SID>`): scheduled-task names are
+//! machine-wide objects, so a shared name would make a second user's
+//! install collide with (and be refused as foreign to) the first.
+//! Registration and removal are identity-validated before anything is
+//! written: an existing task whose executable is not exactly our daemon
+//! binary is foreign and is refused (never overwritten, never deleted).
+//! All scheduler interaction goes through the injectable [`TaskRunner`]
+//! seam; tests use a fake runner and never touch the real scheduler.
 
 use std::path::{Path, PathBuf};
 
-/// The one task name this product owns in the per-user task folder.
-pub const TASK_NAME: &str = "SweeperDaemon";
+/// Prefix of every per-user task name this product owns; the full name
+/// appends the registering user's SID (`SweeperDaemon-<SID>`).
+pub const TASK_NAME_PREFIX: &str = "SweeperDaemon-";
+
+/// `ExecutionTimeLimit` written into the task definition: `PT0S` means
+/// unlimited, so the scheduler never stops the long-running daemon at
+/// the schema-default 72 hours mid-session.
+const EXECUTION_TIME_LIMIT: &str = "PT0S";
 
 /// The daemon binary file name a valid plan must point at.
 const DAEMON_EXE_NAME: &str = "sweeper-daemon.exe";
@@ -18,8 +27,10 @@ const DAEMON_EXE_NAME: &str = "sweeper-daemon.exe";
 /// What gets registered: this task, this executable, nothing else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutostartPlan {
-    /// Scheduler task name (`SweeperDaemon`).
+    /// Scheduler task name (`SweeperDaemon-<SID>` of the current user).
     pub task_name: String,
+    /// Current user's SID string (`S-1-5-...`); the task's principal.
+    pub user_sid: String,
     /// Absolute path of `sweeper-daemon.exe`.
     pub daemon_exe: PathBuf,
 }
@@ -55,6 +66,9 @@ pub enum AutostartError {
 pub struct TaskCommandOutput {
     /// Whether the scheduler exited successfully.
     pub success: bool,
+    /// Process exit code when the OS reported one (locale-independent
+    /// missing-task signal; see `query_task`).
+    pub exit_code: Option<i32>,
     /// Standard output (task XML for queries).
     pub stdout: String,
     /// Standard error (fixed not-found detection only).
@@ -80,9 +94,110 @@ impl TaskRunner for SchtasksRunner {
             .map_err(|_| AutostartError::RunnerUnavailable)?;
         Ok(TaskCommandOutput {
             success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+            exit_code: output.status.code(),
+            stdout: decode_scheduler_output(&output.stdout),
+            stderr: decode_scheduler_output(&output.stderr),
         })
+    }
+}
+
+/// Decode `schtasks.exe` output bytes. The scheduler writes task XML as
+/// UTF-16 (with or without a BOM depending on redirection), while on a
+/// host whose console code page is not UTF-8 plain-text output arrives
+/// in that legacy code page mapped through CP1252-compatible bytes —
+/// never valid UTF-8 for non-ASCII paths. Lossy UTF-8 decoding would
+/// replace those bytes and make our own task look foreign, so decode
+/// UTF-16 when shaped like it, strict UTF-8 when valid, and otherwise
+/// fall back to the CP1252 byte-for-byte mapping (A0–FF agree with
+/// Latin-1; the 80–9F table covers the printable CP1252 slots).
+fn decode_scheduler_output(bytes: &[u8]) -> String {
+    if let Some(text) = decode_utf16_bom(bytes) {
+        return text;
+    }
+    if is_likely_utf16le(bytes) {
+        return decode_utf16_units(bytes, true);
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => bytes.iter().map(|&b| decode_cp1252_byte(b)).collect(),
+    }
+}
+
+fn decode_utf16_bom(bytes: &[u8]) -> Option<String> {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        Some(decode_utf16_units(&bytes[2..], true))
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        Some(decode_utf16_units(&bytes[2..], false))
+    } else {
+        None
+    }
+}
+
+fn decode_utf16_units(bytes: &[u8], little_endian: bool) -> String {
+    let units: Vec<u16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|pair| {
+            if little_endian {
+                u16::from_le_bytes(*pair)
+            } else {
+                u16::from_be_bytes(*pair)
+            }
+        })
+        .collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Heuristic for BOM-less UTF-16LE: most leading pairs are an ASCII
+/// byte followed by a zero high byte (XML text is ASCII-heavy).
+fn is_likely_utf16le(bytes: &[u8]) -> bool {
+    let pairs = bytes.len() / 2;
+    if pairs < 8 {
+        return false;
+    }
+    let sampled = pairs.min(64);
+    let ascii_pairs = bytes[..sampled * 2]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .filter(|pair| pair[0] != 0 && pair[1] == 0)
+        .count();
+    ascii_pairs * 10 >= sampled * 8
+}
+
+fn decode_cp1252_byte(byte: u8) -> char {
+    match byte {
+        0x80 => '\u{20AC}',
+        0x82 => '\u{201A}',
+        0x83 => '\u{0192}',
+        0x84 => '\u{201E}',
+        0x85 => '\u{2026}',
+        0x86 => '\u{2020}',
+        0x87 => '\u{2021}',
+        0x88 => '\u{02C6}',
+        0x89 => '\u{2030}',
+        0x8A => '\u{0160}',
+        0x8B => '\u{2039}',
+        0x8C => '\u{0152}',
+        0x8E => '\u{017D}',
+        0x91 => '\u{2018}',
+        0x92 => '\u{2019}',
+        0x93 => '\u{201C}',
+        0x94 => '\u{201D}',
+        0x95 => '\u{2022}',
+        0x96 => '\u{2013}',
+        0x97 => '\u{2014}',
+        0x98 => '\u{02DC}',
+        0x99 => '\u{2122}',
+        0x9A => '\u{0161}',
+        0x9B => '\u{203A}',
+        0x9C => '\u{0153}',
+        0x9E => '\u{017E}',
+        0x9F => '\u{0178}',
+        // C1 controls without a printable CP1252 mapping, and every
+        // other byte (ASCII + A0–FF): the byte value is the code point.
+        other => char::from(other),
     }
 }
 
@@ -92,6 +207,7 @@ struct ExistingTask {
     command: String,
     run_level: String,
     has_logon_trigger: bool,
+    execution_time_limit: String,
 }
 
 /// Whether a registration check found our exact task in place.
@@ -105,37 +221,138 @@ pub enum AutostartStatus {
     Foreign,
 }
 
-/// Build a plan for `exe`, validating it is an absolute, existing
-/// `sweeper-daemon.exe` path containing no quote characters (the
-/// scheduler command line is quoted as one argv token).
-pub fn plan_for_exe(exe: &Path) -> Result<AutostartPlan, AutostartError> {
+/// Whether `exe` is an absolute, existing `sweeper-daemon.exe` path
+/// containing no quote characters (the scheduler command line is quoted
+/// as one argv token).
+fn daemon_exe_path_is_valid(exe: &Path) -> bool {
     let name_ok = exe
         .file_name()
         .and_then(|n| n.to_str())
         .is_some_and(|n| n.eq_ignore_ascii_case(DAEMON_EXE_NAME));
     let path_text = exe.to_string_lossy();
-    let valid = exe.is_absolute()
+    exe.is_absolute()
         && name_ok
         && exe.is_file()
         && !path_text.contains('"')
         && !path_text.contains('\n')
-        && !path_text.contains('\r');
-    if !valid {
+        && !path_text.contains('\r')
+}
+
+/// Build a plan for `exe` under an explicit user SID (tests inject a
+/// fixed SID; production goes through [`plan_for_exe`]). The task name
+/// embeds the SID so two users' installs never collide on the
+/// machine-wide task namespace.
+fn plan_for_exe_and_sid(exe: &Path, user_sid: &str) -> Result<AutostartPlan, AutostartError> {
+    if !daemon_exe_path_is_valid(exe) || !is_valid_user_sid(user_sid) {
         return Err(AutostartError::InvalidExe);
     }
     Ok(AutostartPlan {
-        task_name: TASK_NAME.to_string(),
+        task_name: format!("{TASK_NAME_PREFIX}{user_sid}"),
+        user_sid: user_sid.to_string(),
         daemon_exe: exe.to_path_buf(),
     })
 }
 
-/// Extract one XML element's text (`<Command>…</Command>`), trimmed.
+/// Build a plan for `exe` for the current user, validating it is an
+/// absolute, existing `sweeper-daemon.exe` path. Fails closed when the
+/// current user's SID cannot be determined: falling back to a shared
+/// task name would reintroduce the cross-user collision.
+pub fn plan_for_exe(exe: &Path) -> Result<AutostartPlan, AutostartError> {
+    let user_sid = current_user_sid().ok_or(AutostartError::InvalidExe)?;
+    plan_for_exe_and_sid(exe, &user_sid)
+}
+
+/// SID string shape (`S-1-5-21-…-1001`): revision/authority/sub-authorities
+/// are decimal components; anything else is not a SID we may embed.
+fn is_valid_user_sid(sid: &str) -> bool {
+    let mut parts = sid.split('-');
+    parts.next() == Some("S")
+        && (8..=68).contains(&sid.len())
+        && parts.all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+        && sid.split('-').count() >= 4
+}
+
+/// Extract the first SID-shaped token from `whoami /user` output. The
+/// labels around it are localized; the SID value itself is ASCII digits
+/// and dashes on every locale.
+fn parse_sid_from_whoami_output(text: &str) -> Option<String> {
+    text.split(|c: char| c.is_whitespace() || c == ',' || c == '"' || c == ';')
+        .map(str::trim)
+        .find(|token| is_valid_user_sid(token))
+        .map(str::to_string)
+}
+
+/// The current user's SID via `whoami.exe` (no unsafe token APIs in this
+/// crate). `None` on any failure; callers fail closed.
+fn current_user_sid() -> Option<String> {
+    let output = std::process::Command::new("whoami.exe")
+        .args(["/user", "/fo", "csv", "/nh"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_sid_from_whoami_output(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// Extract one XML element's text (`<Command>…</Command>`), trimmed
+/// and entity-decoded: the scheduler escapes characters such as `&`
+/// in paths, and an install directory may legitimately contain one.
 fn xml_element_text(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = xml.find(&open)? + open.len();
     let end = xml[start..].find(&close)? + start;
-    Some(xml[start..end].trim().to_string())
+    Some(decode_xml_text(&xml[start..end]))
+}
+
+/// Decode the text content of one XML element: CDATA sections pass
+/// through verbatim; otherwise predefined entities and numeric
+/// character references are resolved in a single left-to-right pass
+/// (so `&amp;lt;` decodes to the literal `&lt;`, never `<`).
+fn decode_xml_text(raw: &str) -> String {
+    let text = raw.trim();
+    if let Some(inner) = text
+        .strip_prefix("<![CDATA[")
+        .and_then(|rest| rest.strip_suffix("]]>"))
+    {
+        return inner.to_string();
+    }
+    let mut decoded = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(amp) = rest.find('&') {
+        decoded.push_str(&rest[..amp]);
+        let Some(semi) = rest[amp..].find(';') else {
+            decoded.push_str(&rest[amp..]);
+            break;
+        };
+        let entity = &rest[amp + 1..amp + semi];
+        match decode_xml_entity(entity) {
+            Some(ch) => decoded.push(ch),
+            None => decoded.push_str(&rest[amp..=amp + semi]),
+        }
+        rest = &rest[amp + semi + 1..];
+    }
+    decoded.push_str(rest);
+    decoded
+}
+
+fn decode_xml_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        _ => {
+            let code = entity
+                .strip_prefix("#x")
+                .or_else(|| entity.strip_prefix("#X"))
+                .and_then(|hex| u32::from_str_radix(hex, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|dec| dec.parse().ok()));
+            code.and_then(char::from_u32)
+        }
+    }
 }
 
 /// Parse just the fields identity validation needs from `/XML` output.
@@ -146,11 +363,22 @@ fn parse_task_xml(xml: &str) -> Option<ExistingTask> {
         command: xml_element_text(xml, "Command")?,
         run_level: xml_element_text(xml, "RunLevel").unwrap_or_default(),
         has_logon_trigger: xml.contains("<LogonTrigger"),
+        execution_time_limit: xml_element_text(xml, "ExecutionTimeLimit").unwrap_or_default(),
     })
 }
 
 /// Query the named task: `Some` when it exists and parses, `None` when
 /// the scheduler reports it missing. Other failures fail closed.
+///
+/// Missing-task detection must not depend on the English message text:
+/// localized Windows prints the same failure in the display language.
+/// `schtasks` exits 1 for a missing task on every locale, so exit code
+/// 1 counts as missing unless the output carries an access-denied
+/// marker (the one common exit-1 failure that must stay a query
+/// failure here; a genuinely missing task is then also caught by the
+/// English "cannot find" text). A misclassified denial surfaces at the
+/// following create/delete as its own failure rather than silently
+/// succeeding against a task we could not inspect.
 fn query_task(
     runner: &dyn TaskRunner,
     plan: &AutostartPlan,
@@ -165,21 +393,54 @@ fn query_task(
             .map(Some)
             .ok_or(AutostartError::QueryFailed);
     }
-    let missing = format!("{}{}", output.stdout, output.stderr)
-        .to_ascii_lowercase()
-        .contains("cannot find");
-    if missing {
+    if is_missing_task_output(&output) {
         Ok(None)
     } else {
         Err(AutostartError::QueryFailed)
     }
 }
 
+/// Locale-independent missing-task signal for a failed `/Query`.
+fn is_missing_task_output(output: &TaskCommandOutput) -> bool {
+    let text = format!("{}{}", output.stdout, output.stderr).to_ascii_lowercase();
+    if text.contains("cannot find") {
+        return true;
+    }
+    if output.exit_code != Some(1) {
+        return false;
+    }
+    !(text.contains("access is denied") || text.contains("access denied"))
+}
+
 /// Whether an existing task's executable is exactly the plan's daemon
 /// binary (case- and separator-insensitive). This is the identity check
 /// that scopes every write to registrations that are ours.
+///
+/// One deliberate relaxation: when the scheduler's console code page
+/// cannot represent a non-ASCII install-path character, the child
+/// process itself replaces that character with `?` before we ever see
+/// the bytes, so no decoding can restore it. An observed `?` (or the
+/// lossy-decoder replacement) therefore matches exactly one expected
+/// character, but only where the expected character is non-ASCII —
+/// every ASCII character, including the full `sweeper-daemon.exe`
+/// basename, must still match exactly, and lengths must be equal.
 fn task_command_is_ours(existing: &ExistingTask, plan: &AutostartPlan) -> bool {
-    normalize_path(&existing.command) == normalize_path(&plan.daemon_exe.to_string_lossy())
+    let observed = normalize_path(&existing.command);
+    let expected = normalize_path(&plan.daemon_exe.to_string_lossy());
+    if observed == expected {
+        return true;
+    }
+    let observed: Vec<char> = observed.chars().collect();
+    let expected: Vec<char> = expected.chars().collect();
+    observed.len() == expected.len()
+        && observed
+            .iter()
+            .zip(expected.iter())
+            .all(|(got, want)| got == want || (is_lossy_placeholder(*got) && !want.is_ascii()))
+}
+
+fn is_lossy_placeholder(ch: char) -> bool {
+    ch == '?' || ch == '\u{FFFD}'
 }
 
 fn normalize_path(raw: &str) -> String {
@@ -195,10 +456,97 @@ fn is_ours(existing: &ExistingTask, plan: &AutostartPlan) -> bool {
     task_command_is_ours(existing, plan)
 }
 
-/// Register the plan's task: ONLOGON trigger, LIMITED run level, our
-/// daemon executable as the single quoted command. Idempotent when the
-/// task is already ours (re-created identically); refused when a task
-/// with our name points at a different executable.
+/// Escape text for XML element content.
+fn xml_escape_text(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// The task definition registered for a plan: ONLOGON trigger,
+/// LeastPrivilege principal for the plan's user, our daemon executable
+/// as the single command, and `ExecutionTimeLimit PT0S` (unlimited) —
+/// `schtasks /Create` flags cannot express an execution limit, and the
+/// schema-default 72-hour limit would stop the daemon mid-session.
+fn task_xml_definition(plan: &AutostartPlan) -> String {
+    let command = xml_escape_text(&plan.daemon_exe.display().to_string());
+    let uri = xml_escape_text(&format!("\\{}", plan.task_name));
+    let user_sid = xml_escape_text(&plan.user_sid);
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\
+         <Task xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\
+         <RegistrationInfo><Author>Sweeper</Author><URI>{uri}</URI></RegistrationInfo>\
+         <Principals><Principal id=\"Author\">\
+         <UserId>{user_sid}</UserId><LogonType>InteractiveToken</LogonType>\
+         <RunLevel>LeastPrivilege</RunLevel></Principal></Principals>\
+         <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\
+         <Enabled>true</Enabled><ExecutionTimeLimit>{EXECUTION_TIME_LIMIT}</ExecutionTimeLimit>\
+         </Settings>\
+         <Triggers><LogonTrigger><Enabled>true</Enabled></LogonTrigger></Triggers>\
+         <Actions Context=\"Author\"><Exec><Command>{command}</Command></Exec></Actions>\
+         </Task>"
+    )
+}
+
+/// Write the task definition to a uniquely named UTF-16LE (BOM) temp
+/// file — the encoding Task Scheduler exports and imports — for
+/// `schtasks /Create /XML`. The name is minted in the audited
+/// retirement shape (`<32 lowercase hex>.ndjson`) so the caller can
+/// remove the scratch file through the winfs maintenance primitive
+/// (`sweeper_core::journal::retire_job_items_file`) instead of any
+/// direct deletion in this crate.
+fn write_task_xml_temp_file(plan: &AutostartPlan) -> Option<PathBuf> {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let unique = (u128::from(std::process::id()) << 64) | nanos;
+    let path = std::env::temp_dir().join(format!("{unique:032x}.ndjson"));
+    let mut bytes: Vec<u8> = vec![0xFF, 0xFE];
+    for unit in task_xml_definition(plan).encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    std::fs::write(&path, bytes).ok()?;
+    Some(path)
+}
+
+/// Best-effort removal of the registration scratch file through the
+/// audited winfs retirement primitive (handle-validated, scoped to
+/// the minted name shape). A refusal (e.g. an unusual temp-dir shape)
+/// leaves the scratch file for the OS temp cleaner; registration
+/// validity never depends on it.
+fn retire_task_xml_temp_file(path: &Path) {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let _ = sweeper_core::journal::retire_job_items_file(dir, name);
+}
+
+/// Read back a just-created task and require the exact registration
+/// (ours, LeastPrivilege, ONLOGON, unlimited execution time).
+fn verify_registered_task(
+    runner: &dyn TaskRunner,
+    plan: &AutostartPlan,
+) -> Result<(), AutostartError> {
+    match query_task(runner, plan) {
+        Ok(Some(existing))
+            if is_ours(&existing, plan)
+                && existing.run_level.eq_ignore_ascii_case("LeastPrivilege")
+                && existing.has_logon_trigger
+                && existing
+                    .execution_time_limit
+                    .eq_ignore_ascii_case(EXECUTION_TIME_LIMIT) =>
+        {
+            Ok(())
+        }
+        _ => Err(AutostartError::RegisterFailed),
+    }
+}
+
+/// Register the plan's task from its XML definition (see
+/// [`task_xml_definition`]), then read it back and verify. Idempotent
+/// when the task is already ours (re-created identically); refused
+/// when a task with our name points at a different executable.
 pub fn register_autostart(
     runner: &dyn TaskRunner,
     plan: &AutostartPlan,
@@ -208,28 +556,24 @@ pub fn register_autostart(
             return Err(AutostartError::ForeignTask);
         }
     }
-    let quoted = format!("\"{}\"", plan.daemon_exe.display());
+    let xml_path = write_task_xml_temp_file(plan).ok_or(AutostartError::RegisterFailed)?;
     let args: Vec<String> = [
         "/Create",
         "/TN",
         &plan.task_name,
-        "/TR",
-        &quoted,
-        "/SC",
-        "ONLOGON",
-        "/RL",
-        "LIMITED",
+        "/XML",
+        &xml_path.display().to_string(),
         "/F",
     ]
     .iter()
     .map(|s| s.to_string())
     .collect();
-    let output = runner.run(&args)?;
-    if output.success {
-        Ok(())
-    } else {
-        Err(AutostartError::RegisterFailed)
+    let created = runner.run(&args);
+    retire_task_xml_temp_file(&xml_path);
+    if !created?.success {
+        return Err(AutostartError::RegisterFailed);
     }
+    verify_registered_task(runner, plan)
 }
 
 /// Remove the plan's task, but only when it is provably ours. A missing
@@ -267,9 +611,15 @@ pub fn autostart_status(
     let Some(existing) = query_task(runner, plan)? else {
         return Ok(AutostartStatus::NotRegistered);
     };
+    // The XML schema spells the LIMITED run level `LeastPrivilege`;
+    // `Limited` is only the `schtasks /RL` command-line value and never
+    // appears in `/XML` output.
     let exact = is_ours(&existing, plan)
-        && existing.run_level.eq_ignore_ascii_case("Limited")
-        && existing.has_logon_trigger;
+        && existing.run_level.eq_ignore_ascii_case("LeastPrivilege")
+        && existing.has_logon_trigger
+        && existing
+            .execution_time_limit
+            .eq_ignore_ascii_case(EXECUTION_TIME_LIMIT);
     Ok(if exact {
         AutostartStatus::Registered
     } else {
@@ -283,20 +633,36 @@ mod tests {
 
     use super::*;
 
+    /// Fixed test SID: task identity is asserted against this value,
+    /// never the test machine's real SID.
+    const TEST_SID: &str = "S-1-5-21-1111111111-2222222222-3333333333-1001";
+
     /// Fake scheduler: serves a canned `/XML` query answer and records
     /// every argv so tests can prove refused operations never reach the
-    /// create/delete verbs.
+    /// create/delete verbs. After a successful create, queries serve
+    /// `post_create_xml` when set (the registration read-back).
     #[derive(Debug, Default)]
     struct FakeRunner {
         query_xml: Option<String>,
+        post_create_xml: Option<String>,
+        missing_stderr: Option<String>,
         create_ok: bool,
         delete_ok: bool,
         calls: RefCell<Vec<Vec<String>>>,
+        created: std::cell::Cell<bool>,
     }
 
     impl FakeRunner {
         fn query_missing() -> Self {
             Self::default()
+        }
+        fn query_missing_localized() -> Self {
+            Self {
+                missing_stderr: Some(
+                    "FEHLER: Das System kann die angegebene Datei nicht finden.".to_string(),
+                ),
+                ..Self::default()
+            }
         }
         fn with_xml(xml: &str) -> Self {
             Self {
@@ -313,33 +679,50 @@ mod tests {
                 .filter_map(|args| args.first().cloned())
                 .collect()
         }
+        fn query_output(&self) -> TaskCommandOutput {
+            let xml = if self.created.get() {
+                self.post_create_xml.as_ref().or(self.query_xml.as_ref())
+            } else {
+                self.query_xml.as_ref()
+            };
+            match xml {
+                Some(xml) => TaskCommandOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: xml.clone(),
+                    stderr: String::new(),
+                },
+                None => TaskCommandOutput {
+                    success: false,
+                    exit_code: Some(1),
+                    stdout: String::new(),
+                    stderr: self.missing_stderr.clone().unwrap_or_else(|| {
+                        "ERROR: The system cannot find the file specified.".to_string()
+                    }),
+                },
+            }
+        }
     }
 
     impl TaskRunner for FakeRunner {
         fn run(&self, args: &[String]) -> Result<TaskCommandOutput, AutostartError> {
             self.calls.borrow_mut().push(args.to_vec());
             if args.iter().any(|a| a == "/Query") {
-                return Ok(match &self.query_xml {
-                    Some(xml) => TaskCommandOutput {
-                        success: true,
-                        stdout: xml.clone(),
-                        stderr: String::new(),
-                    },
-                    None => TaskCommandOutput {
-                        success: false,
-                        stdout: String::new(),
-                        stderr: "ERROR: The system cannot find the file specified.".into(),
-                    },
-                });
+                return Ok(self.query_output());
             }
             if args.iter().any(|a| a == "/Create") {
+                if self.create_ok {
+                    self.created.set(true);
+                }
                 return Ok(TaskCommandOutput {
                     success: self.create_ok,
+                    exit_code: Some(i32::from(!self.create_ok)),
                     ..TaskCommandOutput::default()
                 });
             }
             Ok(TaskCommandOutput {
                 success: self.delete_ok,
+                exit_code: Some(i32::from(!self.delete_ok)),
                 ..TaskCommandOutput::default()
             })
         }
@@ -352,6 +735,19 @@ mod tests {
         (dir, exe)
     }
 
+    fn temp_daemon_exe_in(subdir: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let sub = dir.path().join(subdir);
+        std::fs::create_dir_all(&sub).expect("create subdir");
+        let exe = sub.join("sweeper-daemon.exe");
+        std::fs::write(&exe, b"fixture").expect("write fixture exe");
+        (dir, exe)
+    }
+
+    fn test_plan(exe: &Path) -> AutostartPlan {
+        plan_for_exe_and_sid(exe, TEST_SID).expect("test plan")
+    }
+
     fn xml_for(command: &str, run_level: &str, logon: bool) -> String {
         let trigger = if logon {
             "<LogonTrigger><Enabled>true</Enabled></LogonTrigger>"
@@ -359,7 +755,7 @@ mod tests {
             "<TimeTrigger><StartBoundary>2026-01-01T00:00:00</StartBoundary></TimeTrigger>"
         };
         format!(
-            "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task><Principals><Principal><RunLevel>{run_level}</RunLevel></Principal></Principals><Triggers>{trigger}</Triggers><Actions><Exec><Command>{command}</Command></Exec></Actions></Task>"
+            "<?xml version=\"1.0\" encoding=\"UTF-16\"?><Task><Principals><Principal><RunLevel>{run_level}</RunLevel></Principal></Principals><Settings><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings><Triggers>{trigger}</Triggers><Actions><Exec><Command>{command}</Command></Exec></Actions></Task>"
         )
     }
 
@@ -378,35 +774,78 @@ mod tests {
         assert_eq!(plan_for_exe(&missing), Err(AutostartError::InvalidExe));
         let quoted = exe.with_file_name("sweeper\"daemon.exe");
         assert_eq!(plan_for_exe(&quoted), Err(AutostartError::InvalidExe));
+        assert_eq!(
+            plan_for_exe_and_sid(&exe, "not-a-sid"),
+            Err(AutostartError::InvalidExe)
+        );
+    }
+
+    #[test]
+    fn plan_task_name_embeds_the_user_sid() {
+        let (_dir, exe) = temp_daemon_exe();
+        let plan = test_plan(&exe);
+        assert_eq!(plan.task_name, format!("{TASK_NAME_PREFIX}{TEST_SID}"));
+        assert_eq!(plan.user_sid, TEST_SID);
     }
 
     #[test]
     fn register_creates_onlogon_limited_task_when_missing() {
         let (_dir, exe) = temp_daemon_exe();
-        let plan = plan_for_exe(&exe).expect("plan");
+        let plan = test_plan(&exe);
+        let own_xml = xml_for(&exe.display().to_string(), "LeastPrivilege", true);
         let runner = FakeRunner {
             create_ok: true,
+            post_create_xml: Some(own_xml),
             ..FakeRunner::query_missing()
         };
         register_autostart(&runner, &plan).expect("register");
         let calls = runner.calls.borrow();
-        assert_eq!(calls.len(), 2, "query then create: {calls:?}");
+        assert_eq!(calls.len(), 3, "query, create, read-back: {calls:?}");
         let create = &calls[1];
-        assert!(create.iter().any(|a| a == "/Create"));
-        assert!(create.iter().any(|a| a == TASK_NAME), "{create:?}");
-        assert!(create.iter().any(|a| a == "/SC"));
-        assert!(create.iter().any(|a| a == "ONLOGON"), "{create:?}");
-        assert!(create.iter().any(|a| a == "/RL"));
-        assert!(create.iter().any(|a| a == "LIMITED"), "{create:?}");
-        let quoted = format!("\"{}\"", exe.display());
-        assert!(create.iter().any(|a| a == &quoted), "{create:?}");
+        assert!(create.iter().any(|a| a == "/Create"), "{create:?}");
+        assert!(create.iter().any(|a| a == &plan.task_name), "{create:?}");
+        assert!(create.iter().any(|a| a == "/XML"), "{create:?}");
+        assert!(create.iter().any(|a| a == "/F"), "{create:?}");
+        // The XML definition handed to the scheduler carries the
+        // unlimited execution time and least-privilege principal.
+        let xml_arg = create
+            .iter()
+            .find(|a| a.ends_with(".ndjson"))
+            .expect("xml temp path argument");
+        assert!(!Path::new(xml_arg).exists(), "temp XML file removed");
+    }
+
+    #[test]
+    fn task_xml_definition_sets_unlimited_least_privilege_for_our_user() {
+        let (_dir, exe) = temp_daemon_exe();
+        let plan = test_plan(&exe);
+        let xml = task_xml_definition(&plan);
+        assert!(
+            xml.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<RunLevel>LeastPrivilege</RunLevel>"), "{xml}");
+        assert!(
+            xml.contains(&format!("<UserId>{TEST_SID}</UserId>")),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(&format!("<URI>\\{}</URI>", plan.task_name)),
+            "{xml}"
+        );
+        assert!(xml.contains("<LogonTrigger>"), "{xml}");
+        let escaped = xml_escape_text(&exe.display().to_string());
+        assert!(
+            xml.contains(&format!("<Command>{escaped}</Command>")),
+            "{xml}"
+        );
     }
 
     #[test]
     fn register_refuses_foreign_task_without_creating() {
         let (_dir, exe) = temp_daemon_exe();
-        let plan = plan_for_exe(&exe).expect("plan");
-        let runner = FakeRunner::with_xml(&xml_for("C:\\Other\\thing.exe", "Limited", true));
+        let plan = test_plan(&exe);
+        let runner = FakeRunner::with_xml(&xml_for("C:\\Other\\thing.exe", "LeastPrivilege", true));
         assert_eq!(
             register_autostart(&runner, &plan),
             Err(AutostartError::ForeignTask)
@@ -417,28 +856,36 @@ mod tests {
     #[test]
     fn register_replaces_own_drifted_task() {
         let (_dir, exe) = temp_daemon_exe();
-        let plan = plan_for_exe(&exe).expect("plan");
-        let xml = xml_for(&exe.display().to_string(), "HighestAvailable", true);
-        let runner = FakeRunner::with_xml(&xml);
+        let plan = test_plan(&exe);
+        let drifted = xml_for(&exe.display().to_string(), "HighestAvailable", true);
+        let own = xml_for(&exe.display().to_string(), "LeastPrivilege", true);
+        let mut runner = FakeRunner::with_xml(&drifted);
+        runner.post_create_xml = Some(own);
         register_autostart(&runner, &plan).expect("own drifted task may be normalized");
         assert_eq!(
             runner.verbs(),
-            vec!["/Query".to_string(), "/Create".to_string()]
+            vec![
+                "/Query".to_string(),
+                "/Create".to_string(),
+                "/Query".to_string()
+            ]
         );
     }
 
     #[test]
     fn unregister_removes_only_our_task() {
         let (_dir, exe) = temp_daemon_exe();
-        let plan = plan_for_exe(&exe).expect("plan");
-        let own = FakeRunner::with_xml(&xml_for(&exe.display().to_string(), "Limited", true));
+        let plan = test_plan(&exe);
+        let own =
+            FakeRunner::with_xml(&xml_for(&exe.display().to_string(), "LeastPrivilege", true));
         assert_eq!(unregister_autostart(&own, &plan), Ok(true));
         assert_eq!(
             own.verbs(),
             vec!["/Query".to_string(), "/Delete".to_string()]
         );
 
-        let foreign = FakeRunner::with_xml(&xml_for("C:\\Other\\thing.exe", "Limited", true));
+        let foreign =
+            FakeRunner::with_xml(&xml_for("C:\\Other\\thing.exe", "LeastPrivilege", true));
         assert_eq!(
             unregister_autostart(&foreign, &plan),
             Err(AutostartError::ForeignTask)
@@ -457,8 +904,9 @@ mod tests {
     #[test]
     fn status_distinguishes_registered_missing_and_foreign() {
         let (_dir, exe) = temp_daemon_exe();
-        let plan = plan_for_exe(&exe).expect("plan");
-        let own = FakeRunner::with_xml(&xml_for(&exe.display().to_string(), "Limited", true));
+        let plan = test_plan(&exe);
+        let own =
+            FakeRunner::with_xml(&xml_for(&exe.display().to_string(), "LeastPrivilege", true));
         assert_eq!(
             autostart_status(&own, &plan),
             Ok(AutostartStatus::Registered)
@@ -468,20 +916,109 @@ mod tests {
             autostart_status(&missing, &plan),
             Ok(AutostartStatus::NotRegistered)
         );
-        let drifted = FakeRunner::with_xml(&xml_for(&exe.display().to_string(), "Limited", false));
+        let drifted = FakeRunner::with_xml(&xml_for(
+            &exe.display().to_string(),
+            "LeastPrivilege",
+            false,
+        ));
         assert_eq!(
             autostart_status(&drifted, &plan),
+            Ok(AutostartStatus::Foreign)
+        );
+        // A 72-hour (default) execution limit is drift, not registered.
+        let xml =
+            xml_for(&exe.display().to_string(), "LeastPrivilege", true).replace("PT0S", "PT72H");
+        let limited = FakeRunner::with_xml(&xml);
+        assert_eq!(
+            autostart_status(&limited, &plan),
             Ok(AutostartStatus::Foreign)
         );
     }
 
     #[test]
+    fn localized_missing_task_is_not_registered_not_query_failed() {
+        let (_dir, exe) = temp_daemon_exe();
+        let plan = test_plan(&exe);
+        let runner = FakeRunner::query_missing_localized();
+        assert_eq!(
+            autostart_status(&runner, &plan),
+            Ok(AutostartStatus::NotRegistered)
+        );
+        assert_eq!(unregister_autostart(&runner, &plan), Ok(false));
+    }
+
+    #[test]
     fn parse_task_xml_extracts_command_level_and_trigger() {
-        let xml = xml_for("C:\\Sweeper\\sweeper-daemon.exe", "Limited", true);
+        let xml = xml_for("C:\\Sweeper\\sweeper-daemon.exe", "LeastPrivilege", true);
         let parsed = parse_task_xml(&xml).expect("parse");
         assert_eq!(parsed.command, "C:\\Sweeper\\sweeper-daemon.exe");
-        assert_eq!(parsed.run_level, "Limited");
+        assert_eq!(parsed.run_level, "LeastPrivilege");
+        assert_eq!(parsed.execution_time_limit, "PT0S");
         assert!(parsed.has_logon_trigger);
         assert_eq!(parse_task_xml("not xml at all"), None);
+    }
+
+    #[test]
+    fn parse_task_xml_decodes_escaped_ampersand_in_command() {
+        let (_dir, exe) = temp_daemon_exe_in("A&B");
+        let plan = test_plan(&exe);
+        let escaped = exe.display().to_string().replace('&', "&amp;");
+        let runner = FakeRunner::with_xml(&xml_for(&escaped, "LeastPrivilege", true));
+        assert_eq!(
+            autostart_status(&runner, &plan),
+            Ok(AutostartStatus::Registered)
+        );
+        let parsed = parse_task_xml(&xml_for(&escaped, "LeastPrivilege", true)).expect("parse");
+        assert_eq!(parsed.command, exe.display().to_string());
+    }
+
+    #[test]
+    fn status_recognizes_own_task_when_codepage_replaced_non_ascii_with_question_mark() {
+        let (_dir, exe) = temp_daemon_exe_in("caf\u{00E9}");
+        let plan = test_plan(&exe);
+        let mangled = exe.display().to_string().replace('\u{00E9}', "?");
+        let runner = FakeRunner::with_xml(&xml_for(&mangled, "LeastPrivilege", true));
+        assert_eq!(
+            autostart_status(&runner, &plan),
+            Ok(AutostartStatus::Registered)
+        );
+        // A foreign path differing at an ASCII position is still foreign.
+        let foreign_mangled = mangled.replace("sweeper-daemon", "sweeper-daemo?");
+        let foreign = FakeRunner::with_xml(&xml_for(&foreign_mangled, "LeastPrivilege", true));
+        assert_eq!(
+            autostart_status(&foreign, &plan),
+            Ok(AutostartStatus::Foreign)
+        );
+    }
+
+    #[test]
+    fn decode_scheduler_output_handles_utf16_and_legacy_codepage_bytes() {
+        // UTF-16LE with BOM (scheduler XML redirection shape), é survives.
+        let xml = "<Command>C:\\Users\\Alice\\caf\u{00E9}\\sweeper-daemon.exe</Command>";
+        let mut utf16: Vec<u8> = vec![0xFF, 0xFE];
+        for unit in xml.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        assert_eq!(decode_scheduler_output(&utf16), xml);
+        // BOM-less UTF-16LE.
+        let bare: Vec<u8> = xml.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(decode_scheduler_output(&bare), xml);
+        // CP1252 single-byte é (0xE9) is not valid UTF-8.
+        assert_eq!(
+            decode_scheduler_output(b"C:\\Users\\Alice\\caf\xE9\\x"),
+            "C:\\Users\\Alice\\caf\u{00E9}\\x"
+        );
+        // Plain ASCII/UTF-8 passes through.
+        assert_eq!(decode_scheduler_output(b"ERROR: nope"), "ERROR: nope");
+    }
+
+    #[test]
+    fn whoami_sid_parsing_finds_sid_whatever_the_labels() {
+        let csv = format!("\"DOM\\user\",\"{TEST_SID}\"\r\n");
+        assert_eq!(
+            parse_sid_from_whoami_output(&csv).as_deref(),
+            Some(TEST_SID)
+        );
+        assert_eq!(parse_sid_from_whoami_output("no sid here"), None);
     }
 }

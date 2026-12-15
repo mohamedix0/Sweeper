@@ -167,15 +167,31 @@ function Invoke-SignExe {
     Invoke-Checked -FilePath $Config.SignTool -Arguments @("verify", "/pa", $ExePath) -ErrorMessage "signtool verify failed for $ExePath"
 }
 
+# Path of an artifact relative to the output directory, with forward
+# slashes (the daemon ships in a versioned subdirectory; SHA256SUMS
+# entries name paths, not bare file names).
+function Get-RelativeArtifactPath {
+    param([string]$Directory, [string]$FullName)
+    $root = $Directory.TrimEnd('\', '/')
+    return $FullName.Substring($root.Length + 1).Replace('\', '/')
+}
+
+function Get-ExeArtifacts {
+    param([string]$Directory)
+    $files = @(Get-ChildItem -LiteralPath $Directory -File -Recurse -Filter *.exe)
+    return @($files | Sort-Object { Get-RelativeArtifactPath -Directory $Directory -FullName $_.FullName })
+}
+
 function Write-Sha256Sums {
     param([string]$Directory)
-    $exeFiles = @(Get-ChildItem -LiteralPath $Directory -File -Filter *.exe | Sort-Object Name)
+    $exeFiles = @(Get-ExeArtifacts -Directory $Directory)
     if ($exeFiles.Count -eq 0) {
         throw "No .exe artifacts found in output directory for checksum generation: $Directory"
     }
     $lines = foreach ($f in $exeFiles) {
         $hash = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        "$hash  $($f.Name)"
+        $relative = Get-RelativeArtifactPath -Directory $Directory -FullName $f.FullName
+        "$hash  $relative"
     }
     $content = ($lines -join "`n") + "`n"
     $shaPath = Join-Path $Directory "SHA256SUMS.txt"
@@ -196,17 +212,18 @@ function Verify-Sha256Sums {
         }
         $expected[$m.Groups[2].Value] = $m.Groups[1].Value
     }
-    $exeFiles = @(Get-ChildItem -LiteralPath $Directory -File -Filter *.exe | Sort-Object Name)
+    $exeFiles = @(Get-ExeArtifacts -Directory $Directory)
     if ($expected.Count -ne $exeFiles.Count) {
         throw "SHA256SUMS.txt entry count ($($expected.Count)) does not match .exe artifact count ($($exeFiles.Count))."
     }
     foreach ($f in $exeFiles) {
-        if (-not $expected.ContainsKey($f.Name)) {
-            throw "SHA256SUMS.txt missing entry for artifact: $($f.Name)"
+        $relative = Get-RelativeArtifactPath -Directory $Directory -FullName $f.FullName
+        if (-not $expected.ContainsKey($relative)) {
+            throw "SHA256SUMS.txt missing entry for artifact: $relative"
         }
         $actual = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($actual -ne $expected[$f.Name]) {
-            throw "Checksum mismatch for $($f.Name): expected $($expected[$f.Name]) actual $actual"
+        if ($actual -ne $expected[$relative]) {
+            throw "Checksum mismatch for ${relative}: expected $($expected[$relative]) actual $actual"
         }
     }
     foreach ($name in $expected.Keys) {
@@ -325,16 +342,26 @@ function Copy-StandaloneArtifacts {
     if (-not $copiedStandalone) { throw "Failed to copy standalone executable to output directory." }
     Write-Host "Standalone artifact: $copiedStandalone"
 
-    # Daemon + stdio-bridge standalone artifacts (#201): the same binaries the
-    # NSIS installer ships as sidecars and registers for per-user autostart.
-    foreach ($sidecar in @(
-        @{ Src = (Join-Path $ReleaseDir "sweeper-daemon.exe"); Name = "$ProductName-$Version-windows-x64-daemon.exe" },
-        @{ Src = (Join-Path $ReleaseDir "sweeper-stdio-bridge.exe"); Name = "$ProductName-$Version-windows-x64-stdio-bridge.exe" }
-    )) {
-        $copiedSidecar = Copy-IfExists -Source $sidecar.Src -DestinationDir $OutputDir -DestinationName $sidecar.Name
-        if (-not $copiedSidecar) { throw "Failed to copy sidecar artifact: $($sidecar.Src)" }
-        Write-Host "Sidecar artifact: $copiedSidecar"
-    }
+    # Daemon standalone artifact (#201): shipped inside a versioned
+    # directory under its canonical name `sweeper-daemon.exe`, because
+    # the daemon's autostart plan validation rejects any other basename
+    # (a renamed copy cannot register its per-user autostart task).
+    $daemonDirName = "$ProductName-$Version-windows-x64-daemon"
+    $daemonDir = Join-Path $OutputDir $daemonDirName
+    New-Item -ItemType Directory -Force -Path $daemonDir | Out-Null
+    $daemonSrc = Join-Path $ReleaseDir "sweeper-daemon.exe"
+    $copiedDaemon = Copy-IfExists -Source $daemonSrc -DestinationDir $daemonDir -DestinationName "sweeper-daemon.exe"
+    if (-not $copiedDaemon) { throw "Failed to copy daemon artifact: $daemonSrc" }
+    Write-Host "Daemon artifact: $copiedDaemon"
+
+    # Stdio-bridge standalone artifact (#201): the binary the NSIS
+    # installer ships as a sidecar. It has no basename requirement, so
+    # it keeps the flat versioned file name.
+    $bridgeSrc = Join-Path $ReleaseDir "sweeper-stdio-bridge.exe"
+    $bridgeName = "$ProductName-$Version-windows-x64-stdio-bridge.exe"
+    $copiedBridge = Copy-IfExists -Source $bridgeSrc -DestinationDir $OutputDir -DestinationName $bridgeName
+    if (-not $copiedBridge) { throw "Failed to copy sidecar artifact: $bridgeSrc" }
+    Write-Host "Sidecar artifact: $copiedBridge"
 }
 
 function Invoke-InstallerArtifactStage {
@@ -366,7 +393,7 @@ function Invoke-ArtifactSigning {
     $signing = Get-SigningConfig
     if ($signing.Enabled) {
         Write-Step "Signing .exe artifacts with signtool and verifying signatures"
-        $exeArtifacts = @(Get-ChildItem -LiteralPath $OutputDir -File -Filter *.exe | Sort-Object Name)
+        $exeArtifacts = @(Get-ExeArtifacts -Directory $OutputDir)
         foreach ($exe in $exeArtifacts) {
             Write-Host "Signing: $($exe.FullName)"
             Invoke-SignExe -ExePath $exe.FullName -Config $signing

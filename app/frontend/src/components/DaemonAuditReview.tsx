@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   formatContractError,
   type AuditReviewEntry,
@@ -20,8 +20,11 @@ function entryDetail(entry: AuditReviewEntry): string {
   return parts.join(' ');
 }
 
-function AuditEntries(props: { entries: AuditReviewEntry[] }) {
-  const { entries } = props;
+function AuditEntries(props: { entries: AuditReviewEntry[]; stale: boolean }) {
+  const { entries, stale } = props;
+  if (stale) {
+    return <p>Audit history unavailable — reload to refresh.</p>;
+  }
   if (entries.length === 0) return <p>No audit history yet.</p>;
   return (
     <ul aria-label="Local audit history entries">
@@ -69,13 +72,25 @@ export function DaemonAuditReview(props: { client: SweeperClient }) {
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
+  // True when the displayed snapshot may no longer match the store
+  // (a clear succeeded or partially succeeded but no reload has
+  // replaced the rows since). Stale rows are never presented as current.
+  const [stale, setStale] = useState(false);
+  const latestReload = useRef(0);
 
   const reload = useCallback(async () => {
     if (typeof client.listAuditHistory !== 'function') return;
+    const requestId = ++latestReload.current;
     try {
-      setEntries(await client.listAuditHistory());
+      const next = await client.listAuditHistory();
+      // A response from a request started before a clear (or before a
+      // newer reload) must not overwrite the newer snapshot.
+      if (requestId !== latestReload.current) return;
+      setEntries(next);
+      setStale(false);
       setError(null);
     } catch (e) {
+      if (requestId !== latestReload.current) return;
       setError(formatContractError(e));
     }
   }, [client]);
@@ -90,12 +105,22 @@ export function DaemonAuditReview(props: { client: SweeperClient }) {
     setError(null);
     try {
       const result = await client.clearAuditHistory();
+      // The clear committed: drop the displayed snapshot now so a
+      // failed follow-up reload can never leave deleted rows on screen
+      // beneath the success notice.
+      setEntries([]);
+      setStale(true);
       setConfirming(false);
       setNotice(
         `Cleared ${result.clearedJobEvents} job and ${result.clearedPairingEvents} pairing audit entries.`,
       );
       await reload();
     } catch (e) {
+      // The backend commits the job-store clear before the pairing
+      // clear, so a clear error may still mean entries are gone:
+      // invalidate the snapshot until a reload succeeds.
+      setEntries([]);
+      setStale(true);
       setError(formatContractError(e));
     } finally {
       setBusy(false);
@@ -136,7 +161,7 @@ export function DaemonAuditReview(props: { client: SweeperClient }) {
         onCancel={() => setConfirming(false)}
         onConfirm={() => void onClear()}
       />
-      <AuditEntries entries={entries} />
+      <AuditEntries entries={entries} stale={stale} />
     </section>
   );
 }

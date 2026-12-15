@@ -1,9 +1,10 @@
 //! GUI local audit review and clear (#201): sanitized outcome/decision
 //! entries from the shared job and pairing stores, plus the explicit
-//! user clear action. Entries are projected through allow-list-shaped
-//! sanitizers at this boundary: a handcrafted or corrupt store record
-//! can never smuggle credentials, tokens, paths, or free-form parameter
-//! text into the DTO. No command accepts a path.
+//! user clear action. Entries are projected through explicit
+//! allow-list sanitizers at this boundary (producer event/outcome
+//! vocabularies, minted-format identity handles): a handcrafted or
+//! corrupt store record can never smuggle credentials, tokens, paths,
+//! or free-form parameter text into the DTO. No command accepts a path.
 
 use sweeper_contract::{AuditClearResultDto, AuditReviewEntryDto, ContractError, U64String};
 
@@ -18,57 +19,187 @@ use super::daemon_pairing::map_error as map_pairing_error;
 /// Newest-first cap on the merged review list.
 const MAX_REVIEW_ENTRIES: usize = 500;
 
-/// Whether `raw` is a fixed lower-snake token (`scan_job_started`,
-/// `skipped`, …): the only shape real event/outcome labels take.
-fn is_lower_token(raw: &str) -> bool {
-    !raw.is_empty()
-        && raw.len() <= 64
-        && raw.as_bytes()[0].is_ascii_lowercase()
+/// Job-store event names the producers actually record (#201 review
+/// hardening): a handcrafted record naming anything else — including a
+/// token-shaped credential that merely looks like a lower-snake label —
+/// collapses to `unknown_event`. Keep in sync with the `record_event` /
+/// `record` call sites in `jobs` (lifecycle, progress, terminal,
+/// decisions, coordination, retention).
+const JOB_EVENTS: &[&str] = &[
+    "scan_job_started",
+    "scan_job_completed",
+    "scan_job_cancelled",
+    "scan_job_failed",
+    "scan_job_cancel_requested",
+    "scan_job_interrupted",
+    "scan_job_coalesced",
+    "decision_submitted",
+    "decision_denied_out_of_scope",
+    "execution_item_outcome",
+    "plan_executed",
+    "execution_lease_denied",
+    "execution_lease_expired",
+    "scope_access_denied",
+    "cross_principal_access_denied",
+    "pending_approved_locally",
+    "pending_rejected_locally",
+    "trust_policy_updated",
+    "principal_scope_updated",
+    "retention_purge",
+    "audit_history_cleared",
+];
+
+/// Pairing-store event names the producers actually record; same
+/// sync obligation toward `pairing` (+ daemon agent-settings denials).
+const PAIRING_EVENTS: &[&str] = &[
+    "pairing_created",
+    "pairing_revoked",
+    "pairing_grants_updated",
+    "pairing_expired",
+    "pairing_redeemed",
+    "agent_root_envelope_updated",
+    "agent_roots_updated",
+    "agent_roots_denied_broadening",
+    "agent_roots_denied_scope",
+    "agent_roots_denied_invalid",
+    "agent_roots_denied_protected",
+    "agent_roots_denied_link_point",
+    "agent_roots_denied_validation_timeout",
+    "trust_policy_write_denied",
+    "agent_schedule_declined",
+    "agent_schedule_updated",
+    "retention_purge",
+    "audit_history_cleared",
+];
+
+/// Bare outcome labels the producers record: decision labels
+/// (`EffectiveDecision::label`, pending resolution), item status labels
+/// (`ItemOutcomeStatus::label`), lease scopes (`LeaseScope::label`),
+/// and the fixed maintenance/denial words.
+const BARE_OUTCOMES: &[&str] = &[
+    "none",
+    "approve",
+    "approve_local",
+    "reject",
+    "defer",
+    "deleted",
+    "skipped",
+    "failed",
+    "denied",
+    "purged",
+    "cleared",
+    "interrupted",
+    "coalesced",
+    "reclaimed",
+    "plan",
+    "repository",
+    "worktree",
+    "item",
+    "unknown",
+];
+
+/// Reason codes after the colon in `skipped:<code>` / `failed:<code>`
+/// execution outcomes: the fixed strings produced by the execution
+/// evaluation (`insert_skipped` reasons, `CLEAN_REASON_RULES`,
+/// validated-item and worktree revalidation codes).
+const OUTCOME_REASONS: &[&str] = &[
+    "rejected",
+    "deferred",
+    "no_approval",
+    "pending_local_confirmation",
+    "protected_path",
+    "unknown_not_allowed",
+    "category_changed",
+    "classification_changed",
+    "worktree_changed",
+    "worktree_locked",
+    "worktree_dirty",
+    "target_root_unavailable",
+    "identity_unavailable",
+    "not_found",
+    "inaccessible",
+    "validation_failed",
+    "not_within_target_root",
+    "clean_failed",
+    "delete_failed",
+    "metadata_cleanup_failed",
+    "locked",
+    "identity_changed",
+    "minimum_age",
+    "escape_detected",
+    "link_point",
+    "target_root",
+    "cloud_placeholder",
+    "skipped",
+];
+
+/// Whether `raw` is a minted handle body: exactly 32 lowercase hex
+/// characters (`random_hex(16)`), the shape real job/pairing ids take.
+/// A 64-hex credential placed in an identity field by a handcrafted
+/// record therefore never passes on shape alone.
+fn is_minted_hex_id(raw: &str) -> bool {
+    raw.len() == 32
         && raw
             .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Event projection: allow-list-shaped names pass; anything else
-/// (free-form text, secrets, symbols) collapses to `unknown_event`.
-fn clean_event(raw: &str) -> String {
-    if is_lower_token(raw) {
+/// Event projection: only explicit producer event names pass
+/// (per-source allow-list); anything else — free-form text, secrets,
+/// token-shaped labels — collapses to `unknown_event`.
+fn clean_event(raw: &str, allowlist: &[&str]) -> String {
+    if allowlist.contains(&raw) {
         raw.to_string()
     } else {
         "unknown_event".to_string()
     }
 }
 
-/// Outcome projection: `label` or `label:<code>` lower tokens pass;
-/// anything else is withheld entirely rather than partially shown.
+/// Outcome projection: bare labels and `status:<reason>` pairs must
+/// both come from the explicit producer vocabularies; anything else
+/// (including a full credential in either half) is withheld entirely
+/// rather than partially shown.
 fn clean_outcome(raw: &str) -> Option<String> {
     match raw.split_once(':') {
-        None if is_lower_token(raw) => Some(raw.to_string()),
-        Some((head, tail)) if is_lower_token(head) && is_lower_token(tail) => Some(raw.to_string()),
+        None if BARE_OUTCOMES.contains(&raw) => Some(raw.to_string()),
+        Some((head, reason))
+            if matches!(head, "deleted" | "skipped" | "failed")
+                && OUTCOME_REASONS.contains(&reason) =>
+        {
+            Some(raw.to_string())
+        }
         _ => None,
     }
 }
 
-/// Identity projection (job/pairing/item handles): short opaque tokens
-/// of `[A-Za-z0-9_-]` pass; anything else is withheld.
-fn clean_id(raw: &str) -> Option<String> {
-    let ok = !raw.is_empty()
-        && raw.len() <= 64
-        && raw.as_bytes()[0].is_ascii_alphanumeric()
-        && raw
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-    ok.then(|| raw.to_string())
+/// Job identity projection: minted 32-hex ids, plus the store-level
+/// maintenance sentinels (`retention`, `audit-history`); anything else
+/// is withheld.
+fn clean_job_id(raw: &str) -> Option<String> {
+    (is_minted_hex_id(raw) || matches!(raw, "retention" | "audit-history")).then(|| raw.to_string())
+}
+
+/// Pairing identity projection: minted 32-hex ids, plus the
+/// `local-user` maintenance sentinel.
+fn clean_pairing_id(raw: &str) -> Option<String> {
+    (is_minted_hex_id(raw) || raw == "local-user").then(|| raw.to_string())
+}
+
+/// Item identity projection: the daemon mints `item-<32 lowercase hex>`
+/// report-item handles; anything else is withheld.
+fn clean_item_id(raw: &str) -> Option<String> {
+    let body = raw.strip_prefix("item-")?;
+    is_minted_hex_id(body).then(|| raw.to_string())
 }
 
 fn job_entry_dto(event: &JobAuditEvent) -> AuditReviewEntryDto {
     AuditReviewEntryDto {
         source: "job".to_string(),
         ts_unix_secs: U64String(event.ts_unix_secs),
-        event: clean_event(&event.event),
-        job_id: clean_id(&event.job_id),
-        pairing_id: clean_id(&event.pairing_id),
-        item_id: event.item_id.as_deref().and_then(clean_id),
+        event: clean_event(&event.event, JOB_EVENTS),
+        job_id: clean_job_id(&event.job_id),
+        pairing_id: clean_pairing_id(&event.pairing_id),
+        item_id: event.item_id.as_deref().and_then(clean_item_id),
         outcome: event.outcome.as_deref().and_then(clean_outcome),
     }
 }
@@ -77,9 +208,9 @@ fn pairing_entry_dto(entry: &PairingAuditEntry) -> AuditReviewEntryDto {
     AuditReviewEntryDto {
         source: "pairing".to_string(),
         ts_unix_secs: U64String(entry.ts_unix_secs),
-        event: clean_event(&entry.event),
+        event: clean_event(&entry.event, PAIRING_EVENTS),
         job_id: None,
-        pairing_id: clean_id(&entry.pairing_id),
+        pairing_id: clean_pairing_id(&entry.pairing_id),
         item_id: None,
         outcome: None,
     }
@@ -101,8 +232,15 @@ pub(crate) fn retention_secs<C: Clock>(state: &AppState<C>) -> u64 {
 /// the policy says is gone. A purge failure never blocks the read.
 fn purge_before_review<C: Clock>(state: &AppState<C>, now: u64) {
     let retention = retention_secs(state);
-    let _ = state.jobs.purge_expired(now, retention);
-    let _ = state.pairings.purge_audit_expired(now, retention);
+    // Best-effort maintenance shares one short lock deadline so a
+    // contended store cannot delay the review read by 10 s windows.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let _ = state
+        .jobs
+        .purge_expired_with_deadline(now, retention, Some(deadline));
+    let _ = state
+        .pairings
+        .purge_audit_expired_with_deadline(now, retention, Some(deadline));
 }
 
 /// `list_audit_history` implementation: newest first, sanitized, capped.
@@ -157,6 +295,12 @@ mod tests {
     use crate::clock::FixedClock;
     use crate::jobs::{CreateJobParams, JobStore};
 
+    /// Minted-format fixtures: 32 lowercase hex job/pairing handles and
+    /// an `item-<32 hex>` item handle, exactly as producers mint them.
+    const TEST_JOB_ID: &str = "0123456789abcdef0123456789abcdef";
+    const TEST_PAIRING_ID: &str = "fedcba9876543210fedcba9876543210";
+    const TEST_ITEM_ID: &str = "item-aaaabbbbccccddddeeeeffff00001111";
+
     /// Seed one raw job audit event carrying canary secrets in every
     /// free-form field, then prove the DTO projection contains none of
     /// them while legitimate labels survive untouched.
@@ -166,8 +310,8 @@ mod tests {
         let poisoned = JobAuditEvent {
             ts_unix_secs: 42,
             event: "pairing_created Bearer CANARY-SECRET".to_string(),
-            job_id: "job-1".to_string(),
-            pairing_id: "pairing-1".to_string(),
+            job_id: TEST_JOB_ID.to_string(),
+            pairing_id: TEST_PAIRING_ID.to_string(),
             item_id: Some(canary.to_string()),
             outcome: Some(format!("deleted {canary}")),
         };
@@ -181,20 +325,58 @@ mod tests {
         assert_eq!(dto.event, "unknown_event");
         assert_eq!(dto.outcome, None);
         assert_eq!(dto.item_id, None);
-        assert_eq!(dto.job_id.as_deref(), Some("job-1"));
+        assert_eq!(dto.job_id.as_deref(), Some(TEST_JOB_ID));
 
         let clean = JobAuditEvent {
             ts_unix_secs: 7,
             event: "execution_item_outcome".to_string(),
-            job_id: "job-1".to_string(),
-            pairing_id: "pairing-1".to_string(),
-            item_id: Some("item-9".to_string()),
+            job_id: TEST_JOB_ID.to_string(),
+            pairing_id: TEST_PAIRING_ID.to_string(),
+            item_id: Some(TEST_ITEM_ID.to_string()),
             outcome: Some("skipped:locked".to_string()),
         };
         let dto = job_entry_dto(&clean);
         assert_eq!(dto.event, "execution_item_outcome");
         assert_eq!(dto.outcome.as_deref(), Some("skipped:locked"));
-        assert_eq!(dto.item_id.as_deref(), Some("item-9"));
+        assert_eq!(dto.item_id.as_deref(), Some(TEST_ITEM_ID));
+    }
+
+    /// Token-shaped canaries: a 64-hex credential (the minted
+    /// credential shape) placed in any identity/event/outcome field of
+    /// a handcrafted record must never cross — shape checks alone
+    /// would have passed it as a plausible lower-snake/token value.
+    #[test]
+    fn audit_projection_scrubs_token_shaped_canaries() {
+        let canary = "deadbeef".repeat(8);
+        assert_eq!(canary.len(), 64);
+        let poisoned = JobAuditEvent {
+            ts_unix_secs: 9,
+            event: canary.clone(),
+            job_id: canary.clone(),
+            pairing_id: canary.clone(),
+            item_id: Some(canary.clone()),
+            outcome: Some(canary.clone()),
+        };
+        let dto = job_entry_dto(&poisoned);
+        let wire = serde_json::to_string(&dto).expect("serialize dto");
+        assert!(!wire.contains("deadbeef"), "canary must not cross: {wire}");
+        assert_eq!(dto.event, "unknown_event");
+        assert_eq!(dto.job_id, None);
+        assert_eq!(dto.pairing_id, None);
+        assert_eq!(dto.item_id, None);
+        assert_eq!(dto.outcome, None);
+        // The colon form is no softer: a credential as the reason half
+        // of an otherwise plausible outcome is withheld too.
+        assert_eq!(clean_outcome(&format!("failed:{canary}")), None);
+        assert_eq!(clean_outcome(&format!("{canary}:locked")), None);
+        // And a pairing-store record cannot smuggle it either.
+        let entry = PairingAuditEntry {
+            ts_unix_secs: 3,
+            event: "pairing_created".to_string(),
+            pairing_id: canary,
+        };
+        let dto = pairing_entry_dto(&entry);
+        assert_eq!(dto.pairing_id, None);
     }
 
     /// Pairing entries project event + pairing only; a poisoned event
@@ -204,13 +386,14 @@ mod tests {
         let entry = PairingAuditEntry {
             ts_unix_secs: 3,
             event: "CANARY SECRET with spaces".to_string(),
-            pairing_id: "pairing-1".to_string(),
+            pairing_id: TEST_PAIRING_ID.to_string(),
         };
         let dto = pairing_entry_dto(&entry);
         let wire = serde_json::to_string(&dto).expect("serialize dto");
         assert!(!wire.contains("CANARY"), "canary must not cross: {wire}");
         assert_eq!(dto.event, "unknown_event");
         assert_eq!(dto.source, "pairing");
+        assert_eq!(dto.pairing_id.as_deref(), Some(TEST_PAIRING_ID));
     }
 
     /// End-to-end command shape over an in-memory state: seeded job
@@ -222,7 +405,7 @@ mod tests {
         let (job, _) = state
             .jobs
             .create_or_existing(CreateJobParams {
-                pairing_id: "pairing-1".to_string(),
+                pairing_id: TEST_PAIRING_ID.to_string(),
                 principal_name: "Host".to_string(),
                 profile: crate::jobs::profile_by_name("full").expect("profile"),
                 fingerprint: "fp".to_string(),

@@ -141,6 +141,22 @@ impl JobStore {
         now: u64,
         retention_secs: u64,
     ) -> Result<RetentionPurgeReport, JobError> {
+        self.purge_expired_with_deadline(now, retention_secs, None)
+    }
+
+    /// [`Self::purge_expired`] with a caller lock deadline: the GUI read
+    /// paths pass their shared short polling budget so a contended store
+    /// makes this best-effort maintenance fail fast (the caller discards
+    /// the error and reads the live list) instead of delaying the read
+    /// by a fresh 10-second lock window. `None` keeps the store default
+    /// (daemon startup). The deadline is additionally capped by the
+    /// bounded-lock budget shared with the list read itself.
+    pub fn purge_expired_with_deadline(
+        &self,
+        now: u64,
+        retention_secs: u64,
+        lock_deadline: Option<std::time::Instant>,
+    ) -> Result<RetentionPurgeReport, JobError> {
         let retained: HashSet<String> = self
             .pending_terminals
             .lock()
@@ -153,14 +169,16 @@ impl JobStore {
             cutoff: now.saturating_sub(retention_secs),
             retained: &retained,
         };
+        let bounded_deadline =
+            lock_deadline.map(|d| super::lifecycle::bounded_lock_deadline(Some(d)));
         let (mut report, purged_ids) = self.with_locked_state(
             LockedStateContext {
                 exclusive: true,
-                lock_deadline: None,
+                lock_deadline: bounded_deadline,
             },
             |state| purge_in_state(state, &ctx),
         )?;
-        report.retired_items_files = self.retire_purged_items_files(&purged_ids);
+        report.retired_items_files = self.retire_purged_items_files(&purged_ids, bounded_deadline);
         Ok(report)
     }
 
@@ -177,6 +195,11 @@ impl JobStore {
             |state| {
                 let cleared = state.audit.len();
                 state.audit.clear();
+                // Persisted generation bump: retained denials captured
+                // before this clear — in this process's queue or any
+                // other process's — are dropped at replay instead of
+                // resurrecting the cleared history (#201).
+                state.audit_clear_generation = state.audit_clear_generation.wrapping_add(1).max(1);
                 record_event(
                     state,
                     AuditEventInput {
@@ -214,7 +237,11 @@ impl JobStore {
     /// no metadata job (crash leftovers), file backend only. Best
     /// effort: a locked file reports through the returned count only by
     /// its absence; the metadata purge itself already committed.
-    fn retire_purged_items_files(&self, purged_ids: &[String]) -> usize {
+    fn retire_purged_items_files(
+        &self,
+        purged_ids: &[String],
+        lock_deadline: Option<std::time::Instant>,
+    ) -> usize {
         let Backend::File(metadata_path) = &self.backend else {
             return 0;
         };
@@ -231,48 +258,50 @@ impl JobStore {
         for id in purged_ids {
             retired += retire_one(id);
         }
-        retired + self.retire_orphan_items_files(&items_dir)
+        retired + self.retire_orphan_items_files(&items_dir, lock_deadline)
     }
 
     /// Retire `<32-hex>.ndjson` files whose job has no metadata record.
-    /// A completing job's items file always lands while its metadata
-    /// record (still active) exists, so presence in `jobs` protects it.
-    fn retire_orphan_items_files(&self, items_dir: &std::path::Path) -> usize {
-        let Some(live_ids) = self.live_job_ids() else {
-            return 0;
-        };
-        let Ok(entries) = std::fs::read_dir(items_dir) else {
-            return 0;
-        };
-        let mut retired = 0;
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if !is_orphan_items_file_name(&name, &live_ids) {
-                continue;
-            }
-            if sweeper_core::journal::retire_job_items_file(items_dir, &name).is_ok() {
-                retired += 1;
-            }
-        }
-        retired
-    }
-
-    /// Current metadata job ids; `None` when the locked read fails, in
-    /// which case no orphan may be retired (fail closed).
-    fn live_job_ids(&self) -> Option<HashSet<String>> {
-        let ids = self.with_locked_state(
+    ///
+    /// The membership check AND the deletion run inside one exclusive
+    /// metadata transaction — never on a stale snapshot. A completing
+    /// job's items file and metadata commit under this same lock
+    /// (`persist_items` runs inside the locked transaction), so while
+    /// the sweep holds it, no job can appear: a job whose record exists
+    /// at check time is protected, and a job still waiting for the lock
+    /// has not written its items file yet. Files whose jobs are absent
+    /// under the lock retire as before. A failed lock acquisition
+    /// retires nothing (fail closed).
+    fn retire_orphan_items_files(
+        &self,
+        items_dir: &std::path::Path,
+        lock_deadline: Option<std::time::Instant>,
+    ) -> usize {
+        let items_dir = items_dir.to_path_buf();
+        let swept = self.with_locked_state(
             LockedStateContext {
-                exclusive: false,
-                lock_deadline: None,
+                exclusive: true,
+                lock_deadline,
             },
             |state| {
-                (
-                    Ok(state.jobs.iter().map(|j| j.job_id.clone()).collect()),
-                    false,
-                )
+                let live_ids: HashSet<String> =
+                    state.jobs.iter().map(|j| j.job_id.clone()).collect();
+                let mut retired = 0;
+                if let Ok(entries) = std::fs::read_dir(&items_dir) {
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if !is_orphan_items_file_name(&name, &live_ids) {
+                            continue;
+                        }
+                        if sweeper_core::journal::retire_job_items_file(&items_dir, &name).is_ok() {
+                            retired += 1;
+                        }
+                    }
+                }
+                (Ok(retired), false)
             },
         );
-        ids.ok()
+        swept.unwrap_or(0)
     }
 }
 
@@ -529,6 +558,64 @@ mod tests {
             store.get(&job_id, None).is_ok(),
             "clearing audit never touches jobs"
         );
+    }
+
+    /// Cross-instance clear contract: a denial retained by one store
+    /// instance (the daemon) before another instance (the GUI) clears
+    /// must not resurrect cleared history when the daemon flushes; a
+    /// denial captured after the clear (current generation) replays.
+    #[test]
+    fn clear_generation_drops_pre_clear_retained_denials_across_instances() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let daemon = JobStore::with_path(path.clone());
+        let gui = JobStore::with_path(path);
+        let denial = |clear_generation: u64| crate::jobs::coordination::CapturedDenial {
+            job_id: "0123456789abcdef0123456789abcdef".to_string(),
+            pairing_id: "pairing-1".to_string(),
+            event: "scope_access_denied",
+            now: 900,
+            clear_generation,
+        };
+        daemon.retain_denial(denial(0));
+        gui.clear_audit_history(1000).expect("clear");
+        daemon.flush_retained_denials(None);
+        let entries = daemon.audit_review_entries().expect("entries");
+        assert_eq!(entries.len(), 1, "only the clear marker: {entries:?}");
+        assert_eq!(entries[0].event, "audit_history_cleared");
+        assert_eq!(daemon.retained_denial_count(), 0, "stale denial drained");
+
+        daemon.retain_denial(denial(1));
+        daemon.flush_retained_denials(None);
+        let entries = daemon.audit_review_entries().expect("entries after replay");
+        assert_eq!(entries.len(), 2, "post-clear denial replays: {entries:?}");
+        assert_eq!(entries[1].event, "scope_access_denied");
+    }
+
+    /// Orphan sweep (file backend): an items file with no metadata job
+    /// retires under the lock while a live job's items file survives
+    /// the same purge pass.
+    #[test]
+    fn purge_retires_orphan_items_file_but_keeps_live_job_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("daemon-jobs.json");
+        let store = JobStore::with_path(path.clone());
+        let job_id = completed_job(&store, 1000);
+        let items_dir = JobStore::items_dir_for(&path);
+        let live_items = items_dir.join(format!("{job_id}.ndjson"));
+        assert!(live_items.exists(), "completed job items persisted");
+        let orphan = items_dir.join("0123456789abcdef0123456789abcdef.ndjson");
+        std::fs::write(&orphan, "orphan\n").expect("write orphan");
+
+        let report = store
+            .purge_expired(1000 + 10 * DAY, retention_secs(30))
+            .expect("purge");
+        assert!(
+            report.retired_items_files >= 1,
+            "orphan retired: {report:?}"
+        );
+        assert!(!orphan.exists(), "orphan items file gone");
+        assert!(live_items.exists(), "live job items file kept");
     }
 
     #[test]

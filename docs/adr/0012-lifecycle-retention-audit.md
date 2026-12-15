@@ -17,8 +17,14 @@ remover — lifecycle polish adds no parallel surface.
 
 - **Autostart is one per-user scheduled task, registered by the
   daemon binary itself.** Installation registers a single Task
-  Scheduler task (`SweeperDaemon`) with an ONLOGON trigger and
-  LIMITED run level pointing at the installed `sweeper-daemon.exe`.
+  Scheduler task per user (`SweeperDaemon-<SID>`, the SID making the
+  machine-wide task namespace collision-free across users) with an
+  ONLOGON trigger, LeastPrivilege run level, and an unlimited
+  `ExecutionTimeLimit` (`PT0S` — the schema-default 72-hour limit
+  must never stop the daemon mid-session) pointing at the installed
+  `sweeper-daemon.exe`. Registration goes through an XML task
+  definition (the flags cannot express the execution limit) and is
+  read back and verified afterwards.
   The Tauri NSIS installer runs at `currentUser` install mode (never
   administrator by default) and its hooks invoke
   `sweeper-daemon --register-autostart` after files land and
@@ -72,17 +78,22 @@ remover — lifecycle polish adds no parallel surface.
   explicit local-user act.** The GUI `list_audit_history` command
   merges job-store and pairing-store entries newest-first (capped)
   after running retention maintenance, projecting each entry through
-  allow-list sanitizers: event names must be lower-snake tokens,
-  outcomes `label` or `label:<code>` lower tokens, and identity
-  handles short `[A-Za-z0-9_-]` tokens — anything else collapses to
-  `unknown_event` or is withheld, so credentials, tokens, paths, and
+  explicit allow-list sanitizers: event names and outcome labels must
+  be values the producers actually record, and identity handles must
+  match their minted formats (32-hex job/pairing ids, `item-<32hex>`
+  item ids, plus the maintenance sentinels) — anything else collapses
+  to `unknown_event` or is withheld, so credentials (including
+  token-shaped values that merely look like labels), paths, and
   free-form parameters can never cross into the review even from a
-  handcrafted store record (canary-tested). `clear_audit_history`
+  handcrafted store record (canary-tested, punctuation- and
+  token-shaped canaries alike). `clear_audit_history`
   is GUI-only, scoped to audit entries in the two local stores
   (jobs, plans, pairings, and credentials are untouched; retained
   unpersisted denial events drop with the history they belonged
-  to), and leaves exactly one `audit_history_cleared` marker per
-  store. No MCP surface lists or clears audit history.
+  to — enforced across processes by a persisted clear generation
+  checked inside every replay transaction), and leaves exactly one
+  `audit_history_cleared` marker per store. No MCP surface lists or
+  clears audit history.
 
 ## Consequences
 

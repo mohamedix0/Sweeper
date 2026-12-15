@@ -8,6 +8,21 @@
 ; before writing: a same-named task pointing at a different executable
 ; is refused and left untouched. No elevation, no machine-wide hive,
 ; no foreign tasks are ever modified.
+;
+; The autostarted daemon keeps running from $INSTDIR, so its image is
+; locked across upgrade/uninstall: stop the daemon installed in THIS
+; directory before files are replaced or removed. `CheckIfAppIsRunning`
+; is the template's existing per-path check (the same one guarding the
+; main executable): it prompts the user and uses Restart Manager to
+; close only processes locking the given file — no broader kill, and
+; the daemon is per-user/non-elevated so the shutdown is permitted.
+; A daemon stopped this way records its interrupted jobs on next
+; startup (ADR 0012), exactly like any other abrupt exit. Deleting
+; the scheduled task alone never stops a running program.
+
+!macro NSIS_HOOK_PREINSTALL
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\sweeper-daemon.exe" "Sweeper daemon"
+!macroend
 
 !macro NSIS_HOOK_POSTINSTALL
   DetailPrint "Registering Sweeper daemon autostart for the current user..."
@@ -18,6 +33,7 @@
 !macroend
 
 !macro NSIS_HOOK_PREUNINSTALL
+  !insertmacro CheckIfAppIsRunning "$INSTDIR\sweeper-daemon.exe" "Sweeper daemon"
   DetailPrint "Removing Sweeper daemon autostart registration for the current user..."
   ExecWait `"$INSTDIR\sweeper-daemon.exe" --unregister-autostart` $0
   StrCmp $0 "0" sweeper_autostart_unregistered
