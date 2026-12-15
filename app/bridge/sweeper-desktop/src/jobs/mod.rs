@@ -89,3 +89,5 @@ pub use projection::{
 };
 pub use singleton::DaemonSingletonGuard;
 pub use store::JobStore;
+#[cfg(test)]
+pub(crate) use worktree_run::{build_worktree_candidate, run_worktree_candidates};

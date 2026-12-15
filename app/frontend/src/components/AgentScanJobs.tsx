@@ -118,7 +118,10 @@ function JobReport(props: {
               <span>{item.label}</span>{' '}
               <span>{item.category}</span>{' '}
               <span>{item.risk}</span>{' '}
-              <span>{formatBytes({ bytes: item.sizeBytes })}</span>{' '}
+              <span>
+                {formatBytes({ bytes: item.sizeBytes })}
+                {item.reasonCodes.includes('size_incomplete') ? ' (partial)' : ''}
+              </span>{' '}
               <span>{item.reasonCodes.join(', ')}</span>
             </li>
           ))}

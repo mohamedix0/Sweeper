@@ -124,13 +124,7 @@ fn matches_fixed_subtree_protected_excluding_git_segment(
         return true;
     }
     // Pattern-based subtree protections (drive- and location-independent)
-    if (!exclude_git_segment && has_segment_named(path, ".git"))
-        || has_segment_named(path, ".ssh")
-        || has_segment_named(path, ".gnupg")
-        || has_segment_named(path, ".aws")
-        || has_segment_named(path, ".kube")
-        || has_segment_named(path, ".docker")
-    {
+    if has_pattern_protected_segment(path, exclude_git_segment) {
         return true;
     }
     // Recovery / System Volume Information anywhere under any drive.
@@ -217,6 +211,41 @@ pub fn is_under_protected_container_root(path: &CanonicalPath) -> bool {
     // Browser container roots: "User Data" and descendants, and profile roots under User Data.
     let segs: Vec<&str> = path.segments().collect();
     if segs.iter().any(|s| s.eq_ignore_ascii_case("User Data")) {
+        return true;
+    }
+    false
+}
+
+/// Whether a `.git` segment protects `path`, honoring the waiver:
+/// when the segment is excluded it never protects on its own.
+fn git_segment_protects(path: &CanonicalPath, exclude_git_segment: bool) -> bool {
+    if exclude_git_segment {
+        return false;
+    }
+    has_segment_named(path, ".git")
+}
+
+/// Whether `path` contains a pattern-protected segment anywhere:
+/// `.git` (waived only when `exclude_git_segment` is set) or one of
+/// the secret-bearing `.ssh`-family segments. Each segment is its own
+/// early return so the truth table stays legible segment by segment.
+fn has_pattern_protected_segment(path: &CanonicalPath, exclude_git_segment: bool) -> bool {
+    if git_segment_protects(path, exclude_git_segment) {
+        return true;
+    }
+    if has_segment_named(path, ".ssh") {
+        return true;
+    }
+    if has_segment_named(path, ".gnupg") {
+        return true;
+    }
+    if has_segment_named(path, ".aws") {
+        return true;
+    }
+    if has_segment_named(path, ".kube") {
+        return true;
+    }
+    if has_segment_named(path, ".docker") {
         return true;
     }
     false
@@ -655,6 +684,41 @@ mod tests {
             assert!(is_subtree_protected(&canon(p)), "expected protected: {p}");
         }
         assert!(!is_subtree_protected(&canon(r"C:\Temp\safe")));
+    }
+
+    #[test]
+    fn excluding_git_segment_waives_only_exact_git_segment() {
+        // Truth table for the #197 waiver: only an exact `.git` segment
+        // (any position, any case) is waived; every other protected
+        // rule (secret segments, fixed subtrees) still applies.
+        for (input, full, excluding) in [
+            (r"C:\Temp\safe", false, false),
+            (r"C:\Users\Alice\.git", true, false),
+            (r"C:\Users\Alice\.git\worktrees\feat", true, false),
+            (r"C:\Users\Alice\.GIT\worktrees\feat", true, false),
+            (r"C:\Users\Alice\.gitignore", false, false),
+            (r"C:\Users\Alice\x.git", false, false),
+            (r"C:\Users\Alice\.ssh", true, true),
+            (r"C:\Users\Alice\.gnupg\agent", true, true),
+            (r"C:\Users\Alice\.aws\config", true, true),
+            (r"C:\Users\Alice\.kube\config", true, true),
+            (r"C:\Users\Alice\.docker\config", true, true),
+            (r"C:\Users\Alice\.git\.ssh", true, true),
+            (r"C:\Windows\System32\.git\drivers", true, true),
+        ] {
+            let p = canon(input);
+            assert_eq!(is_subtree_protected(&p), full, "full test: {input}");
+            assert_eq!(
+                is_subtree_protected_excluding_git_segment(&p),
+                excluding,
+                "excluding-.git test: {input}"
+            );
+        }
+        // Edge position: `.git` as the very first segment (assembled
+        // at runtime, like the drive-agnostic tests above).
+        let git_first = canon(&format!("{}:\\{}", 'C', ".git\\repo"));
+        assert!(is_subtree_protected(&git_first));
+        assert!(!is_subtree_protected_excluding_git_segment(&git_first));
     }
 
     #[test]

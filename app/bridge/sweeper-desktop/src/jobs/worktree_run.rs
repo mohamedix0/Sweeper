@@ -13,7 +13,10 @@ use std::collections::HashMap;
 use sweeper_core::git_worktrees::{
     revalidate_safe_merged_worktree, GitInspectionConfig, WorktreeCleanupTarget,
 };
-use sweeper_core::remover::{GitWorktreeAdminRootInput, GitWorktreeRootInput, ValidatedItem};
+use sweeper_core::remover::{
+    capture_file_identity, FileIdentity, GitWorktreeAdminRootInput, GitWorktreeRootInput,
+    ValidatedItem,
+};
 use sweeper_core::Risk;
 
 use super::decisions::{ItemExecutionResult, ItemOutcomeStatus};
@@ -31,6 +34,13 @@ pub struct WorktreeAdminCleanup {
     pub admin_dir: String,
     /// Measured registration size in bytes.
     pub size_bytes: u64,
+    /// Fresh-Git-state target, revalidated again at this item's
+    /// deletion boundary (not only at batch candidate build).
+    pub target: WorktreeCleanupTarget,
+    /// Filesystem identity of the verified registration directory,
+    /// bound into the admin candidate so a replacement registration
+    /// at the same path is never deleted in its place.
+    pub admin_identity: Option<FileIdentity>,
 }
 
 /// Classification revalidation for a worktree item (#197): only a
@@ -74,6 +84,8 @@ pub fn build_worktree_candidate(
     let admin = WorktreeAdminCleanup {
         admin_dir: ready.admin_dir.to_string_lossy().into_owned(),
         size_bytes: ready.admin_size_bytes,
+        admin_identity: capture_file_identity(&ready.admin_dir),
+        target,
     };
     Ok((validated, admin))
 }
@@ -89,22 +101,64 @@ pub fn run_worktree_candidates(
     admins: &HashMap<String, WorktreeAdminCleanup>,
     params: &ExecutePlanParams<'_>,
 ) -> Result<Vec<(String, ItemExecutionResult)>, JobError> {
-    let tree_outcomes = run_candidates(candidates, params)?;
     let mut results: Vec<(String, ItemExecutionResult)> = Vec::new();
-    let mut pending_admins: Vec<AdminPending> = Vec::new();
-    for (item_id, outcome) in tree_outcomes {
-        match outcome.status {
-            ItemOutcomeStatus::Deleted => {
-                let admin_item_id = admin_item_id_for(&item_id);
-                pending_admins.push(AdminPending {
-                    item_id,
-                    admin_item_id,
-                });
+    for candidate in candidates {
+        let item_id = candidate.id().to_string();
+        let Some(captured) = admins.get(&item_id) else {
+            // No captured registration means this candidate was not
+            // built through the worktree path; run it generically.
+            let outcomes = run_candidates(vec![candidate], params)?;
+            results.extend(
+                outcomes
+                    .into_iter()
+                    .map(|(id, outcome)| (id, mapped_tree_outcome(outcome))),
+            );
+            continue;
+        };
+        // Deletion-boundary revalidation: candidate build already ran
+        // fresh Git discovery, but ordinary candidates and earlier
+        // worktree items may have run since. Re-check Git state for
+        // THIS item immediately before its tree is handed to the
+        // remover, refreshing the scoped registration (and its
+        // identity) from that fresh pass. Drift skips with the fixed
+        // code and zero deletions for this item.
+        let ready = match revalidate_safe_merged_worktree(
+            &captured.target,
+            &GitInspectionConfig::default(),
+        ) {
+            Ok(ready) => ready,
+            Err(code) => {
+                results.push((
+                    item_id.clone(),
+                    ItemExecutionResult {
+                        item_id,
+                        status: ItemOutcomeStatus::Skipped,
+                        reason: Some(code.to_string()),
+                    },
+                ));
+                continue;
             }
-            _ => results.push((item_id, mapped_tree_outcome(outcome))),
+        };
+        let mut admin = captured.clone();
+        admin.admin_dir = ready.admin_dir.to_string_lossy().into_owned();
+        admin.size_bytes = ready.admin_size_bytes;
+        admin.admin_identity = capture_file_identity(&ready.admin_dir);
+        let mut local_admins: HashMap<String, WorktreeAdminCleanup> = HashMap::new();
+        local_admins.insert(item_id.clone(), admin);
+        let tree_outcomes = run_candidates(vec![candidate], params)?;
+        for (tree_id, outcome) in tree_outcomes {
+            match outcome.status {
+                ItemOutcomeStatus::Deleted => {
+                    let pending = vec![AdminPending {
+                        admin_item_id: admin_item_id_for(&tree_id),
+                        item_id: tree_id,
+                    }];
+                    results.extend(finish_admin_cleanups(pending, &local_admins, params)?);
+                }
+                _ => results.push((tree_id, mapped_tree_outcome(outcome))),
+            }
         }
     }
-    results.extend(finish_admin_cleanups(pending_admins, admins, params)?);
     Ok(results)
 }
 
@@ -165,6 +219,11 @@ fn build_admin_candidate(
         path: admin.admin_dir.clone(),
         size_bytes: admin.size_bytes,
     })
+    // Bind the verified registration's identity: moment-of-deletion
+    // revalidation then fails closed (zero deletions) if a different
+    // registration now sits at this path. `None` binds required-but-
+    // missing, which also fails closed rather than deleting blind.
+    .map(|item| item.with_identity_binding(admin.admin_identity))
     .map_err(|_| ())
 }
 

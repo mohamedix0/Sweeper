@@ -15,7 +15,10 @@
 //! names its administrative registration directory, and that
 //! derivation is accepted only when (a) the registration sits exactly
 //! at `<common-dir>/worktrees/<id>` for the repository's own common
-//! dir (read back via the hardened runner), (b) the registration's
+//! dir (read back via the hardened runner) and that common dir is
+//! named `.git` — the only shape the admin constructor accepts, so a
+//! `--separate-git-dir` registration skips HERE, before deletion,
+//! instead of orphaning it afterwards — (b) the registration's
 //! `gitdir` back-pointer names this worktree's `.git` file, and
 //! (c) its `commondir` pointer resolves to that same common dir.
 //! Only then may the bridge hand the registration to the remover's
@@ -25,7 +28,7 @@
 use std::path::{Path, PathBuf};
 
 use super::discover::metadata::{dot_git_gitdir, normalize_dots, read_bounded_text};
-use super::runner::GitRunner;
+use super::runner::{GitOutput, GitRunner};
 use super::{
     discover_worktrees_in_roots, GitInspectionConfig, WorktreeClassification, WorktreeRecord,
 };
@@ -160,6 +163,22 @@ fn is_pointer_file(path: &Path) -> bool {
     }
 }
 
+/// Whether a runner invocation failed to produce complete, successful
+/// evidence: it never spawned, timed out, was truncated, or exited
+/// with a non-zero (or missing) status.
+fn runner_outcome_failed(out: &GitOutput) -> bool {
+    if out.spawn_failed {
+        return true;
+    }
+    if out.timed_out {
+        return true;
+    }
+    if out.truncated {
+        return true;
+    }
+    out.status != Some(0)
+}
+
 /// The repository's canonical common dir via the hardened runner
 /// (`rev-parse --git-common-dir` in the stored repository path).
 fn repository_common_dir(
@@ -169,7 +188,7 @@ fn repository_common_dir(
     let repo = Path::new(&target.repository_path);
     let runner = GitRunner::new(config);
     let out = runner.run(repo, &[repo], &["rev-parse", "--git-common-dir"]);
-    if out.spawn_failed || out.timed_out || out.truncated || out.status != Some(0) {
+    if runner_outcome_failed(&out) {
         return changed();
     }
     let text = String::from_utf8_lossy(&out.stdout);
@@ -195,6 +214,18 @@ fn verify_admin_scope(
     admin_dir: &Path,
     common_dir: &Path,
 ) -> Result<(), &'static str> {
+    // The admin constructor accepts ONLY the `.../.git/worktrees/<id>`
+    // shape (ADR 0010): a registration under any other common dir
+    // (a `--separate-git-dir` layout, a bare `<name>.git` dir) could
+    // never be cleaned up, so fail here — before any deletion —
+    // instead of deleting the checkout and orphaning registration.
+    let common_name = common_dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    if !common_name.eq_ignore_ascii_case(".git") {
+        return changed();
+    }
     let expected_parent = common_dir.join("worktrees");
     if admin_dir.parent() != Some(expected_parent.as_path()) {
         return changed();

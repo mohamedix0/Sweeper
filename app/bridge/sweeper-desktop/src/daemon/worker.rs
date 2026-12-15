@@ -214,9 +214,10 @@ fn worktree_terminal_outcome(worker: &ScanWorker<'_>) -> (JobOutcome, JobProgres
     if worker.cancel.load(Ordering::Relaxed) || worker.jobs.is_cancel_requested(worker.job_id) {
         return (JobOutcome::Cancelled, JobProgress::default());
     }
-    let discovery = sweeper_core::git_worktrees::discover_worktrees_in_roots(
+    let discovery = sweeper_core::git_worktrees::discover_worktrees_in_roots_cancellable(
         &worker.settings.git_worktree_roots,
         &sweeper_core::git_worktrees::GitInspectionConfig::default(),
+        &worker.cancel,
     );
     if worker.cancel.load(Ordering::Relaxed) || worker.jobs.is_cancel_requested(worker.job_id) {
         return (JobOutcome::Cancelled, JobProgress::default());

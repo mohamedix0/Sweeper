@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::super::validate_worktree_root;
 use super::norm;
@@ -25,10 +26,18 @@ const SKIP_DESCEND: [&str; 2] = ["node_modules", "target"];
 
 /// Validate roots and walk them (never following link points) collecting
 /// directories that contain a `.git` file or directory marker.
-pub(super) fn collect_candidates(roots: &[String], warnings: &mut Vec<String>) -> Vec<PathBuf> {
+pub(super) fn collect_candidates(
+    roots: &[String],
+    warnings: &mut Vec<String>,
+    cancel: &AtomicBool,
+) -> Vec<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for root in roots {
+        if cancel.load(Ordering::Relaxed) {
+            warnings.push("discovery_cancelled".to_string());
+            break;
+        }
         if !validate_worktree_root(root).allowed {
             warnings.push("invalid_worktree_root".to_string());
             continue;
@@ -42,7 +51,12 @@ pub(super) fn collect_candidates(roots: &[String], warnings: &mut Vec<String>) -
             &mut candidates,
             &mut seen,
             warnings,
+            cancel,
         );
+        if cancel.load(Ordering::Relaxed) {
+            warnings.push("discovery_cancelled".to_string());
+            break;
+        }
         if capped {
             // Path-free signal that later roots may have been skipped.
             warnings.push("discovery_truncated".to_string());
@@ -78,6 +92,7 @@ fn walk_root(
     candidates: &mut Vec<PathBuf>,
     seen: &mut HashSet<String>,
     warnings: &mut Vec<String>,
+    cancel: &AtomicBool,
 ) -> bool {
     let mut state = WalkState {
         candidates,
@@ -87,6 +102,9 @@ fn walk_root(
     };
     let mut visited = 0usize;
     while let Some((dir, depth)) = state.stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            return true;
+        }
         visited += 1;
         if visited > MAX_DIRS_PER_ROOT {
             warnings.push("discovery_truncated".to_string());
@@ -214,11 +232,29 @@ mod tests {
         }
         let mut warnings = Vec::new();
         let root_text = vec![root.to_string_lossy().into_owned()];
-        let candidates = collect_candidates(&root_text, &mut warnings);
+        let candidates = collect_candidates(&root_text, &mut warnings, &AtomicBool::new(false));
         assert_eq!(candidates.len(), MAX_CANDIDATES);
         assert!(
             warnings.iter().any(|w| w == "discovery_truncated"),
             "candidate cap must surface a truncation warning, got {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn preset_cancel_stops_collection_with_cancelled_warning() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = canonical_stripped(dir.path()).join("roots");
+        std::fs::create_dir_all(&root).expect("roots");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        std::fs::write(repo.join(".git"), "gitdir: .\n").expect(".git marker");
+        let mut warnings = Vec::new();
+        let root_text = vec![root.to_string_lossy().into_owned()];
+        let candidates = collect_candidates(&root_text, &mut warnings, &AtomicBool::new(true));
+        assert!(candidates.is_empty(), "cancelled walk collects nothing");
+        assert!(
+            warnings.iter().any(|w| w == "discovery_cancelled"),
+            "preset cancel must surface discovery_cancelled, got {warnings:?}"
         );
     }
 

@@ -29,7 +29,12 @@ pub fn completed_worktree_report(discovery: &WorktreeDiscovery) -> CompletedRepo
     let total: u64 = items.iter().map(|item| item.size_bytes).sum();
     let skipped = discovery.worktrees.len().saturating_sub(items.len());
     CompletedReport {
-        categories: vec![category_summary(total, items.len(), skipped)],
+        categories: vec![category_summary(
+            total,
+            items.len(),
+            skipped,
+            &discovery.warnings,
+        )],
         items,
     }
 }
@@ -39,7 +44,18 @@ fn category_summary(
     total_bytes: u64,
     item_count: usize,
     skipped: usize,
+    warnings: &[String],
 ) -> crate::jobs::CategorySummary {
+    // Discovery warnings (already path-free codes such as
+    // `discovery_incomplete`) ride in the category reason codes so an
+    // incomplete scan never looks like a successful empty one; valid
+    // items found during the incomplete pass are preserved above.
+    let mut skip_reason_codes: Vec<String> = warnings.to_vec();
+    if skipped > 0 {
+        skip_reason_codes.push("worktree_not_safe_merged".to_string());
+    }
+    skip_reason_codes.sort();
+    skip_reason_codes.dedup();
     crate::jobs::CategorySummary {
         category: GIT_WORKTREE_CATEGORY.to_string(),
         label: "Git worktree".to_string(),
@@ -47,11 +63,7 @@ fn category_summary(
         size_bytes: total_bytes,
         item_count: item_count as u64,
         skipped_count: skipped as u64,
-        skip_reason_codes: if skipped > 0 {
-            vec!["worktree_not_safe_merged".to_string()]
-        } else {
-            Vec::new()
-        },
+        skip_reason_codes,
     }
 }
 
@@ -116,6 +128,12 @@ fn worktree_label(record: &WorktreeRecord) -> String {
 fn worktree_reason_codes(record: &WorktreeRecord) -> Vec<String> {
     let mut codes = record.reason_codes.clone();
     codes.push("safe_merged".to_string());
+    // A capped measurement stays explicitly partial in the report:
+    // `size_bytes` is then a lower bound, and the GUI marker keys
+    // off this fixed code (complete measurements are unchanged).
+    if !record.size_complete {
+        codes.push("size_incomplete".to_string());
+    }
     codes.sort();
     codes.dedup();
     codes
@@ -185,6 +203,39 @@ mod tests {
         assert_eq!(item.label, "feat");
         assert_eq!(item.worktree_repository_path.as_deref(), Some("repo-path"));
         assert_eq!(report.categories[0].skipped_count, 1);
+    }
+
+    #[test]
+    fn discovery_warnings_reach_category_skip_reasons() {
+        let discovery = WorktreeDiscovery {
+            worktrees: Vec::new(),
+            warnings: vec!["discovery_incomplete".to_string()],
+        };
+        let report = completed_worktree_report(&discovery);
+        assert!(report.items.is_empty());
+        assert_eq!(
+            report.categories[0].skip_reason_codes,
+            vec!["discovery_incomplete".to_string()]
+        );
+    }
+
+    #[test]
+    fn incomplete_size_is_marked_in_item_reason_codes() {
+        let mut partial = record(WorktreeClassification::SafeMerged, Some("feat"));
+        partial.size_complete = false;
+        let discovery = WorktreeDiscovery {
+            worktrees: vec![partial],
+            warnings: Vec::new(),
+        };
+        let report = completed_worktree_report(&discovery);
+        assert!(
+            report.items[0]
+                .reason_codes
+                .iter()
+                .any(|code| code == "size_incomplete"),
+            "partial size must be marked: {:?}",
+            report.items[0].reason_codes
+        );
     }
 
     #[test]

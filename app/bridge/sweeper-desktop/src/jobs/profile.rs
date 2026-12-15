@@ -193,11 +193,16 @@ pub fn config_fingerprint(profile: &str, settings: &SweeperSettings) -> String {
     );
     // Custom Paths enter sorted, so the same path set in a different order
     // fingerprints identically (order-insensitive dedupe).
+    // Field separators with counts keep the two path lists distinct:
+    // without them `custom=[] roots=[A,B]` and `custom=[A] roots=[B]`
+    // would hash the identical byte stream and split no dedupe.
+    hasher.update(format!("|custom_paths={}|", settings.custom_paths.len()).as_bytes());
     let mut sorted_paths: Vec<&str> = settings.custom_paths.iter().map(String::as_str).collect();
     sorted_paths.sort_unstable();
     for path in sorted_paths {
         hasher.update(hash_hex(path).as_bytes());
     }
+    hasher.update(format!("|git_worktree_roots={}|", settings.git_worktree_roots.len()).as_bytes());
     // Worktree roots (#197) likewise enter only as hashes, sorted:
     // a roots change must split dedupe for worktrees-only starts
     // without the fingerprint itself revealing a local path.
@@ -344,6 +349,32 @@ mod tests {
             config_fingerprint("full", &forward),
             config_fingerprint("full", &reversed),
             "same Custom Path set in a different order must dedupe together"
+        );
+    }
+
+    #[test]
+    fn fingerprint_separates_custom_paths_from_worktree_roots() {
+        let roots_only = SweeperSettings {
+            git_worktree_roots: vec!["alpha".to_string(), "beta".to_string()],
+            ..settings_with_tiers_off_and_paths(&[])
+        };
+        let split_lists = SweeperSettings {
+            git_worktree_roots: vec!["beta".to_string()],
+            ..settings_with_tiers_off_and_paths(&["alpha"])
+        };
+        assert_ne!(
+            config_fingerprint("full", &roots_only),
+            config_fingerprint("full", &split_lists),
+            "the same hashes in different lists must not dedupe together"
+        );
+        let roots_reordered = SweeperSettings {
+            git_worktree_roots: vec!["beta".to_string(), "alpha".to_string()],
+            ..settings_with_tiers_off_and_paths(&[])
+        };
+        assert_eq!(
+            config_fingerprint("full", &roots_only),
+            config_fingerprint("full", &roots_reordered),
+            "root order-insensitivity is preserved within the list"
         );
     }
 

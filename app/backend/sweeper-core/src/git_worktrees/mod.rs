@@ -144,7 +144,7 @@ use crate::policy::ValidationVerdict;
 
 mod discover;
 mod parse;
-pub use discover::discover_worktrees_in_roots;
+pub use discover::{discover_worktrees_in_roots, discover_worktrees_in_roots_cancellable};
 
 /// Classification of one discovered Git worktree (#196). See the module
 /// docs for the precise, precedence-ordered definition of each variant.

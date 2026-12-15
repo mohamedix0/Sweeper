@@ -15,6 +15,8 @@ pub mod jobs;
 pub mod pairing;
 pub mod session;
 pub mod settings_store;
+#[cfg(test)]
+pub(crate) mod test_support;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};

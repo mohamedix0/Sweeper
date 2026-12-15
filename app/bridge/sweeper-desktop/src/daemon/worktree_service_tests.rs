@@ -5,11 +5,11 @@
 //! locked) between scan and execution skips without removing.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use sweeper_core::settings::SweeperSettings;
+use sweeper_core::Risk;
 
 use crate::clock::FixedClock;
 use crate::daemon::service::{
@@ -17,31 +17,17 @@ use crate::daemon::service::{
 };
 use crate::daemon::settings_provider::clean_sanitized;
 use crate::jobs::{
-    production_clean_runner_with_journal, ItemDecisionInput, JobStatus, JobStore, TrustRule,
+    build_worktree_candidate, production_clean_runner_with_journal, run_worktree_candidates,
+    ExecutePlanParams, ItemDecisionInput, ItemOutcomeStatus, JobStatus, JobStore,
+    StoredFileIdentity, StoredReportItem, TrustRule, GIT_WORKTREE_CATEGORY,
 };
 use crate::pairing::{AuthenticatedPrincipal, PairingStore};
-
-const GIT_LOCATION_ENV_VARS: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_COMMON_DIR",
-    "GIT_NAMESPACE",
-    "GIT_PREFIX",
-    "GIT_CEILING_DIRECTORIES",
-];
+use crate::test_support::{canonical_stripped, sanitized_git_command};
 
 fn fixture_git(dir: &Path, args: &[&str]) {
-    let mut cmd = Command::new("git");
-    for var in GIT_LOCATION_ENV_VARS {
-        cmd.env_remove(var);
-    }
+    let mut cmd = sanitized_git_command(dir);
     cmd.env("GIT_CONFIG_NOSYSTEM", "1");
-    cmd.current_dir(dir)
-        .args(["-c", "core.autocrlf=false"])
-        .args(args);
+    cmd.args(["-c", "core.autocrlf=false"]).args(args);
     let out = cmd.output().expect("spawn git in fixture setup");
     assert!(
         out.status.success(),
@@ -61,15 +47,6 @@ fn fixture_git_identity(dir: &Path, args: &[&str]) {
     ];
     full.extend_from_slice(args);
     fixture_git(dir, &full);
-}
-
-fn canonical_stripped(path: &Path) -> PathBuf {
-    let canon = std::fs::canonicalize(path).expect("canonicalize fixture path");
-    let text = canon.to_string_lossy();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) => PathBuf::from(rest.to_string()),
-        None => canon,
-    }
 }
 
 /// Repo with a clean, merged `feat` linked worktree. Returns
@@ -282,47 +259,112 @@ fn approved_safe_merged_worktree_cleans_end_to_end() {
         .unwrap_or(0);
     assert_eq!(remaining, 0, "scoped admin registration removed");
     assert!(repo.join("tracked.txt").exists(), "main worktree untouched");
-    let branch_out = Command::new("git")
-        .args(["rev-parse", "--verify", "refs/heads/feat"])
-        .current_dir(&repo)
-        .output()
-        .expect("rev-parse branch");
-    assert!(branch_out.status.success(), "branch reference preserved");
+    // Sanitized helper (asserts success internally): a bare Command
+    // would inherit GIT_DIR-style overrides and could verify the
+    // branch in some other repository than the fixture.
+    fixture_git(&repo, &["rev-parse", "--verify", "refs/heads/feat"]);
 }
 
-#[test]
-fn dirty_after_scan_skips_without_removing() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let (root, _repo, linked) = safe_merged_fixture(tmp.path());
-    let jobs = Arc::new(JobStore::new_in_memory());
-    let (service, job_id, item_id, version) =
-        scanned_worktree_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
-    std::fs::write(linked.join("untracked.txt"), "new\n").expect("dirty the worktree");
-    let execution = approve_and_execute(&service, &job_id, &item_id, version);
-    let (status, reason) = result_status(&execution);
-    assert_eq!(status, "skipped", "outcome: {execution}");
-    assert_eq!(reason, Some("worktree_dirty"));
-    assert!(linked.join("feat.txt").exists(), "dirty tree untouched");
+/// Post-scan mutation applied between scan and execution to prove
+/// drift is revalidated as a skip.
+#[derive(Clone, Copy)]
+enum PostScanMutation {
+    Dirty,
+    Locked,
 }
 
-#[test]
-fn locked_after_scan_skips_without_removing() {
+fn post_scan_mutation_skips_without_removing(mutation: PostScanMutation) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (root, repo, linked) = safe_merged_fixture(tmp.path());
     let jobs = Arc::new(JobStore::new_in_memory());
     let (service, job_id, item_id, version) =
         scanned_worktree_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
-    fixture_git(
-        &repo,
-        &[
-            "worktree",
-            "lock",
-            linked.to_str().expect("utf8 linked path"),
-        ],
-    );
+    let (expected_reason, untouched_message) = match mutation {
+        PostScanMutation::Dirty => {
+            std::fs::write(linked.join("untracked.txt"), "new\n").expect("dirty the worktree");
+            ("worktree_dirty", "dirty tree untouched")
+        }
+        PostScanMutation::Locked => {
+            fixture_git(
+                &repo,
+                &[
+                    "worktree",
+                    "lock",
+                    linked.to_str().expect("utf8 linked path"),
+                ],
+            );
+            ("worktree_locked", "locked tree untouched")
+        }
+    };
     let execution = approve_and_execute(&service, &job_id, &item_id, version);
     let (status, reason) = result_status(&execution);
     assert_eq!(status, "skipped", "outcome: {execution}");
-    assert_eq!(reason, Some("worktree_locked"));
-    assert!(linked.join("feat.txt").exists(), "locked tree untouched");
+    assert_eq!(reason, Some(expected_reason));
+    assert!(linked.join("feat.txt").exists(), "{untouched_message}");
+}
+
+#[test]
+fn dirty_after_scan_skips_without_removing() {
+    post_scan_mutation_skips_without_removing(PostScanMutation::Dirty);
+}
+
+#[test]
+fn locked_after_scan_skips_without_removing() {
+    post_scan_mutation_skips_without_removing(PostScanMutation::Locked);
+}
+
+/// A candidate built while clean must still skip if the tree goes
+/// dirty before its deletion boundary (ordinary candidates or
+/// earlier items may run between candidate build and removal).
+#[test]
+fn dirty_after_candidate_build_skips_at_deletion_boundary() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_root, repo, linked) = safe_merged_fixture(tmp.path());
+    let identity =
+        sweeper_core::remover::capture_file_identity(&linked).map(|identity| StoredFileIdentity {
+            volume_serial: identity.volume_serial,
+            file_index: identity.file_index,
+        });
+    let item = StoredReportItem {
+        item_id: "wt-boundary".to_string(),
+        category: GIT_WORKTREE_CATEGORY.to_string(),
+        label: "feat".to_string(),
+        risk: Risk::Safe,
+        size_bytes: 10,
+        reason_codes: vec!["safe_merged".to_string()],
+        eligible: true,
+        local_path: linked.to_string_lossy().into_owned(),
+        target_root: linked.to_string_lossy().into_owned(),
+        mtime_unix_secs: None,
+        file_identity: identity,
+        worktree_repository_path: Some(repo.to_string_lossy().into_owned()),
+        worktree_branch: Some("feat".to_string()),
+    };
+    let (candidate, admin) = build_worktree_candidate(&item).expect("clean at build");
+    std::fs::write(linked.join("untracked.txt"), "new\n").expect("dirty after build");
+    let runner = production_clean_runner_with_journal(Some(tmp.path().join("journal")));
+    let params = ExecutePlanParams {
+        job_id: "job-boundary",
+        pairing_id: Some("pairing-1"),
+        expected_plan_version: 1,
+        idempotency_key: "wt-boundary-1",
+        now_unix_secs: 2000,
+        lock_deadline: None,
+        settings: SweeperSettings::default(),
+        settings_read_failed: false,
+        runner: &runner,
+        journal_base_dir: Some(tmp.path().join("journal")),
+        before_run_hook: None,
+    };
+    let mut admins = std::collections::HashMap::new();
+    admins.insert(item.item_id.clone(), admin);
+    let outcomes =
+        run_worktree_candidates(vec![candidate], &admins, &params).expect("boundary run");
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].1.status, ItemOutcomeStatus::Skipped);
+    assert_eq!(outcomes[0].1.reason.as_deref(), Some("worktree_dirty"));
+    assert!(
+        linked.join("feat.txt").exists(),
+        "tree untouched at boundary"
+    );
 }

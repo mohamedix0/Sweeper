@@ -141,6 +141,34 @@ describe('AgentScanJobs', () => {
     expect(await screen.findByText(/item-abc/)).toBeTruthy();
   });
 
+  it('marks size_incomplete report items as partial sizes', async () => {
+    const user = userEvent.setup();
+    const completed = makeJob({ status: 'Completed', totalItemCount: '2' });
+    const getScanJobReport = vi.fn<SweeperClient['getScanJobReport']>(async () => ({
+      jobId: JOB_ID,
+      status: 'Completed',
+      items: [
+        { ...reportItem('item-partial'), reasonCodes: ['safe_merged', 'size_incomplete'] },
+        reportItem('item-complete'),
+      ],
+      nextCursor: null,
+      totalItemCount: '2',
+    }));
+    render(
+      <AgentScanJobs
+        client={clientWith({
+          listScanJobs: vi.fn(async () => [completed]),
+          getScanJobReport,
+        })}
+      />,
+    );
+
+    await user.click(await screen.findByRole('button', { name: /view report/i }));
+    expect(await screen.findByText(/item-partial/)).toBeTruthy();
+    expect(screen.getByText(/\(partial\)/)).toBeTruthy();
+    expect(screen.getAllByText(/\(partial\)/)).toHaveLength(1);
+  });
+
   it('loads the next report page via nextCursor and hides the control at the end', async () => {
     const user = userEvent.setup();
     const completed = makeJob({ status: 'Completed', totalItemCount: '51' });

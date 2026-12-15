@@ -9,7 +9,8 @@ use sweeper_core::git_worktrees::{
     revalidate_safe_merged_worktree, GitInspectionConfig, WorktreeCleanupTarget,
 };
 use sweeper_core::remover::{
-    execute_clean, CleanOptions, GitWorktreeAdminRootInput, GitWorktreeRootInput, ValidatedItem,
+    capture_file_identity, execute_clean, CleanOptions, GitWorktreeAdminRootInput,
+    GitWorktreeRootInput, ValidatedItem,
 };
 
 /// Build a repo whose `feat` linked worktree is clean and merged into
@@ -191,6 +192,102 @@ fn admin_constructor_rejects_unscoped_paths() {
         });
         assert!(err.is_err(), "unscoped path must be rejected: {unscoped:?}");
     }
+}
+
+/// A `--separate-git-dir` registration (`<gitmeta>/worktrees/<id>`)
+/// can never pass the admin constructor's exact `.git` shape, so
+/// revalidation must skip BEFORE deletion instead of deleting the
+/// checkout and orphaning the registration afterwards.
+#[test]
+fn separate_git_dir_registration_skips_before_deletion() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = fixture_root(tmp.path(), "roots");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).expect("repo dir");
+    let gitmeta = root.join("gitmeta");
+    git(
+        &repo,
+        &[
+            "init",
+            "-q",
+            "-b",
+            "main",
+            "--separate-git-dir",
+            gitmeta.to_str().expect("utf8 gitmeta path"),
+        ],
+    );
+    commit_file(
+        &repo,
+        &CommitSpec {
+            name: "tracked.txt",
+            content: "base\n",
+            message: "base",
+        },
+    );
+    let linked = add_linked_worktree(
+        &root,
+        &repo,
+        &LinkedSpec {
+            dir_name: "linked-feat",
+            branch: "feat",
+            commit: CommitSpec {
+                name: "feat.txt",
+                content: "feat\n",
+                message: "feat work",
+            },
+        },
+    );
+    git_with_test_identity(
+        &repo,
+        &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"],
+    );
+    let err =
+        revalidate_safe_merged_worktree(&target(&repo, &linked), &GitInspectionConfig::default())
+            .expect_err("separate-git-dir registration must not revalidate for deletion");
+    assert_eq!(err, "worktree_changed");
+    assert!(
+        linked.join("feat.txt").exists(),
+        "checkout untouched: skip happens before any deletion"
+    );
+}
+
+/// An admin candidate bound to the verified registration's identity
+/// must fail closed when a replacement registration dir now sits at
+/// the same path: zero deletions inside the replacement.
+/// (Identity binding is the mechanism built into the candidate
+/// by the bridge from this same capture.)
+#[test]
+fn admin_identity_binding_rejects_replacement_registration() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (repo, linked) = safe_merged_fixture(tmp.path());
+    let ready =
+        revalidate_safe_merged_worktree(&target(&repo, &linked), &GitInspectionConfig::default())
+            .expect("revalidates");
+    let item = ValidatedItem::from_git_worktree_admin_root(GitWorktreeAdminRootInput {
+        id: "wt-admin".to_string(),
+        path: ready.admin_dir.to_string_lossy().into_owned(),
+        size_bytes: ready.admin_size_bytes,
+    })
+    .expect("admin item constructs")
+    .with_identity_binding(capture_file_identity(&ready.admin_dir));
+    std::fs::remove_dir_all(&ready.admin_dir).expect("remove original registration");
+    std::fs::create_dir_all(&ready.admin_dir).expect("replacement registration");
+    std::fs::write(ready.admin_dir.join("replacement.txt"), "keep\n").expect("replacement file");
+    let report = run_remover(item, &tmp.path().join("journal"));
+    assert_ne!(
+        report.items[0].status, "deleted",
+        "replacement registration must not be deleted"
+    );
+    assert!(
+        ready.admin_dir.join("replacement.txt").exists(),
+        "replacement registration untouched"
+    );
 }
 
 #[test]
