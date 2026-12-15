@@ -1,22 +1,37 @@
-//! Safe Merged worktree cleanup revalidation (#197): fresh Git state
-//! must still classify Safe Merged, the scoped admin registration is
-//! derived and verified, and removal runs only through the remover.
+//! Safe Merged worktree cleanup revalidation (#197, #214): fresh Git
+//! state must still carry exactly the scan-time key (attached Safe
+//! Merged fixtures carry no upstream, hence the
+//! `upstream_unverified` sensitive key), the scoped admin
+//! registration is derived and verified, and removal runs only
+//! through the remover.
 
 use std::path::{Path, PathBuf};
 
 use super::support::*;
 use sweeper_core::git_worktrees::{
     revalidate_safe_merged_worktree, revalidate_worktree_cleanup, GitInspectionConfig,
-    WorktreeCleanupTarget, LIKELY_MERGED_KEY, SAFE_MERGED_KEY,
+    WorktreeCleanupTarget, LIKELY_MERGED_KEY, SAFE_MERGED_INACTIVITY_UNPROVEN_KEY, SAFE_MERGED_KEY,
+    SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
 };
 use sweeper_core::remover::{
     capture_file_identity, execute_clean, CleanOptions, GitWorktreeAdminRootInput,
     GitWorktreeRootInput, ValidatedItem,
 };
 
-/// Build a repo whose `feat` linked worktree is clean and merged into
-/// `main` (a Safe Merged candidate). Returns (repo, linked).
-fn safe_merged_fixture(tmp: &Path) -> (PathBuf, PathBuf) {
+/// How a `feat` linked worktree reaches its merge state.
+#[derive(Clone, Copy)]
+enum MergeMode {
+    /// Direct merge into main: Safe Merged evidence.
+    Direct,
+    /// Cherry-picked onto main: patch-equivalent (likely merged).
+    PatchEquivalent,
+}
+
+/// Build a repo whose clean `feat` linked worktree is merged into
+/// `main` under `mode`. Returns (repo, linked). No upstream is
+/// configured, so direct fixtures revalidate under the
+/// `upstream_unverified` sensitive key (#214).
+fn merged_fixture(tmp: &Path, mode: MergeMode) -> (PathBuf, PathBuf) {
     let root = fixture_root(tmp, "roots");
     let repo = init_repo(&root, "repo");
     let linked = add_linked_worktree(
@@ -32,10 +47,16 @@ fn safe_merged_fixture(tmp: &Path) -> (PathBuf, PathBuf) {
             },
         },
     );
-    git_with_test_identity(
-        &repo,
-        &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"],
-    );
+    match mode {
+        MergeMode::Direct => git_with_test_identity(
+            &repo,
+            &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"],
+        ),
+        MergeMode::PatchEquivalent => {
+            git_with_test_identity(&repo, &["cherry-pick", "feat"]);
+            amend_last_commit(&repo, "feat work (picked)");
+        }
+    }
     (repo, linked)
 }
 
@@ -53,10 +74,15 @@ fn revalidate_ready_derives_scoped_admin_dir() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (repo, linked) = safe_merged_fixture(tmp.path());
-    let ready =
-        revalidate_safe_merged_worktree(&target(&repo, &linked), &GitInspectionConfig::default())
-            .expect("clean merged linked worktree revalidates");
+    let (repo, linked) = merged_fixture(tmp.path(), MergeMode::Direct);
+    // No upstream is configured in this fixture: the exact key is
+    // the #214 upstream-unverified sensitive key.
+    let ready = revalidate_worktree_cleanup(
+        &target(&repo, &linked),
+        SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
+        &GitInspectionConfig::default(),
+    )
+    .expect("clean merged linked worktree revalidates");
     let expected_parent = repo.join(".git").join("worktrees");
     assert_eq!(
         ready.admin_dir.parent(),
@@ -70,15 +96,18 @@ fn revalidate_ready_derives_scoped_admin_dir() {
 
 #[test]
 fn revalidate_dirty_after_scan_skips_and_removes_nothing() {
+    assert_dirty_drift_skips(MergeMode::Direct, SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY);
+}
+
+/// Shared dirty-drift assertion for direct and patch-equivalent
+/// fixtures under their own exact keys.
+fn assert_dirty_drift_skips(mode: MergeMode, expected_key: &str) {
     if !allow_git() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (repo, linked) = safe_merged_fixture(tmp.path());
-    std::fs::write(linked.join("untracked.txt"), "new\n").expect("dirty the worktree");
-    let err =
-        revalidate_safe_merged_worktree(&target(&repo, &linked), &GitInspectionConfig::default())
-            .expect_err("dirty worktree must not revalidate");
+    let (repo, linked) = merged_fixture(tmp.path(), mode);
+    let err = dirty_revalidation_error(&repo, &linked, expected_key);
     assert_eq!(err, "worktree_dirty");
     assert!(linked.join("feat.txt").exists(), "nothing removed");
 }
@@ -89,7 +118,7 @@ fn revalidate_locked_after_scan_skips() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (repo, linked) = safe_merged_fixture(tmp.path());
+    let (repo, linked) = merged_fixture(tmp.path(), MergeMode::Direct);
     git(
         &repo,
         &["worktree", "lock", linked.to_str().expect("utf8 path")],
@@ -106,7 +135,7 @@ fn revalidate_branch_drift_skips_as_changed() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (repo, linked) = safe_merged_fixture(tmp.path());
+    let (repo, linked) = merged_fixture(tmp.path(), MergeMode::Direct);
     let mut drifted = target(&repo, &linked);
     drifted.branch = Some("other-branch".to_string());
     let err = revalidate_safe_merged_worktree(&drifted, &GitInspectionConfig::default())
@@ -135,10 +164,13 @@ fn tree_then_admin_removal_preserves_branch_and_main() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (repo, linked) = safe_merged_fixture(tmp.path());
-    let ready =
-        revalidate_safe_merged_worktree(&target(&repo, &linked), &GitInspectionConfig::default())
-            .expect("revalidates");
+    let (repo, linked) = merged_fixture(tmp.path(), MergeMode::Direct);
+    let ready = revalidate_worktree_cleanup(
+        &target(&repo, &linked),
+        SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
+        &GitInspectionConfig::default(),
+    )
+    .expect("revalidates");
     let journal_dir = tmp.path().join("journal");
     let canary = repo.join("tracked.txt");
     let tree_item = ValidatedItem::from_git_worktree_root(GitWorktreeRootInput {
@@ -180,7 +212,7 @@ fn admin_constructor_rejects_unscoped_paths() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (repo, _linked) = safe_merged_fixture(tmp.path());
+    let (repo, _linked) = merged_fixture(tmp.path(), MergeMode::Direct);
     for unscoped in [
         repo.join(".git"),
         repo.join(".git").join("worktrees"),
@@ -245,9 +277,12 @@ fn separate_git_dir_registration_skips_before_deletion() {
         &repo,
         &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"],
     );
-    let err =
-        revalidate_safe_merged_worktree(&target(&repo, &linked), &GitInspectionConfig::default())
-            .expect_err("separate-git-dir registration must not revalidate for deletion");
+    let err = revalidate_worktree_cleanup(
+        &target(&repo, &linked),
+        SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
+        &GitInspectionConfig::default(),
+    )
+    .expect_err("separate-git-dir registration must not revalidate for deletion");
     assert_eq!(err, "worktree_changed");
     assert!(
         linked.join("feat.txt").exists(),
@@ -266,10 +301,13 @@ fn admin_identity_binding_rejects_replacement_registration() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (repo, linked) = safe_merged_fixture(tmp.path());
-    let ready =
-        revalidate_safe_merged_worktree(&target(&repo, &linked), &GitInspectionConfig::default())
-            .expect("revalidates");
+    let (repo, linked) = merged_fixture(tmp.path(), MergeMode::Direct);
+    let ready = revalidate_worktree_cleanup(
+        &target(&repo, &linked),
+        SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
+        &GitInspectionConfig::default(),
+    )
+    .expect("revalidates");
     let item = ValidatedItem::from_git_worktree_admin_root(GitWorktreeAdminRootInput {
         id: "wt-admin".to_string(),
         path: ready.admin_dir.to_string_lossy().into_owned(),
@@ -291,27 +329,16 @@ fn admin_identity_binding_rejects_replacement_registration() {
     );
 }
 
-/// Build a repo whose `feat` linked worktree is patch-equivalent to
-/// main (likely merged, #198). Returns (repo, linked).
-fn likely_merged_fixture(tmp: &Path) -> (PathBuf, PathBuf) {
-    let root = fixture_root(tmp, "roots");
-    let repo = init_repo(&root, "repo");
-    let linked = add_linked_worktree(
-        &root,
-        &repo,
-        &LinkedSpec {
-            dir_name: "linked-feat",
-            branch: "feat",
-            commit: CommitSpec {
-                name: "feat.txt",
-                content: "feat\n",
-                message: "feat work",
-            },
-        },
-    );
-    git_with_test_identity(&repo, &["cherry-pick", "feat"]);
-    amend_last_commit(&repo, "feat work (picked)");
-    (repo, linked)
+/// Dirty one fixture worktree and return its revalidation error
+/// under `expected_key` (shared by the direct and likely drift tests).
+fn dirty_revalidation_error(repo: &Path, linked: &Path, expected_key: &str) -> &'static str {
+    std::fs::write(linked.join("untracked.txt"), "new\n").expect("dirty the worktree");
+    revalidate_worktree_cleanup(
+        &target(repo, linked),
+        expected_key,
+        &GitInspectionConfig::default(),
+    )
+    .expect_err("dirty worktree must not revalidate")
 }
 
 #[test]
@@ -320,7 +347,7 @@ fn likely_merged_revalidates_only_under_its_own_key() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (repo, linked) = likely_merged_fixture(tmp.path());
+    let (repo, linked) = merged_fixture(tmp.path(), MergeMode::PatchEquivalent);
     let target = target(&repo, &linked);
     let ready =
         revalidate_worktree_cleanup(&target, LIKELY_MERGED_KEY, &GitInspectionConfig::default())
@@ -335,19 +362,54 @@ fn likely_merged_revalidates_only_under_its_own_key() {
 
 #[test]
 fn likely_merged_dirty_drift_skips_as_dirty() {
+    assert_dirty_drift_skips(MergeMode::PatchEquivalent, LIKELY_MERGED_KEY);
+}
+
+/// Pushed<->unpushed drift (#214): an approval taken while pushed
+/// (inactivity-unproven key) must skip once the upstream tracking
+/// ref no longer contains HEAD — stale approvals never execute.
+#[test]
+fn pushed_to_unpushed_drift_skips_stale_approval() {
     if !allow_git() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (repo, linked) = likely_merged_fixture(tmp.path());
-    std::fs::write(linked.join("untracked.txt"), "new\n").expect("dirty the worktree");
-    let err = revalidate_worktree_cleanup(
+    let (repo, linked) = merged_fixture(tmp.path(), MergeMode::Direct);
+    let feat_tip = git(&repo, &["rev-parse", "feat"]);
+    git(&repo, &["config", "branch.feat.remote", "origin"]);
+    git(&repo, &["config", "branch.feat.merge", "refs/heads/feat"]);
+    git(
+        &repo,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    git(
+        &repo,
+        &["update-ref", "refs/remotes/origin/feat", &feat_tip],
+    );
+    let ready = revalidate_worktree_cleanup(
         &target(&repo, &linked),
-        LIKELY_MERGED_KEY,
+        SAFE_MERGED_INACTIVITY_UNPROVEN_KEY,
         &GitInspectionConfig::default(),
     )
-    .expect_err("dirty likely-merged worktree must not revalidate");
-    assert_eq!(err, "worktree_dirty");
+    .expect("pushed merged worktree revalidates under the inactivity key");
+    assert!(ready.admin_dir.exists(), "registration derived");
+    // Upstream tracking ref falls behind HEAD: now unpushed.
+    let base_tip = git(&repo, &["rev-parse", "feat^"]);
+    git(
+        &repo,
+        &["update-ref", "refs/remotes/origin/feat", &base_tip],
+    );
+    let err = revalidate_worktree_cleanup(
+        &target(&repo, &linked),
+        SAFE_MERGED_INACTIVITY_UNPROVEN_KEY,
+        &GitInspectionConfig::default(),
+    )
+    .expect_err("pushed->unpushed drift must not revalidate");
+    assert_eq!(err, "worktree_changed");
     assert!(linked.join("feat.txt").exists(), "nothing removed");
 }
 
@@ -357,7 +419,7 @@ fn tree_constructor_rejects_main_worktree_without_pointer_file() {
         return;
     }
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (repo, _linked) = safe_merged_fixture(tmp.path());
+    let (repo, _linked) = merged_fixture(tmp.path(), MergeMode::Direct);
     let err = ValidatedItem::from_git_worktree_root(GitWorktreeRootInput {
         id: "main-wt".to_string(),
         path: repo.to_string_lossy().into_owned(),

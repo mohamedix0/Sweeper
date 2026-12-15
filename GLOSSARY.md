@@ -121,5 +121,5 @@ The evidence-based label discovery assigns each Git worktree (ADR 0006, ADR 0010
 _Avoid_: Worktree status, branch state
 
 **Sensitive Worktree**:
-A clean, unlocked linked worktree whose merge evidence is heuristic, absent, or detached — Likely Merged (patch-equivalent, e.g. squash/rebase), detached, unmerged/unpushed, or merge-uncertain (ADR 0011). It enters plans under the `git-worktree-sensitive` trust category and requires local confirmation unless the Trust Policy explicitly allows that category for the principal; it is never deleted by timeout and is reclassified immediately before any execution.
+A clean, unlocked linked worktree whose merge evidence is heuristic, absent, detached, or not yet fully proven — Likely Merged (patch-equivalent, e.g. squash/rebase), detached, unmerged/unpushed (ahead of its upstream, or upstream state unverifiable), Safe Merged with inactivity unproven (interim posture, ADR 0011), or merge-uncertain. It enters plans under the `git-worktree-sensitive` trust category and requires local confirmation unless the Trust Policy explicitly allows that category for the principal; it is never deleted by timeout and is reclassified immediately before any execution.
 _Avoid_: Risky worktree, uncertain cleanup

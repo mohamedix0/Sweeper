@@ -50,9 +50,21 @@ fn fixture_git_identity(dir: &Path, args: &[&str]) {
     fixture_git(dir, &full);
 }
 
-/// Repo with a clean, merged `feat` linked worktree. Returns
-/// (fixture root, repo, linked, journal dir parent).
-fn safe_merged_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
+/// Merge state of a fixture's `feat` linked worktree.
+#[derive(Clone, Copy)]
+enum FixtureMode {
+    /// Directly merged into main (Safe Merged evidence; no upstream
+    /// is configured, so sensitive `upstream_unverified`, #214).
+    SafeMerged,
+    /// Cherry-picked onto main: patch-equivalent, Likely Merged.
+    LikelyMerged,
+    /// Unique commit never merged: Uncertain (`unmerged_commits`).
+    Unmerged,
+}
+
+/// Repo with a clean `feat` linked worktree in `mode`'s state.
+/// Returns (fixture root, repo, linked).
+fn repo_fixture(tmp: &Path, mode: FixtureMode) -> (PathBuf, PathBuf, PathBuf) {
     let root = canonical_stripped(tmp).join("roots");
     std::fs::create_dir_all(&root).expect("roots");
     let repo = root.join("repo");
@@ -76,10 +88,20 @@ fn safe_merged_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
     std::fs::write(linked.join("feat.txt"), "feat\n").expect("feat file");
     fixture_git(&linked, &["add", "."]);
     fixture_git_identity(&linked, &["commit", "-q", "-m", "feat work"]);
-    fixture_git_identity(
-        &repo,
-        &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"],
-    );
+    match mode {
+        FixtureMode::SafeMerged => fixture_git_identity(
+            &repo,
+            &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"],
+        ),
+        FixtureMode::LikelyMerged => {
+            fixture_git_identity(&repo, &["cherry-pick", "feat"]);
+            fixture_git_identity(
+                &repo,
+                &["commit", "-q", "--amend", "-m", "feat work (picked)"],
+            );
+        }
+        FixtureMode::Unmerged => {}
+    }
     (root, repo, linked)
 }
 
@@ -135,18 +157,27 @@ fn wait_completed(jobs: &JobStore, job_id: &str) -> crate::jobs::StoredJob {
     }
 }
 
-fn allow_worktree_trust(jobs: &JobStore) {
+/// Install one agent-sufficient trust rule for `category`/`risk`.
+fn allow_trust(jobs: &JobStore, category: &str, risk: &str) {
     jobs.replace_trust_rules(
         vec![TrustRule {
             pairing_id: "pairing-1".to_string(),
-            category: "git-worktree".to_string(),
-            risk: "Safe".to_string(),
+            category: category.to_string(),
+            risk: risk.to_string(),
             scope: "*".to_string(),
             agent_approval_sufficient: true,
         }],
         2000,
     )
     .expect("trust rules");
+}
+
+fn allow_worktree_trust(jobs: &JobStore) {
+    allow_trust(jobs, GIT_WORKTREE_CATEGORY, "Safe");
+}
+
+fn allow_sensitive_trust(jobs: &JobStore) {
+    allow_trust(jobs, GIT_WORKTREE_SENSITIVE_CATEGORY, "Caution");
 }
 
 /// Start the profile scan and return (service, job id, sole item id,
@@ -185,30 +216,6 @@ fn scanned_single_item_plan(
     (service, job_id, item_id, version)
 }
 
-/// Start the profile scan and return (service, job id, item id,
-/// next plan version) after polling to completion.
-fn scanned_worktree_plan(
-    jobs: Arc<JobStore>,
-    root: &Path,
-    journal_dir: PathBuf,
-) -> (DaemonService<FixedClock>, String, String, u64) {
-    let (service, job_id, item_id, version) = scanned_single_item_plan(jobs, root, journal_dir);
-    let principal = worktree_principal();
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let page = service
-        .scan_report_page(ScanReportPageRequest {
-            principal: &principal,
-            job_id: &job_id,
-            limit: 50,
-            offset: 0,
-            lock_deadline: deadline,
-        })
-        .expect("report page");
-    let items = page["items"].as_array().expect("items array");
-    assert_eq!(items[0]["category"], "git-worktree");
-    (service, job_id, item_id, version)
-}
-
 /// Approve the sole item and execute; returns the execution JSON.
 fn approve_and_execute(
     service: &DaemonService<FixedClock>,
@@ -218,7 +225,10 @@ fn approve_and_execute(
 ) -> serde_json::Value {
     let principal = worktree_principal();
     let deadline = Instant::now() + Duration::from_secs(60);
-    allow_worktree_trust(service.job_store());
+    // Every projected worktree item is sensitive since #214 (the
+    // automatic category is suspended), so agent approval needs the
+    // explicit sensitive-category allowance to suffice.
+    allow_sensitive_trust(service.job_store());
     let decided = service
         .submit_decisions(
             &principal,
@@ -256,33 +266,71 @@ fn result_status(execution: &serde_json::Value) -> (&str, Option<&str>) {
     )
 }
 
-#[test]
-fn approved_safe_merged_worktree_cleans_end_to_end() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let (root, repo, linked) = safe_merged_fixture(tmp.path());
-    let jobs = Arc::new(JobStore::new_in_memory());
-    let (service, job_id, item_id, version) =
-        scanned_worktree_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
-    let execution = approve_and_execute(&service, &job_id, &item_id, version);
-    let (status, reason) = result_status(&execution);
-    let remaining_tree: Vec<String> = std::fs::read_dir(&linked)
-        .map(|entries| {
-            entries
-                .flatten()
-                .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    assert_eq!(
-        status, "deleted",
-        "outcome: {execution}; reason {reason:?}; remaining in tree: {remaining_tree:?}"
+/// Bounded assertion helper: sole execution outcome matches.
+fn assert_executed(execution: &serde_json::Value, status: &str, reason: Option<&str>) {
+    let (actual_status, actual_reason) = result_status(execution);
+    assert_eq!(actual_status, status, "outcome: {execution}");
+    assert_eq!(actual_reason, reason, "outcome: {execution}");
+}
+
+/// Bounded assertion helper: tracked file still present in the tree.
+fn assert_tree_file_exists(linked: &Path, file_name: &str) {
+    assert!(
+        linked.join(file_name).exists(),
+        "tree file {file_name} must remain"
     );
+}
+
+/// Bounded assertion helper: checked-out tree removed.
+fn assert_tree_removed(linked: &Path) {
     assert!(!linked.exists(), "checked-out tree removed");
+}
+
+/// Bounded assertion helper: reason codes carry `code`.
+fn assert_code_present(codes: &[String], code: &str) {
+    assert!(
+        codes.iter().any(|candidate| candidate == code),
+        "expected code {code}: {codes:?}"
+    );
+}
+
+/// Bounded assertion helper: no scoped admin registration remains.
+fn assert_registration_gone(repo: &Path) {
     let registrations = repo.join(".git").join("worktrees");
     let remaining = std::fs::read_dir(&registrations)
         .map(|entries| entries.count())
         .unwrap_or(0);
     assert_eq!(remaining, 0, "scoped admin registration removed");
+}
+
+/// Bounded assertion helper: no pending notification awaits.
+fn assert_no_pending(jobs: &JobStore) {
+    assert!(
+        jobs.list_pending_notifications()
+            .expect("pending list")
+            .is_empty(),
+        "no confirmation was needed"
+    );
+}
+
+#[test]
+fn approved_safe_merged_worktree_cleans_end_to_end() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (root, repo, linked) = repo_fixture(tmp.path(), FixtureMode::SafeMerged);
+    let jobs = Arc::new(JobStore::new_in_memory());
+    let (service, job_id, item_id, version) =
+        scanned_single_item_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
+    // #214 interim posture: the attached Safe Merged item (no
+    // upstream in this fixture) is SENSITIVE, never automatic; the
+    // sensitive trust allowance in approve_and_execute suffices.
+    let (item, codes) = sole_report_item(&service, &job_id);
+    assert_eq!(item["category"], GIT_WORKTREE_SENSITIVE_CATEGORY);
+    assert_code_present(&codes, "upstream_unverified");
+    assert_code_present(&codes, "sensitive_confirmation");
+    let execution = approve_and_execute(&service, &job_id, &item_id, version);
+    assert_executed(&execution, "deleted", None);
+    assert_tree_removed(&linked);
+    assert_registration_gone(&repo);
     assert!(repo.join("tracked.txt").exists(), "main worktree untouched");
     // Sanitized helper (asserts success internally): a bare Command
     // would inherit GIT_DIR-style overrides and could verify the
@@ -300,14 +348,14 @@ enum PostScanMutation {
 
 fn post_scan_mutation_skips_without_removing(mutation: PostScanMutation) {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (root, repo, linked) = safe_merged_fixture(tmp.path());
+    let (root, repo, linked) = repo_fixture(tmp.path(), FixtureMode::SafeMerged);
     let jobs = Arc::new(JobStore::new_in_memory());
     let (service, job_id, item_id, version) =
-        scanned_worktree_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
-    let (expected_reason, untouched_message) = match mutation {
+        scanned_single_item_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
+    let expected_reason = match mutation {
         PostScanMutation::Dirty => {
             std::fs::write(linked.join("untracked.txt"), "new\n").expect("dirty the worktree");
-            ("worktree_dirty", "dirty tree untouched")
+            "worktree_dirty"
         }
         PostScanMutation::Locked => {
             fixture_git(
@@ -318,14 +366,12 @@ fn post_scan_mutation_skips_without_removing(mutation: PostScanMutation) {
                     linked.to_str().expect("utf8 linked path"),
                 ],
             );
-            ("worktree_locked", "locked tree untouched")
+            "worktree_locked"
         }
     };
     let execution = approve_and_execute(&service, &job_id, &item_id, version);
-    let (status, reason) = result_status(&execution);
-    assert_eq!(status, "skipped", "outcome: {execution}");
-    assert_eq!(reason, Some(expected_reason));
-    assert!(linked.join("feat.txt").exists(), "{untouched_message}");
+    assert_executed(&execution, "skipped", Some(expected_reason));
+    assert_tree_file_exists(&linked, "feat.txt");
 }
 
 #[test]
@@ -344,19 +390,26 @@ fn locked_after_scan_skips_without_removing() {
 #[test]
 fn dirty_after_candidate_build_skips_at_deletion_boundary() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (_root, repo, linked) = safe_merged_fixture(tmp.path());
+    let (_root, repo, linked) = repo_fixture(tmp.path(), FixtureMode::SafeMerged);
     let identity =
         sweeper_core::remover::capture_file_identity(&linked).map(|identity| StoredFileIdentity {
             volume_serial: identity.volume_serial,
             file_index: identity.file_index,
         });
+    // Sensitive item exactly as #214 projection stores it for this
+    // no-upstream fixture (legacy automatic shape fails closed).
     let item = StoredReportItem {
         item_id: "wt-boundary".to_string(),
-        category: GIT_WORKTREE_CATEGORY.to_string(),
+        category: GIT_WORKTREE_SENSITIVE_CATEGORY.to_string(),
         label: "feat".to_string(),
-        risk: Risk::Safe,
+        risk: Risk::Caution,
         size_bytes: 10,
-        reason_codes: vec!["safe_merged".to_string()],
+        reason_codes: vec![
+            "branch_merged_into_default".to_string(),
+            "safe_merged".to_string(),
+            "sensitive_confirmation".to_string(),
+            "upstream_unverified".to_string(),
+        ],
         eligible: true,
         local_path: linked.to_string_lossy().into_owned(),
         target_root: linked.to_string_lossy().into_owned(),
@@ -388,109 +441,33 @@ fn dirty_after_candidate_build_skips_at_deletion_boundary() {
     assert_eq!(outcomes.len(), 1);
     assert_eq!(outcomes[0].1.status, ItemOutcomeStatus::Skipped);
     assert_eq!(outcomes[0].1.reason.as_deref(), Some("worktree_dirty"));
-    assert!(
-        linked.join("feat.txt").exists(),
-        "tree untouched at boundary"
-    );
+    assert_tree_file_exists(&linked, "feat.txt");
 }
 
-/// Repo whose `feat` linked worktree is patch-equivalent to main
-/// (cherry-picked, SHA-distinct): Likely Merged, sensitive (#198).
-fn likely_merged_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    let root = canonical_stripped(tmp).join("roots");
-    std::fs::create_dir_all(&root).expect("roots");
-    let repo = root.join("repo");
-    std::fs::create_dir_all(&repo).expect("repo");
-    fixture_git(&repo, &["init", "-q", "-b", "main", "."]);
-    std::fs::write(repo.join("tracked.txt"), "base\n").expect("tracked");
-    fixture_git(&repo, &["add", "."]);
-    fixture_git_identity(&repo, &["commit", "-q", "-m", "base"]);
-    let linked = root.join("linked-feat");
-    fixture_git(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat",
-            linked.to_str().expect("utf8 linked path"),
-        ],
-    );
-    std::fs::write(linked.join("feat.txt"), "feat\n").expect("feat file");
-    fixture_git(&linked, &["add", "."]);
-    fixture_git_identity(&linked, &["commit", "-q", "-m", "feat work"]);
-    fixture_git_identity(&repo, &["cherry-pick", "feat"]);
-    fixture_git_identity(
-        &repo,
-        &["commit", "-q", "--amend", "-m", "feat work (picked)"],
-    );
-    (root, repo, linked)
-}
-
-/// Repo whose `feat` linked worktree has a unique, unmerged commit:
-/// clean but Uncertain (`unmerged_commits`), sensitive (#198).
-fn unmerged_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
-    let root = canonical_stripped(tmp).join("roots");
-    std::fs::create_dir_all(&root).expect("roots");
-    let repo = root.join("repo");
-    std::fs::create_dir_all(&repo).expect("repo");
-    fixture_git(&repo, &["init", "-q", "-b", "main", "."]);
-    std::fs::write(repo.join("tracked.txt"), "base\n").expect("tracked");
-    fixture_git(&repo, &["add", "."]);
-    fixture_git_identity(&repo, &["commit", "-q", "-m", "base"]);
-    let linked = root.join("linked-feat");
-    fixture_git(
-        &repo,
-        &[
-            "worktree",
-            "add",
-            "-q",
-            "-b",
-            "feat",
-            linked.to_str().expect("utf8 linked path"),
-        ],
-    );
-    std::fs::write(linked.join("feat.txt"), "feat\n").expect("feat file");
-    fixture_git(&linked, &["add", "."]);
-    fixture_git_identity(&linked, &["commit", "-q", "-m", "feat work"]);
-    (root, repo, linked)
-}
-
-fn allow_sensitive_trust(jobs: &JobStore) {
-    jobs.replace_trust_rules(
-        vec![TrustRule {
-            pairing_id: "pairing-1".to_string(),
-            category: GIT_WORKTREE_SENSITIVE_CATEGORY.to_string(),
-            risk: "Caution".to_string(),
-            scope: "*".to_string(),
-            agent_approval_sufficient: true,
-        }],
-        2000,
-    )
-    .expect("trust rules");
+/// Bundled inputs for one agent approval submission.
+struct ApproveOnly<'a> {
+    service: &'a DaemonService<FixedClock>,
+    job_id: &'a str,
+    item_id: &'a str,
+    version: u64,
+    key: &'a str,
 }
 
 /// Submit one agent approval (no trust side effects) and return the
 /// decided plan version.
-fn approve_only(
-    service: &DaemonService<FixedClock>,
-    job_id: &str,
-    item_id: &str,
-    version: u64,
-    key: &str,
-) -> u64 {
+fn approve_only(input: ApproveOnly<'_>) -> u64 {
     let principal = worktree_principal();
     let deadline = Instant::now() + Duration::from_secs(60);
-    let decided = service
+    let decided = input
+        .service
         .submit_decisions(
             &principal,
             SubmitDecisionsRequest {
-                job_id,
-                expected_plan_version: version,
-                idempotency_key: key,
+                job_id: input.job_id,
+                expected_plan_version: input.version,
+                idempotency_key: input.key,
                 decisions: vec![ItemDecisionInput {
-                    item_id: item_id.to_string(),
+                    item_id: input.item_id.to_string(),
                     decision: crate::jobs::DecisionKind::Approve,
                 }],
                 lock_deadline: deadline,
@@ -563,13 +540,13 @@ fn sole_report_item(
     (page["items"][0].clone(), codes)
 }
 
-/// The sole pending notification carries repository, worktree,
-/// branch, and determining reason codes (discovery stores display
-/// paths with forward slashes, so compare separator-insensitively).
-fn assert_pending_carries_worktree_evidence(jobs: &JobStore, repo: &Path, linked: &Path) {
+/// Bounded assertion helper: the sole pending notification names
+/// this repository and worktree (discovery stores display paths
+/// with forward slashes, so compare separator-insensitively).
+fn assert_pending_identity(jobs: &JobStore, repo: &Path, linked: &Path) {
     let pending = jobs.list_pending_notifications().expect("pending list");
-    assert_eq!(pending.len(), 1);
     let normalize = |path: &str| path.replace('\\', "/");
+    assert_eq!(pending.len(), 1);
     assert_eq!(
         pending[0]
             .worktree_repository_path
@@ -581,13 +558,19 @@ fn assert_pending_carries_worktree_evidence(jobs: &JobStore, repo: &Path, linked
         pending[0].worktree_path.as_deref().map(normalize),
         Some(normalize(&linked.to_string_lossy()))
     );
+}
+
+/// Bounded assertion helper: the sole pending notification carries
+/// the expected branch and determining reason code.
+fn assert_pending_branch_and_code(jobs: &JobStore, expected_code: &str) {
+    let pending = jobs.list_pending_notifications().expect("pending list");
     assert_eq!(pending[0].worktree_branch.as_deref(), Some("feat"));
     assert!(
         pending[0]
             .reason_codes
             .iter()
-            .any(|code| code == "patch_equivalent_commits"),
-        "{:?}",
+            .any(|code| code == expected_code),
+        "expected {expected_code}: {:?}",
         pending[0].reason_codes
     );
 }
@@ -599,8 +582,31 @@ fn assert_pending_carries_worktree_evidence(jobs: &JobStore, repo: &Path, linked
 /// reason codes); after local approval it cleans end to end.
 #[test]
 fn likely_merged_worktree_waits_for_local_confirmation_then_cleans() {
+    pending_then_cleans(
+        FixtureMode::LikelyMerged,
+        "patch_equivalent_commits",
+        "sens",
+    );
+}
+
+/// #214: an attached Safe Merged worktree with unverifiable upstream
+/// is likewise sensitive — agent approval waits for local
+/// confirmation (automatic-category trust must not generalize),
+/// then cleans end to end after local approval.
+#[test]
+fn safe_merged_worktree_waits_for_local_confirmation_then_cleans() {
+    pending_then_cleans(
+        FixtureMode::SafeMerged,
+        "upstream_unverified",
+        "safe-pending",
+    );
+}
+
+/// Shared flow: sensitive item waits `pending_local_confirmation`
+/// under automatic-only trust, then cleans after local approval.
+fn pending_then_cleans(mode: FixtureMode, expected_code: &str, key_prefix: &str) {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (root, repo, linked) = likely_merged_fixture(tmp.path());
+    let (root, repo, linked) = repo_fixture(tmp.path(), mode);
     let jobs = Arc::new(JobStore::new_in_memory());
     let (service, job_id, item_id, version) =
         scanned_single_item_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
@@ -608,31 +614,29 @@ fn likely_merged_worktree_waits_for_local_confirmation_then_cleans() {
     let (item, codes) = sole_report_item(&service, &job_id);
     assert_eq!(item["category"], GIT_WORKTREE_SENSITIVE_CATEGORY);
     assert_eq!(item["risk"], "Caution");
-    assert!(
-        codes.iter().any(|code| code == "patch_equivalent_commits"),
-        "{codes:?}"
-    );
-    assert!(
-        codes.iter().any(|code| code == "sensitive_confirmation"),
-        "{codes:?}"
-    );
+    assert_code_present(&codes, expected_code);
+    assert_code_present(&codes, "sensitive_confirmation");
 
     // Trust for the AUTOMATIC category only must not generalize.
     allow_worktree_trust(&jobs);
-    let _decided = approve_only(&service, &job_id, &item_id, version, "sens-decide-1");
-    let execution = execute_once(&service, &jobs, &job_id, "sens-exec-1");
-    let (status, reason) = result_status(&execution);
-    assert_eq!(status, "skipped", "outcome: {execution}");
-    assert_eq!(reason, Some("pending_local_confirmation"));
-    assert!(linked.join("feat.txt").exists(), "pending tree untouched");
-    assert_pending_carries_worktree_evidence(&jobs, &repo, &linked);
+    let _decided = approve_only(ApproveOnly {
+        service: &service,
+        job_id: &job_id,
+        item_id: &item_id,
+        version,
+        key: &format!("{key_prefix}-decide-1"),
+    });
+    let execution = execute_once(&service, &jobs, &job_id, &format!("{key_prefix}-exec-1"));
+    assert_executed(&execution, "skipped", Some("pending_local_confirmation"));
+    assert_tree_file_exists(&linked, "feat.txt");
+    assert_pending_identity(&jobs, &repo, &linked);
+    assert_pending_branch_and_code(&jobs, expected_code);
 
     // Local approval releases it; execution revalidates and cleans.
     approve_pending_locally(&jobs);
-    let execution = execute_once(&service, &jobs, &job_id, "sens-exec-2");
-    let (status, reason) = result_status(&execution);
-    assert_eq!(status, "deleted", "outcome: {execution}; reason {reason:?}");
-    assert!(!linked.exists(), "checked-out tree removed");
+    let execution = execute_once(&service, &jobs, &job_id, &format!("{key_prefix}-exec-2"));
+    assert_executed(&execution, "deleted", None);
+    assert_tree_removed(&linked);
     fixture_git(&repo, &["rev-parse", "--verify", "refs/heads/feat"]);
 }
 
@@ -642,32 +646,33 @@ fn likely_merged_worktree_waits_for_local_confirmation_then_cleans() {
 #[test]
 fn likely_merged_worktree_trust_allowance_for_sensitive_category_suffices() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (root, _repo, linked) = likely_merged_fixture(tmp.path());
+    let (root, _repo, linked) = repo_fixture(tmp.path(), FixtureMode::LikelyMerged);
     let jobs = Arc::new(JobStore::new_in_memory());
     allow_sensitive_trust(&jobs);
     let (service, job_id, item_id, version) =
         scanned_single_item_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
-    let _decided = approve_only(&service, &job_id, &item_id, version, "sens-decide-allow");
+    let _decided = approve_only(ApproveOnly {
+        service: &service,
+        job_id: &job_id,
+        item_id: &item_id,
+        version,
+        key: "sens-decide-allow",
+    });
     let execution = execute_once(&service, &jobs, &job_id, "sens-exec-allow");
-    let (status, reason) = result_status(&execution);
-    assert_eq!(status, "deleted", "outcome: {execution}; reason {reason:?}");
-    assert!(!linked.exists(), "checked-out tree removed");
-    assert!(
-        jobs.list_pending_notifications()
-            .expect("pending list")
-            .is_empty(),
-        "no confirmation was needed"
-    );
+    assert_executed(&execution, "deleted", None);
+    assert_tree_removed(&linked);
+    assert_no_pending(&jobs);
 }
 
 /// #198: a locally approved sensitive decision whose Git state has
 /// since changed classification (here: merged directly, becoming
-/// Safe Merged) is stale — reclassified before execution and
-/// skipped `worktree_changed`, never executed on the old approval.
+/// an attached Safe Merged sensitive state) is stale —
+/// reclassified before execution and skipped `worktree_changed`,
+/// never executed on the old approval.
 #[test]
 fn stale_sensitive_approval_is_reclassified_and_skips() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let (root, repo, linked) = unmerged_fixture(tmp.path());
+    let (root, repo, linked) = repo_fixture(tmp.path(), FixtureMode::Unmerged);
     let jobs = Arc::new(JobStore::new_in_memory());
     let (service, job_id, item_id, version) =
         scanned_single_item_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
@@ -692,7 +697,13 @@ fn stale_sensitive_approval_is_reclassified_and_skips() {
         .collect();
     assert!(codes.contains(&"unmerged_commits"), "{codes:?}");
 
-    let _decided = approve_only(&service, &job_id, &item_id, version, "stale-decide-1");
+    let _decided = approve_only(ApproveOnly {
+        service: &service,
+        job_id: &job_id,
+        item_id: &item_id,
+        version,
+        key: "stale-decide-1",
+    });
     approve_pending_locally(&jobs);
 
     // The worktree merges directly after approval: classification
@@ -702,11 +713,6 @@ fn stale_sensitive_approval_is_reclassified_and_skips() {
         &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"],
     );
     let execution = execute_once(&service, &jobs, &job_id, "stale-exec-1");
-    let (status, reason) = result_status(&execution);
-    assert_eq!(status, "skipped", "outcome: {execution}");
-    assert_eq!(reason, Some("worktree_changed"));
-    assert!(
-        linked.join("feat.txt").exists(),
-        "stale approval removed nothing"
-    );
+    assert_executed(&execution, "skipped", Some("worktree_changed"));
+    assert_tree_file_exists(&linked, "feat.txt");
 }

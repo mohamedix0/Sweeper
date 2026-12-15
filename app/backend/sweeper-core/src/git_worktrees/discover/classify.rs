@@ -4,11 +4,13 @@
 
 use std::path::{Path, PathBuf};
 
-use super::super::parse::{cherry_all_equivalent, PorcelainWorktree};
+use super::super::parse::{
+    cherry_all_equivalent, output_lines, valid_object_id, PorcelainWorktree,
+};
 use super::super::runner::GitRunner;
 use super::super::{WorktreeClassification, WorktreeRecord};
 use super::admin::residue_for_prunable;
-use super::default_branch::fresh_head;
+use super::default_branch::{fresh_head, valid_default_branch_name};
 use super::inspect::{output_failure, RepoCtx};
 use super::metadata::{dot_git_gitdir, normalize_dots, read_bounded_text, MAX_METADATA_FILE_BYTES};
 use super::size::measure_size;
@@ -424,8 +426,14 @@ fn classify_clean(check: CleanCheck<'_>, base: &mut WorktreeRecord) {
         after_status: head_after.as_deref(),
     };
     if !head_evidence_consistent(evidence) {
+        // HEAD moved during inspection: the clean status cannot be
+        // paired with any single HEAD, so cleanliness itself is
+        // unproven. This is BLOCKED (no sensitive key), distinct
+        // from stable-clean merge_evidence_incomplete below —
+        // conflating them would let a drift detected at execution
+        // revalidate an approval taken on stable evidence.
         base.classification = WorktreeClassification::Uncertain;
-        base.reason_codes = vec!["merge_evidence_incomplete".to_string()];
+        base.reason_codes = vec!["head_evidence_inconsistent".to_string()];
         return;
     }
     apply_merge_evidence(check.runner, check.ctx, check.entry, base);
@@ -483,8 +491,17 @@ fn apply_merge_evidence(
         MergeEvidence::Ancestor => {
             base.classification = WorktreeClassification::SafeMerged;
             base.reason_codes = vec!["branch_merged_into_default".to_string()];
-            if entry.detached {
+            if entry.detached || entry.branch.is_none() {
+                // Detached mappings are unchanged (#214): no upstream
+                // query exists without a branch.
                 base.reason_codes.push("detached_head".to_string());
+            } else {
+                let code = match pushed_evidence(runner, ctx, entry, head) {
+                    PushedEvidence::Pushed => "inactivity_unproven",
+                    PushedEvidence::Unpushed => "unpushed_commits",
+                    PushedEvidence::Unverified => "upstream_unverified",
+                };
+                base.reason_codes.push(code.to_string());
             }
         }
         MergeEvidence::PatchEquivalent => {
@@ -534,6 +551,92 @@ fn merge_evidence(runner: &GitRunner, query: &MergeQuery<'_>) -> MergeEvidence {
         Some(0) => MergeEvidence::Ancestor,
         Some(1) => cherry_evidence(runner, query),
         _ => MergeEvidence::Incomplete,
+    }
+}
+
+/// Pushed evidence for one attached Safe Merged HEAD (#214, ADR
+/// 0006): whether HEAD is proven reachable from the branch's
+/// configured upstream. Every incompleteness (no upstream configured,
+/// upstream gone, invalid branch name, spawn/timeout/truncated/
+/// non-zero query, unparsable object id) is `Unverified` — never
+/// rounded up to pushed.
+enum PushedEvidence {
+    /// Upstream resolved and HEAD is ancestor-of-or-equal to it.
+    Pushed,
+    /// Upstream resolved and HEAD has commits not in upstream.
+    Unpushed,
+    /// Upstream state could not be proven either way.
+    Unverified,
+}
+
+/// Resolve `<branch>@{upstream}` (validated branch name only, argv
+/// array, hardened runner, never a fetch) and test HEAD ancestry
+/// against the resolved upstream object id. Object ids are validated
+/// hex-only before reaching any argv, exactly like merge evidence.
+fn pushed_evidence(
+    runner: &GitRunner,
+    ctx: &RepoCtx<'_>,
+    entry: &PorcelainWorktree,
+    head: &str,
+) -> PushedEvidence {
+    let Some(upstream_head) = resolved_upstream_head(runner, ctx, entry) else {
+        return PushedEvidence::Unverified;
+    };
+    let ancestor = runner.run(
+        Path::new(&entry.path),
+        ctx.safe,
+        &["merge-base", "--is-ancestor", head, &upstream_head],
+    );
+    match ancestor_outcome(&ancestor) {
+        Some(true) => PushedEvidence::Pushed,
+        Some(false) => PushedEvidence::Unpushed,
+        None => PushedEvidence::Unverified,
+    }
+}
+
+/// Resolved upstream object id for an attached entry, when the
+/// branch name validates and `rev-parse --verify` completes; `None`
+/// (no/gone upstream or any incompleteness) is `Unverified` upstream.
+fn resolved_upstream_head(
+    runner: &GitRunner,
+    ctx: &RepoCtx<'_>,
+    entry: &PorcelainWorktree,
+) -> Option<String> {
+    let branch = entry.branch.as_deref()?;
+    if !valid_default_branch_name(branch) {
+        return None;
+    }
+    let upstream_ref = format!("{branch}@{{upstream}}");
+    let resolved = runner.run(
+        Path::new(&entry.path),
+        ctx.safe,
+        &["rev-parse", "--verify", "-q", &upstream_ref],
+    );
+    if output_failure(&resolved).is_some() {
+        return None;
+    }
+    output_lines(&resolved.stdout)
+        .first()
+        .and_then(|line| valid_object_id(line))
+}
+
+/// Ancestry verdict of one `merge-base --is-ancestor` run:
+/// `Some(true)` ancestor, `Some(false)` definitely not ancestor
+/// (exit 1), `None` for spawn/timeout/truncated/other statuses.
+fn ancestor_outcome(out: &super::super::runner::GitOutput) -> Option<bool> {
+    if out.spawn_failed {
+        return None;
+    }
+    if out.timed_out {
+        return None;
+    }
+    if out.truncated {
+        return None;
+    }
+    match out.status {
+        Some(0) => Some(true),
+        Some(1) => Some(false),
+        _ => None,
     }
 }
 

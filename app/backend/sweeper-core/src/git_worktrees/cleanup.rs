@@ -5,12 +5,15 @@
 //! between discovery classification and the handle-based remover:
 //! immediately before a linked worktree may be removed, the target is
 //! re-discovered from its repository and must STILL carry exactly its
-//! scan-time classification key (`safe_merged` for the automatic
-//! path, or a sensitive key for likely-merged/detached/unmerged/
-//! merge-uncertain clean worktrees) with the same branch. Any drift
-//! — dirty, locked, new commits, a replaced checkout, broken
-//! linkage, or a change between sensitive states — fails closed with
-//! a fixed skip code and nothing is removed.
+//! scan-time classification key (a sensitive key for
+//! likely-merged/detached/unmerged/merge-uncertain clean worktrees
+//! and, since #214, for every attached Safe Merged worktree —
+//! `safe_merged_unpushed` / `safe_merged_upstream_unverified` /
+//! `safe_merged_inactivity_unproven`, by pushed-evidence state) with
+//! the same branch. Any drift — dirty, locked, new commits, a
+//! replaced checkout, broken linkage, a change between sensitive
+//! states, or pushed<->unpushed drift — fails closed with a fixed
+//! skip code and nothing is removed.
 //!
 //! The scoped Git metadata cleanup target is DERIVED, never taken
 //! from caller input as a path: the worktree's `.git` pointer file
@@ -50,15 +53,33 @@ pub const UNCERTAIN_UNMERGED_KEY: &str = "uncertain_unmerged";
 /// Revalidation key for a clean linked worktree whose merge evidence
 /// could not be established (#198 sensitive path).
 pub const UNCERTAIN_MERGE_INCOMPLETE_KEY: &str = "uncertain_merge_evidence_incomplete";
+/// Revalidation key for an attached Safe Merged worktree whose HEAD
+/// has unique commits not on its upstream (#214: the unpushed hole).
+pub const SAFE_MERGED_UNPUSHED_KEY: &str = "safe_merged_unpushed";
+/// Revalidation key for an attached Safe Merged worktree whose
+/// upstream state could not be verified (none configured, gone, or
+/// any resolution/query incompleteness) (#214, fail-closed).
+pub const SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY: &str = "safe_merged_upstream_unverified";
+/// Revalidation key for an attached Safe Merged worktree with proven
+/// pushed evidence but unproven inactivity (#214 interim posture:
+/// automatic cleanup is suspended until recency evidence exists).
+pub const SAFE_MERGED_INACTIVITY_UNPROVEN_KEY: &str = "safe_merged_inactivity_unproven";
 
 /// How a discovered worktree may enter cleanup (#198, ADR 0011):
-/// directly merged attached worktrees are automatic; likely merged,
-/// detached, unmerged/unpushed, and otherwise merge-uncertain clean
-/// linked worktrees are sensitive and require confirmation; every
-/// other state is blocked and never forced.
+/// directly merged attached worktrees were automatic (#197); since
+/// #214 automatic cleanup is SUSPENDED for attached Safe Merged
+/// worktrees (pushed evidence is now proven fail-closed, but
+/// inactivity still cannot be proven — see ADR 0011), so every code
+/// path currently maps them to sensitive. The `Automatic` variant
+/// and its machinery stay intact for the future re-enable, when
+/// automatic will require BOTH pushed evidence and proven
+/// inactivity. Likely merged, detached, unmerged/unpushed, and
+/// otherwise merge-uncertain clean linked worktrees are sensitive
+/// and require confirmation; every other state is blocked.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorktreeDisposition {
     /// Clean, unlocked, attached, directly merged: the #197 path.
+    /// Suspended since #214 (see enum docs); retained for re-enable.
     Automatic,
     /// Clean and unlocked, but the merge evidence is heuristic,
     /// absent, or detached: GUI confirmation unless the trust
@@ -82,11 +103,21 @@ pub fn sensitive_key_from_codes(codes: &[String]) -> Option<&'static str> {
     if has_code(codes, "patch_equivalent_commits") || has_code(codes, "likely_merged") {
         return Some(LIKELY_MERGED_KEY);
     }
-    if has_code(codes, "unmerged_commits") {
-        return Some(UNCERTAIN_UNMERGED_KEY);
-    }
-    if has_code(codes, "merge_evidence_incomplete") {
-        return Some(UNCERTAIN_MERGE_INCOMPLETE_KEY);
+    // Single-code states in precedence order. Attached Safe Merged
+    // pushed-evidence states (#214) are each their own exact key, so
+    // a scan-time approval never executes after drift between
+    // pushed / unpushed / unverified / inactivity states.
+    let single_code_keys = [
+        ("unmerged_commits", UNCERTAIN_UNMERGED_KEY),
+        ("merge_evidence_incomplete", UNCERTAIN_MERGE_INCOMPLETE_KEY),
+        ("unpushed_commits", SAFE_MERGED_UNPUSHED_KEY),
+        ("upstream_unverified", SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY),
+        ("inactivity_unproven", SAFE_MERGED_INACTIVITY_UNPROVEN_KEY),
+    ];
+    for (code, key) in single_code_keys {
+        if has_code(codes, code) {
+            return Some(key);
+        }
     }
     if has_code(codes, "safe_merged") && has_code(codes, "detached_head") {
         return Some(SAFE_MERGED_DETACHED_KEY);
@@ -104,11 +135,30 @@ fn is_detached(record: &WorktreeRecord) -> bool {
 pub fn worktree_classification_key(record: &WorktreeRecord) -> Option<&'static str> {
     match record.classification {
         WorktreeClassification::SafeMerged if is_detached(record) => Some(SAFE_MERGED_DETACHED_KEY),
-        WorktreeClassification::SafeMerged => Some(SAFE_MERGED_KEY),
+        WorktreeClassification::SafeMerged => Some(attached_safe_merged_key(&record.reason_codes)),
         WorktreeClassification::LikelyMerged => Some(LIKELY_MERGED_KEY),
         WorktreeClassification::Uncertain => sensitive_key_from_codes(&record.reason_codes),
         _ => None,
     }
+}
+
+/// Exact key for an attached Safe Merged record (#214). Discovery
+/// always emits exactly one pushed-evidence code (`unpushed_commits`,
+/// `upstream_unverified`, or `inactivity_unproven` for the
+/// pushed-proven interim state), each mapping to its own sensitive
+/// key. A record carrying none of them (legacy/fabricated evidence)
+/// has unknown upstream state and fails closed to the unverified
+/// key — never the automatic `safe_merged` key, which no current
+/// evidence can produce. The automatic key is retained solely for
+/// the future re-enable (pushed evidence AND proven inactivity).
+fn attached_safe_merged_key(codes: &[String]) -> &'static str {
+    if has_code(codes, "unpushed_commits") {
+        return SAFE_MERGED_UNPUSHED_KEY;
+    }
+    if has_code(codes, "inactivity_unproven") && !has_code(codes, "upstream_unverified") {
+        return SAFE_MERGED_INACTIVITY_UNPROVEN_KEY;
+    }
+    SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY
 }
 
 /// Whether the record describes a linked checkout (its path differs
@@ -127,6 +177,10 @@ pub fn worktree_disposition(record: &WorktreeRecord) -> WorktreeDisposition {
         return WorktreeDisposition::Blocked;
     }
     match key {
+        // Retained for the future re-enable: no current evidence
+        // produces SAFE_MERGED_KEY (attached Safe Merged records now
+        // carry a pushed-evidence sensitive key), so this arm is
+        // unreachable in the interim posture by construction.
         Some(SAFE_MERGED_KEY) => WorktreeDisposition::Automatic,
         Some(_) => WorktreeDisposition::SensitiveConfirmation,
         None => WorktreeDisposition::Blocked,
@@ -481,14 +535,68 @@ mod tests {
     }
 
     #[test]
-    fn attached_safe_merged_is_automatic() {
+    fn attached_safe_merged_pushed_is_sensitive_inactivity_unproven() {
+        // #214 interim posture: pushed evidence is proven, but
+        // inactivity cannot be proven yet, so attached Safe Merged
+        // is never Automatic in this slice.
         let rec = record(
             WorktreeClassification::SafeMerged,
             Some("feat"),
-            &["branch_merged_into_default"],
+            &["branch_merged_into_default", "inactivity_unproven"],
         );
-        assert_eq!(worktree_disposition(&rec), WorktreeDisposition::Automatic);
-        assert_eq!(worktree_classification_key(&rec), Some(SAFE_MERGED_KEY));
+        assert_eq!(
+            worktree_disposition(&rec),
+            WorktreeDisposition::SensitiveConfirmation
+        );
+        assert_eq!(
+            worktree_classification_key(&rec),
+            Some(SAFE_MERGED_INACTIVITY_UNPROVEN_KEY)
+        );
+    }
+
+    #[test]
+    fn attached_safe_merged_unpushed_and_unverified_are_sensitive() {
+        let cases = [
+            (
+                record(
+                    WorktreeClassification::SafeMerged,
+                    Some("feat"),
+                    &["branch_merged_into_default", "unpushed_commits"],
+                ),
+                SAFE_MERGED_UNPUSHED_KEY,
+            ),
+            (
+                record(
+                    WorktreeClassification::SafeMerged,
+                    Some("feat"),
+                    &["branch_merged_into_default", "upstream_unverified"],
+                ),
+                SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
+            ),
+            // No pushed-evidence code at all: unknown upstream state
+            // fails closed to unverified, never Automatic.
+            (
+                record(
+                    WorktreeClassification::SafeMerged,
+                    Some("feat"),
+                    &["branch_merged_into_default"],
+                ),
+                SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
+            ),
+        ];
+        for (rec, expected_key) in &cases {
+            assert_eq!(
+                worktree_disposition(rec),
+                WorktreeDisposition::SensitiveConfirmation,
+                "{rec:?}"
+            );
+            assert_eq!(worktree_classification_key(rec), Some(*expected_key));
+        }
+        // The stored-item derivation reads the same codes identically.
+        assert_eq!(
+            sensitive_key_from_codes(&cases[0].0.reason_codes),
+            Some(SAFE_MERGED_UNPUSHED_KEY)
+        );
     }
 
     #[test]
@@ -584,6 +692,9 @@ mod tests {
             "status_evidence_incomplete",
             "git_timeout",
             "evidence_incomplete",
+            // HEAD moved during inspection (CodeRabbit 4930180785):
+            // cleanliness is unproven, never sensitive.
+            "head_evidence_inconsistent",
         ] {
             let rec = record(WorktreeClassification::Uncertain, Some("f"), &[code]);
             assert_eq!(worktree_disposition(&rec), WorktreeDisposition::Blocked);

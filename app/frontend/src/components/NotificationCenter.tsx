@@ -105,7 +105,8 @@ export function NotificationCenter(props: { client: SweeperClient }) {
         their repository, worktree, branch, and reason codes so you can see why confirmation is
         needed. Approving here makes the item eligible for execution, which still revalidates
         scope, classification, filesystem identity, protected paths, link points, cloud
-        placeholders, and minimum age before any removal.
+        placeholders, and minimum age before any removal (worktree items are exempt from
+        minimum-age checks: their just-in-time Git revalidation is the eligibility evidence).
       </p>
       {error ? (
         <div role="alert" className="notice error">

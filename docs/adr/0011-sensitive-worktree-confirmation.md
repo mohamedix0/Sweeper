@@ -21,14 +21,45 @@ parallel cleanup path.
   #196 record maps to exactly one disposition in
   `sweeper-core` (`worktree_disposition`), alongside its exact
   revalidation key (`worktree_classification_key`):
-  `Automatic` only for an attached `SafeMerged` linked worktree;
   `SensitiveConfirmation` for clean, unlocked linked worktrees that
   are `LikelyMerged` (patch-equivalent / likely squash or rebase),
-  detached `SafeMerged`, or `Uncertain` with `unmerged_commits`
+  detached `SafeMerged`, attached `SafeMerged` (by pushed-evidence
+  state, below), or `Uncertain` with `unmerged_commits`
   (unique commits absent from the default branch — unmerged or
   unpushed) or `merge_evidence_incomplete` (the status pass proved
   clean, merge evidence could not be established); `Blocked` for
-  everything else.
+  everything else. `Automatic` is currently unreachable (interim
+  posture, below) but its variant and machinery are retained.
+- **Attached Safe Merged carries fail-closed pushed evidence
+  (#214).** Discovery resolves `<branch>@{upstream}` for attached
+  `SafeMerged` records only (validated branch name, hardened
+  runner, argv arrays, no fetch, timeout/output bounded) and tests
+  HEAD ancestry against the resolved upstream object id:
+  ancestor-of-or-equal is pushed-proven; unique commits ahead of
+  upstream are `unpushed_commits` (sensitive — a branch can be
+  locally merged yet never pushed); no upstream configured, a gone
+  upstream, or any resolution/query incompleteness is
+  `upstream_unverified` (sensitive — never automatic on unknown
+  upstream state). Each state is its own exact revalidation key
+  (`safe_merged_unpushed`, `safe_merged_upstream_unverified`,
+  `safe_merged_inactivity_unproven`), so pushed<->unpushed drift
+  reclassifies and skips at execution. Detached `SafeMerged`
+  mappings are unchanged (no upstream query without a branch).
+- **Interim posture: automatic cleanup for attached Safe Merged is
+  suspended (#214, owner decision 2026-12-15).** Spec #191 makes
+  Safe Merged automatic only after sufficient inactivity under
+  policy, but #196 emits no recency/activity signal and #194–#197
+  define no inactivity threshold, so inactivity cannot currently
+  be proven for any record. Attached `SafeMerged` therefore maps
+  to `SensitiveConfirmation` with `inactivity_unproven` (when
+  pushed-proven) until a follow-up issue lands recency evidence
+  and a policy threshold; that follow-up is tracked in a follow-up
+  issue. When it lands, `Automatic` will require BOTH proven
+  pushed evidence AND proven inactivity — neither alone suffices.
+  The automatic category, risk pairing, candidate/removal
+  machinery, and legacy `safe_merged` key handling stay intact
+  for that re-enable; in the interim they are unreachable from
+  fresh discovery and stale legacy approvals fail closed.
 - **Blocked is never projected and never forced.** Dirty, locked,
   broken, prunable, main, bare, submodule-nested, and `Uncertain`
   records whose cleanliness was never proven
@@ -87,17 +118,21 @@ parallel cleanup path.
   `git-worktree-sensitive` before agent approval alone suffices for
   sensitive worktrees; the GUI matrix documents both worktree
   categories. Existing rules for `git-worktree` are unaffected.
-- "Unpushed" is covered only as far as #196 evidence reaches:
-  unique commits absent from the default branch surface as
-  `unmerged_commits` (sensitive). There is no upstream-ahead query,
-  so a branch ahead of its upstream but already an ancestor of the
-  local default branch still classifies `SafeMerged` under the
-  unchanged #196 semantics. Likewise, no recency evidence exists in
-  #196 (no activity timestamp, no policy threshold in #194–#197),
-  so "recently active" is **not** claimed in this slice rather than
-  inventing a threshold that would silently reclassify the
-  automatic path; it remains a recorded gap against spec #191
-  story 28.
+- "Unpushed" is now covered directly (#214): an attached Safe
+  Merged branch ahead of its upstream surfaces as
+  `unpushed_commits` (sensitive) even when it is already an
+  ancestor of the local default branch, and unknown upstream
+  state surfaces as `upstream_unverified` (sensitive). Pushed
+  evidence is only as fresh as the local remote-tracking refs —
+  inspection never fetches (ADR 0006), so a stale tracking ref can
+  prove only what local refs prove, never remote state.
+- Recency remains unproven: no recency evidence exists in #196
+  (no activity timestamp, no policy threshold in #194–#197), so
+  "recently active" is **not** claimed in this slice rather than
+  inventing a threshold; instead every attached Safe Merged
+  worktree stays sensitive (`inactivity_unproven` when
+  pushed-proven) until the follow-up recency issue lands. This
+  remains a recorded gap against spec #191 story 28.
 - Blocked records appear in the sensitive category summary's
   skipped count and reason codes (they have no category of their
   own) and remain fully detailed in the discovery view.

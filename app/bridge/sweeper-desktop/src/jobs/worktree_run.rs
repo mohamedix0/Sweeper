@@ -35,7 +35,10 @@ fn has_item_code(item: &StoredReportItem, code: &str) -> bool {
 /// execution time, derived from its scan-time reason codes alone:
 /// sensitive items derive through the shared core mapping, automatic
 /// items (current and legacy #197 records) require the `safe_merged`
-/// evidence without a detached head. Anything else fails closed.
+/// evidence without a detached head. Since #214 fresh discovery
+/// never produces the automatic key, legacy automatic items fail
+/// closed at revalidation until the re-enable — intended.
+/// Anything else fails closed.
 fn expected_worktree_key(item: &StoredReportItem) -> Result<&'static str, &'static str> {
     if has_item_code(item, SENSITIVE_CONFIRMATION_CODE) {
         return sensitive_key_from_codes(&item.reason_codes).ok_or("worktree_changed");

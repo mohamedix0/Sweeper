@@ -139,7 +139,8 @@ fn apply_porcelain_token(record: &mut PorcelainWorktree, token: PorcelainToken<'
         // `valid_object_id`); anything else is incomplete evidence.
         PorcelainToken::Head(head) => record.head = valid_object_id(head.trim()),
         // Strip `refs/heads/`; any other ref form is kept whole
-        // (display only — branch names never reach Git as arguments).
+        // (display only — branch names reach Git argv only after the
+        // ref-format validation in upstream resolution, #214).
         PorcelainToken::Branch(reference) => {
             // Strip only CR/LF terminators: Git accepts and reports
             // branch names with trailing Unicode whitespace (e.g.

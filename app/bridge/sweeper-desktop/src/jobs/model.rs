@@ -136,11 +136,12 @@ pub struct StoredReportItem {
 pub const GIT_WORKTREE_CATEGORY: &str = "git-worktree";
 
 /// Report category of sensitive linked-worktree items (#198, ADR
-/// 0011): likely merged, detached, unmerged/unpushed, and otherwise
-/// merge-uncertain clean worktrees. Trust rules key on this category
-/// separately, so an allowance for the automatic `git-worktree`
-/// category (or for any other category/principal) never generalizes
-/// to sensitive confirmation items.
+/// 0011): likely merged, detached, unmerged/unpushed, attached Safe
+/// Merged in any pushed-evidence state (#214 interim posture), and
+/// otherwise merge-uncertain clean worktrees. Trust rules key on
+/// this category separately, so an allowance for the automatic
+/// `git-worktree` category (or for any other category/principal)
+/// never generalizes to sensitive confirmation items.
 pub const GIT_WORKTREE_SENSITIVE_CATEGORY: &str = "git-worktree-sensitive";
 
 /// Reason code marking sensitive-confirmation worktree items in

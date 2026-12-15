@@ -2,9 +2,14 @@
 //! Split from `git_worktrees.rs` (#196 round 9); shared
 //! fixture helpers live in [`super::support`].
 
+use std::path::Path;
+
 use super::support::*;
-use sweeper_core::git_worktrees::GitInspectionConfig;
-use sweeper_core::git_worktrees::WorktreeClassification;
+use sweeper_core::git_worktrees::{
+    worktree_classification_key, worktree_disposition, GitInspectionConfig, WorktreeClassification,
+    WorktreeDisposition, SAFE_MERGED_DETACHED_KEY, SAFE_MERGED_INACTIVITY_UNPROVEN_KEY,
+    SAFE_MERGED_UNPUSHED_KEY, SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
+};
 
 #[test]
 fn main_and_linked_worktrees_classify_safe_merged_when_branch_merged() {
@@ -334,4 +339,194 @@ fn bare_head_naming_missing_branch_never_falls_back_to_main() {
         "clean linked ancestral to unrelated main must stay Uncertain when bare HEAD names missing release: {:?}",
         rec.reason_codes
     );
+}
+
+/// Point `feat`'s upstream at `refs/remotes/origin/feat` whose tip is
+/// `upstream_oid` (remote-tracking ref only — no network exists in
+/// these fixtures and discovery must never fetch).
+fn set_feat_upstream(repo: &Path, upstream_oid: &str) {
+    git(repo, &["config", "branch.feat.remote", "origin"]);
+    git(repo, &["config", "branch.feat.merge", "refs/heads/feat"]);
+    // As in any real clone: the fetch refspec mapping the branch to
+    // its remote-tracking ref (no network is ever used).
+    git(
+        repo,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    git(
+        repo,
+        &["update-ref", "refs/remotes/origin/feat", upstream_oid],
+    );
+}
+
+/// Assert one record is Sensitive with exactly `expected_key` and
+/// carries `expected_code` (bounded asserts per helper).
+fn assert_sensitive_key(
+    rec: &sweeper_core::git_worktrees::WorktreeRecord,
+    expected_code: &str,
+    expected_key: &'static str,
+) {
+    assert_eq!(rec.classification, WorktreeClassification::SafeMerged);
+    assert_eq!(
+        worktree_disposition(rec),
+        WorktreeDisposition::SensitiveConfirmation,
+        "{:?}",
+        rec.reason_codes
+    );
+    assert_eq!(worktree_classification_key(rec), Some(expected_key));
+    assert!(
+        rec.reason_codes.iter().any(|c| c == expected_code),
+        "expected {expected_code}: {:?}",
+        rec.reason_codes
+    );
+}
+
+/// Upstream arrangement for one pushed-evidence case (#214).
+#[derive(Clone, Copy)]
+enum UpstreamCase {
+    /// Tracking tip equals the merged branch tip: pushed-proven.
+    Pushed,
+    /// Tracking tip at the base commit: locally merged, never pushed.
+    Unpushed,
+    /// No branch.feat.remote/merge configuration at all.
+    NoUpstream,
+    /// Upstream configured but its remote-tracking ref is gone.
+    GoneUpstream,
+}
+
+impl UpstreamCase {
+    /// Determining reason code and exact sensitive key for the case.
+    fn expected(self) -> (&'static str, &'static str) {
+        match self {
+            UpstreamCase::Pushed => ("inactivity_unproven", SAFE_MERGED_INACTIVITY_UNPROVEN_KEY),
+            UpstreamCase::Unpushed => ("unpushed_commits", SAFE_MERGED_UNPUSHED_KEY),
+            UpstreamCase::NoUpstream | UpstreamCase::GoneUpstream => {
+                ("upstream_unverified", SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY)
+            }
+        }
+    }
+}
+
+/// Arrange `case`'s upstream state on a repo whose `feat` linked
+/// worktree exists but is not yet merged; merge happens in the caller
+/// where the case requires upstream-before-merge ordering.
+fn arrange_upstream(repo: &Path, case: UpstreamCase) {
+    match case {
+        UpstreamCase::Pushed => {
+            let feat_tip = git(repo, &["rev-parse", "feat"]);
+            set_feat_upstream(repo, &feat_tip);
+        }
+        UpstreamCase::Unpushed => {
+            let base_tip = git(repo, &["rev-parse", "feat^"]);
+            set_feat_upstream(repo, &base_tip);
+        }
+        UpstreamCase::NoUpstream => {}
+        UpstreamCase::GoneUpstream => {
+            git(repo, &["config", "branch.feat.remote", "origin"]);
+            git(repo, &["config", "branch.feat.merge", "refs/heads/feat"]);
+        }
+    }
+}
+
+#[test]
+fn safe_merged_upstream_evidence_states() {
+    if !allow_git() {
+        return;
+    }
+    for case in [
+        UpstreamCase::Pushed,
+        UpstreamCase::Unpushed,
+        UpstreamCase::NoUpstream,
+        UpstreamCase::GoneUpstream,
+    ] {
+        assert_upstream_case(case);
+    }
+}
+
+/// One pushed-evidence case end to end: merged `feat` worktree under
+/// `case`'s upstream arrangement carries exactly its sensitive code
+/// and key (pushed is still sensitive: inactivity is unproven).
+fn assert_upstream_case(case: UpstreamCase) {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = fixture_root(tmp.path(), "roots");
+    let repo = init_repo(&root, "repo");
+    let linked = add_linked_worktree(
+        &root,
+        &repo,
+        &LinkedSpec {
+            dir_name: "linked-feat",
+            branch: "feat",
+            commit: CommitSpec {
+                name: "feat.txt",
+                content: "feat\n",
+                message: "feat work",
+            },
+        },
+    );
+    arrange_upstream(&repo, case);
+    git_with_test_identity(
+        &repo,
+        &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"],
+    );
+    let records = discover(&[&root]);
+    let rec = find_exact(&records, &linked);
+    let (expected_code, expected_key) = case.expected();
+    assert_sensitive_key(rec, expected_code, expected_key);
+}
+#[test]
+fn detached_safe_merged_stays_detached_sensitive_without_upstream_codes() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = fixture_root(tmp.path(), "roots");
+    let repo = init_repo(&root, "repo");
+    let linked = add_linked_worktree(
+        &root,
+        &repo,
+        &LinkedSpec {
+            dir_name: "linked-feat",
+            branch: "feat",
+            commit: CommitSpec {
+                name: "feat.txt",
+                content: "feat\n",
+                message: "feat work",
+            },
+        },
+    );
+    git_with_test_identity(
+        &repo,
+        &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"],
+    );
+    let detached = root.join("linked-detached");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            detached.to_str().expect("utf8 path"),
+            "feat",
+        ],
+    );
+    let _ = &linked;
+    let records = discover(&[&root]);
+    let rec = find_exact(&records, &detached);
+    assert_sensitive_key(rec, "detached_head", SAFE_MERGED_DETACHED_KEY);
+    for absent in [
+        "unpushed_commits",
+        "upstream_unverified",
+        "inactivity_unproven",
+    ] {
+        assert!(
+            !rec.reason_codes.iter().any(|c| c == absent),
+            "detached records carry no upstream codes: {:?}",
+            rec.reason_codes
+        );
+    }
 }
