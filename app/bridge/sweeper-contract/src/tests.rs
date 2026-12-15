@@ -28,6 +28,38 @@ fn scan_cancelled_error_serializes_as_a_typed_variant() {
 }
 
 #[test]
+fn settings_dto_omitted_retention_defaults_to_thirty_not_zero() {
+    // A compatible client may omit `reportRetentionDays`; deserialization
+    // must yield the documented 30-day default so the settings store never
+    // has to "repair" an absent field with an out-of-bounds warning (#201).
+    let omitted: SettingsDto = serde_json::from_value(serde_json::json!({
+        "enableTier1": true,
+        "enableTier2": true,
+        "enableTier3": false,
+        "minAgeHours": 24,
+        "allowDeleteUnknown": false,
+        "customPaths": [],
+        "staleProjectDays": 30,
+    }))
+    .unwrap();
+    assert_eq!(omitted.report_retention_days, 30);
+    // Explicit values pass through untouched for core validation (0 stays
+    // 0 here and is sanitized, with a warning, by the settings layer).
+    let explicit: SettingsDto = serde_json::from_value(serde_json::json!({
+        "enableTier1": true,
+        "enableTier2": true,
+        "enableTier3": false,
+        "minAgeHours": 24,
+        "allowDeleteUnknown": false,
+        "customPaths": [],
+        "staleProjectDays": 30,
+        "reportRetentionDays": 0,
+    }))
+    .unwrap();
+    assert_eq!(explicit.report_retention_days, 0);
+}
+
+#[test]
 fn u64_string_serializes_as_decimal_string() {
     let v = U64String(9_007_199_254_740_993);
     let json = serde_json::to_string(&v).unwrap();

@@ -43,7 +43,9 @@
       "relaunch_elevated",
       "resolve_close",
       "notify_close_listener_ready",
-      "reset_pending_close"
+      "reset_pending_close",
+      "list_audit_history",
+      "clear_audit_history"
     ],
     "deny": []
   }

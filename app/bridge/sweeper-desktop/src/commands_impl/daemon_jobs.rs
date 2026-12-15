@@ -169,7 +169,19 @@ fn job_dto_with_version(
 }
 
 /// `list_scan_jobs` implementation. Newest first; never includes paths.
+/// Retention maintenance runs first (#201): expired terminal jobs purge
+/// (best effort — a purge failure never hides the live list), so the GUI
+/// only ever shows reports inside the user's retention window.
 pub fn list_scan_jobs<C: Clock>(state: &AppState<C>) -> Result<Vec<ScanJobDto>, ContractError> {
+    // Shared short deadline: the opportunistic purge must stay inside
+    // this read's polling budget (its own 1 s lock budget below), never
+    // a fresh 10 s lock window on a contended store.
+    let purge_deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    let _ = state.jobs.purge_expired_with_deadline(
+        state.clock.now_unix_secs(),
+        super::daemon_audit::retention_secs(state),
+        Some(purge_deadline),
+    );
     state
         .jobs
         .list()

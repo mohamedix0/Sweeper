@@ -2,6 +2,7 @@
 
 mod analyzer;
 mod clean;
+mod daemon_audit;
 mod daemon_decisions;
 mod daemon_jobs;
 mod daemon_pairing;
@@ -41,6 +42,7 @@ fn has_ancestor_sentinel_file(path: &std::path::Path) -> bool {
 
 pub use analyzer::{cancel_analyzer, start_analyzer};
 pub use clean::{execute_clean, execute_clean_default};
+pub use daemon_audit::{clear_audit_history, list_audit_history};
 pub use daemon_decisions::{
     execute_scan_job_plan, get_trust_policy, list_pending_notifications,
     resolve_pending_notification, update_trust_policy,

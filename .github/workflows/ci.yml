@@ -356,6 +356,10 @@ jobs:
           if (-not ($exes.Name -match 'nsis-setup\.exe$|setup\.exe$')) {
             throw "NSIS installer .exe artifact not found in $artifactDir"
           }
+          $daemonExes = @(Get-ChildItem -LiteralPath $artifactDir -File -Recurse -Filter 'sweeper-daemon.exe')
+          if ($daemonExes.Count -lt 1) {
+            throw "Daemon .exe artifact (canonical sweeper-daemon.exe in its versioned subdirectory) not found in $artifactDir"
+          }
           if (-not (Test-Path -LiteralPath $sha)) {
             throw "SHA256SUMS.txt not found in $artifactDir"
           }
@@ -370,4 +374,5 @@ jobs:
           if-no-files-found: error
           path: |
             target/release-artifacts/windows/*.exe
+            target/release-artifacts/windows/*/sweeper-daemon.exe
             target/release-artifacts/windows/SHA256SUMS.txt

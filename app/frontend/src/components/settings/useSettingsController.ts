@@ -20,7 +20,7 @@ function settingsEqual(a: Settings | null, b: Settings | null): boolean {
   if (a === b) return true;
   if (!a) return false;
   if (!b) return false;
-  const keys: (keyof Settings)[] = ['enableTier1', 'enableTier2', 'enableTier3', 'enableElevationTargets', 'minAgeHours', 'allowDeleteUnknown', 'staleProjectDays', 'customPaths'];
+  const keys: (keyof Settings)[] = ['enableTier1', 'enableTier2', 'enableTier3', 'enableElevationTargets', 'minAgeHours', 'allowDeleteUnknown', 'staleProjectDays', 'reportRetentionDays', 'customPaths'];
   for (const key of keys) {
     if (!fieldEqual({ a, b, key })) return false;
   }
@@ -42,6 +42,7 @@ function mergePreservingEdits(input: { saved: Settings; submitted: Settings; aft
     allowDeleteUnknown: mergeField({ ...input, key: 'allowDeleteUnknown' }),
     customPaths: mergeField({ ...input, key: 'customPaths' }),
     staleProjectDays: mergeField({ ...input, key: 'staleProjectDays' }),
+    reportRetentionDays: mergeField({ ...input, key: 'reportRetentionDays' }),
   };
 }
 

@@ -120,6 +120,14 @@ _Avoid_: Report (the read-only minimized view of a plan)
 The evidence-based label discovery assigns each Git worktree (ADR 0006, ADR 0010): Safe Merged, Likely Merged, or Uncertain, versus blocked states such as Dirty, Locked, Broken, Prunable, Main, Bare, or Submodule Nested. Every classification carries machine-readable reason codes. See also **Sensitive Worktree**.
 _Avoid_: Worktree status, branch state
 
+**Autostart**:
+The per-user logon registration (ADR 0012) that starts the Daemon with the user session. One Task Scheduler task, LIMITED run level, installed without administrator rights; uninstall removes only that registration.
+_Avoid_: Service, scheduled cleanup
+
+**Audit History**:
+The local, sanitized record of outcomes and decisions in the job and pairing stores (ADR 0012). It expires under the retention setting, can be reviewed in the GUI, and can be cleared only by an explicit local user action — it never contains credentials or paths.
+_Avoid_: Journal (the Clean operation log), event log
+
 **Sensitive Worktree**:
 A clean, unlocked linked worktree whose merge evidence is heuristic, absent, detached, or not yet fully proven — Likely Merged (patch-equivalent, e.g. squash/rebase), detached, unmerged/unpushed (ahead of its upstream, or upstream state unverifiable), Safe Merged with inactivity unproven (interim posture, ADR 0011), or merge-uncertain. It enters plans under the `git-worktree-sensitive` trust category and requires local confirmation unless the Trust Policy explicitly allows that category for the principal; it is never deleted by timeout and is reclassified immediately before any execution.
 _Avoid_: Risky worktree, uncertain cleanup

@@ -25,6 +25,13 @@ pub(crate) struct JobsState {
     pub(crate) jobs: Vec<StoredJob>,
     #[serde(default)]
     pub(crate) audit: Vec<super::audit::JobAuditEvent>,
+    /// Audit-clear generation (#201): bumped by every explicit clear
+    /// and persisted with the store, so retained denial events from
+    /// ANY process that were captured before a clear can be dropped
+    /// inside the replay transaction instead of resurrecting cleared
+    /// history. Denials stamped with the current generation replay.
+    #[serde(default)]
+    pub(crate) audit_clear_generation: u64,
     /// Report items by job id. In-memory backends keep them here; for the
     /// file backend this map is scratch within one locked operation (the
     /// finishing job's items for writes) and is never serialized into the
@@ -196,6 +203,27 @@ impl JobStore {
                 (Ok(()), true)
             },
         );
+    }
+
+    /// Test-only locked-state mutation seam for retention tests (#201):
+    /// runs `f` inside the same exclusive transaction shape as production
+    /// so guards can be seeded (pending notifications, in-progress
+    /// executions) without a second store surface.
+    #[cfg(test)]
+    pub(crate) fn with_locked_state_for_test(
+        &self,
+        f: impl FnOnce(&mut JobsState),
+    ) -> Result<(), JobError> {
+        self.with_locked_state(
+            LockedStateContext {
+                exclusive: true,
+                lock_deadline: None,
+            },
+            |state| {
+                f(state);
+                (Ok(()), true)
+            },
+        )
     }
 
     pub(crate) fn consume_injected_complete_failure(&self) -> bool {

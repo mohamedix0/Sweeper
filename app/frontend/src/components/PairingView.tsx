@@ -9,6 +9,7 @@ import {
 } from 'react';
 import { formatContractError, type AgentSettings, type CreatePairingResult, type Pairing, type SweeperClient } from '../api/client';
 import { AgentScanJobs } from './AgentScanJobs';
+import { DaemonAuditReview } from './DaemonAuditReview';
 import { NotificationCenter } from './NotificationCenter';
 import { TrustPolicyMatrix } from './TrustPolicyMatrix';
 
@@ -761,6 +762,7 @@ export function PairingView(props: { client: SweeperClient }) {
       <PairingList pairings={pairings} busy={busy} client={client} onRefresh={reload} onRevoke={(id) => void onRevoke(id)} />
 
       <AgentScanJobs client={client} />
+      <DaemonAuditReview client={client} />
       <TrustPolicyMatrix client={client} />
       <NotificationCenter client={client} />
     </section>

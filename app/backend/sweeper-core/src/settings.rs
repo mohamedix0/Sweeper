@@ -21,6 +21,14 @@ pub const DEFAULT_STALE_PROJECT_DAYS: u32 = 30;
 pub const MIN_STALE_PROJECT_DAYS: u32 = 1;
 /// Maximum allowed `stale_project_days` (~10 years).
 pub const MAX_STALE_PROJECT_DAYS: u32 = 3650;
+/// Default `report_retention_days` (#201): durable scan reports/plans and
+/// audit history older than this are purged. Follows the
+/// `stale_project_days` analogue (30 days, bounded 1..=3650).
+pub const DEFAULT_REPORT_RETENTION_DAYS: u32 = 30;
+/// Minimum allowed `report_retention_days`.
+pub const MIN_REPORT_RETENTION_DAYS: u32 = 1;
+/// Maximum allowed `report_retention_days` (~10 years).
+pub const MAX_REPORT_RETENTION_DAYS: u32 = 3650;
 
 /// Validated, safe-by-default settings model for scan/clean/analyzer behavior.
 ///
@@ -55,6 +63,12 @@ pub struct SweeperSettings {
     /// Bounded to `1..=3650`; untrusted out-of-bounds values are reset to 30.
     #[serde(default = "default_stale_project_days")]
     pub stale_project_days: u32,
+    /// Retention window in days for durable agent scan reports/plans and
+    /// local audit history (#201). Bounded to `1..=3650`; untrusted
+    /// out-of-bounds values are reset to 30. Jobs with unresolved pending
+    /// notifications or in-progress executions are never purged by age.
+    #[serde(default = "default_report_retention_days")]
+    pub report_retention_days: u32,
     /// In-memory-only system-drive anchor root for the guaranteed
     /// Full-profile scan target (#193): the bridge sets it per job from its
     /// system-drive resolver seam; it is never persisted to or read from
@@ -69,6 +83,10 @@ fn default_stale_project_days() -> u32 {
     DEFAULT_STALE_PROJECT_DAYS
 }
 
+fn default_report_retention_days() -> u32 {
+    DEFAULT_REPORT_RETENTION_DAYS
+}
+
 impl Default for SweeperSettings {
     fn default() -> Self {
         Self {
@@ -81,6 +99,7 @@ impl Default for SweeperSettings {
             custom_paths: Vec::new(),
             git_worktree_roots: Vec::new(),
             stale_project_days: DEFAULT_STALE_PROJECT_DAYS,
+            report_retention_days: DEFAULT_REPORT_RETENTION_DAYS,
             system_drive_anchor_path: None,
         }
     }
@@ -259,6 +278,7 @@ fn validate_settings_value(value: &serde_json::Value) -> Result<(), String> {
     };
     validate_bounded_field(obj, &MIN_AGE_FIELD_SPEC)?;
     validate_bounded_field(obj, &STALE_PROJECT_DAYS_FIELD_SPEC)?;
+    validate_bounded_field(obj, &REPORT_RETENTION_DAYS_FIELD_SPEC)?;
     validate_path_list_field(obj, CUSTOM_PATH_SPEC)?;
     validate_path_list_field(obj, GIT_WORKTREE_ROOT_SPEC)
 }
@@ -283,6 +303,13 @@ const STALE_PROJECT_DAYS_FIELD_SPEC: BoundedFieldSpec = BoundedFieldSpec {
     range: MIN_STALE_PROJECT_DAYS as u64..=MAX_STALE_PROJECT_DAYS as u64,
     invalid_message: "stale_project_days must be a positive integer",
     out_of_bounds_message: "stale_project_days is out of bounds",
+};
+
+const REPORT_RETENTION_DAYS_FIELD_SPEC: BoundedFieldSpec = BoundedFieldSpec {
+    keys: &["report_retention_days", "reportRetentionDays"],
+    range: MIN_REPORT_RETENTION_DAYS as u64..=MAX_REPORT_RETENTION_DAYS as u64,
+    invalid_message: "report_retention_days must be a positive integer",
+    out_of_bounds_message: "report_retention_days is out of bounds",
 };
 
 fn validate_bounded_field(
@@ -457,6 +484,18 @@ fn apply_numeric_fields(
             out_of_bounds_warning: "stale_project_days out of bounds; reset to default (30d)",
         },
         &mut settings.stale_project_days,
+    );
+    extract_u32_field(
+        &mut ctx,
+        U32FieldSpec {
+            keys: &["report_retention_days", "reportRetentionDays"],
+            min: MIN_REPORT_RETENTION_DAYS,
+            max: MAX_REPORT_RETENTION_DAYS,
+            default: DEFAULT_REPORT_RETENTION_DAYS,
+            invalid_name: "report_retention_days",
+            out_of_bounds_warning: "report_retention_days out of bounds; reset to default (30d)",
+        },
+        &mut settings.report_retention_days,
     );
 }
 
@@ -982,6 +1021,40 @@ mod tests {
             loaded.warnings.is_empty(),
             "worktree-root drops must NOT block cleanup execution: {:?}",
             loaded.warnings
+        );
+    }
+
+    /// #201: report/audit retention follows the `stale_project_days`
+    /// pattern: default 30 days, valid values kept, out-of-bounds or
+    /// non-integer values reset to the default with a warning.
+    #[test]
+    fn report_retention_days_defaults_and_sanitizes() {
+        let loaded = SweeperSettings::parse_untrusted_json("{}");
+        assert_eq!(loaded.settings.report_retention_days, 30);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let loaded = SweeperSettings::parse_untrusted_json("{\"report_retention_days\":45}");
+        assert_eq!(loaded.settings.report_retention_days, 45);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        for bad in [
+            "{\"report_retention_days\":0}",
+            "{\"report_retention_days\":99999}",
+            "{\"report_retention_days\":\"x\"}",
+        ] {
+            let loaded = SweeperSettings::parse_untrusted_json(bad);
+            assert_eq!(loaded.settings.report_retention_days, 30, "{bad}");
+            assert!(
+                loaded
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("report_retention_days")),
+                "{bad} must warn: {:?}",
+                loaded.warnings
+            );
+        }
+        let bad_value = serde_json::json!({"reportRetentionDays": 0});
+        assert!(
+            validate_settings_value(&bad_value).is_err(),
+            "camelCase key must validate too"
         );
     }
 

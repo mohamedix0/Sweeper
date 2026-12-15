@@ -359,6 +359,22 @@ pub fn rotate_logs_for_new_file(
     enforce_max_logs(log_dir, keep)
 }
 
+/// Retire one durable job-report items file (`<32-hex>.ndjson`) inside the
+/// job store's items directory (#201 retention purge). The only call site
+/// for the winfs maintenance primitive, mirroring log rotation: callers
+/// (the desktop job store) may only name store-owned items files, and the
+/// winfs validator re-checks the name, directory, and containment before
+/// anything is removed.
+pub fn retire_job_items_file(items_dir: &Path, file_name: &str) -> Result<(), JournalError> {
+    #[allow(clippy::disallowed_methods)]
+    sweeper_winfs::retire_sweeper_job_items_file(items_dir, file_name).map_err(|error| {
+        JournalError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            error.to_string(),
+        ))
+    })
+}
+
 /// Resolve the directory where journal log files are stored.
 pub fn resolve_log_dir(base_dir: &Path) -> PathBuf {
     if base_dir
@@ -783,6 +799,54 @@ mod tests {
             .iter()
             .filter(|name| log_dir.join(name).exists())
             .count()
+    }
+
+    /// #201: job-report items files retire through the same audited
+    /// maintenance primitive family as log rotation: a valid
+    /// `<32-hex>.ndjson` directly inside the items dir is removed;
+    /// traversal, foreign names, and subdirectories are refused;
+    /// a missing file is a no-op success.
+    #[test]
+    fn retire_job_items_file_validates_name_and_removes() {
+        let dir = tempdir().unwrap();
+        let items_dir = dir.path().join("daemon-jobs-items");
+        fs::create_dir_all(&items_dir).unwrap();
+        let valid = "0123456789abcdef0123456789abcdef.ndjson";
+        let path = items_dir.join(valid);
+        fs::write(&path, b"{}\n").unwrap();
+        retire_job_items_file(&items_dir, valid).expect("valid items file retires");
+        assert!(!path.exists(), "retired items file must be gone");
+        retire_job_items_file(&items_dir, valid).expect("missing file is a no-op");
+        for bad in [
+            "../escape.ndjson",
+            "not-a-job.ndjson",
+            "0123456789ABCDEF0123456789ABCDEF.ndjson",
+            "0123456789abcdef0123456789abcdef.json",
+            "clean-1-2-3.jsonl",
+        ] {
+            assert!(
+                retire_job_items_file(&items_dir, bad).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        let sub = items_dir.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        assert!(
+            retire_job_items_file(&sub, valid).is_ok(),
+            "missing file in empty dir is a no-op"
+        );
+        // An absent items directory means the file is already gone:
+        // the same no-op success as a missing file in a present
+        // directory. An invalid name is still refused first.
+        let absent_dir = dir.path().join("no-such-items-dir");
+        assert!(
+            retire_job_items_file(&absent_dir, valid).is_ok(),
+            "absent items dir with a valid name is a no-op"
+        );
+        assert!(
+            retire_job_items_file(&absent_dir, "not-a-job.ndjson").is_err(),
+            "absent items dir does not soften name validation"
+        );
     }
 
     #[test]

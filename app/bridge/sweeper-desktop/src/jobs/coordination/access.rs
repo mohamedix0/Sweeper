@@ -113,6 +113,11 @@ pub(crate) struct CapturedDenial {
     pub event: &'static str,
     /// Audit timestamp (unix seconds, sampled at capture).
     pub now: u64,
+    /// Audit-clear generation at capture time (#201): a replay whose
+    /// stamp no longer matches the persisted generation was captured
+    /// before an explicit clear (possibly in another process) and is
+    /// dropped instead of resurrecting cleared history.
+    pub clear_generation: u64,
 }
 
 /// Classify the denial for `pairing_id` against `job_id` inside the
@@ -131,6 +136,7 @@ pub(crate) fn capture_denial(
         pairing_id: pairing_id.to_string(),
         event,
         now: super::super::audit::wall_now_unix_secs(),
+        clear_generation: state.audit_clear_generation,
     })
 }
 
@@ -163,6 +169,12 @@ impl JobStore {
                 lock_deadline,
             },
             |state| {
+                if denial.clear_generation != state.audit_clear_generation {
+                    // Captured before an explicit audit clear (in this
+                    // or another process): dropping it is the clear's
+                    // contract. Success with no write so flushes drain.
+                    return (Ok(()), false);
+                }
                 record_event(
                     state,
                     AuditEventInput {
@@ -219,7 +231,7 @@ impl JobStore {
     pub(crate) fn retain_dropped_denial_events(&self, state: &JobsState, audit_len_before: usize) {
         let start = audit_len_before.min(state.audit.len());
         for event in &state.audit[start..] {
-            if let Some(denial) = denial_from_audit_event(event) {
+            if let Some(denial) = denial_from_audit_event(event, state.audit_clear_generation) {
                 self.retain_denial(denial);
             }
         }
@@ -275,7 +287,7 @@ impl JobStore {
 
 /// Convert one persisted audit event back to a capturable denial, for
 /// events a failed transaction appended but could not persist.
-fn denial_from_audit_event(event: &JobAuditEvent) -> Option<CapturedDenial> {
+fn denial_from_audit_event(event: &JobAuditEvent, clear_generation: u64) -> Option<CapturedDenial> {
     let event_name: &'static str = match event.event.as_str() {
         "scope_access_denied" => "scope_access_denied",
         "cross_principal_access_denied" => "cross_principal_access_denied",
@@ -286,5 +298,6 @@ fn denial_from_audit_event(event: &JobAuditEvent) -> Option<CapturedDenial> {
         pairing_id: event.pairing_id.clone(),
         event: event_name,
         now: event.ts_unix_secs,
+        clear_generation,
     })
 }

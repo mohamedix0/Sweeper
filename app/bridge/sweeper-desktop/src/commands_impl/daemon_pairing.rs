@@ -25,7 +25,7 @@ use crate::AppState;
 /// console action never walks proposed trees indefinitely.
 const AGENT_SETTINGS_VALIDATION_SECS: u64 = 10;
 
-fn map_error(err: PairingError) -> ContractError {
+pub(crate) fn map_error(err: PairingError) -> ContractError {
     // Every variant is mapped explicitly with its own fixed, sanitized
     // reason: no catch-all may relabel one failure as another, and no
     // path, OS, or secret detail crosses IPC.

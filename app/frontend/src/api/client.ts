@@ -79,6 +79,19 @@ export type PlanExecutionResult = Extract<
   { status: 'ok' }
 >['data'];
 
+// Local audit review DTOs (#201) come from the generated bindings: the
+// GUI renders sanitized outcome/decision entries and clears local audit
+// history explicitly; no credential or free-form detail crosses here.
+export type AuditReviewEntry = Extract<
+  Awaited<ReturnType<typeof commands.listAuditHistory>>,
+  { status: 'ok' }
+>['data'][number];
+
+export type AuditClearResult = Extract<
+  Awaited<ReturnType<typeof commands.clearAuditHistory>>,
+  { status: 'ok' }
+>['data'];
+
 // Agent-settings DTOs (#199) come from the generated bindings: the GUI
 // inspects consented envelopes/schedule, consents root envelopes, and
 // answers the setup bundle locally; MCP callers can neither consent
@@ -183,6 +196,10 @@ export type Settings = {
   // persisted payloads and mock fixtures stay compatible.
   gitWorktreeRoots?: string[];
   staleProjectDays: number;
+  // Retention window in days for durable agent reports/plans and local
+  // audit history (#201). Optional so older fixtures stay compatible;
+  // normalized to the backend default (30) when absent.
+  reportRetentionDays?: number;
   // Non-fatal sanitization diagnostics from the store's load/parse (#146).
   // Optional so older persisted payloads and mock clients stay compatible.
   warnings?: string[];
@@ -224,6 +241,8 @@ export interface SweeperClient {
   listPendingNotifications(): Promise<PendingNotification[]>;
   resolvePendingNotification(notificationId: string, approve: boolean): Promise<PendingNotification>;
   executeScanJobPlan(jobId: string, planVersion: string, idempotencyKey: string): Promise<PlanExecutionResult>;
+  listAuditHistory(): Promise<AuditReviewEntry[]>;
+  clearAuditHistory(): Promise<AuditClearResult>;
   discoverGitWorktrees(): Promise<WorktreeDiscovery>;
   validateWorktreeRoot(path: string): Promise<ValidateWorktreeRootResult>;
 }
@@ -249,6 +268,7 @@ function normalizeSettings(settings: Settings & { enableElevationTargets?: boole
     ...settings,
     enableElevationTargets: settings.enableElevationTargets ?? false,
     gitWorktreeRoots: settings.gitWorktreeRoots ?? [],
+    reportRetentionDays: settings.reportRetentionDays ?? 30,
   };
 }
 
@@ -337,6 +357,8 @@ export function createTauriClient(): SweeperClient {
       unwrap(await commands.resolvePendingNotification({ notificationId, approve })),
     executeScanJobPlan: async (jobId, planVersion, idempotencyKey) =>
       unwrap(await commands.executeScanJobPlan({ jobId, planVersion, idempotencyKey })),
+    listAuditHistory: async () => unwrap(await commands.listAuditHistory()),
+    clearAuditHistory: async () => unwrap(await commands.clearAuditHistory()),
     discoverGitWorktrees: async () => unwrap(await commands.discoverGitWorktrees()),
     validateWorktreeRoot: async (path) => unwrap(await commands.validateWorktreeRoot({ path })),
   };

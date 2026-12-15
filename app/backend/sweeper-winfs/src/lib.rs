@@ -8,6 +8,7 @@
 pub mod drives;
 pub mod elevation;
 pub mod elevation_relaunch;
+pub mod retire;
 
 pub use drives::{fixed_drive_letters, free_bytes_at_path};
 pub use elevation::{
@@ -18,6 +19,7 @@ pub use elevation::{
 pub use elevation_relaunch::{
     acquire_single_instance, relaunch_current_exe_elevated, RelaunchOutcome, SingleInstanceGuard,
 };
+pub use retire::{retire_sweeper_job_items_file, retire_sweeper_log_file};
 
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -35,7 +37,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_NOT_SUPPORTED, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, DeleteFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
+    CreateFileW, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW,
     FindNextFileW, GetFileInformationByHandle, GetFinalPathNameByHandleW,
     SetFileInformationByHandle, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
@@ -1181,136 +1183,6 @@ pub fn is_access_denied(code: u32) -> bool {
     code == ERROR_ACCESS_DENIED
 }
 
-/// Retire (delete) a single Sweeper journal/log file within `logs_dir`.
-///
-/// Strictly scoped maintenance helper for log rotation (not a `Clean` target deletion primitive).
-/// Only files whose names match Sweeper activity-log naming (`clean-*.jsonl` or
-/// `scan-*.jsonl`) are eligible.
-pub fn retire_sweeper_log_file(logs_dir: &Path, file_name: &str) -> Result<()> {
-    if file_name.is_empty()
-        || file_name.contains('/')
-        || file_name.contains('\\')
-        || file_name.contains("..")
-        || !is_sweeper_journal_log_name(file_name)
-    {
-        return Err(WinfsError::Win32 {
-            context: "retire_sweeper_log_file(validate file_name)",
-            code: ERROR_INVALID_PARAMETER,
-        });
-    }
-
-    let dir_handle = open_for_inspection(logs_dir)?;
-    let inspection = inspect_handle(&dir_handle)?;
-    if (inspection.attributes & FILE_ATTRIBUTE_DIRECTORY) == 0
-        || matches!(inspection.reparse, ReparseTagClass::LinkPoint)
-    {
-        return Err(WinfsError::Win32 {
-            context: "retire_sweeper_log_file(validate logs_dir)",
-            code: ERROR_INVALID_PARAMETER,
-        });
-    }
-
-    let final_dir = PathBuf::from(strip_extended_prefix(&inspection.final_path));
-    let target_path = final_dir.join(file_name);
-    let file_handle = match open_for_inspection(&target_path) {
-        Ok(h) => h,
-        Err(WinfsError::Win32 { code, .. }) if is_not_found(code) => return Ok(()),
-        Err(e) => return Err(e),
-    };
-    let file_inspection = inspect_handle(&file_handle)?;
-    if (file_inspection.attributes & FILE_ATTRIBUTE_DIRECTORY) != 0
-        || !matches!(file_inspection.reparse, ReparseTagClass::NotReparse)
-    {
-        return Err(WinfsError::Win32 {
-            context: "retire_sweeper_log_file(validate target file)",
-            code: ERROR_INVALID_PARAMETER,
-        });
-    }
-    if !is_path_direct_child_of_dir(
-        &strip_extended_prefix(&file_inspection.final_path),
-        &final_dir,
-    ) {
-        return Err(WinfsError::Win32 {
-            context: "retire_sweeper_log_file(validate containment)",
-            code: ERROR_INVALID_PARAMETER,
-        });
-    }
-    drop(file_handle);
-
-    let wide = to_wide(&target_path);
-    // SAFETY: `wide` is a NUL-terminated UTF-16 path buffer for a validated Sweeper-owned log file
-    // directly inside the inspected logs directory. This is maintenance-only log rotation and does not
-    // implement general `Clean` target deletion semantics.
-    let ok = unsafe { DeleteFileW(wide.as_ptr()) };
-    if ok == 0 {
-        // SAFETY: `GetLastError` is called immediately after a failed Win32 API call on this thread
-        // to retrieve its thread-local error code. No pointers are dereferenced and no invariants
-        // beyond the preceding FFI call's contract are relied on.
-        let err = unsafe { GetLastError() };
-        if is_not_found(err) {
-            return Ok(());
-        }
-        return Err(WinfsError::Win32 {
-            context: "DeleteFileW(retire_sweeper_log_file)",
-            code: err,
-        });
-    }
-    Ok(())
-}
-
-fn is_sweeper_journal_log_name(file_name: &str) -> bool {
-    // Both Clean journals and scan summary logs participate in rotation.
-    // `is_activity_log_file` counts names case-insensitively for retention, so
-    // the retirement validator must use the same casing rule or uppercase logs
-    // stay beyond the cap forever. The original name is retained by the caller
-    // for the file operation; only this check is case-folded.
-    let folded = file_name.to_ascii_lowercase();
-    let Some(rest) = folded
-        .strip_prefix("clean-")
-        .or_else(|| folded.strip_prefix("scan-"))
-    else {
-        return false;
-    };
-    let Some(stem) = rest.strip_suffix(".jsonl") else {
-        return false;
-    };
-    if stem.is_empty() || !stem.is_ascii() {
-        return false;
-    }
-    // Expected shape: <unix_secs>-<pid>-<nanos>
-    let parts: Vec<&str> = stem.split('-').collect();
-    parts.len() == 3
-        && parts
-            .iter()
-            .all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
-}
-
-fn strip_extended_prefix(s: &str) -> String {
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{}", rest)
-    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        s.to_string()
-    }
-}
-
-fn is_path_direct_child_of_dir(path: &str, dir: &Path) -> bool {
-    let stripped = strip_extended_prefix(path);
-    let path = Path::new(&stripped);
-    let Some(parent) = path.parent() else {
-        return false;
-    };
-    let Some(name) = path.file_name() else {
-        return false;
-    };
-    // Best-effort lexical containment against resolved directory path.
-    parent
-        .to_string_lossy()
-        .eq_ignore_ascii_case(&dir.to_string_lossy())
-        && !name.to_string_lossy().is_empty()
-}
-
 /// Build the `IO_REPARSE_TAG_MOUNT_POINT` buffer that redirects to `target`.
 #[cfg(any(test, feature = "test-support"))]
 fn junction_reparse_buffer(target: &Path) -> Result<Vec<u8>> {
@@ -1507,9 +1379,8 @@ pub fn set_last_write_time(path: &Path, filetime: u64) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        is_sweeper_journal_log_name, reparse_tag_from_buffer, resolve_final_path_from_queries,
-    };
+    use super::retire::is_sweeper_journal_log_name;
+    use super::{reparse_tag_from_buffer, resolve_final_path_from_queries};
 
     #[test]
     fn journal_log_name_accepts_clean_and_scan_shapes() {
