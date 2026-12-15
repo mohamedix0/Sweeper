@@ -132,14 +132,8 @@ fn matches_fixed_subtree_protected_excluding_git_segment(
         return true;
     }
     // NTUSER.DAT* files and OS system files (by final segment prefix)
-    if let Some(last) = path_last_segment(path) {
-        let u = last.to_ascii_uppercase();
-        if u.starts_with("NTUSER.DAT") {
-            return true;
-        }
-        if matches!(u.as_str(), "PAGEFILE.SYS" | "HIBERFIL.SYS" | "SWAPFILE.SYS") {
-            return true;
-        }
+    if is_system_file_leaf(path) {
+        return true;
     }
     // Common user data folders under any user profile.
     if is_user_profile_data_subtree(path) {
@@ -223,6 +217,19 @@ fn git_segment_protects(path: &CanonicalPath, exclude_git_segment: bool) -> bool
         return false;
     }
     has_segment_named(path, ".git")
+}
+
+/// Whether the final segment names an NTUSER.DAT* hive file or an
+/// OS paging/hibernation system file (exact names, case-insensitive).
+fn is_system_file_leaf(path: &CanonicalPath) -> bool {
+    let Some(last) = path_last_segment(path) else {
+        return false;
+    };
+    let u = last.to_ascii_uppercase();
+    if u.starts_with("NTUSER.DAT") {
+        return true;
+    }
+    matches!(u.as_str(), "PAGEFILE.SYS" | "HIBERFIL.SYS" | "SWAPFILE.SYS")
 }
 
 /// Whether `path` contains a pattern-protected segment anywhere:

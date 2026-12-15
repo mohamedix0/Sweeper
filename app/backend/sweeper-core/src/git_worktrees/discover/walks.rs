@@ -46,13 +46,14 @@ pub(super) fn collect_candidates(
             warnings.push("invalid_worktree_root".to_string());
             continue;
         };
-        let capped = walk_root(
-            Path::new(resolved.as_str()),
-            &mut candidates,
-            &mut seen,
+        let mut state = WalkState {
+            candidates: &mut candidates,
+            seen: &mut seen,
+            stack: vec![(Path::new(resolved.as_str()).to_path_buf(), 0)],
             warnings,
             cancel,
-        );
+        };
+        let capped = walk_root(&mut state);
         if cancel.load(Ordering::Relaxed) {
             warnings.push("discovery_cancelled".to_string());
             break;
@@ -75,6 +76,8 @@ struct WalkState<'a> {
     stack: Vec<(PathBuf, usize)>,
     /// Path-free discovery warnings (access failures, limits).
     warnings: &'a mut Vec<String>,
+    /// Cancellation flag checked during the walk.
+    cancel: &'a AtomicBool,
 }
 
 /// Record a path-free incomplete-discovery warning: some directory
@@ -87,30 +90,18 @@ fn warn_incomplete(warnings: &mut Vec<String>) {
 /// Walk one root; returns true when the candidate cap stopped the
 /// walk (later roots are then skipped by the caller). The directory
 /// cap also stops the walk and pushes its own truncation warning.
-fn walk_root(
-    root: &Path,
-    candidates: &mut Vec<PathBuf>,
-    seen: &mut HashSet<String>,
-    warnings: &mut Vec<String>,
-    cancel: &AtomicBool,
-) -> bool {
-    let mut state = WalkState {
-        candidates,
-        seen,
-        stack: vec![(root.to_path_buf(), 0)],
-        warnings,
-    };
+fn walk_root(state: &mut WalkState<'_>) -> bool {
     let mut visited = 0usize;
     while let Some((dir, depth)) = state.stack.pop() {
-        if cancel.load(Ordering::Relaxed) {
+        if state.cancel.load(Ordering::Relaxed) {
             return true;
         }
         visited += 1;
         if visited > MAX_DIRS_PER_ROOT {
-            warnings.push("discovery_truncated".to_string());
+            state.warnings.push("discovery_truncated".to_string());
             return false;
         }
-        if visit_dir(&dir, depth, &mut state) {
+        if visit_dir(&dir, depth, state) {
             return true;
         }
     }
@@ -269,11 +260,13 @@ mod tests {
         let mut candidates: Vec<PathBuf> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut warnings: Vec<String> = Vec::new();
+        let cancel = AtomicBool::new(false);
         let mut state = WalkState {
             candidates: &mut candidates,
             seen: &mut seen,
             stack: Vec::new(),
             warnings: &mut warnings,
+            cancel: &cancel,
         };
         let capped = visit_dir(&file, 0, &mut state);
         assert!(!capped);
