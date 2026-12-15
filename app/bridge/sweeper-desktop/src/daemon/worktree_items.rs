@@ -311,6 +311,10 @@ mod tests {
         assert_eq!(report.items.len(), 1);
         assert_sensitive_item(&report.items[0]);
         assert_eq!(report.items[0].label, "feat");
+        assert_eq!(
+            report.items[0].worktree_repository_path.as_deref(),
+            Some("repo-path")
+        );
         assert_eq!(report.categories[0].item_count, 0);
         let sensitive = &report.categories[1];
         assert_eq!(sensitive.category, GIT_WORKTREE_SENSITIVE_CATEGORY);

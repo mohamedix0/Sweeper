@@ -91,7 +91,9 @@ parallel cleanup path.
   scan-time classification key. The key is derived from the stored
   reason codes via the shared core mapping
   (`sensitive_key_from_codes` plus the `sensitive_confirmation`
-  marker); legacy #197 records derive the automatic key. Any drift
+  marker); legacy #197 records derive the automatic key. In that
+  mapping, `head_evidence_inconsistent` denies any sensitive key
+  (blocked-only) ahead of every other code. Any drift
   — including a change between sensitive states, or sensitive
   becoming safe — skips fail-closed (`worktree_changed`, or
   `worktree_dirty`/`worktree_locked` for those states) with zero

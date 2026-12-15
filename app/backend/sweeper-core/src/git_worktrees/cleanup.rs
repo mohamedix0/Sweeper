@@ -100,6 +100,13 @@ fn has_code(codes: &[String], code: &str) -> bool {
 /// the record key below and the bridge's stored-item derivation so
 /// both sides read the same evidence with the same semantics.
 pub fn sensitive_key_from_codes(codes: &[String]) -> Option<&'static str> {
+    // Defence-in-depth: inconsistent HEAD evidence is blocked-only
+    // (cleanliness unproven). Deny before any sensitive mapping so a
+    // hypothetical record carrying it alongside a sensitive code
+    // can never be projected as sensitive.
+    if has_code(codes, "head_evidence_inconsistent") {
+        return None;
+    }
     if has_code(codes, "patch_equivalent_commits") || has_code(codes, "likely_merged") {
         return Some(LIKELY_MERGED_KEY);
     }
@@ -699,6 +706,26 @@ mod tests {
             let rec = record(WorktreeClassification::Uncertain, Some("f"), &[code]);
             assert_eq!(worktree_disposition(&rec), WorktreeDisposition::Blocked);
         }
+    }
+
+    #[test]
+    fn head_evidence_inconsistent_denies_sensitive_key_even_with_other_codes() {
+        // Alone (the only shape discovery emits) and alongside a
+        // sensitive code alike, inconsistent HEAD evidence is
+        // blocked-only: cleanliness is unproven, so no sensitive key
+        // may be derived from such codes.
+        assert_eq!(
+            sensitive_key_from_codes(&["head_evidence_inconsistent".to_string()]),
+            None
+        );
+        let rec = record(
+            WorktreeClassification::Uncertain,
+            Some("f"),
+            &["head_evidence_inconsistent", "merge_evidence_incomplete"],
+        );
+        assert_eq!(sensitive_key_from_codes(&rec.reason_codes), None);
+        assert_eq!(worktree_classification_key(&rec), None);
+        assert_eq!(worktree_disposition(&rec), WorktreeDisposition::Blocked);
     }
 
     #[test]

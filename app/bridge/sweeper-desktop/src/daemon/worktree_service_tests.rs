@@ -352,6 +352,8 @@ fn post_scan_mutation_skips_without_removing(mutation: PostScanMutation) {
     let jobs = Arc::new(JobStore::new_in_memory());
     let (service, job_id, item_id, version) =
         scanned_single_item_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
+    let (item, _codes) = sole_report_item(&service, &job_id);
+    assert_eq!(item["category"], GIT_WORKTREE_SENSITIVE_CATEGORY);
     let expected_reason = match mutation {
         PostScanMutation::Dirty => {
             std::fs::write(linked.join("untracked.txt"), "new\n").expect("dirty the worktree");
