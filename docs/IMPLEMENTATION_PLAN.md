@@ -2,7 +2,7 @@
 
 > Status: Phases 0-6 are implemented on `main` with automated Gates A-G, mutation, and packaging checks green. Release is pending human-only verification Gates H.3-H.5 (see [RELEASE_READINESS.md](./RELEASE_READINESS.md)).
 > Domain terms are defined in [GLOSSARY.md](../GLOSSARY.md) (`Target`, `Allowlist`, `Protected Path`, `Custom Path`, `Knowledge Base`, `Risk`, `Safe`, `Caution`, `Unknown`, `Protected`, `Tier`, `Scan`, `Preview`, `Clean`, `Analyzer`, `Minimum Age`, `Skipped`, `Link Point`).
-> Architectural decisions: [ADR 0001](./adr/0001-deny-by-default-allowlist.md), [ADR 0002](./adr/0002-three-part-separation.md), [ADR 0003](./adr/0003-handle-based-removal.md), [ADR 0004](./adr/0004-whole-cache-clean.md), [ADR 0005](./adr/0005-local-daemon-trust-boundary.md), [ADR 0006](./adr/0006-hardened-git-inspection.md).
+> Architectural decisions: [ADR 0001](./adr/0001-deny-by-default-allowlist.md), [ADR 0002](./adr/0002-three-part-separation.md), [ADR 0003](./adr/0003-handle-based-removal.md), [ADR 0004](./adr/0004-whole-cache-clean.md), [ADR 0005](./adr/0005-local-daemon-trust-boundary.md), [ADR 0006](./adr/0006-hardened-git-inspection.md), [ADR 0007](./adr/0007-decisions-trust-policy-execution.md).
 > Orchestration & delegation policy: [DELEGATION.md](./DELEGATION.md).
 
 ---
@@ -99,7 +99,7 @@ Sweeper/
 5. **Single-use `preview_token`:** `execute_clean` requires a token issued by `preview_clean`, bound to a hash of the selected item IDs, valid for 10 minutes (within a `ScanSession` valid for 15 minutes). No `Clean` without `Preview`.
 6. **Moment-of-deletion re-validation:** Every item is re-checked on the opened handle itself: `Allowlist` match, `Protected Path` exclusion, final path containment within `Target` root, reparse tag check, and `Minimum Age`.
 7. **Handle-based deletion, never path-based** (ADR 0003): Eliminates the TOCTOU symlink/junction swap class of bugs (cf. CVE-2022-21658).
-8. **Runtime circuit breakers:** `Clean` aborts immediately if actual deleted bytes exceed **120%** of the `Preview` estimate, or if any resolved handle escapes its `Target` root. Any `panic` inside `remover` aborts the process (`panic = "abort"`).
+8. **Runtime circuit breakers:** `Clean` aborts immediately if actual deleted bytes exceed **120%** of the `Preview` estimate, or if any resolved handle escapes its `Target` root. Any `panic` inside `remover` aborts the process (via the remover's explicit abort-on-panic guard; the release profile itself stays `panic = "unwind"` so the daemon scan worker can contain a panicking scan runner and record the terminal `Failed` outcome instead of dying).
 9. **Write-ahead journal:** Intent is written and flushed to the log before each deletion batch so an audit trail survives even if the process is terminated mid-run.
 
 ### 3.2 `Target` Rules (Enforced at Build Time)

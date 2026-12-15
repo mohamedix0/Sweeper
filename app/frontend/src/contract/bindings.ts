@@ -68,7 +68,7 @@ async explainItem(args: { itemId: string }) : Promise<Result<{ itemId: string; t
     else return { status: "error", error: e  as any };
 }
 },
-async getSettings() : Promise<Result<{ enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; staleProjectDays: number; warnings?: string[] }, ContractError>> {
+async getSettings() : Promise<Result<{ enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; gitWorktreeRoots?: string[]; staleProjectDays: number; warnings?: string[] }, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("get_settings") };
 } catch (e) {
@@ -76,7 +76,7 @@ async getSettings() : Promise<Result<{ enableTier1: boolean; enableTier2: boolea
     else return { status: "error", error: e  as any };
 }
 },
-async updateSettings(args: { settings: { enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; staleProjectDays: number; warnings?: string[] } }) : Promise<Result<{ enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; staleProjectDays: number; warnings?: string[] }, ContractError>> {
+async updateSettings(args: { settings: { enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; gitWorktreeRoots?: string[]; staleProjectDays: number; warnings?: string[] } }) : Promise<Result<{ enableTier1: boolean; enableTier2: boolean; enableTier3: boolean; enableElevationTargets?: boolean; minAgeHours: number; allowDeleteUnknown: boolean; customPaths: string[]; gitWorktreeRoots?: string[]; staleProjectDays: number; warnings?: string[] }, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("update_settings", args) };
 } catch (e) {
@@ -156,7 +156,7 @@ async createPairing(args: { name: string }) : Promise<Result<{ pairingId: string
     else return { status: "error", error: e  as any };
 }
 },
-async listPairings() : Promise<Result<({ pairingId: string; name: string; status: PairingStatusDto; createdAtUnixSecs: string; expiresAtUnixSecs: string | null; scopes: string[] })[], ContractError>> {
+async listPairings() : Promise<Result<({ pairingId: string; name: string; status: PairingStatusDto; createdAtUnixSecs: string; expiresAtUnixSecs: string | null; scopes: string[]; grantedRoots?: string[]; grantedProjects?: string[] })[], ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("list_pairings") };
 } catch (e) {
@@ -167,6 +167,126 @@ async listPairings() : Promise<Result<({ pairingId: string; name: string; status
 async revokePairing(args: { pairingId: string }) : Promise<Result<null, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("revoke_pairing", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async setPairingGrants(args: { pairingId: string; grantedRoots: string[]; grantedProjects: string[] }) : Promise<Result<{ pairingId: string; name: string; status: PairingStatusDto; createdAtUnixSecs: string; expiresAtUnixSecs: string | null; scopes: string[]; grantedRoots?: string[]; grantedProjects?: string[] }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_pairing_grants", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getAgentSetupBundle() : Promise<Result<{ questions: SetupQuestionDto[]; proposedDefaultKind: string; proposedDefaultIntervalSecs: string }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_agent_setup_bundle") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getAgentSettings(args: { pairingId: string }) : Promise<Result<{ consentedScanRoots: string[]; consentedWorktreeRoots: string[]; scanRoots: string[]; worktreeRoots: string[]; rootsRevision: string; schedule: AgentScheduleDto }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_agent_settings", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async setConsentedAgentRoots(args: { pairingId: string; consentedScanRoots: string[]; consentedWorktreeRoots: string[] }) : Promise<Result<{ consentedScanRoots: string[]; consentedWorktreeRoots: string[]; scanRoots: string[]; worktreeRoots: string[]; rootsRevision: string; schedule: AgentScheduleDto }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("set_consented_agent_roots", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async configureAgentSchedule(args: { params: { pairingId: string; schedulingEnabled: boolean; mode: string | null; intervalSecs: string | null; triggerPath: string | null; triggerThresholdBytes: string | null } }) : Promise<Result<{ consentedScanRoots: string[]; consentedWorktreeRoots: string[]; scanRoots: string[]; worktreeRoots: string[]; rootsRevision: string; schedule: AgentScheduleDto }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("configure_agent_schedule", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listScanJobs() : Promise<Result<({ jobId: string; principalName: string; profile: string; status: ScanJobStatusDto; includesCScan: boolean; scopeLabels: string[]; createdAtUnixSecs: string; updatedAtUnixSecs: string; completedTargets: number; totalTargets: number; scannedItems: string; scannedBytes: string; cancelRequested: boolean; failureReason: string | null; totalItemCount: string; totalSkippedCount: string; totalSizeBytes: string; categories: ScanJobCategoryDto[]; planVersion?: string | null; conflicts?: ItemConflictDto[] })[], ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_scan_jobs") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getScanJobReport(args: { jobId: string; limit: number; cursor: string | null }) : Promise<Result<{ jobId: string; status: ScanJobStatusDto; items: ScanReportItemDto[]; nextCursor: string | null; totalItemCount: string }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_scan_job_report", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async cancelScanJob(args: { jobId: string }) : Promise<Result<{ jobId: string; principalName: string; profile: string; status: ScanJobStatusDto; includesCScan: boolean; scopeLabels: string[]; createdAtUnixSecs: string; updatedAtUnixSecs: string; completedTargets: number; totalTargets: number; scannedItems: string; scannedBytes: string; cancelRequested: boolean; failureReason: string | null; totalItemCount: string; totalSkippedCount: string; totalSizeBytes: string; categories: ScanJobCategoryDto[]; planVersion?: string | null; conflicts?: ItemConflictDto[] }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("cancel_scan_job", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async getTrustPolicy() : Promise<Result<{ pairingId: string; principalName: string; category: string; risk: string; scope: string; agentApprovalSufficient: boolean }[], ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("get_trust_policy") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async updateTrustPolicy(args: { rules: { pairingId: string; principalName: string; category: string; risk: string; scope: string; agentApprovalSufficient: boolean }[] }) : Promise<Result<{ pairingId: string; principalName: string; category: string; risk: string; scope: string; agentApprovalSufficient: boolean }[], ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("update_trust_policy", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async listPendingNotifications() : Promise<Result<{ notificationId: string; jobId: string; itemId: string; pairingId: string; principalName: string; category: string; label: string; risk: RiskDto; reason: string; status: string; createdAtUnixSecs: string }[], ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("list_pending_notifications") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async resolvePendingNotification(args: { notificationId: string; approve: boolean }) : Promise<Result<{ notificationId: string; jobId: string; itemId: string; pairingId: string; principalName: string; category: string; label: string; risk: RiskDto; reason: string; status: string; createdAtUnixSecs: string }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("resolve_pending_notification", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async executeScanJobPlan(args: { jobId: string; planVersion: string; idempotencyKey: string }) : Promise<Result<{ jobId: string; planVersion: string; idempotencyKey: string; replayed: boolean; results: PlanExecutionItemDto[] }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("execute_scan_job_plan", args) };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async discoverGitWorktrees() : Promise<Result<{ worktrees: WorktreeDto[]; warnings: string[] }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("discover_git_worktrees") };
+} catch (e) {
+    if(e instanceof Error) throw e;
+    else return { status: "error", error: e  as any };
+}
+},
+async validateWorktreeRoot(args: { path: string }) : Promise<Result<{ path: string; allowed: boolean; reason: string }, ContractError>> {
+    try {
+    return { status: "ok", data: await TAURI_INVOKE("validate_worktree_root", args) };
 } catch (e) {
     if(e instanceof Error) throw e;
     else return { status: "error", error: e  as any };
@@ -193,6 +313,44 @@ closeRequestedByHost: "CloseRequestedByHost"
 
 
 /** user-defined types **/
+
+/**
+ * One pairing's stored schedule (#199), as shown in the GUI agent
+ * settings editor. Consent/spec detail only — never a secret.
+ */
+export type AgentScheduleDto = { 
+/**
+ * `declined` (explicit none) or `enabled`.
+ */
+consent: string; 
+/**
+ * `interval` / `trigger` when enabled; otherwise none.
+ */
+kind: string | null; 
+/**
+ * Interval seconds when interval-based (decimal string).
+ */
+intervalSecs: string | null; 
+/**
+ * Free-space trigger probe path (user-configured) when trigger-based.
+ */
+triggerPath: string | null; 
+/**
+ * Free-space trigger threshold bytes when trigger-based.
+ */
+triggerThresholdBytes: string | null; 
+/**
+ * When the consent was configured (decimal string).
+ */
+configuredAtUnixSecs: string; 
+/**
+ * Last on-query evaluation stamp, when one exists.
+ */
+lastEvaluatedAtUnixSecs: string | null; 
+/**
+ * Last due-reporting evaluation stamp (interval anchor).
+ */
+lastDueAtUnixSecs: string | null }
 
 /**
  * Analyzer tree node DTO (recursive).
@@ -336,6 +494,27 @@ reason: string } } |
 session_id: string } }
 
 /**
+ * One visible decision conflict on a scan job (#195). Never carries paths.
+ */
+export type ItemConflictDto = { 
+/**
+ * Item whose decisions disagree.
+ */
+itemId: string; 
+/**
+ * Effective decision after precedence (the winner).
+ */
+effective: string; 
+/**
+ * Distinct decision kinds present (`approve`/`reject`/`defer`/`hold`).
+ */
+kinds: string[]; 
+/**
+ * Distinct deciding pairings.
+ */
+pairings: string[] }
+
+/**
  * Lifecycle state of a named host pairing (daemon pairing tracer, #192).
  */
 export type PairingStatusDto = 
@@ -355,6 +534,23 @@ export type PairingStatusDto =
  * The one-time code expired before redemption.
  */
 "Expired"
+
+/**
+ * Per-item outcome of a plan execution (#194).
+ */
+export type PlanExecutionItemDto = { 
+/**
+ * Item this outcome concerns.
+ */
+itemId: string; 
+/**
+ * `deleted` / `skipped` / `failed`.
+ */
+status: string; 
+/**
+ * Fixed reason code when not deleted.
+ */
+reason: string | null }
 
 /**
  * Per-target breakdown entry in preview.
@@ -426,6 +622,111 @@ mtimeUnixSecs: string;
  * Whether eligible by minimum age.
  */
 ageEligible: boolean }
+
+/**
+ * Per-category summary of a scan job's report (#193). Carries no paths.
+ */
+export type ScanJobCategoryDto = { 
+/**
+ * Category identifier (the Target id).
+ */
+category: string; 
+/**
+ * Non-sensitive label (the Target name).
+ */
+label: string; 
+/**
+ * Risk classification.
+ */
+risk: RiskDto; 
+/**
+ * Eligible bytes in this category (decimal string).
+ */
+sizeBytes: string; 
+/**
+ * Item count in this category (decimal string).
+ */
+itemCount: string; 
+/**
+ * Skipped entry count in this category (decimal string).
+ */
+skippedCount: string; 
+/**
+ * Skip reason codes observed in this category.
+ */
+skipReasonCodes: string[] }
+
+/**
+ * Lifecycle state of a durable profile-scan job (#193).
+ */
+export type ScanJobStatusDto = 
+/**
+ * Created; the worker has not started yet.
+ */
+"Queued" | 
+/**
+ * The background scan is running.
+ */
+"Running" | 
+/**
+ * Scan finished; the minimized report is available.
+ */
+"Completed" | 
+/**
+ * Cancellation was honored at a safe boundary.
+ */
+"Cancelled" | 
+/**
+ * The scan failed (sanitized reason only).
+ */
+"Failed" | 
+/**
+ * The daemon stopped mid-job; never blindly resumed.
+ */
+"Interrupted"
+
+/**
+ * One minimized report item (#193): stable opaque id, category, Risk,
+ * size, and reason codes — never a full local path.
+ */
+export type ScanReportItemDto = { 
+/**
+ * Stable opaque item identifier (unique within the job).
+ */
+itemId: string; 
+/**
+ * Category identifier (the Target id).
+ */
+category: string; 
+/**
+ * Non-sensitive label (the Target name).
+ */
+label: string; 
+/**
+ * Risk classification.
+ */
+risk: RiskDto; 
+/**
+ * Item size in bytes (decimal string).
+ */
+sizeBytes: string; 
+/**
+ * Machine-readable reason codes.
+ */
+reasonCodes: string[] }
+
+/**
+ * One question of the host setup bundle (#199).
+ */
+export type SetupQuestionDto = { 
+/**
+ * Stable question identifier.
+ */
+id: string; 
+/**
+ * Human-readable prompt shown to the user.
+ */
+prompt: string }
 
 /**
  * Aggregated skipped-reason entry for clean summaries.
@@ -513,6 +814,104 @@ export type TierDto =
  * Heavy or risky items.
  */
 "Tier3"
+
+/**
+ * Worktree classification (#196), mirroring the backend evidence
+ * ladder: fail-closed `Uncertain` whenever evidence is incomplete.
+ */
+export type WorktreeClassificationDto = 
+/**
+ * The repository's main worktree (never an ordinary linked worktree).
+ */
+"main" | 
+/**
+ * Clean, unlocked linked worktree directly merged into the default branch.
+ */
+"safeMerged" | 
+/**
+ * Patch-equivalent to the default branch (likely squash/rebase
+ * merged); sensitive, never automatically safe.
+ */
+"likelyMerged" | 
+/**
+ * Tracked or untracked changes present.
+ */
+"dirty" | 
+/**
+ * Locked via `git worktree lock`.
+ */
+"locked" | 
+/**
+ * Checked-out directory gone; only administrative residue may remain.
+ */
+"prunable" | 
+/**
+ * Bare repository (no working tree).
+ */
+"bare" | 
+/**
+ * Gitdir lives under `.git/modules/` (submodule checkout).
+ */
+"submoduleNested" | 
+/**
+ * `.git` linkage exists but is positively broken.
+ */
+"broken" | 
+/**
+ * Evidence incomplete or ambiguous; fail-closed default.
+ */
+"uncertain"
+
+/**
+ * One discovered Git worktree (#196). Read-only display metadata:
+ * nothing here is ever submitted back as a deletion path.
+ */
+export type WorktreeDto = { 
+/**
+ * Repository path (the main worktree when known).
+ */
+repositoryPath: string; 
+/**
+ * Checked-out worktree path.
+ */
+worktreePath: string; 
+/**
+ * Short branch name when a branch is attached.
+ */
+branch: string | null; 
+/**
+ * Evidence-based classification.
+ */
+classification: WorktreeClassificationDto; 
+/**
+ * Machine-readable reason codes explaining the classification.
+ */
+reasonCodes: string[]; 
+/**
+ * Checked-out content size in bytes (decimal string), excluding
+ * every `.git` entry including the shared object store.
+ */
+sizeBytes: string; 
+/**
+ * Stale administrative residue size in bytes (decimal string),
+ * reported separately from checked-out size.
+ */
+prunableResidueBytes: string; 
+/**
+ * False when the checked-out size traversal was capped or hit
+ * unreadable entries: `size_bytes` is then a partial lower bound
+ * and the GUI marks the checked-out size partial. This never
+ * speaks for residue completeness.
+ */
+sizeComplete: boolean; 
+/**
+ * Residue completeness, separate from `size_complete`: false
+ * when the residue bytes are a partial lower bound or an
+ * unknown-target admin entry could be this prunable entry's
+ * residue (then zero is unmeasured, never complete). The GUI
+ * marks the residue size partial wherever shown.
+ */
+prunableResidueComplete: boolean }
 
 /** tauri-specta globals **/
 

@@ -53,7 +53,33 @@ const VALID_ARGUMENTS: Record<string, unknown> = {
   reset_pending_close: {},
   create_pairing: { name: 'Test Host' },
   list_pairings: {},
+  set_pairing_grants: { pairingId: 'pairing-1', grantedRoots: ['full'], grantedProjects: [] },
+  get_agent_setup_bundle: {},
+  get_agent_settings: { pairingId: 'pairing-1' },
+  set_consented_agent_roots: { pairingId: 'pairing-1', consentedScanRoots: ['some-root'], consentedWorktreeRoots: [] },
+  configure_agent_schedule: { params: { pairingId: 'pairing-1', schedulingEnabled: true, mode: 'interval', intervalSecs: '3600', triggerPath: null, triggerThresholdBytes: null } },
   revoke_pairing: { pairingId: 'pairing-1' },
+  list_scan_jobs: {},
+  get_scan_job_report: { jobId: 'job-1', limit: 50, cursor: null },
+  cancel_scan_job: { jobId: 'job-1' },
+  get_trust_policy: {},
+  update_trust_policy: {
+    rules: [
+      {
+        pairingId: 'pairing-1',
+        principalName: 'Test Host',
+        category: 'user-temp',
+        risk: 'Safe',
+        scope: 'full',
+        agentApprovalSufficient: true,
+      },
+    ],
+  },
+  list_pending_notifications: {},
+  resolve_pending_notification: { notificationId: 'notif-1', approve: true },
+  execute_scan_job_plan: { jobId: 'job-1', planVersion: '1', idempotencyKey: 'exec-1' },
+  discover_git_worktrees: {},
+  validate_worktree_root: { path: 'some-path' },
 };
 
 /** Command names generated into bindings.ts (the contract's IPC surface). */

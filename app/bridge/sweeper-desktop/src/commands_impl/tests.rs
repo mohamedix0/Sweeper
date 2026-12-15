@@ -34,7 +34,9 @@ fn execute_clean_rejects_when_e2e_read_only_is_enabled() {
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let _guard = EnvVarGuard::set("SWEEPER_E2E_READ_ONLY", "1");
-    let state = AppState::<SystemClock>::new_default();
+    // In-memory state (round-16 #5 sub-finding): `new_default` would run
+    // the startup claim sweep against the developer's real jobs store.
+    let state = AppState::with_clock(SystemClock);
 
     let err = execute_clean(&state, "preview-token".to_string(), None, |_| {}).unwrap_err();
 
@@ -51,7 +53,8 @@ fn execute_clean_preserves_normal_behavior_when_e2e_read_only_is_unset() {
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let previous = std::env::var_os("SWEEPER_E2E_READ_ONLY");
     std::env::remove_var("SWEEPER_E2E_READ_ONLY");
-    let state = AppState::<SystemClock>::new_default();
+    // In-memory state (round-16 #5 sub-finding): see above.
+    let state = AppState::with_clock(SystemClock);
 
     let err = execute_clean(&state, "no-such-token".to_string(), None, |_| {}).unwrap_err();
 

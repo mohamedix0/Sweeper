@@ -49,6 +49,69 @@ export type CreatePairingResult = Extract<
   { status: 'ok' }
 >['data'];
 
+// Durable profile-scan job DTOs (#193) come from the generated bindings:
+// the GUI lists jobs, pages minimized reports, and cancels by handle only.
+export type ScanJob = Extract<
+  Awaited<ReturnType<typeof commands.listScanJobs>>,
+  { status: 'ok' }
+>['data'][number];
+
+export type ScanReportPage = Extract<
+  Awaited<ReturnType<typeof commands.getScanJobReport>>,
+  { status: 'ok' }
+>['data'];
+
+// Decisions/trust/execution DTOs (#194) come from the generated bindings:
+// the GUI edits the user-only trust policy and resolves pending items by
+// handle only; MCP exposes no trust-policy write operation.
+export type TrustRule = Extract<
+  Awaited<ReturnType<typeof commands.getTrustPolicy>>,
+  { status: 'ok' }
+>['data'][number];
+
+export type PendingNotification = Extract<
+  Awaited<ReturnType<typeof commands.listPendingNotifications>>,
+  { status: 'ok' }
+>['data'][number];
+
+export type PlanExecutionResult = Extract<
+  Awaited<ReturnType<typeof commands.executeScanJobPlan>>,
+  { status: 'ok' }
+>['data'];
+
+// Agent-settings DTOs (#199) come from the generated bindings: the GUI
+// inspects consented envelopes/schedule, consents root envelopes, and
+// answers the setup bundle locally; MCP callers can neither consent
+// envelopes nor configure schedule consent.
+export type AgentSettings = Extract<
+  Awaited<ReturnType<typeof commands.getAgentSettings>>,
+  { status: 'ok' }
+>['data'];
+
+// The grouped schedule-configuration inputs come from the generated
+// `configureAgentSchedule` signature's single params object.
+export type ConfigureAgentScheduleParams = Parameters<typeof commands.configureAgentSchedule>[0]['params'];
+
+export type AgentSetupBundle = Extract<
+  Awaited<ReturnType<typeof commands.getAgentSetupBundle>>,
+  { status: 'ok' }
+>['data'];
+
+// Read-only Git worktree discovery DTOs (#196) come from the generated
+// bindings: the GUI lists repository / worktree / branch / classification
+// / size and never submits a deletion path.
+export type WorktreeDiscovery = Extract<
+  Awaited<ReturnType<typeof commands.discoverGitWorktrees>>,
+  { status: 'ok' }
+>['data'];
+
+export type WorktreeRecord = WorktreeDiscovery['worktrees'][number];
+
+export type ValidateWorktreeRootResult = Extract<
+  Awaited<ReturnType<typeof commands.validateWorktreeRoot>>,
+  { status: 'ok' }
+>['data'];
+
 export type ElevationStatus = { isElevated: boolean };
 export type RelaunchResult = { launched: boolean };
 
@@ -116,6 +179,9 @@ export type Settings = {
   minAgeHours: number;
   allowDeleteUnknown: boolean;
   customPaths: string[];
+  // Validated read-only Git worktree scan roots (#196). Optional so older
+  // persisted payloads and mock fixtures stay compatible.
+  gitWorktreeRoots?: string[];
   staleProjectDays: number;
   // Non-fatal sanitization diagnostics from the store's load/parse (#146).
   // Optional so older persisted payloads and mock clients stay compatible.
@@ -144,7 +210,22 @@ export interface SweeperClient {
   readLog(logId: string): Promise<{ id: string; content: string }>;
   createPairing(name: string): Promise<CreatePairingResult>;
   listPairings(): Promise<Pairing[]>;
+  setPairingGrants(pairingId: string, grantedRoots: string[], grantedProjects: string[]): Promise<Pairing>;
+  getAgentSetupBundle(): Promise<AgentSetupBundle>;
+  getAgentSettings(pairingId: string): Promise<AgentSettings>;
+  setConsentedAgentRoots(pairingId: string, consentedScanRoots: string[], consentedWorktreeRoots: string[]): Promise<AgentSettings>;
+  configureAgentSchedule(params: ConfigureAgentScheduleParams): Promise<AgentSettings>;
   revokePairing(pairingId: string): Promise<void>;
+  listScanJobs(): Promise<ScanJob[]>;
+  getScanJobReport(jobId: string, limit: number, cursor: string | null): Promise<ScanReportPage>;
+  cancelScanJob(jobId: string): Promise<ScanJob>;
+  getTrustPolicy(): Promise<TrustRule[]>;
+  updateTrustPolicy(rules: TrustRule[]): Promise<TrustRule[]>;
+  listPendingNotifications(): Promise<PendingNotification[]>;
+  resolvePendingNotification(notificationId: string, approve: boolean): Promise<PendingNotification>;
+  executeScanJobPlan(jobId: string, planVersion: string, idempotencyKey: string): Promise<PlanExecutionResult>;
+  discoverGitWorktrees(): Promise<WorktreeDiscovery>;
+  validateWorktreeRoot(path: string): Promise<ValidateWorktreeRootResult>;
 }
 
 function isTauriRuntime(): boolean {
@@ -164,7 +245,11 @@ function unwrap<T>(res: { status: 'ok'; data: T } | { status: 'error'; error: Co
 }
 
 function normalizeSettings(settings: Settings & { enableElevationTargets?: boolean }): Settings {
-  return { ...settings, enableElevationTargets: settings.enableElevationTargets ?? false };
+  return {
+    ...settings,
+    enableElevationTargets: settings.enableElevationTargets ?? false,
+    gitWorktreeRoots: settings.gitWorktreeRoots ?? [],
+  };
 }
 
 async function withScanProgress<T>(onProgress: ((e: ScanProgressEvent) => void) | undefined, run: () => Promise<{ status: 'ok'; data: T } | { status: 'error'; error: ContractError }>): Promise<T> {
@@ -233,7 +318,27 @@ export function createTauriClient(): SweeperClient {
     readLog: async (logId) => unwrap(await commands.readLog({ logId })),
     createPairing: async (name) => unwrap(await commands.createPairing({ name })),
     listPairings: async () => unwrap(await commands.listPairings()),
+    setPairingGrants: async (pairingId, grantedRoots, grantedProjects) =>
+      unwrap(await commands.setPairingGrants({ pairingId, grantedRoots, grantedProjects })),
+    getAgentSetupBundle: async () => unwrap(await commands.getAgentSetupBundle()),
+    getAgentSettings: async (pairingId) => unwrap(await commands.getAgentSettings({ pairingId })),
+    setConsentedAgentRoots: async (pairingId, consentedScanRoots, consentedWorktreeRoots) =>
+      unwrap(await commands.setConsentedAgentRoots({ pairingId, consentedScanRoots, consentedWorktreeRoots })),
+    configureAgentSchedule: async (params) =>
+      unwrap(await commands.configureAgentSchedule({ params })),
     revokePairing: async (pairingId) => { unwrap(await commands.revokePairing({ pairingId })); },
+    listScanJobs: async () => unwrap(await commands.listScanJobs()),
+    getScanJobReport: async (jobId, limit, cursor) => unwrap(await commands.getScanJobReport({ jobId, limit, cursor })),
+    cancelScanJob: async (jobId) => unwrap(await commands.cancelScanJob({ jobId })),
+    getTrustPolicy: async () => unwrap(await commands.getTrustPolicy()),
+    updateTrustPolicy: async (rules) => unwrap(await commands.updateTrustPolicy({ rules })),
+    listPendingNotifications: async () => unwrap(await commands.listPendingNotifications()),
+    resolvePendingNotification: async (notificationId, approve) =>
+      unwrap(await commands.resolvePendingNotification({ notificationId, approve })),
+    executeScanJobPlan: async (jobId, planVersion, idempotencyKey) =>
+      unwrap(await commands.executeScanJobPlan({ jobId, planVersion, idempotencyKey })),
+    discoverGitWorktrees: async () => unwrap(await commands.discoverGitWorktrees()),
+    validateWorktreeRoot: async (path) => unwrap(await commands.validateWorktreeRoot({ path })),
   };
 }
 

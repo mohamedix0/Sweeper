@@ -24,7 +24,40 @@ function clientFor(result: StartAnalyzerResult): SweeperClient {
     readLog: async (logId) => ({ id: logId, content: '' }),
     createPairing: async (name) => ({ pairingId: 'p', name, code: 'c', expiresAtUnixSecs: '0' }),
     listPairings: async () => [],
+    setPairingGrants: async (pairingId) => ({
+      pairingId,
+      name: 'p',
+      status: 'Redeemed' as const,
+      createdAtUnixSecs: '0',
+      expiresAtUnixSecs: null,
+      scopes: [],
+      grantedRoots: [],
+      grantedProjects: [],
+    }),
     revokePairing: async () => undefined,
+    getAgentSetupBundle: async () => ({ questions: [], proposedDefaultKind: 'interval', proposedDefaultIntervalSecs: '604800' }),
+    getAgentSettings: async () => ({
+      consentedScanRoots: [], consentedWorktreeRoots: [], scanRoots: [], worktreeRoots: [], rootsRevision: '0',
+      schedule: { consent: 'declined', kind: null, intervalSecs: null, triggerPath: null, triggerThresholdBytes: null, configuredAtUnixSecs: '0', lastEvaluatedAtUnixSecs: null, lastDueAtUnixSecs: null },
+    }),
+    setConsentedAgentRoots: async () => ({
+      consentedScanRoots: [], consentedWorktreeRoots: [], scanRoots: [], worktreeRoots: [], rootsRevision: '0',
+      schedule: { consent: 'declined', kind: null, intervalSecs: null, triggerPath: null, triggerThresholdBytes: null, configuredAtUnixSecs: '0', lastEvaluatedAtUnixSecs: null, lastDueAtUnixSecs: null },
+    }),
+    configureAgentSchedule: async () => ({
+      consentedScanRoots: [], consentedWorktreeRoots: [], scanRoots: [], worktreeRoots: [], rootsRevision: '0',
+      schedule: { consent: 'declined', kind: null, intervalSecs: null, triggerPath: null, triggerThresholdBytes: null, configuredAtUnixSecs: '0', lastEvaluatedAtUnixSecs: null, lastDueAtUnixSecs: null },
+    }),
+    listScanJobs: async () => [],
+    getScanJobReport: async (jobId) => ({ jobId, status: 'Queued', items: [], nextCursor: null, totalItemCount: '0' }),
+    cancelScanJob: async () => { throw new Error('no scan jobs in this fixture'); },
+    getTrustPolicy: async () => [],
+    updateTrustPolicy: async (rules) => rules,
+    listPendingNotifications: async () => [],
+    resolvePendingNotification: async (notificationId) => { throw new Error(`unknown notification ${notificationId}`); },
+    executeScanJobPlan: async () => { throw new Error('no plan execution in this fixture'); },
+    discoverGitWorktrees: async () => ({ worktrees: [], warnings: [] }),
+    validateWorktreeRoot: async (path: string) => ({ path, allowed: true, reason: 'ok' }),
   };
 }
 

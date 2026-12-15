@@ -27,7 +27,22 @@ const ALLOWED_COMMANDS = new Set([
   'reset_pending_close',
   'create_pairing',
   'list_pairings',
+  'set_pairing_grants',
+  'get_agent_setup_bundle',
+  'get_agent_settings',
+  'set_consented_agent_roots',
+  'configure_agent_schedule',
   'revoke_pairing',
+  'list_scan_jobs',
+  'get_scan_job_report',
+  'cancel_scan_job',
+  'get_trust_policy',
+  'update_trust_policy',
+  'list_pending_notifications',
+  'resolve_pending_notification',
+  'execute_scan_job_plan',
+  'discover_git_worktrees',
+  'validate_worktree_root',
 ]);
 
 // Tauri's event-plugin messages carry progress events emitted by the backend.
@@ -57,8 +72,24 @@ function isStringArray(value) {
   return Array.isArray(value) && value.every(isString);
 }
 
+function isNumber(value) {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
 function isOptional(value, predicate) {
   return value === undefined || value === null || predicate(value);
+}
+
+function isScheduleParams(value) {
+  return (
+    isRecord(value) &&
+    isString(value.pairingId) &&
+    isBoolean(value.schedulingEnabled) &&
+    isOptional(value.mode, isString) &&
+    isOptional(value.intervalSecs, isString) &&
+    isOptional(value.triggerPath, isString) &&
+    isOptional(value.triggerThresholdBytes, isString)
+  );
 }
 
 // Basic per-command argument shapes derived from the contract bindings.
@@ -87,7 +118,40 @@ const ARGUMENT_SHAPES = {
   reset_pending_close: {},
   create_pairing: { name: isString },
   list_pairings: {},
+  set_pairing_grants: {
+    pairingId: isString,
+    grantedRoots: isStringArray,
+    grantedProjects: isStringArray,
+  },
+  get_agent_setup_bundle: {},
+  get_agent_settings: { pairingId: isString },
+  set_consented_agent_roots: {
+    pairingId: isString,
+    consentedScanRoots: isStringArray,
+    consentedWorktreeRoots: isStringArray,
+  },
+  configure_agent_schedule: { params: isScheduleParams },
   revoke_pairing: { pairingId: isString },
+  list_scan_jobs: {},
+  get_scan_job_report: {
+    jobId: isString,
+    limit: isNumber,
+    cursor: (v) => isOptional(v, isString),
+  },
+  cancel_scan_job: { jobId: isString },
+  get_trust_policy: {},
+  update_trust_policy: {
+    rules: (v) => Array.isArray(v) && v.every(isRecord),
+  },
+  list_pending_notifications: {},
+  resolve_pending_notification: { notificationId: isString, approve: isBoolean },
+  execute_scan_job_plan: {
+    jobId: isString,
+    planVersion: isString,
+    idempotencyKey: isString,
+  },
+  discover_git_worktrees: {},
+  validate_worktree_root: { path: isString },
 };
 
 function hasValidArguments(cmd, payload) {

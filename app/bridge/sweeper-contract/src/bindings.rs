@@ -84,7 +84,26 @@ fn register_types(type_map: &mut TypeCollection) {
     let _ = <SkippedReasonDto as NamedType>::definition_named_data_type(type_map);
     let _ = <PairingDto as NamedType>::definition_named_data_type(type_map);
     let _ = <CreatePairingResponse as NamedType>::definition_named_data_type(type_map);
+    let _ = <AgentSettingsDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <AgentScheduleDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <SetupQuestionDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <AgentSetupBundleDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ConfigureAgentScheduleParams as NamedType>::definition_named_data_type(type_map);
     let _ = <PairingStatusDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ScanJobStatusDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ScanJobCategoryDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ScanJobDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ItemConflictDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ScanReportItemDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ScanReportPageDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <TrustRuleDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <PendingNotificationDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <PlanExecutionItemDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <PlanExecutionDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <WorktreeClassificationDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <WorktreeDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <WorktreeDiscoveryDto as NamedType>::definition_named_data_type(type_map);
+    let _ = <ValidateWorktreeRootResponse as NamedType>::definition_named_data_type(type_map);
 }
 
 fn strip_specta_typescript_headers(s: &str) -> String {
@@ -118,6 +137,9 @@ fn render_commands(
     commands.extend(logs_and_elevation_commands(cfg, type_map)?);
     commands.extend(host_lifecycle_commands(cfg, type_map)?);
     commands.extend(daemon_pairing_commands(cfg, type_map)?);
+    commands.extend(daemon_job_commands(cfg, type_map)?);
+    commands.extend(daemon_decision_commands(cfg, type_map)?);
+    commands.extend(git_worktree_commands(cfg, type_map)?);
     Ok(format!(
         "export const commands = {{\n{}\n}}",
         commands.join(",\n")
@@ -128,6 +150,8 @@ fn scan_and_clean_commands(
     cfg: &specta_typescript::Typescript,
     type_map: &mut TypeCollection,
 ) -> Result<Vec<String>, Box<dyn Error>> {
+    let ids = ty::<Vec<String>>(cfg, type_map)?;
+    let confirmations = ty::<Option<PreviewConfirmationsDto>>(cfg, type_map)?;
     Ok(vec![
         cmd_one::<StartScanResponse, Option<Vec<TierDto>>>(
             cfg,
@@ -154,7 +178,19 @@ fn scan_and_clean_commands(
             },
             &[("session_id", "string".to_string())],
         )?,
-        cmd_preview_clean(cfg, type_map)?,
+        cmd_result::<PreviewCleanResponse>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "previewClean",
+                invoke: "preview_clean",
+            },
+            &[
+                ("session_id", "string".to_string()),
+                ("item_ids", ids),
+                ("confirmations", confirmations),
+            ],
+        )?,
         cmd_one::<ExecuteCleanResponse, String>(
             cfg,
             type_map,
@@ -283,6 +319,19 @@ fn daemon_pairing_commands(
     cfg: &specta_typescript::Typescript,
     type_map: &mut TypeCollection,
 ) -> Result<Vec<String>, Box<dyn Error>> {
+    let lifecycle = pairing_lifecycle_commands(cfg, type_map)?;
+    let agent_settings = agent_settings_commands(cfg, type_map)?;
+    Ok([lifecycle, agent_settings].concat())
+}
+
+// Pairing lifecycle + GUI grant editing (#195 round 2): the local operator
+// inspects grants via `listPairings` and replaces/clears them here. Empty
+// lists are an explicit clear back to unrestricted-by-label.
+fn pairing_lifecycle_commands(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let labels = ty::<Vec<String>>(cfg, type_map)?;
     Ok(vec![
         cmd_one::<CreatePairingResponse, String>(
             cfg,
@@ -302,6 +351,181 @@ fn daemon_pairing_commands(
                 invoke: "revoke_pairing",
             },
             &[("pairing_id", "string".to_string())],
+        )?,
+        cmd_result::<PairingDto>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "setPairingGrants",
+                invoke: "set_pairing_grants",
+            },
+            &[
+                ("pairing_id", "string".to_string()),
+                ("granted_roots", labels.clone()),
+                ("granted_projects", labels),
+            ],
+        )?,
+    ])
+}
+
+// Agent settings setup (#199): the local operator inspects the consented
+// envelopes/schedule, consents root envelopes, and answers the setup bundle
+// here. Local GUI only — envelope and schedule consent stay unavailable to
+// MCP callers. Schedule configuration takes one grouped params object.
+fn agent_settings_commands(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let labels = ty::<Vec<String>>(cfg, type_map)?;
+    let schedule_params = ty::<ConfigureAgentScheduleParams>(cfg, type_map)?;
+    Ok(vec![
+        cmd_noarg::<AgentSetupBundleDto>(
+            cfg,
+            type_map,
+            "getAgentSetupBundle",
+            "get_agent_setup_bundle",
+        )?,
+        cmd_one::<AgentSettingsDto, String>(
+            cfg,
+            type_map,
+            CmdOneSpec::new(
+                "getAgentSettings",
+                "get_agent_settings",
+                ("pairing_id", Some(ArgTy::Str)),
+            ),
+        )?,
+        cmd_result::<AgentSettingsDto>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "setConsentedAgentRoots",
+                invoke: "set_consented_agent_roots",
+            },
+            &[
+                ("pairing_id", "string".to_string()),
+                ("consented_scan_roots", labels.clone()),
+                ("consented_worktree_roots", labels),
+            ],
+        )?,
+        cmd_result::<AgentSettingsDto>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "configureAgentSchedule",
+                invoke: "configure_agent_schedule",
+            },
+            &[("params", schedule_params)],
+        )?,
+    ])
+}
+
+// Durable profile-scan job management (#193): the GUI lists jobs started by
+// paired hosts, reads minimized report pages, and cancels running jobs.
+// No command accepts a path; handles and pagination only.
+fn daemon_job_commands(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    let cursor = ty::<Option<String>>(cfg, type_map)?;
+    Ok(vec![
+        cmd_noarg::<Vec<ScanJobDto>>(cfg, type_map, "listScanJobs", "list_scan_jobs")?,
+        cmd_result::<ScanReportPageDto>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "getScanJobReport",
+                invoke: "get_scan_job_report",
+            },
+            &[
+                ("job_id", "string".to_string()),
+                ("limit", "number".to_string()),
+                ("cursor", cursor),
+            ],
+        )?,
+        cmd_one::<ScanJobDto, String>(
+            cfg,
+            type_map,
+            CmdOneSpec::new(
+                "cancelScanJob",
+                "cancel_scan_job",
+                ("job_id", Some(ArgTy::Str)),
+            ),
+        )?,
+    ])
+}
+
+// Decisions, trust policy, and safe execution (#194): the GUI reads/writes
+// the user-only trust policy, lists/resolves pending notifications, and can
+// execute a plan locally. No command accepts a path; handles, versions, and
+// idempotency keys only. MCP exposes no trust-policy write operation.
+fn daemon_decision_commands(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(vec![
+        cmd_noarg::<Vec<TrustRuleDto>>(cfg, type_map, "getTrustPolicy", "get_trust_policy")?,
+        cmd_one::<Vec<TrustRuleDto>, Vec<TrustRuleDto>>(
+            cfg,
+            type_map,
+            CmdOneSpec::new("updateTrustPolicy", "update_trust_policy", ("rules", None)),
+        )?,
+        cmd_noarg::<Vec<PendingNotificationDto>>(
+            cfg,
+            type_map,
+            "listPendingNotifications",
+            "list_pending_notifications",
+        )?,
+        cmd_result::<PendingNotificationDto>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "resolvePendingNotification",
+                invoke: "resolve_pending_notification",
+            },
+            &[
+                ("notification_id", "string".to_string()),
+                ("approve", "boolean".to_string()),
+            ],
+        )?,
+        cmd_result::<PlanExecutionDto>(
+            cfg,
+            type_map,
+            CmdSpec {
+                name: "executeScanJobPlan",
+                invoke: "execute_scan_job_plan",
+            },
+            &[
+                ("job_id", "string".to_string()),
+                ("plan_version", "string".to_string()),
+                ("idempotency_key", "string".to_string()),
+            ],
+        )?,
+    ])
+}
+
+// Read-only Git worktree discovery (#196): the GUI discovers/classifies
+// worktrees under the configured `gitWorktreeRoots` settings and validates
+// candidate roots before saving them. Discovery accepts no path argument
+// (roots come from validated settings); validation is side-effect free.
+fn git_worktree_commands(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+) -> Result<Vec<String>, Box<dyn Error>> {
+    Ok(vec![
+        cmd_noarg::<WorktreeDiscoveryDto>(
+            cfg,
+            type_map,
+            "discoverGitWorktrees",
+            "discover_git_worktrees",
+        )?,
+        cmd_one::<ValidateWorktreeRootResponse, String>(
+            cfg,
+            type_map,
+            CmdOneSpec::new(
+                "validateWorktreeRoot",
+                "validate_worktree_root",
+                ("path", Some(ArgTy::Str)),
+            ),
         )?,
     ])
 }
@@ -383,17 +607,43 @@ fn arg_type<A: Type + 'static>(
     })
 }
 
-// Shared shape for commands that answer with no data: resolve the structured
-// error type once, then emit a `Result<null, ContractError>` command. Keeping
-// the spec and arguments at each call site preserves the wire format exactly.
+// Shared core for every command emitter: resolve the structured error
+// type once, then emit `Result<Ok, ContractError>` for the caller's
+// already-resolved success type. Keeping the spec and arguments at each
+// call site preserves the wire format exactly; multi-argument emitters
+// compute any non-literal argument types first and pass the resolved
+// argument list in.
+fn cmd_with_ok(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+    spec: CmdSpec<'_>,
+    args: &[(&str, String)],
+    ok: &str,
+) -> Result<String, Box<dyn Error>> {
+    let err = contract_error_ty(cfg, type_map)?;
+    Ok(cmd_fn(spec, args, &format!("Result<{ok}, {err}>")))
+}
+
+// Commands that answer with no data emit `Result<null, ContractError>`.
 fn cmd_null_result(
     cfg: &specta_typescript::Typescript,
     type_map: &mut TypeCollection,
     spec: CmdSpec<'_>,
     args: &[(&str, String)],
 ) -> Result<String, Box<dyn Error>> {
-    let err = contract_error_ty(cfg, type_map)?;
-    Ok(cmd_fn(spec, args, &format!("Result<null, {err}>")))
+    cmd_with_ok(cfg, type_map, spec, args, "null")
+}
+
+// Commands answering typed data resolve the success type, then share
+// the same core.
+fn cmd_result<R: Type + 'static>(
+    cfg: &specta_typescript::Typescript,
+    type_map: &mut TypeCollection,
+    spec: CmdSpec<'_>,
+    args: &[(&str, String)],
+) -> Result<String, Box<dyn Error>> {
+    let ok = ty::<R>(cfg, type_map)?;
+    cmd_with_ok(cfg, type_map, spec, args, &ok)
 }
 
 fn cmd_noarg<R: Type + 'static>(
@@ -402,13 +652,7 @@ fn cmd_noarg<R: Type + 'static>(
     name: &'static str,
     invoke: &'static str,
 ) -> Result<String, Box<dyn Error>> {
-    let err = contract_error_ty(cfg, type_map)?;
-    let ok = ty::<R>(cfg, type_map)?;
-    Ok(cmd_fn(
-        CmdSpec { name, invoke },
-        &[],
-        &format!("Result<{ok}, {err}>"),
-    ))
+    cmd_result::<R>(cfg, type_map, CmdSpec { name, invoke }, &[])
 }
 
 fn cmd_one<R, A>(
@@ -420,40 +664,17 @@ where
     R: Type + 'static,
     A: Type + 'static,
 {
-    let err = contract_error_ty(cfg, type_map)?;
-    let ok = ty::<R>(cfg, type_map)?;
     let (arg_name, kind) = spec.arg;
     let args = vec![(arg_name, arg_type::<A>(cfg, type_map, kind)?)];
-    Ok(cmd_fn(
+    cmd_result::<R>(
+        cfg,
+        type_map,
         CmdSpec {
             name: spec.name,
             invoke: spec.invoke,
         },
         &args,
-        &format!("Result<{ok}, {err}>"),
-    ))
-}
-
-fn cmd_preview_clean(
-    cfg: &specta_typescript::Typescript,
-    type_map: &mut TypeCollection,
-) -> Result<String, Box<dyn Error>> {
-    let ids = ty::<Vec<String>>(cfg, type_map)?;
-    let conf = ty::<Option<PreviewConfirmationsDto>>(cfg, type_map)?;
-    let ok = ty::<PreviewCleanResponse>(cfg, type_map)?;
-    let err = contract_error_ty(cfg, type_map)?;
-    Ok(cmd_fn(
-        CmdSpec {
-            name: "previewClean",
-            invoke: "preview_clean",
-        },
-        &[
-            ("session_id", "string".to_string()),
-            ("item_ids", ids),
-            ("confirmations", conf),
-        ],
-        &format!("Result<{ok}, {err}>"),
-    ))
+    )
 }
 
 fn render_events(

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 pub mod analyzer;
+pub mod git_worktrees;
 pub mod journal;
 pub mod paths;
 pub mod policy;
@@ -17,6 +18,11 @@ pub mod knowledge {
 }
 pub use sweeper_knowledge::{Risk, Tier};
 
+/// Read-only volume free-space probe re-export (#199): backs the
+/// daemon's pull-only free-space trigger evaluation without exposing
+/// `sweeper-winfs` to the bridge crates directly.
+pub use sweeper_winfs::free_bytes_at_path;
+
 /// Elevation context for scan/clean eligibility decisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ScanElevationContext {
@@ -27,8 +33,10 @@ pub struct ScanElevationContext {
 /// Process elevation, elevated relaunch, and single-instance primitives (safe wrappers over `sweeper-winfs`).
 pub mod elevation {
     pub use sweeper_winfs::{
-        acquire_single_instance, is_process_elevated, relaunch_current_exe_elevated,
-        RelaunchOutcome, SingleInstanceGuard,
+        acquire_single_instance, current_process_creation_token, is_process_elevated,
+        process_instance_liveness, process_is_alive, process_liveness,
+        relaunch_current_exe_elevated, CreationToken, ProcessId, ProcessInstanceLiveness,
+        ProcessLiveness, RelaunchOutcome, SingleInstanceGuard,
     };
 }
 

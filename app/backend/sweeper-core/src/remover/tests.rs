@@ -297,7 +297,7 @@ fn contents_final_outcome_preserves_first_skip_reason_without_deletions() {
     let result = state.final_outcome();
     assert!(!result.deleted_any);
     assert!(
-        matches!(result.outcome, ProcessOutcome::Skipped(ref reason, 0) if reason == "Skipped: newer than minimum age"),
+        matches!(result.outcome, ProcessOutcome::Skipped(ref reason, 0, _) if reason == "Skipped: newer than minimum age"),
         "the first skip reason must be preserved for the traversal summary"
     );
 }
@@ -359,7 +359,7 @@ fn stop_outcomes_carry_completed_bytes() {
     let aborted = state.aborted("stop".to_string());
     assert!(matches!(aborted.outcome, ProcessOutcome::Aborted(_, 9)));
     let skipped = state.skipped("skip".to_string());
-    assert!(matches!(skipped.outcome, ProcessOutcome::Skipped(_, 9)));
+    assert!(matches!(skipped.outcome, ProcessOutcome::Skipped(_, 9, _)));
 }
 
 fn partial_item() -> ValidatedItem {

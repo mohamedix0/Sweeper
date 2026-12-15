@@ -37,8 +37,17 @@ use super::shared::lock_state_error;
 pub fn get_settings<C: Clock>(state: &AppState<C>) -> Result<SettingsDto, ContractError> {
     let store = state.settings.lock().map_err(|_| lock_state_error())?;
     let mut settings = store.get();
-    settings.warnings = store.warnings().to_vec();
+    settings.warnings = dto_warnings(&store);
     Ok(settings)
+}
+
+/// DTO diagnostics carry BOTH warning classes (cleanup-blocking and
+/// discovery-scoped worktree-root drops) for display; execution refusal
+/// keys only off the blocking class inside the core/store sample.
+fn dto_warnings(store: &crate::settings_store::SettingsStore) -> Vec<String> {
+    let mut warnings = store.warnings().to_vec();
+    warnings.extend(store.discovery_warnings().iter().cloned());
+    warnings
 }
 
 /// `update_settings` implementation.
@@ -69,7 +78,7 @@ pub fn update_settings<C: Clock>(
             reason: "failed to persist settings".into(),
         }
     })?;
-    updated.warnings = store.warnings().to_vec();
+    updated.warnings = dto_warnings(&store);
     let scan_changed = store.generation() != prev_scan_gen;
     let analyzer_changed = store.analyzer_generation() != prev_analyzer_gen;
 

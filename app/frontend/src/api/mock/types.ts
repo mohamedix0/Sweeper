@@ -1,4 +1,4 @@
-import type { AnalyzerNodeDto, ContractError, Pairing, Settings } from '../client';
+import type { AgentSettings, AnalyzerNodeDto, ContractError, Pairing, PendingNotification, PlanExecutionResult, ScanJob, ScanReportPage, Settings, TrustRule } from '../client';
 import type { ScanItemInfo } from './data';
 
 export type ScanSessionState = {
@@ -41,8 +41,20 @@ export type RevalidationEntry = {
 
 export type LogEntry = { id: string; name: string; modifiedUnixSecs: string; sizeBytes: string; content: string };
 
-/** Mock pairing with its one-time code retained in-memory only (never listed). */
-export type MockPairing = Pairing & { code: string };
+/** Mock pairing with its one-time code retained in-memory only (never listed).
+ * Agent-settings state (#199) mirrors the backend snapshot fields. */
+export type MockPairing = Pairing & {
+  code: string;
+  consentedScanRoots?: string[];
+  consentedWorktreeRoots?: string[];
+  agentScanRoots?: string[];
+  agentWorktreeRoots?: string[];
+  agentRootsRevision?: string;
+  agentSchedule?: AgentSettings['schedule'];
+};
+
+/** Mock scan job with its minimized report items retained in-memory only. */
+export type MockJob = ScanJob & { reportItems: ScanReportPage['items'] };
 
 export type MockCtx = {
   state: { nowMs: number; settingsGeneration: number; scanSeq: number; analyzerSeq: number; logSeq: number };
@@ -59,6 +71,10 @@ export type MockCtx = {
   previews: Map<string, PreviewState>;
   logs: LogEntry[];
   pairings: MockPairing[];
+  jobs: MockJob[];
+  trustRules: TrustRule[];
+  pendingNotifications: PendingNotification[];
+  planExecutions: Map<string, PlanExecutionResult>;
   revalidation: Map<string, RevalidationEntry>;
   bumpSettings: () => void;
 };

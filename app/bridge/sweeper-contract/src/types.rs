@@ -411,6 +411,11 @@ pub struct SettingsDto {
     pub allow_delete_unknown: bool,
     /// Validated canonical Custom Path roots (contents-only). Protected paths are never stored.
     pub custom_paths: Vec<String>,
+    /// Validated read-only Git worktree scan roots (#196). Search roots
+    /// only: they may contain `.git` descendants. Protected locations,
+    /// missing paths, and duplicates are dropped at the settings layer.
+    #[serde(default)]
+    pub git_worktree_roots: Vec<String>,
     /// Project staleness threshold in days for Tier 3 stale Rust `target/` and `node_modules` discovery.
     pub stale_project_days: u32,
     /// Non-fatal sanitization warnings from the last load/parse (#146).
@@ -432,6 +437,7 @@ impl Default for SettingsDto {
             min_age_hours: 24,
             allow_delete_unknown: false,
             custom_paths: Vec::new(),
+            git_worktree_roots: Vec::new(),
             stale_project_days: 30,
             warnings: Vec::new(),
         }
@@ -555,6 +561,14 @@ pub struct PairingDto {
     pub expires_at_unix_secs: Option<U64String>,
     /// Effective scopes granted to the paired principal.
     pub scopes: Vec<String>,
+    /// Granted root labels (#195; empty = unrestricted by label). Shown
+    /// in the GUI grant editor so the operator can inspect what a
+    /// pairing may see before narrowing or clearing it.
+    #[serde(default)]
+    pub granted_roots: Vec<String>,
+    /// Granted project labels (#195; empty likewise).
+    #[serde(default)]
+    pub granted_projects: Vec<String>,
 }
 
 /// Result of creating a pairing: the one-time code is returned exactly once
@@ -570,6 +584,402 @@ pub struct CreatePairingResponse {
     pub code: String,
     /// Code expiry as unix seconds (decimal string).
     pub expires_at_unix_secs: U64String,
+}
+
+/// One pairing's stored schedule (#199), as shown in the GUI agent
+/// settings editor. Consent/spec detail only — never a secret.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentScheduleDto {
+    /// `declined` (explicit none) or `enabled`.
+    pub consent: String,
+    /// `interval` / `trigger` when enabled; otherwise none.
+    pub kind: Option<String>,
+    /// Interval seconds when interval-based (decimal string).
+    pub interval_secs: Option<U64String>,
+    /// Free-space trigger probe path (user-configured) when trigger-based.
+    pub trigger_path: Option<String>,
+    /// Free-space trigger threshold bytes when trigger-based.
+    pub trigger_threshold_bytes: Option<U64String>,
+    /// When the consent was configured (decimal string).
+    pub configured_at_unix_secs: U64String,
+    /// Last on-query evaluation stamp, when one exists.
+    pub last_evaluated_at_unix_secs: Option<U64String>,
+    /// Last due-reporting evaluation stamp (interval anchor).
+    pub last_due_at_unix_secs: Option<U64String>,
+}
+
+/// One pairing's agent-settings state (#199): the user-consented root
+/// envelopes, the agent-active roots + revision, and the schedule.
+/// Read/written only by local GUI commands — no MCP surface writes
+/// envelopes or schedule consent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSettingsDto {
+    /// User-consented scan-root envelope (canonical directories).
+    pub consented_scan_roots: Vec<String>,
+    /// User-consented worktree-root envelope.
+    pub consented_worktree_roots: Vec<String>,
+    /// Agent-active scan roots within the envelope.
+    pub scan_roots: Vec<String>,
+    /// Agent-active worktree roots within the envelope.
+    pub worktree_roots: Vec<String>,
+    /// Monotonic agent-roots revision (decimal string).
+    pub roots_revision: U64String,
+    /// The pairing's stored schedule.
+    pub schedule: AgentScheduleDto,
+}
+
+/// One question of the host setup bundle (#199).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupQuestionDto {
+    /// Stable question identifier.
+    pub id: String,
+    /// Human-readable prompt shown to the user.
+    pub prompt: String,
+}
+
+/// The host setup bundle (#199): the scheduling questions the local
+/// setup flow asks, plus the proposed default applied when the user
+/// accepts scheduling without choosing another mode/value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentSetupBundleDto {
+    /// The questions, in asking order.
+    pub questions: Vec<SetupQuestionDto>,
+    /// Proposed default spec kind (`interval`).
+    pub proposed_default_kind: String,
+    /// Proposed default interval seconds (decimal string).
+    pub proposed_default_interval_secs: U64String,
+}
+
+/// Inputs for `configure_agent_schedule` (#199): grouped into one
+/// params object so the Tauri command takes a single argument besides
+/// app state. Numeric fields travel as decimal strings, mirroring the
+/// previous flat wire shape's field names and types.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ConfigureAgentScheduleParams {
+    /// Pairing whose schedule is configured.
+    pub pairing_id: String,
+    /// Whether scheduling is enabled (`false` declines any schedule).
+    pub scheduling_enabled: bool,
+    /// `interval` / `trigger` when enabled; none defaults to interval.
+    pub mode: Option<String>,
+    /// Interval seconds for interval mode (decimal string).
+    pub interval_secs: Option<String>,
+    /// Free-space trigger probe path for trigger mode.
+    pub trigger_path: Option<String>,
+    /// Free-space trigger threshold bytes (decimal string).
+    pub trigger_threshold_bytes: Option<String>,
+}
+
+/// Lifecycle state of a durable profile-scan job (#193).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+pub enum ScanJobStatusDto {
+    /// Created; the worker has not started yet.
+    Queued,
+    /// The background scan is running.
+    Running,
+    /// Scan finished; the minimized report is available.
+    Completed,
+    /// Cancellation was honored at a safe boundary.
+    Cancelled,
+    /// The scan failed (sanitized reason only).
+    Failed,
+    /// The daemon stopped mid-job; never blindly resumed.
+    Interrupted,
+}
+
+/// Per-category summary of a scan job's report (#193). Carries no paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanJobCategoryDto {
+    /// Category identifier (the Target id).
+    pub category: String,
+    /// Non-sensitive label (the Target name).
+    pub label: String,
+    /// Risk classification.
+    pub risk: RiskDto,
+    /// Eligible bytes in this category (decimal string).
+    pub size_bytes: U64String,
+    /// Item count in this category (decimal string).
+    pub item_count: U64String,
+    /// Skipped entry count in this category (decimal string).
+    pub skipped_count: U64String,
+    /// Skip reason codes observed in this category.
+    pub skip_reason_codes: Vec<String>,
+}
+
+/// A durable profile-scan job as shown in the GUI (#193). Never carries
+/// local paths, codes, or credentials.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanJobDto {
+    /// High-entropy durable job handle (principal-bound).
+    pub job_id: String,
+    /// Owning principal (pairing) name.
+    pub principal_name: String,
+    /// Profile name (`full` / `developer-caches`).
+    pub profile: String,
+    /// Current lifecycle status.
+    pub status: ScanJobStatusDto,
+    /// Whether the profile includes the system-drive anchor in its scan
+    /// plan (not a guarantee the anchor ends up scanned).
+    pub includes_c_scan: bool,
+    /// Non-sensitive scope labels for the profile.
+    pub scope_labels: Vec<String>,
+    /// Creation time as unix seconds (decimal string).
+    pub created_at_unix_secs: U64String,
+    /// Last update time as unix seconds (decimal string).
+    pub updated_at_unix_secs: U64String,
+    /// Targets completed so far.
+    pub completed_targets: u32,
+    /// Total targets in this scan.
+    pub total_targets: u32,
+    /// Items observed so far (decimal string).
+    pub scanned_items: U64String,
+    /// Bytes observed so far (decimal string).
+    pub scanned_bytes: U64String,
+    /// Whether cancellation was requested.
+    pub cancel_requested: bool,
+    /// Sanitized failure reason code when the job failed.
+    pub failure_reason: Option<String>,
+    /// Total report items (completed jobs).
+    pub total_item_count: U64String,
+    /// Total skipped entries across categories.
+    pub total_skipped_count: U64String,
+    /// Total eligible bytes across categories.
+    pub total_size_bytes: U64String,
+    /// Per-category summaries.
+    pub categories: Vec<ScanJobCategoryDto>,
+    /// Current plan version (decimal string): decision submission and
+    /// execution must present this version; it bumps on every recorded
+    /// decision submission, local resolution, and completed execution.
+    /// Absent when no durable version can be handed out (a retained
+    /// terminal outcome whose durable write has not landed, or a failed
+    /// version lookup): absence is never a usable execution token.
+    #[serde(default)]
+    pub plan_version: Option<U64String>,
+    /// Visible cross-principal decision conflicts on this job (#195):
+    /// items carrying both an approval and a reject/defer/hold. Empty
+    /// when no decisions disagree (or none were recorded yet).
+    #[serde(default)]
+    pub conflicts: Vec<ItemConflictDto>,
+}
+
+/// One visible decision conflict on a scan job (#195). Never carries paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemConflictDto {
+    /// Item whose decisions disagree.
+    pub item_id: String,
+    /// Effective decision after precedence (the winner).
+    pub effective: String,
+    /// Distinct decision kinds present (`approve`/`reject`/`defer`/`hold`).
+    pub kinds: Vec<String>,
+    /// Distinct deciding pairings.
+    pub pairings: Vec<String>,
+}
+
+/// One minimized report item (#193): stable opaque id, category, Risk,
+/// size, and reason codes — never a full local path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanReportItemDto {
+    /// Stable opaque item identifier (unique within the job).
+    pub item_id: String,
+    /// Category identifier (the Target id).
+    pub category: String,
+    /// Non-sensitive label (the Target name).
+    pub label: String,
+    /// Risk classification.
+    pub risk: RiskDto,
+    /// Item size in bytes (decimal string).
+    pub size_bytes: U64String,
+    /// Machine-readable reason codes.
+    pub reason_codes: Vec<String>,
+}
+
+/// One paginated page of a scan job's minimized report (#193).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanReportPageDto {
+    /// The job this page belongs to.
+    pub job_id: String,
+    /// Job lifecycle status at read time.
+    pub status: ScanJobStatusDto,
+    /// Minimized items on this page.
+    pub items: Vec<ScanReportItemDto>,
+    /// Opaque cursor for the next page; `null` when exhausted.
+    pub next_cursor: Option<String>,
+    /// Total report items across all pages (decimal string).
+    pub total_item_count: U64String,
+}
+
+/// One user-only trust-policy rule (#194), as shown in the GUI matrix.
+/// Written only by GUI commands; MCP exposes no write operation for it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustRuleDto {
+    /// Principal (pairing id) the rule applies to.
+    pub pairing_id: String,
+    /// Principal name for display (never an authorization input).
+    pub principal_name: String,
+    /// Target category id, or `*`.
+    pub category: String,
+    /// Risk label (`Safe`/`Caution`/`Unknown`/`Protected`), or `*`.
+    pub risk: String,
+    /// Scope label (job profile name or a job scope label), or `*`.
+    pub scope: String,
+    /// Whether the agent's approval alone is sufficient for this class.
+    pub agent_approval_sufficient: bool,
+}
+
+/// One sensitive item awaiting (or resolved by) local confirmation (#194),
+/// as shown in the GUI notification center. Pending items are never
+/// deleted by timeout.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingNotificationDto {
+    /// Notification handle (resolution addresses this, never a path).
+    pub notification_id: String,
+    /// Job (plan) the item belongs to.
+    pub job_id: String,
+    /// Item awaiting confirmation (opaque id).
+    pub item_id: String,
+    /// Owning principal (pairing id).
+    pub pairing_id: String,
+    /// Owning principal name.
+    pub principal_name: String,
+    /// Item category (Target id).
+    pub category: String,
+    /// Non-sensitive item label.
+    pub label: String,
+    /// Item risk classification.
+    pub risk: RiskDto,
+    /// Fixed reason code (`agent_approval_insufficient`).
+    pub reason: String,
+    /// `pending` / `approved_locally` / `rejected_locally`.
+    pub status: String,
+    /// Creation time as unix seconds (decimal string).
+    pub created_at_unix_secs: U64String,
+}
+
+/// Per-item outcome of a plan execution (#194).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanExecutionItemDto {
+    /// Item this outcome concerns.
+    pub item_id: String,
+    /// `deleted` / `skipped` / `failed`.
+    pub status: String,
+    /// Fixed reason code when not deleted.
+    pub reason: Option<String>,
+}
+
+/// Recorded result of executing a plan (#194), per item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PlanExecutionDto {
+    /// Job (plan) executed.
+    pub job_id: String,
+    /// Plan version the execution claimed (decimal string).
+    pub plan_version: U64String,
+    /// Idempotency key used.
+    pub idempotency_key: String,
+    /// Whether this is a recorded replay (no removal re-ran).
+    pub replayed: bool,
+    /// Per-item outcomes covering every plan item, in plan order.
+    pub results: Vec<PlanExecutionItemDto>,
+}
+
+/// Worktree classification (#196), mirroring the backend evidence
+/// ladder: fail-closed `Uncertain` whenever evidence is incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum WorktreeClassificationDto {
+    /// The repository's main worktree (never an ordinary linked worktree).
+    Main,
+    /// Clean, unlocked linked worktree directly merged into the default branch.
+    SafeMerged,
+    /// Patch-equivalent to the default branch (likely squash/rebase
+    /// merged); sensitive, never automatically safe.
+    LikelyMerged,
+    /// Tracked or untracked changes present.
+    Dirty,
+    /// Locked via `git worktree lock`.
+    Locked,
+    /// Checked-out directory gone; only administrative residue may remain.
+    Prunable,
+    /// Bare repository (no working tree).
+    Bare,
+    /// Gitdir lives under `.git/modules/` (submodule checkout).
+    SubmoduleNested,
+    /// `.git` linkage exists but is positively broken.
+    Broken,
+    /// Evidence incomplete or ambiguous; fail-closed default.
+    Uncertain,
+}
+
+/// One discovered Git worktree (#196). Read-only display metadata:
+/// nothing here is ever submitted back as a deletion path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeDto {
+    /// Repository path (the main worktree when known).
+    pub repository_path: String,
+    /// Checked-out worktree path.
+    pub worktree_path: String,
+    /// Short branch name when a branch is attached.
+    pub branch: Option<String>,
+    /// Evidence-based classification.
+    pub classification: WorktreeClassificationDto,
+    /// Machine-readable reason codes explaining the classification.
+    pub reason_codes: Vec<String>,
+    /// Checked-out content size in bytes (decimal string), excluding
+    /// every `.git` entry including the shared object store.
+    pub size_bytes: U64String,
+    /// Stale administrative residue size in bytes (decimal string),
+    /// reported separately from checked-out size.
+    pub prunable_residue_bytes: U64String,
+    /// False when the checked-out size traversal was capped or hit
+    /// unreadable entries: `size_bytes` is then a partial lower bound
+    /// and the GUI marks the checked-out size partial. This never
+    /// speaks for residue completeness.
+    pub size_complete: bool,
+    /// Residue completeness, separate from `size_complete`: false
+    /// when the residue bytes are a partial lower bound or an
+    /// unknown-target admin entry could be this prunable entry's
+    /// residue (then zero is unmeasured, never complete). The GUI
+    /// marks the residue size partial wherever shown.
+    pub prunable_residue_complete: bool,
+}
+
+/// Result of one read-only worktree discovery pass (#196).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeDiscoveryDto {
+    /// Discovered worktree records across all configured roots.
+    pub worktrees: Vec<WorktreeDto>,
+    /// Path-free warning codes for skipped roots (e.g.
+    /// `invalid_worktree_root`) and incomplete discovery
+    /// (`discovery_truncated`, `discovery_incomplete`): results are
+    /// partial whenever either appears.
+    pub warnings: Vec<String>,
+}
+
+/// Verdict from worktree-root validation (#196, no side effects).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ValidateWorktreeRootResponse {
+    /// Normalized path when available, otherwise the input.
+    pub path: String,
+    /// Whether the path is allowed as a worktree scan root.
+    pub allowed: bool,
+    /// Human-safe reason/verdict text.
+    pub reason: String,
 }
 
 /// Structured contract error variants (no internal paths or stack traces).

@@ -4,11 +4,14 @@
 //! Sweeper desktop binary (Tauri 2 shell).
 
 use sweeper_contract::{
-    AnalyzerProgressEvent, CleanProgressEvent, CloseReadyResultDto, CloseRequestDto, ContractError,
+    AgentSettingsDto, AgentSetupBundleDto, AnalyzerProgressEvent, CleanProgressEvent,
+    CloseReadyResultDto, CloseRequestDto, ConfigureAgentScheduleParams, ContractError,
     CreatePairingResponse, ElevationStatusDto, ExecuteCleanResponse, ExplainItemResponse,
-    LogMetadataDto, LogReadResponse, PairingDto, PreviewCleanResponse, PreviewConfirmationsDto,
-    RelaunchResultDto, ScanProgressEvent, ScanResultsDto, SettingsDto, StartAnalyzerResponse,
-    StartScanResponse, TierDto, ValidateCustomPathResponse,
+    LogMetadataDto, LogReadResponse, PairingDto, PendingNotificationDto, PlanExecutionDto,
+    PreviewCleanResponse, PreviewConfirmationsDto, RelaunchResultDto, ScanJobDto,
+    ScanProgressEvent, ScanReportPageDto, ScanResultsDto, SettingsDto, StartAnalyzerResponse,
+    StartScanResponse, TierDto, TrustRuleDto, ValidateCustomPathResponse,
+    ValidateWorktreeRootResponse, WorktreeDiscoveryDto,
 };
 use sweeper_desktop::close_gate::{CloseApproval, CloseDecision, CloseRequest};
 use sweeper_desktop::{commands_impl, AppState, SystemClock};
@@ -199,6 +202,77 @@ async fn list_pairings(
     run_blocking(state, commands_impl::list_pairings).await
 }
 
+/// Replace one pairing's granted root/project labels (#195 round 2,
+/// local GUI only); empty lists explicitly clear back to unrestricted.
+#[tauri::command]
+async fn set_pairing_grants(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    pairing_id: String,
+    granted_roots: Vec<String>,
+    granted_projects: Vec<String>,
+) -> Result<PairingDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::set_pairing_grants(s, pairing_id, granted_roots, granted_projects)
+    })
+    .await
+}
+
+/// The scheduling setup bundle (questions + proposed default) (#199).
+#[tauri::command]
+async fn get_agent_setup_bundle(
+    state: tauri::State<'_, AppState<SystemClock>>,
+) -> Result<AgentSetupBundleDto, ContractError> {
+    run_blocking(state, commands_impl::get_agent_setup_bundle).await
+}
+
+/// Inspect one pairing's consented envelopes, active roots, and
+/// schedule (#199, local GUI only).
+#[tauri::command]
+async fn get_agent_settings(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    pairing_id: String,
+) -> Result<AgentSettingsDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::get_agent_settings(s, pairing_id)
+    })
+    .await
+}
+
+/// Consent one pairing's root envelopes (#199, local GUI only):
+/// validated real directories; envelope/schedule consent is never
+/// available to MCP callers.
+#[tauri::command]
+async fn set_consented_agent_roots(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    pairing_id: String,
+    consented_scan_roots: Vec<String>,
+    consented_worktree_roots: Vec<String>,
+) -> Result<AgentSettingsDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::set_consented_agent_roots(
+            s,
+            pairing_id,
+            consented_scan_roots,
+            consented_worktree_roots,
+        )
+    })
+    .await
+}
+
+/// Apply setup answers to one pairing's schedule (#199, local GUI
+/// only); numeric fields travel as decimal strings inside the single
+/// grouped params object.
+#[tauri::command]
+async fn configure_agent_schedule(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    params: ConfigureAgentScheduleParams,
+) -> Result<AgentSettingsDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::configure_agent_schedule(s, params)
+    })
+    .await
+}
+
 /// Revoke a daemon pairing immediately; its credential is rejected (#192).
 #[tauri::command]
 async fn revoke_pairing(
@@ -206,6 +280,114 @@ async fn revoke_pairing(
     pairing_id: String,
 ) -> Result<(), ContractError> {
     run_blocking(state, move |s| commands_impl::revoke_pairing(s, pairing_id)).await
+}
+
+/// List durable profile-scan jobs started by paired hosts (#193).
+#[tauri::command]
+async fn list_scan_jobs(
+    state: tauri::State<'_, AppState<SystemClock>>,
+) -> Result<Vec<ScanJobDto>, ContractError> {
+    run_blocking(state, commands_impl::list_scan_jobs).await
+}
+
+/// Read one minimized, paginated report page for a scan job (#193). Handles
+/// and pagination only; never a path.
+#[tauri::command]
+async fn get_scan_job_report(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    job_id: String,
+    limit: u32,
+    cursor: Option<String>,
+) -> Result<ScanReportPageDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::get_scan_job_report(s, job_id, limit, cursor)
+    })
+    .await
+}
+
+/// Cancel a running scan job (#193); the request is persisted for the
+/// daemon worker and terminal jobs are returned unchanged.
+#[tauri::command]
+async fn cancel_scan_job(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    job_id: String,
+) -> Result<ScanJobDto, ContractError> {
+    run_blocking(state, move |s| commands_impl::cancel_scan_job(s, job_id)).await
+}
+
+/// Read the user-only trust policy matrix (#194). GUI-only surface; MCP
+/// exposes no write operation for this setting.
+#[tauri::command]
+async fn get_trust_policy(
+    state: tauri::State<'_, AppState<SystemClock>>,
+) -> Result<Vec<TrustRuleDto>, ContractError> {
+    run_blocking(state, commands_impl::get_trust_policy).await
+}
+
+/// Replace the user-only trust policy matrix (#194). Local GUI user only.
+#[tauri::command]
+async fn update_trust_policy(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    rules: Vec<TrustRuleDto>,
+) -> Result<Vec<TrustRuleDto>, ContractError> {
+    run_blocking(state, move |s| commands_impl::update_trust_policy(s, rules)).await
+}
+
+/// List pending local-confirmation notifications (#194).
+#[tauri::command]
+async fn list_pending_notifications(
+    state: tauri::State<'_, AppState<SystemClock>>,
+) -> Result<Vec<PendingNotificationDto>, ContractError> {
+    run_blocking(state, commands_impl::list_pending_notifications).await
+}
+
+/// Resolve one pending notification locally (#194): approve or reject/hold.
+#[tauri::command]
+async fn resolve_pending_notification(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    notification_id: String,
+    approve: bool,
+) -> Result<PendingNotificationDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::resolve_pending_notification(s, notification_id, approve)
+    })
+    .await
+}
+
+/// Execute a decided plan locally (#194). Handles, plan version, and an
+/// idempotency key only; never a path.
+#[tauri::command]
+async fn execute_scan_job_plan(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    job_id: String,
+    plan_version: String,
+    idempotency_key: String,
+) -> Result<PlanExecutionDto, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::execute_scan_job_plan(s, job_id, plan_version, idempotency_key)
+    })
+    .await
+}
+
+/// Discover/classify Git worktrees under configured roots (#196).
+/// Read-only; roots come from validated settings, never from the caller.
+#[tauri::command]
+async fn discover_git_worktrees(
+    state: tauri::State<'_, AppState<SystemClock>>,
+) -> Result<WorktreeDiscoveryDto, ContractError> {
+    run_blocking(state, commands_impl::discover_git_worktrees).await
+}
+
+/// Validate a candidate worktree scan root (#196). Side-effect free.
+#[tauri::command]
+async fn validate_worktree_root(
+    state: tauri::State<'_, AppState<SystemClock>>,
+    path: String,
+) -> Result<ValidateWorktreeRootResponse, ContractError> {
+    run_blocking(state, move |s| {
+        commands_impl::validate_worktree_root(s, path)
+    })
+    .await
 }
 
 /// Webview's answer to a deferred close request. The request id is echoed back
@@ -302,7 +484,22 @@ fn main() {
             validate_custom_path,
             create_pairing,
             list_pairings,
+            set_pairing_grants,
+            get_agent_setup_bundle,
+            get_agent_settings,
+            set_consented_agent_roots,
+            configure_agent_schedule,
             revoke_pairing,
+            list_scan_jobs,
+            get_scan_job_report,
+            cancel_scan_job,
+            get_trust_policy,
+            update_trust_policy,
+            list_pending_notifications,
+            resolve_pending_notification,
+            execute_scan_job_plan,
+            discover_git_worktrees,
+            validate_worktree_root,
             list_logs,
             read_log,
             get_elevation_status,
