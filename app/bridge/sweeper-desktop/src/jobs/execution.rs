@@ -30,8 +30,9 @@ use super::decisions::{
     EnsurePendingParams, ExecutionClaim, ItemExecutionResult, ItemOutcomeStatus,
     MarkRemovalStartedParams, RecordExecutionOutcomesParams, TrustApprovalQuery,
 };
-use super::model::{ClaimOwnerKind, JobError, StoredReportItem};
+use super::model::{ClaimOwnerKind, JobError, StoredReportItem, GIT_WORKTREE_CATEGORY};
 use super::store::JobStore;
+use super::worktree_run::{check_worktree_classification, WorktreeAdminCleanup};
 
 /// Injected removal seam: production runs the handle-based remover; tests
 /// inject a fake returning canned per-item outcomes without touching disk.
@@ -525,7 +526,11 @@ fn run_claimed_execution(
         pairing_id: params.pairing_id,
         lock_deadline: None,
     })?;
-    let (mut preliminary, pending_ids, candidates) = evaluate_all_items(&context, params);
+    let evaluated = evaluate_all_items(&context, params);
+    let mut preliminary = evaluated.preliminary;
+    let pending_ids = evaluated.pending_ids;
+    let candidates = evaluated.candidates;
+    let worktree_admins = evaluated.worktree_admins;
     if !pending_ids.is_empty() {
         store.ensure_pending_notifications(EnsurePendingParams {
             job_id: params.job_id,
@@ -539,7 +544,7 @@ fn run_claimed_execution(
     verify_context_unchanged(store, params, &context)?;
     let removal_started =
         mark_removal_started_for_candidates(store, params, &context, !candidates.is_empty())?;
-    let candidate_outcomes = run_candidates(candidates, params)?;
+    let candidate_outcomes = run_all_candidates(candidates, &worktree_admins, params)?;
     for (item_id, outcome) in candidate_outcomes {
         preliminary.insert(item_id, outcome);
     }
@@ -558,18 +563,23 @@ fn run_claimed_execution(
 /// Evaluate every context item, returning the preliminary outcomes,
 /// the newly pending-local-confirmation item ids, and the removal
 /// candidates (in plan order).
+/// Outputs of evaluating every plan item (see [`evaluate_all_items`]).
+struct ItemEvaluationOutcome {
+    preliminary: HashMap<String, ItemExecutionResult>,
+    pending_ids: Vec<String>,
+    candidates: Vec<ValidatedItem>,
+    worktree_admins: HashMap<String, WorktreeAdminCleanup>,
+}
+
 fn evaluate_all_items(
     context: &DecisionContext,
     params: &ExecutePlanParams<'_>,
-) -> (
-    HashMap<String, ItemExecutionResult>,
-    Vec<String>,
-    Vec<ValidatedItem>,
-) {
+) -> ItemEvaluationOutcome {
     let targets = embedded_target_map();
     let mut preliminary: HashMap<String, ItemExecutionResult> = HashMap::new();
     let mut pending_ids: Vec<String> = Vec::new();
     let mut candidates: Vec<ValidatedItem> = Vec::new();
+    let mut worktree_admins: HashMap<String, WorktreeAdminCleanup> = HashMap::new();
     for item in &context.items {
         evaluate_item(
             ItemEvaluation {
@@ -579,11 +589,17 @@ fn evaluate_all_items(
                 preliminary: &mut preliminary,
                 pending_ids: &mut pending_ids,
                 candidates: &mut candidates,
+                worktree_admins: &mut worktree_admins,
             },
             item,
         );
     }
-    (preliminary, pending_ids, candidates)
+    ItemEvaluationOutcome {
+        preliminary,
+        pending_ids,
+        candidates,
+        worktree_admins,
+    }
 }
 
 /// Durably mark removal-started BEFORE the remover runs, when there
@@ -629,6 +645,8 @@ struct ItemEvaluation<'a> {
     preliminary: &'a mut HashMap<String, ItemExecutionResult>,
     pending_ids: &'a mut Vec<String>,
     candidates: &'a mut Vec<ValidatedItem>,
+    /// Scoped admin cleanups captured for worktree candidates (#197).
+    worktree_admins: &'a mut HashMap<String, WorktreeAdminCleanup>,
 }
 
 /// Evaluate one item into a preliminary outcome, a pending marker, or a
@@ -752,7 +770,12 @@ fn record_pending_outcome(evaluation: &mut ItemEvaluation<'_>, item: &StoredRepo
 /// sufficient: queue it as a removal candidate, or skip it with the
 /// validated-item reason when it cannot be built.
 fn record_sufficient_outcome(evaluation: &mut ItemEvaluation<'_>, item: &StoredReportItem) {
-    match build_validated_item(item, evaluation.settings, evaluation.targets) {
+    match build_validated_item(
+        item,
+        evaluation.settings,
+        evaluation.targets,
+        evaluation.worktree_admins,
+    ) {
         Ok(validated) => evaluation.candidates.push(validated),
         Err(reason) => insert_skipped(evaluation, item, reason),
     }
@@ -782,10 +805,32 @@ fn evaluate_approval(mut evaluation: ItemEvaluation<'_>, item: &StoredReportItem
     }
 }
 
+/// Run every executable candidate: ordinary items through the
+/// generic runner, worktree items through the tree-then-registration
+/// sequencing in `worktree_run` (#197). Partitioned by the validated
+/// item's target id, which the worktree constructor stamps.
+fn run_all_candidates(
+    candidates: Vec<ValidatedItem>,
+    worktree_admins: &HashMap<String, WorktreeAdminCleanup>,
+    params: &ExecutePlanParams<'_>,
+) -> Result<Vec<(String, ItemExecutionResult)>, JobError> {
+    let (worktree_candidates, normal_candidates): (Vec<ValidatedItem>, Vec<ValidatedItem>) =
+        candidates
+            .into_iter()
+            .partition(|item| item.target_id() == GIT_WORKTREE_CATEGORY);
+    let mut outcomes = run_candidates(normal_candidates, params)?;
+    outcomes.extend(super::worktree_run::run_worktree_candidates(
+        worktree_candidates,
+        worktree_admins,
+        params,
+    )?);
+    Ok(outcomes)
+}
+
 /// Run the remover for the executable subset and map its report back to
 /// per-item outcomes (fixed reason codes only — remover detail strings
 /// never cross this boundary verbatim).
-fn run_candidates(
+pub(super) fn run_candidates(
     candidates: Vec<ValidatedItem>,
     params: &ExecutePlanParams<'_>,
 ) -> Result<Vec<(String, ItemExecutionResult)>, JobError> {
@@ -892,6 +937,7 @@ fn map_clean_outcome(result: &sweeper_core::remover::ItemCleanResult) -> ItemExe
 /// both (the divergence IS the escape).
 const CLEAN_REASON_RULES: &[(&[&str], &str)] = &[
     (&["protected"], "protected_path"),
+    (&["locked"], "locked"),
     (&["file changed since preview"], "identity_changed"),
     (
         &["minimum age", "newer than", "future mtime", "too recent"],
@@ -945,6 +991,9 @@ fn check_classification(
 ) -> Result<(), &'static str> {
     if let Some(definition) = targets.get(&item.category) {
         return check_embedded_classification(definition, item, settings);
+    }
+    if item.category == GIT_WORKTREE_CATEGORY {
+        return check_worktree_classification(item);
     }
     if item.category.starts_with("custom-path-") {
         return check_custom_path_classification(item, settings);
@@ -1047,6 +1096,7 @@ fn build_validated_item(
     item: &StoredReportItem,
     settings: &SweeperSettings,
     targets: &HashMap<String, TargetDefinition>,
+    worktree_admins: &mut HashMap<String, WorktreeAdminCleanup>,
 ) -> Result<ValidatedItem, &'static str> {
     if item.target_root.is_empty() {
         return Err("target_root_unavailable");
@@ -1060,6 +1110,14 @@ fn build_validated_item(
     let Some(identity) = item.file_identity else {
         return Err("identity_unavailable");
     };
+    // #197: worktree items revalidate fresh Git state and capture
+    // their scoped admin registration BEFORE any removal runs; the
+    // identity binding below stays identical to every other item.
+    if item.category == GIT_WORKTREE_CATEGORY {
+        let (validated, admin) = super::worktree_run::build_worktree_candidate(item)?;
+        worktree_admins.insert(item.item_id.clone(), admin);
+        return Ok(validated.with_identity_binding(Some(identity.into())));
+    }
     let validated = if same_path(&item.target_root, &item.local_path) {
         build_root_item(item)?
     } else {
@@ -1157,6 +1215,8 @@ mod tests {
             target_root: spec.root.to_string_lossy().into_owned(),
             mtime_unix_secs: None,
             file_identity: stored_identity(spec.path),
+            worktree_repository_path: None,
+            worktree_branch: None,
         }
     }
 
@@ -5035,7 +5095,7 @@ mod tests {
             "skipped",
         ),
         ("Skipped: missing path", "skipped"),
-        ("Skipped: locked", "skipped"),
+        ("Skipped: locked", "locked"),
         ("Skipped: cannot open for delete (os error 32)", "skipped"),
         ("Skipped: cannot open for delete: detail", "skipped"),
         ("Skipped: handle inspection failed: detail", "skipped"),

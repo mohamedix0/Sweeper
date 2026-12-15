@@ -713,7 +713,9 @@ describe('AgentScanJobs', () => {
     expect(await screen.findByText(/1 deleted/)).toBeTruthy();
     expect(screen.getByText(/1 skipped/)).toBeTruthy();
     expect(screen.getByText(/1 failed/)).toBeTruthy();
-    expect(screen.getByText(/clean_failed/)).toBeTruthy();
+    expect(screen.getAllByText(/clean_failed/).length).toBeGreaterThan(0);
+    expect(screen.getByText(/item-1: deleted/)).toBeTruthy();
+    expect(screen.getByText(/item-3: skipped \(pending_local_confirmation\)/)).toBeTruthy();
   });
 
   it('shows a deleted summary when every item was deleted', async () => {

@@ -33,7 +33,15 @@ pub(super) fn age_check_applies(
     inspection: &HandleInspection,
     ignore_emptied_dir_age: bool,
 ) -> bool {
-    if matches!(item.source, ValidatedSource::WholeCache { .. }) {
+    // #197 worktree tree/admin sources are likewise age-exempt: Git
+    // classification revalidated immediately before removal is the
+    // eligibility evidence, not file age.
+    if matches!(
+        item.source,
+        ValidatedSource::WholeCache { .. }
+            | ValidatedSource::GitWorktree { .. }
+            | ValidatedSource::GitWorktreeAdmin { .. }
+    ) {
         return false;
     }
     // Pre-existing carve-out: a directory actually emptied during this run had

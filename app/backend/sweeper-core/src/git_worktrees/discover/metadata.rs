@@ -17,7 +17,7 @@ use super::inspect::broken_record;
 /// cap and that Git limit. Anything beyond it is unknown evidence,
 /// never a reason to allocate the whole file (a multi-gigabyte regular
 /// `.git` file must classify promptly without a giant allocation).
-pub(super) const MAX_METADATA_FILE_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_METADATA_FILE_BYTES: u64 = 1024 * 1024;
 
 /// If `candidate/.git` is a file whose `gitdir:` target does not exist,
 /// the linkage is positively broken.
@@ -45,7 +45,7 @@ pub(super) fn broken_dotgit_record(candidate: &Path) -> Option<WorktreeRecord> {
 /// `None` when the file is unreadable, non-UTF-8, or exceeds `max`:
 /// metadata files are single-line records, so oversized input is
 /// malformed evidence, never an allocation sized by the file.
-pub(super) fn read_bounded_text(path: &Path, max: u64) -> Option<String> {
+pub(crate) fn read_bounded_text(path: &Path, max: u64) -> Option<String> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     let mut buf = Vec::new();
@@ -58,7 +58,7 @@ pub(super) fn read_bounded_text(path: &Path, max: u64) -> Option<String> {
 
 /// Read and resolve a `.git` file's `gitdir: <path>` line (relative
 /// targets resolve against the directory containing the `.git` file).
-pub(super) fn dot_git_gitdir(dot_git: &Path) -> Option<PathBuf> {
+pub(crate) fn dot_git_gitdir(dot_git: &Path) -> Option<PathBuf> {
     let text = read_bounded_text(dot_git, MAX_METADATA_FILE_BYTES)?;
     let line = text.lines().next()?;
     // Strip only the `gitdir:` syntax prefix and its single separator
@@ -81,7 +81,7 @@ pub(super) fn dot_git_gitdir(dot_git: &Path) -> Option<PathBuf> {
 
 /// Lexically collapse `.`/`..` segments (no filesystem access, no
 /// symlink resolution) so crafted suffix tricks cannot hide a target.
-pub(super) fn normalize_dots(path: &Path) -> PathBuf {
+pub(crate) fn normalize_dots(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {

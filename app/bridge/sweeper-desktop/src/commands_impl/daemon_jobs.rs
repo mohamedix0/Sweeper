@@ -486,6 +486,8 @@ mod tests {
             target_root: String::new(),
             mtime_unix_secs: None,
             file_identity: None,
+            worktree_repository_path: None,
+            worktree_branch: None,
         };
         assert_eq!(
             crate::jobs::minimized_item_json(&item)["risk"],

@@ -50,6 +50,7 @@ mod projection;
 mod singleton;
 mod store;
 mod terminal;
+mod worktree_run;
 
 pub use coordination::{
     item_in_scope, scan_coalesce_key, scope_covers_job, scope_covers_profile, ConflictsLookupQuery,
@@ -75,12 +76,12 @@ pub(crate) use model::next_report_cursor;
 pub use model::{
     CancelJobRequest, CategorySummary, ClaimOwnerKind, CreateJobParams, FinishJobParams, JobError,
     JobOutcome, JobProgress, JobStatus, ReportPage, ReportPageQuery, StoredFileIdentity, StoredJob,
-    StoredReportItem, DEFAULT_REPORT_LIMIT, MAX_REPORT_LIMIT,
+    StoredReportItem, DEFAULT_REPORT_LIMIT, GIT_WORKTREE_CATEGORY, MAX_REPORT_LIMIT,
 };
 pub use profile::{
     config_fingerprint, configured_system_drive_anchor_path, effective_settings,
     effective_settings_with_system_anchor, profile_by_name, resolve_system_drive_anchor_path,
-    ScanProfile, SCAN_PROFILES,
+    ScanProfile, SCAN_PROFILES, WORKTREES_ONLY_PROFILE,
 };
 pub use projection::{
     decision_submission_json, item_execution_json, job_json, minimized_item_json,

@@ -104,6 +104,19 @@ fn is_ancestor_of_fixed_subtree_protected(path: &CanonicalPath) -> bool {
 
 /// Returns true if `path` is under or equal to any fixed subtree-protected path.
 fn matches_fixed_subtree_protected(path: &CanonicalPath) -> bool {
+    matches_fixed_subtree_protected_excluding_git_segment(path, false)
+}
+
+/// Subtree-protected test with only the `.git` segment pattern waived
+/// (issue #197): the scoped Git administrative registration directory
+/// (`<common-dir>/worktrees/<id>`) legitimately lives under a `.git`
+/// segment, so the worktree-admin remover source judges that exact
+/// shape with every other protected rule still applied. All other
+/// callers keep the full test above.
+fn matches_fixed_subtree_protected_excluding_git_segment(
+    path: &CanonicalPath,
+    exclude_git_segment: bool,
+) -> bool {
     if FIXED_SUBTREE_PROTECTED_SEGMENTS
         .iter()
         .any(|pattern| segments_start_with_ci(path, pattern))
@@ -111,7 +124,7 @@ fn matches_fixed_subtree_protected(path: &CanonicalPath) -> bool {
         return true;
     }
     // Pattern-based subtree protections (drive- and location-independent)
-    if has_segment_named(path, ".git")
+    if (!exclude_git_segment && has_segment_named(path, ".git"))
         || has_segment_named(path, ".ssh")
         || has_segment_named(path, ".gnupg")
         || has_segment_named(path, ".aws")
@@ -304,6 +317,15 @@ fn is_browser_container_root(path: &CanonicalPath) -> bool {
 /// Determine if a path is subtree-protected (self or under subtree-protected).
 pub fn is_subtree_protected(path: &CanonicalPath) -> bool {
     matches_fixed_subtree_protected(path)
+}
+
+/// Subtree-protected test waiving ONLY the `.git` segment pattern (see
+/// [`matches_fixed_subtree_protected_excluding_git_segment`]). Used
+/// solely for the validated worktree-admin registration shape; every
+/// other protected rule (fixed paths, `.ssh`-family segments, user-data
+/// folders, OneDrive roots, system files) still applies.
+pub fn is_subtree_protected_excluding_git_segment(path: &CanonicalPath) -> bool {
+    matches_fixed_subtree_protected_excluding_git_segment(path, true)
 }
 
 /// Combined lexical check: protected for Custom Path / Analyzer selection?

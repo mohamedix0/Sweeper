@@ -1729,6 +1729,8 @@ mod tests {
             target_root: spec.root.to_string(),
             mtime_unix_secs: Some(1_700_000_000),
             file_identity: identity(),
+            worktree_repository_path: None,
+            worktree_branch: None,
         }
     }
 

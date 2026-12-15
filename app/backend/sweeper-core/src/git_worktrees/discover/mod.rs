@@ -14,7 +14,7 @@ mod admin;
 mod classify;
 mod default_branch;
 mod inspect;
-mod metadata;
+pub(crate) mod metadata;
 mod size;
 mod walks;
 

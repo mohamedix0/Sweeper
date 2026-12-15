@@ -219,11 +219,15 @@ pub(super) fn apply_process_outcome(
 }
 
 /// Whether the item's source removes the directory root after its contents
-/// are cleaned (Tier 3 stale project directories and issue #41 whole caches).
+/// are cleaned (Tier 3 stale project directories, issue #41 whole caches,
+/// and #197 worktree tree/admin registrations).
 pub(super) fn source_removes_root_after_contents(source: &ValidatedSource) -> bool {
     matches!(
         source,
-        ValidatedSource::Tier3ProjectDirectory { .. } | ValidatedSource::WholeCache { .. }
+        ValidatedSource::Tier3ProjectDirectory { .. }
+            | ValidatedSource::WholeCache { .. }
+            | ValidatedSource::GitWorktree { .. }
+            | ValidatedSource::GitWorktreeAdmin { .. }
     )
 }
 

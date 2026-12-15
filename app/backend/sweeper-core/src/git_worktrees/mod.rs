@@ -132,7 +132,10 @@
 //! link-point root
 //! outright (incomplete measurement, never traversal through it).
 
+pub mod cleanup;
 pub mod runner;
+
+pub use cleanup::{revalidate_safe_merged_worktree, RevalidatedWorktree, WorktreeCleanupTarget};
 
 use std::path::PathBuf;
 use std::time::Duration;

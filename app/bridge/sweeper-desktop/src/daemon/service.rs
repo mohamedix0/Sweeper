@@ -365,7 +365,7 @@ impl<C: Clock> DaemonService<C> {
                 _ => JobStartError::Internal,
             })?;
         if !deduped {
-            self.spawn_worker(job.job_id.clone(), settings);
+            self.spawn_worker(job.job_id.clone(), profile.name, settings);
         }
         Ok(StartedScan { job, deduped })
     }
@@ -645,7 +645,7 @@ impl<C: Clock> DaemonService<C> {
         }
     }
 
-    fn spawn_worker(&self, job_id: String, settings: SweeperSettings) {
+    fn spawn_worker(&self, job_id: String, profile_name: &str, settings: SweeperSettings) {
         let jobs = Arc::clone(&self.jobs);
         let runner = Arc::clone(&self.runner);
         let clock_now = self.clock.clone();
@@ -657,6 +657,7 @@ impl<C: Clock> DaemonService<C> {
         }
         let cancels = Arc::clone(&self.cancels);
         let worker_job_id = job_id.clone();
+        let worker_profile = profile_name.to_string();
         let spawned = (self.spawner)(Box::new(move || {
             // Drop-guard: the cancel-registry entry is released on EVERY
             // exit path — success, error, or a panic unwinding the worker
@@ -672,6 +673,7 @@ impl<C: Clock> DaemonService<C> {
                 settings: &settings,
                 cancel,
                 now: Arc::clone(&tick),
+                profile_name: &worker_profile,
             });
         }));
         if spawned.is_err() {
@@ -878,6 +880,8 @@ mod tests {
             target_root: String::new(),
             mtime_unix_secs: None,
             file_identity: None,
+            worktree_repository_path: None,
+            worktree_branch: None,
         }
     }
 
@@ -1790,6 +1794,7 @@ mod tests {
             settings: &settings,
             cancel: Arc::clone(&cancel_flag),
             now: Arc::clone(&now_fn),
+            profile_name: "full",
         });
         (job.job_id, v2)
     }
@@ -1868,6 +1873,7 @@ mod tests {
                     settings: &settings,
                     cancel: Arc::clone(&cancel_flag),
                     now: Arc::clone(&now_fn),
+                    profile_name: "full",
                 });
             });
             // Wait until the runner is actually blocked, then persist a
@@ -1931,6 +1937,8 @@ mod tests {
                     target_root: "root".to_string(),
                     mtime_unix_secs: None,
                     file_identity: None,
+                    worktree_repository_path: None,
+                    worktree_branch: None,
                 }],
             },
             progress: JobProgress::default(),
@@ -2067,6 +2075,8 @@ mod tests {
                     target_root: root.to_string_lossy().into_owned(),
                     mtime_unix_secs: None,
                     file_identity: identity,
+                    worktree_repository_path: None,
+                    worktree_branch: None,
                 }],
             },
             progress: JobProgress::default(),

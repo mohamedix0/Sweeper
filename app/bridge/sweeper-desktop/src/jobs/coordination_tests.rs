@@ -121,6 +121,8 @@ fn item(call: ItemCall<'_>) -> StoredReportItem {
         target_root: root.to_string(),
         mtime_unix_secs: None,
         file_identity: None,
+        worktree_repository_path: None,
+        worktree_branch: None,
     }
 }
 

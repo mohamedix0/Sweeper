@@ -116,7 +116,24 @@ pub struct StoredReportItem {
     /// `None` skips execution fail-closed rather than deleting unverified.
     #[serde(default)]
     pub file_identity: Option<StoredFileIdentity>,
+    /// Linked-worktree items (#197): the repository (main worktree)
+    /// path the Safe Merged revalidation re-discovers from at
+    /// execution time. Local store only, never sent to an agent host.
+    /// `None` on every non-worktree item (and legacy records, which
+    /// execution skips fail-closed for this category).
+    #[serde(default)]
+    pub worktree_repository_path: Option<String>,
+    /// Linked-worktree items (#197): the branch observed at scan time
+    /// (`None` for a detached HEAD), re-checked against fresh Git
+    /// state at execution. Local store only.
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
 }
+
+/// Report category of Safe Merged linked-worktree items (#197): the
+/// stable category trust rules are keyed on, distinct from every
+/// scan-target id so a worktree grant can never bind to a cache root.
+pub const GIT_WORKTREE_CATEGORY: &str = "git-worktree";
 
 /// Serializable scan-time filesystem identity stored beside a report item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
