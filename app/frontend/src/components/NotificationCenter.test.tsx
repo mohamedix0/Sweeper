@@ -17,6 +17,10 @@ function makePending(overrides: Partial<PendingNotification> = {}): PendingNotif
     reason: 'agent_approval_insufficient',
     status: 'pending',
     createdAtUnixSecs: '1800000000',
+    repositoryPath: null,
+    worktreePath: null,
+    branch: null,
+    reasonCodes: [],
     ...overrides,
   };
 }
@@ -86,6 +90,31 @@ describe('NotificationCenter', () => {
     await waitFor(() =>
       expect(resolvePendingNotification).toHaveBeenCalledWith('notif-1', false),
     );
+  });
+
+  it('presents repository, worktree, branch, and reason codes for a sensitive worktree', async () => {
+    render(
+      <NotificationCenter
+        client={clientWith({
+          listPendingNotifications: vi.fn(async () => [
+            makePending({
+              category: 'git-worktree-sensitive',
+              label: 'feat',
+              risk: 'Caution',
+              repositoryPath: 'D:\\sandbox\\demo',
+              worktreePath: 'D:\\sandbox\\demo-feat',
+              branch: 'feat',
+              reasonCodes: ['patch_equivalent_commits', 'sensitive_confirmation'],
+            }),
+          ]),
+        })}
+      />,
+    );
+
+    expect(await screen.findByText(/Repository: D:\\sandbox\\demo/)).toBeTruthy();
+    expect(screen.getByText(/Worktree: D:\\sandbox\\demo-feat/)).toBeTruthy();
+    expect(screen.getByText(/Branch: feat/)).toBeTruthy();
+    expect(screen.getByText(/Reasons: patch_equivalent_commits, sensitive_confirmation/)).toBeTruthy();
   });
 
   it('shows an empty state when nothing is pending', async () => {

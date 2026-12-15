@@ -127,7 +127,10 @@ export function TrustPolicyMatrix(props: { client: SweeperClient }) {
         Only you can change this policy. Agent hosts can read their effective permissions but
         cannot modify them, and no item is removed without Sweeper revalidating it at execution
         time. Rules not listed here default to deny: the agent&apos;s approval alone is not
-        sufficient and the item waits for your confirmation.
+        sufficient and the item waits for your confirmation. Git worktrees use two categories:
+        `git-worktree` for directly merged worktrees and `git-worktree-sensitive` for likely
+        merged, detached, unmerged, or otherwise uncertain worktrees — allow the sensitive
+        category only if you want an agent&apos;s approval alone to suffice for those too.
       </p>
       {error ? (
         <div role="alert" className="notice error">

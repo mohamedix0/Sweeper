@@ -19,7 +19,8 @@ use crate::daemon::settings_provider::clean_sanitized;
 use crate::jobs::{
     build_worktree_candidate, production_clean_runner_with_journal, run_worktree_candidates,
     ExecutePlanParams, ItemDecisionInput, ItemOutcomeStatus, JobStatus, JobStore,
-    StoredFileIdentity, StoredReportItem, TrustRule, GIT_WORKTREE_CATEGORY,
+    ResolvePendingParams, StoredFileIdentity, StoredReportItem, TrustRule, GIT_WORKTREE_CATEGORY,
+    GIT_WORKTREE_SENSITIVE_CATEGORY,
 };
 use crate::pairing::{AuthenticatedPrincipal, PairingStore};
 use crate::test_support::{canonical_stripped, sanitized_git_command};
@@ -148,9 +149,10 @@ fn allow_worktree_trust(jobs: &JobStore) {
     .expect("trust rules");
 }
 
-/// Start the profile scan and return (service, job id, item id,
-/// next plan version) after polling to completion.
-fn scanned_worktree_plan(
+/// Start the profile scan and return (service, job id, sole item id,
+/// next plan version) after polling to completion. The caller
+/// asserts on the item's category/risk for its scenario.
+fn scanned_single_item_plan(
     jobs: Arc<JobStore>,
     root: &Path,
     journal_dir: PathBuf,
@@ -177,10 +179,33 @@ fn scanned_worktree_plan(
         })
         .expect("report page");
     let items = page["items"].as_array().expect("items array");
-    assert_eq!(items.len(), 1, "one Safe Merged item expected: {page}");
-    assert_eq!(items[0]["category"], "git-worktree");
+    assert_eq!(items.len(), 1, "one projected item expected: {page}");
     let item_id = items[0]["item_id"].as_str().expect("item id").to_string();
     let version = page["plan_version"].as_u64().expect("plan version");
+    (service, job_id, item_id, version)
+}
+
+/// Start the profile scan and return (service, job id, item id,
+/// next plan version) after polling to completion.
+fn scanned_worktree_plan(
+    jobs: Arc<JobStore>,
+    root: &Path,
+    journal_dir: PathBuf,
+) -> (DaemonService<FixedClock>, String, String, u64) {
+    let (service, job_id, item_id, version) = scanned_single_item_plan(jobs, root, journal_dir);
+    let principal = worktree_principal();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let page = service
+        .scan_report_page(ScanReportPageRequest {
+            principal: &principal,
+            job_id: &job_id,
+            limit: 50,
+            offset: 0,
+            lock_deadline: deadline,
+        })
+        .expect("report page");
+    let items = page["items"].as_array().expect("items array");
+    assert_eq!(items[0]["category"], "git-worktree");
     (service, job_id, item_id, version)
 }
 
@@ -366,5 +391,322 @@ fn dirty_after_candidate_build_skips_at_deletion_boundary() {
     assert!(
         linked.join("feat.txt").exists(),
         "tree untouched at boundary"
+    );
+}
+
+/// Repo whose `feat` linked worktree is patch-equivalent to main
+/// (cherry-picked, SHA-distinct): Likely Merged, sensitive (#198).
+fn likely_merged_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let root = canonical_stripped(tmp).join("roots");
+    std::fs::create_dir_all(&root).expect("roots");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    fixture_git(&repo, &["init", "-q", "-b", "main", "."]);
+    std::fs::write(repo.join("tracked.txt"), "base\n").expect("tracked");
+    fixture_git(&repo, &["add", "."]);
+    fixture_git_identity(&repo, &["commit", "-q", "-m", "base"]);
+    let linked = root.join("linked-feat");
+    fixture_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            linked.to_str().expect("utf8 linked path"),
+        ],
+    );
+    std::fs::write(linked.join("feat.txt"), "feat\n").expect("feat file");
+    fixture_git(&linked, &["add", "."]);
+    fixture_git_identity(&linked, &["commit", "-q", "-m", "feat work"]);
+    fixture_git_identity(&repo, &["cherry-pick", "feat"]);
+    fixture_git_identity(
+        &repo,
+        &["commit", "-q", "--amend", "-m", "feat work (picked)"],
+    );
+    (root, repo, linked)
+}
+
+/// Repo whose `feat` linked worktree has a unique, unmerged commit:
+/// clean but Uncertain (`unmerged_commits`), sensitive (#198).
+fn unmerged_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let root = canonical_stripped(tmp).join("roots");
+    std::fs::create_dir_all(&root).expect("roots");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    fixture_git(&repo, &["init", "-q", "-b", "main", "."]);
+    std::fs::write(repo.join("tracked.txt"), "base\n").expect("tracked");
+    fixture_git(&repo, &["add", "."]);
+    fixture_git_identity(&repo, &["commit", "-q", "-m", "base"]);
+    let linked = root.join("linked-feat");
+    fixture_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            linked.to_str().expect("utf8 linked path"),
+        ],
+    );
+    std::fs::write(linked.join("feat.txt"), "feat\n").expect("feat file");
+    fixture_git(&linked, &["add", "."]);
+    fixture_git_identity(&linked, &["commit", "-q", "-m", "feat work"]);
+    (root, repo, linked)
+}
+
+fn allow_sensitive_trust(jobs: &JobStore) {
+    jobs.replace_trust_rules(
+        vec![TrustRule {
+            pairing_id: "pairing-1".to_string(),
+            category: GIT_WORKTREE_SENSITIVE_CATEGORY.to_string(),
+            risk: "Caution".to_string(),
+            scope: "*".to_string(),
+            agent_approval_sufficient: true,
+        }],
+        2000,
+    )
+    .expect("trust rules");
+}
+
+/// Submit one agent approval (no trust side effects) and return the
+/// decided plan version.
+fn approve_only(
+    service: &DaemonService<FixedClock>,
+    job_id: &str,
+    item_id: &str,
+    version: u64,
+    key: &str,
+) -> u64 {
+    let principal = worktree_principal();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let decided = service
+        .submit_decisions(
+            &principal,
+            SubmitDecisionsRequest {
+                job_id,
+                expected_plan_version: version,
+                idempotency_key: key,
+                decisions: vec![ItemDecisionInput {
+                    item_id: item_id.to_string(),
+                    decision: crate::jobs::DecisionKind::Approve,
+                }],
+                lock_deadline: deadline,
+            },
+        )
+        .expect("submit approval");
+    decided["plan_version"].as_u64().expect("decided version")
+}
+
+/// Execute the plan once with a fresh key at the store's current
+/// plan version; returns the execution JSON.
+fn execute_once(
+    service: &DaemonService<FixedClock>,
+    jobs: &JobStore,
+    job_id: &str,
+    key: &str,
+) -> serde_json::Value {
+    let principal = worktree_principal();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let version = jobs.plan_version(job_id).expect("plan version");
+    service
+        .execute_plan(
+            &principal,
+            ExecutePlanRequest {
+                job_id,
+                expected_plan_version: version,
+                idempotency_key: key,
+                lock_deadline: deadline,
+            },
+        )
+        .expect("execute plan")
+}
+
+/// Approve the single pending notification locally.
+fn approve_pending_locally(jobs: &JobStore) {
+    let pending = jobs.list_pending_notifications().expect("pending list");
+    assert_eq!(pending.len(), 1, "exactly one pending notification");
+    assert_eq!(pending[0].status.label(), "pending");
+    jobs.resolve_pending_notification(ResolvePendingParams {
+        notification_id: &pending[0].notification_id,
+        approve: true,
+        now_unix_secs: 2100,
+    })
+    .expect("local approval");
+}
+
+/// The sole report-page item of a completed plan, plus its reason
+/// codes as owned strings.
+fn sole_report_item(
+    service: &DaemonService<FixedClock>,
+    job_id: &str,
+) -> (serde_json::Value, Vec<String>) {
+    let principal = worktree_principal();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let page = service
+        .scan_report_page(ScanReportPageRequest {
+            principal: &principal,
+            job_id,
+            limit: 50,
+            offset: 0,
+            lock_deadline: deadline,
+        })
+        .expect("report page");
+    let codes = page["items"][0]["reason_codes"]
+        .as_array()
+        .expect("reason codes")
+        .iter()
+        .filter_map(|code| code.as_str().map(str::to_string))
+        .collect();
+    (page["items"][0].clone(), codes)
+}
+
+/// The sole pending notification carries repository, worktree,
+/// branch, and determining reason codes (discovery stores display
+/// paths with forward slashes, so compare separator-insensitively).
+fn assert_pending_carries_worktree_evidence(jobs: &JobStore, repo: &Path, linked: &Path) {
+    let pending = jobs.list_pending_notifications().expect("pending list");
+    assert_eq!(pending.len(), 1);
+    let normalize = |path: &str| path.replace('\\', "/");
+    assert_eq!(
+        pending[0]
+            .worktree_repository_path
+            .as_deref()
+            .map(normalize),
+        Some(normalize(&repo.to_string_lossy()))
+    );
+    assert_eq!(
+        pending[0].worktree_path.as_deref().map(normalize),
+        Some(normalize(&linked.to_string_lossy()))
+    );
+    assert_eq!(pending[0].worktree_branch.as_deref(), Some("feat"));
+    assert!(
+        pending[0]
+            .reason_codes
+            .iter()
+            .any(|code| code == "patch_equivalent_commits"),
+        "{:?}",
+        pending[0].reason_codes
+    );
+}
+
+/// #198: a Likely Merged (squash/rebase-shaped) worktree is a
+/// sensitive item. Without a trust allowance for the sensitive
+/// category, agent approval alone waits in the notification center
+/// (tree intact, notification carries repository/worktree/branch/
+/// reason codes); after local approval it cleans end to end.
+#[test]
+fn likely_merged_worktree_waits_for_local_confirmation_then_cleans() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (root, repo, linked) = likely_merged_fixture(tmp.path());
+    let jobs = Arc::new(JobStore::new_in_memory());
+    let (service, job_id, item_id, version) =
+        scanned_single_item_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
+    // The projected item is sensitive, with determining codes.
+    let (item, codes) = sole_report_item(&service, &job_id);
+    assert_eq!(item["category"], GIT_WORKTREE_SENSITIVE_CATEGORY);
+    assert_eq!(item["risk"], "Caution");
+    assert!(
+        codes.iter().any(|code| code == "patch_equivalent_commits"),
+        "{codes:?}"
+    );
+    assert!(
+        codes.iter().any(|code| code == "sensitive_confirmation"),
+        "{codes:?}"
+    );
+
+    // Trust for the AUTOMATIC category only must not generalize.
+    allow_worktree_trust(&jobs);
+    let _decided = approve_only(&service, &job_id, &item_id, version, "sens-decide-1");
+    let execution = execute_once(&service, &jobs, &job_id, "sens-exec-1");
+    let (status, reason) = result_status(&execution);
+    assert_eq!(status, "skipped", "outcome: {execution}");
+    assert_eq!(reason, Some("pending_local_confirmation"));
+    assert!(linked.join("feat.txt").exists(), "pending tree untouched");
+    assert_pending_carries_worktree_evidence(&jobs, &repo, &linked);
+
+    // Local approval releases it; execution revalidates and cleans.
+    approve_pending_locally(&jobs);
+    let execution = execute_once(&service, &jobs, &job_id, "sens-exec-2");
+    let (status, reason) = result_status(&execution);
+    assert_eq!(status, "deleted", "outcome: {execution}; reason {reason:?}");
+    assert!(!linked.exists(), "checked-out tree removed");
+    fixture_git(&repo, &["rev-parse", "--verify", "refs/heads/feat"]);
+}
+
+/// #198: an explicit trust allowance for the sensitive category
+/// (that principal, that category) makes agent approval sufficient
+/// with no local confirmation round-trip.
+#[test]
+fn likely_merged_worktree_trust_allowance_for_sensitive_category_suffices() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (root, _repo, linked) = likely_merged_fixture(tmp.path());
+    let jobs = Arc::new(JobStore::new_in_memory());
+    allow_sensitive_trust(&jobs);
+    let (service, job_id, item_id, version) =
+        scanned_single_item_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
+    let _decided = approve_only(&service, &job_id, &item_id, version, "sens-decide-allow");
+    let execution = execute_once(&service, &jobs, &job_id, "sens-exec-allow");
+    let (status, reason) = result_status(&execution);
+    assert_eq!(status, "deleted", "outcome: {execution}; reason {reason:?}");
+    assert!(!linked.exists(), "checked-out tree removed");
+    assert!(
+        jobs.list_pending_notifications()
+            .expect("pending list")
+            .is_empty(),
+        "no confirmation was needed"
+    );
+}
+
+/// #198: a locally approved sensitive decision whose Git state has
+/// since changed classification (here: merged directly, becoming
+/// Safe Merged) is stale — reclassified before execution and
+/// skipped `worktree_changed`, never executed on the old approval.
+#[test]
+fn stale_sensitive_approval_is_reclassified_and_skips() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (root, repo, linked) = unmerged_fixture(tmp.path());
+    let jobs = Arc::new(JobStore::new_in_memory());
+    let (service, job_id, item_id, version) =
+        scanned_single_item_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
+    let principal = worktree_principal();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let page = service
+        .scan_report_page(ScanReportPageRequest {
+            principal: &principal,
+            job_id: &job_id,
+            limit: 50,
+            offset: 0,
+            lock_deadline: deadline,
+        })
+        .expect("report page");
+    let item = &page["items"][0];
+    assert_eq!(item["category"], GIT_WORKTREE_SENSITIVE_CATEGORY);
+    let codes: Vec<&str> = item["reason_codes"]
+        .as_array()
+        .expect("reason codes")
+        .iter()
+        .filter_map(|code| code.as_str())
+        .collect();
+    assert!(codes.contains(&"unmerged_commits"), "{codes:?}");
+
+    let _decided = approve_only(&service, &job_id, &item_id, version, "stale-decide-1");
+    approve_pending_locally(&jobs);
+
+    // The worktree merges directly after approval: classification
+    // changed underneath the (locally approved) sensitive decision.
+    fixture_git_identity(
+        &repo,
+        &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"],
+    );
+    let execution = execute_once(&service, &jobs, &job_id, "stale-exec-1");
+    let (status, reason) = result_status(&execution);
+    assert_eq!(status, "skipped", "outcome: {execution}");
+    assert_eq!(reason, Some("worktree_changed"));
+    assert!(
+        linked.join("feat.txt").exists(),
+        "stale approval removed nothing"
     );
 }

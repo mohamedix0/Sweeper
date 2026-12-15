@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 
 use super::support::*;
 use sweeper_core::git_worktrees::{
-    revalidate_safe_merged_worktree, GitInspectionConfig, WorktreeCleanupTarget,
+    revalidate_safe_merged_worktree, revalidate_worktree_cleanup, GitInspectionConfig,
+    WorktreeCleanupTarget, LIKELY_MERGED_KEY, SAFE_MERGED_KEY,
 };
 use sweeper_core::remover::{
     capture_file_identity, execute_clean, CleanOptions, GitWorktreeAdminRootInput,
@@ -288,6 +289,66 @@ fn admin_identity_binding_rejects_replacement_registration() {
         ready.admin_dir.join("replacement.txt").exists(),
         "replacement registration untouched"
     );
+}
+
+/// Build a repo whose `feat` linked worktree is patch-equivalent to
+/// main (likely merged, #198). Returns (repo, linked).
+fn likely_merged_fixture(tmp: &Path) -> (PathBuf, PathBuf) {
+    let root = fixture_root(tmp, "roots");
+    let repo = init_repo(&root, "repo");
+    let linked = add_linked_worktree(
+        &root,
+        &repo,
+        &LinkedSpec {
+            dir_name: "linked-feat",
+            branch: "feat",
+            commit: CommitSpec {
+                name: "feat.txt",
+                content: "feat\n",
+                message: "feat work",
+            },
+        },
+    );
+    git_with_test_identity(&repo, &["cherry-pick", "feat"]);
+    amend_last_commit(&repo, "feat work (picked)");
+    (repo, linked)
+}
+
+#[test]
+fn likely_merged_revalidates_only_under_its_own_key() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (repo, linked) = likely_merged_fixture(tmp.path());
+    let target = target(&repo, &linked);
+    let ready =
+        revalidate_worktree_cleanup(&target, LIKELY_MERGED_KEY, &GitInspectionConfig::default())
+            .expect("likely merged revalidates under the likely key");
+    assert!(ready.admin_dir.exists(), "registration derived");
+    let err =
+        revalidate_worktree_cleanup(&target, SAFE_MERGED_KEY, &GitInspectionConfig::default())
+            .expect_err("likely merged must not revalidate as safe merged");
+    assert_eq!(err, "worktree_changed");
+    assert!(linked.join("feat.txt").exists(), "nothing removed");
+}
+
+#[test]
+fn likely_merged_dirty_drift_skips_as_dirty() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (repo, linked) = likely_merged_fixture(tmp.path());
+    std::fs::write(linked.join("untracked.txt"), "new\n").expect("dirty the worktree");
+    let err = revalidate_worktree_cleanup(
+        &target(&repo, &linked),
+        LIKELY_MERGED_KEY,
+        &GitInspectionConfig::default(),
+    )
+    .expect_err("dirty likely-merged worktree must not revalidate");
+    assert_eq!(err, "worktree_dirty");
+    assert!(linked.join("feat.txt").exists(), "nothing removed");
 }
 
 #[test]

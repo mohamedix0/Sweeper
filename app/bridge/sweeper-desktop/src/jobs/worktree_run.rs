@@ -11,7 +11,8 @@
 use std::collections::HashMap;
 
 use sweeper_core::git_worktrees::{
-    revalidate_safe_merged_worktree, GitInspectionConfig, WorktreeCleanupTarget,
+    revalidate_worktree_cleanup, sensitive_key_from_codes, GitInspectionConfig,
+    WorktreeCleanupTarget, SAFE_MERGED_KEY,
 };
 use sweeper_core::remover::{
     capture_file_identity, FileIdentity, GitWorktreeAdminRootInput, GitWorktreeRootInput,
@@ -21,7 +22,29 @@ use sweeper_core::Risk;
 
 use super::decisions::{ItemExecutionResult, ItemOutcomeStatus};
 use super::execution::{run_candidates, ExecutePlanParams};
-use super::model::{JobError, StoredReportItem};
+use super::model::{
+    is_worktree_category, JobError, StoredReportItem, GIT_WORKTREE_CATEGORY,
+    GIT_WORKTREE_SENSITIVE_CATEGORY, SENSITIVE_CONFIRMATION_CODE,
+};
+
+fn has_item_code(item: &StoredReportItem, code: &str) -> bool {
+    item.reason_codes.iter().any(|existing| existing == code)
+}
+
+/// The exact classification key this stored item must still carry at
+/// execution time, derived from its scan-time reason codes alone:
+/// sensitive items derive through the shared core mapping, automatic
+/// items (current and legacy #197 records) require the `safe_merged`
+/// evidence without a detached head. Anything else fails closed.
+fn expected_worktree_key(item: &StoredReportItem) -> Result<&'static str, &'static str> {
+    if has_item_code(item, SENSITIVE_CONFIRMATION_CODE) {
+        return sensitive_key_from_codes(&item.reason_codes).ok_or("worktree_changed");
+    }
+    if has_item_code(item, "safe_merged") && !has_item_code(item, "detached_head") {
+        return Ok(SAFE_MERGED_KEY);
+    }
+    Err("worktree_changed")
+}
 
 /// Scoped metadata cleanup captured at candidate-build time: the
 /// admin registration derived and verified by core revalidation,
@@ -41,13 +64,26 @@ pub struct WorktreeAdminCleanup {
     /// bound into the admin candidate so a replacement registration
     /// at the same path is never deleted in its place.
     pub admin_identity: Option<FileIdentity>,
+    /// Scan-time classification key this item must still carry at
+    /// its deletion boundary (#198 stale reclassification): any
+    /// drift from it skips with zero deletions for the item.
+    pub expected_key: &'static str,
 }
 
-/// Classification revalidation for a worktree item (#197): only a
-/// stored `Safe` item carrying its repository path may proceed; the
-/// fresh Git revalidation itself runs at candidate build.
+/// Classification revalidation for a worktree item (#197, #198):
+/// automatic items are stored `Safe` under `git-worktree`, sensitive
+/// items `Caution` under `git-worktree-sensitive`; both must carry
+/// their repository path. The fresh Git revalidation itself runs at
+/// candidate build and again at the deletion boundary.
 pub fn check_worktree_classification(item: &StoredReportItem) -> Result<(), &'static str> {
-    if item.risk != Risk::Safe {
+    if !is_worktree_category(&item.category) {
+        return Err("classification_changed");
+    }
+    let valid_pairings = [
+        (item.category == GIT_WORKTREE_CATEGORY && item.risk == Risk::Safe),
+        (item.category == GIT_WORKTREE_SENSITIVE_CATEGORY && item.risk == Risk::Caution),
+    ];
+    if !valid_pairings.iter().any(|valid| *valid) {
         return Err("classification_changed");
     }
     match item.worktree_repository_path.as_deref() {
@@ -73,7 +109,9 @@ pub fn build_worktree_candidate(
         worktree_path: item.local_path.clone(),
         branch: item.worktree_branch.clone(),
     };
-    let ready = revalidate_safe_merged_worktree(&target, &GitInspectionConfig::default())?;
+    let expected_key = expected_worktree_key(item)?;
+    let ready =
+        revalidate_worktree_cleanup(&target, expected_key, &GitInspectionConfig::default())?;
     let validated = ValidatedItem::from_git_worktree_root(GitWorktreeRootInput {
         id: item.item_id.clone(),
         path: item.local_path.clone(),
@@ -85,6 +123,7 @@ pub fn build_worktree_candidate(
         admin_dir: ready.admin_dir.to_string_lossy().into_owned(),
         size_bytes: ready.admin_size_bytes,
         admin_identity: capture_file_identity(&ready.admin_dir),
+        expected_key,
         target,
     };
     Ok((validated, admin))
@@ -122,8 +161,9 @@ pub fn run_worktree_candidates(
         // remover, refreshing the scoped registration (and its
         // identity) from that fresh pass. Drift skips with the fixed
         // code and zero deletions for this item.
-        let ready = match revalidate_safe_merged_worktree(
+        let ready = match revalidate_worktree_cleanup(
             &captured.target,
+            captured.expected_key,
             &GitInspectionConfig::default(),
         ) {
             Ok(ready) => ready,

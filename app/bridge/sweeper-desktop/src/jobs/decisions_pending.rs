@@ -66,8 +66,31 @@ pub struct StoredPendingNotification {
     pub reason: String,
     /// Current lifecycle status.
     pub status: PendingStatus,
-    /// Creation time (unix seconds).
+    /// Creation time (unix seconds). Display/sort only: pending
+    /// items are never expired or deleted by timeout (#198 audit).
     pub created_at_unix_secs: u64,
+    /// Linked-worktree items (#198): the repository (main worktree)
+    /// path snapshotted at creation so the GUI notification center
+    /// can present repository, worktree, and branch for the pending
+    /// decision. Local store + local GUI only; `None` for ordinary
+    /// items and legacy records.
+    #[serde(default)]
+    pub worktree_repository_path: Option<String>,
+    /// Linked-worktree items (#198): the checked-out worktree path
+    /// snapshotted at creation. `None` for ordinary items.
+    #[serde(default)]
+    pub worktree_path: Option<String>,
+    /// Linked-worktree items (#198): the branch observed at scan
+    /// time (`None` for a detached HEAD). `None` for ordinary items.
+    #[serde(default)]
+    pub worktree_branch: Option<String>,
+    /// Determining scan-time reason codes snapshotted at creation
+    /// (#198): for sensitive worktrees these carry the classifier
+    /// evidence (e.g. `patch_equivalent_commits`, `unmerged_commits`,
+    /// `detached_head`, `sensitive_confirmation`) the local user is
+    /// being asked to confirm. Empty for legacy records.
+    #[serde(default)]
+    pub reason_codes: Vec<String>,
 }
 
 /// Parameters for ensuring pending notifications for listed items.
@@ -149,6 +172,18 @@ fn make_pending_notification(
         reason: "agent_approval_insufficient".to_string(),
         status: PendingStatus::Pending,
         created_at_unix_secs: now,
+        // Snapshot the determining evidence at creation (#198): the
+        // notification center presents repository/worktree/branch
+        // and these reason codes for the local decision. Worktree
+        // fields ride on the stored item and are `None` for ordinary
+        // items, so no category special-casing is needed here.
+        worktree_repository_path: item.worktree_repository_path.clone(),
+        worktree_path: item
+            .worktree_repository_path
+            .as_ref()
+            .map(|_| item.local_path.clone()),
+        worktree_branch: item.worktree_branch.clone(),
+        reason_codes: item.reason_codes.clone(),
     })
 }
 

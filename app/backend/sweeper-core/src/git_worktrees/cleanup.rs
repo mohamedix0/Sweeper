@@ -1,14 +1,16 @@
-//! Safe Merged worktree cleanup revalidation and scoped metadata
-//! derivation (issue #197, ADR 0010).
+//! Worktree cleanup revalidation and scoped metadata derivation
+//! (issue #197, ADR 0010; sensitive paths issue #198, ADR 0011).
 //!
 //! This module owns the moment-of-approval-to-removal safety bridge
 //! between discovery classification and the handle-based remover:
 //! immediately before a linked worktree may be removed, the target is
-//! re-discovered from its repository and must STILL classify
-//! `SafeMerged` (linked, clean, unlocked, directly merged) with the
-//! same branch. Any drift — dirty, locked, new commits, a replaced
-//! checkout, broken linkage — fails closed with a fixed skip code and
-//! nothing is removed.
+//! re-discovered from its repository and must STILL carry exactly its
+//! scan-time classification key (`safe_merged` for the automatic
+//! path, or a sensitive key for likely-merged/detached/unmerged/
+//! merge-uncertain clean worktrees) with the same branch. Any drift
+//! — dirty, locked, new commits, a replaced checkout, broken
+//! linkage, or a change between sensitive states — fails closed with
+//! a fixed skip code and nothing is removed.
 //!
 //! The scoped Git metadata cleanup target is DERIVED, never taken
 //! from caller input as a path: the worktree's `.git` pointer file
@@ -32,6 +34,104 @@ use super::runner::{GitOutput, GitRunner};
 use super::{
     discover_worktrees_in_roots, GitInspectionConfig, WorktreeClassification, WorktreeRecord,
 };
+
+/// Revalidation key for a clean, unlocked linked worktree that is
+/// directly merged and attached to a branch (#197 automatic path).
+pub const SAFE_MERGED_KEY: &str = "safe_merged";
+/// Revalidation key for a clean, unlocked linked worktree that is
+/// directly merged but detached (#198 sensitive path).
+pub const SAFE_MERGED_DETACHED_KEY: &str = "safe_merged_detached";
+/// Revalidation key for a patch-equivalent (likely squash/rebase
+/// merged) clean linked worktree (#198 sensitive path).
+pub const LIKELY_MERGED_KEY: &str = "likely_merged";
+/// Revalidation key for a clean linked worktree with unique commits
+/// not on the default branch (unmerged or unpushed) (#198 sensitive).
+pub const UNCERTAIN_UNMERGED_KEY: &str = "uncertain_unmerged";
+/// Revalidation key for a clean linked worktree whose merge evidence
+/// could not be established (#198 sensitive path).
+pub const UNCERTAIN_MERGE_INCOMPLETE_KEY: &str = "uncertain_merge_evidence_incomplete";
+
+/// How a discovered worktree may enter cleanup (#198, ADR 0011):
+/// directly merged attached worktrees are automatic; likely merged,
+/// detached, unmerged/unpushed, and otherwise merge-uncertain clean
+/// linked worktrees are sensitive and require confirmation; every
+/// other state is blocked and never forced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorktreeDisposition {
+    /// Clean, unlocked, attached, directly merged: the #197 path.
+    Automatic,
+    /// Clean and unlocked, but the merge evidence is heuristic,
+    /// absent, or detached: GUI confirmation unless the trust
+    /// matrix explicitly allows the sensitive category.
+    SensitiveConfirmation,
+    /// Dirty, locked, broken, prunable, main, bare, submodule, or
+    /// evidence too incomplete to prove even cleanliness. Never
+    /// projected into a plan and never forced.
+    Blocked,
+}
+
+fn has_code(codes: &[String], code: &str) -> bool {
+    codes.iter().any(|existing| existing == code)
+}
+
+/// The sensitive revalidation key implied by scan-time reason codes,
+/// or `None` when the codes prove no sensitive-clean state. Shared by
+/// the record key below and the bridge's stored-item derivation so
+/// both sides read the same evidence with the same semantics.
+pub fn sensitive_key_from_codes(codes: &[String]) -> Option<&'static str> {
+    if has_code(codes, "patch_equivalent_commits") || has_code(codes, "likely_merged") {
+        return Some(LIKELY_MERGED_KEY);
+    }
+    if has_code(codes, "unmerged_commits") {
+        return Some(UNCERTAIN_UNMERGED_KEY);
+    }
+    if has_code(codes, "merge_evidence_incomplete") {
+        return Some(UNCERTAIN_MERGE_INCOMPLETE_KEY);
+    }
+    if has_code(codes, "safe_merged") && has_code(codes, "detached_head") {
+        return Some(SAFE_MERGED_DETACHED_KEY);
+    }
+    None
+}
+
+fn is_detached(record: &WorktreeRecord) -> bool {
+    record.branch.is_none() || has_code(&record.reason_codes, "detached_head")
+}
+
+/// The exact revalidation key of one record, or `None` for blocked
+/// states. Execution requires the fresh record's key to equal the
+/// scan-time key exactly: any drift is a stale decision and skips.
+pub fn worktree_classification_key(record: &WorktreeRecord) -> Option<&'static str> {
+    match record.classification {
+        WorktreeClassification::SafeMerged if is_detached(record) => Some(SAFE_MERGED_DETACHED_KEY),
+        WorktreeClassification::SafeMerged => Some(SAFE_MERGED_KEY),
+        WorktreeClassification::LikelyMerged => Some(LIKELY_MERGED_KEY),
+        WorktreeClassification::Uncertain => sensitive_key_from_codes(&record.reason_codes),
+        _ => None,
+    }
+}
+
+/// Whether the record describes a linked checkout (its path differs
+/// from the repository/main path). Candidate-only failure records
+/// describe the candidate itself and are never linked worktrees.
+fn is_linked(record: &WorktreeRecord) -> bool {
+    !same_path(&record.repository_path, &record.worktree_path)
+}
+
+/// Disposition of one discovered record (#198). Only keyed records
+/// describing linked checkouts can be automatic or sensitive; every
+/// blocked state stays blocked regardless of reason-code shape.
+pub fn worktree_disposition(record: &WorktreeRecord) -> WorktreeDisposition {
+    let key = worktree_classification_key(record);
+    if !is_linked(record) {
+        return WorktreeDisposition::Blocked;
+    }
+    match key {
+        Some(SAFE_MERGED_KEY) => WorktreeDisposition::Automatic,
+        Some(_) => WorktreeDisposition::SensitiveConfirmation,
+        None => WorktreeDisposition::Blocked,
+    }
+}
 
 /// Revalidation input for one approved worktree item: the repository
 /// and worktree paths plus the branch observed at scan time. All
@@ -77,7 +177,22 @@ pub fn revalidate_safe_merged_worktree(
     target: &WorktreeCleanupTarget,
     config: &GitInspectionConfig,
 ) -> Result<RevalidatedWorktree, &'static str> {
-    let record = fresh_safe_merged_record(target, config)?;
+    revalidate_worktree_cleanup(target, SAFE_MERGED_KEY, config)
+}
+
+/// Revalidate one approved worktree against its scan-time
+/// classification key (#198): fresh discovery must report the same
+/// worktree (same path, same branch) with exactly that key — the
+/// automatic `safe_merged` key or one of the sensitive keys. Any
+/// drift, including a change between sensitive states, is a stale
+/// approval: `worktree_changed` (or the specific dirty/locked code)
+/// and zero deletions, never execution on the stale decision.
+pub fn revalidate_worktree_cleanup(
+    target: &WorktreeCleanupTarget,
+    expected_key: &str,
+    config: &GitInspectionConfig,
+) -> Result<RevalidatedWorktree, &'static str> {
+    let record = fresh_keyed_record(target, expected_key, config)?;
     let admin_dir = derive_verified_admin_dir(target, config)?;
     let admin_size_bytes = measure_admin_dir(&admin_dir).ok_or(CHANGED)?;
     Ok(RevalidatedWorktree {
@@ -89,9 +204,10 @@ pub fn revalidate_safe_merged_worktree(
 
 /// Fresh-discover from the stored repository path and return the
 /// record for this worktree only when it is still the same branch
-/// classified `SafeMerged`.
-fn fresh_safe_merged_record(
+/// carrying exactly the expected classification key.
+fn fresh_keyed_record(
     target: &WorktreeCleanupTarget,
+    expected_key: &str,
     config: &GitInspectionConfig,
 ) -> Result<WorktreeRecord, &'static str> {
     if !is_real_dir(&target.worktree_path) {
@@ -108,10 +224,14 @@ fn fresh_safe_merged_record(
         return changed();
     }
     match record.classification {
-        WorktreeClassification::SafeMerged => Ok(record.clone()),
-        WorktreeClassification::Locked => Err("worktree_locked"),
-        WorktreeClassification::Dirty => Err("worktree_dirty"),
-        _ => changed(),
+        WorktreeClassification::Locked => return Err("worktree_locked"),
+        WorktreeClassification::Dirty => return Err("worktree_dirty"),
+        _ => {}
+    }
+    if worktree_classification_key(record) == Some(expected_key) {
+        Ok(record.clone())
+    } else {
+        changed()
     }
 }
 
@@ -336,4 +456,148 @@ fn norm_path(text: &str) -> String {
         .trim_end_matches(['\\', '/'])
         .replace('\\', "/")
         .to_ascii_lowercase()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn record(
+        classification: WorktreeClassification,
+        branch: Option<&str>,
+        reason_codes: &[&str],
+    ) -> WorktreeRecord {
+        WorktreeRecord {
+            repository_path: "repo".to_string(),
+            worktree_path: "wt".to_string(),
+            branch: branch.map(str::to_string),
+            classification,
+            reason_codes: reason_codes.iter().map(|code| code.to_string()).collect(),
+            size_bytes: 1,
+            prunable_residue_bytes: 0,
+            size_complete: true,
+            prunable_residue_complete: true,
+        }
+    }
+
+    #[test]
+    fn attached_safe_merged_is_automatic() {
+        let rec = record(
+            WorktreeClassification::SafeMerged,
+            Some("feat"),
+            &["branch_merged_into_default"],
+        );
+        assert_eq!(worktree_disposition(&rec), WorktreeDisposition::Automatic);
+        assert_eq!(worktree_classification_key(&rec), Some(SAFE_MERGED_KEY));
+    }
+
+    #[test]
+    fn detached_safe_merged_is_sensitive() {
+        let rec = record(
+            WorktreeClassification::SafeMerged,
+            None,
+            &["branch_merged_into_default", "detached_head"],
+        );
+        assert_eq!(
+            worktree_disposition(&rec),
+            WorktreeDisposition::SensitiveConfirmation
+        );
+        assert_eq!(
+            worktree_classification_key(&rec),
+            Some(SAFE_MERGED_DETACHED_KEY)
+        );
+    }
+
+    #[test]
+    fn likely_merged_and_clean_uncertain_are_sensitive() {
+        let likely = record(
+            WorktreeClassification::LikelyMerged,
+            Some("feat"),
+            &["patch_equivalent_commits"],
+        );
+        let unmerged = record(
+            WorktreeClassification::Uncertain,
+            Some("feat"),
+            &["unmerged_commits"],
+        );
+        let incomplete = record(
+            WorktreeClassification::Uncertain,
+            Some("feat"),
+            &["merge_evidence_incomplete"],
+        );
+        assert_eq!(
+            worktree_disposition(&likely),
+            WorktreeDisposition::SensitiveConfirmation
+        );
+        assert_eq!(
+            worktree_classification_key(&likely),
+            Some(LIKELY_MERGED_KEY)
+        );
+        assert_eq!(
+            worktree_classification_key(&unmerged),
+            Some(UNCERTAIN_UNMERGED_KEY)
+        );
+        assert_eq!(
+            worktree_classification_key(&incomplete),
+            Some(UNCERTAIN_MERGE_INCOMPLETE_KEY)
+        );
+    }
+
+    #[test]
+    fn blocked_states_stay_blocked() {
+        let blocked = [
+            record(
+                WorktreeClassification::Dirty,
+                Some("f"),
+                &["dirty_worktree"],
+            ),
+            record(WorktreeClassification::Locked, Some("f"), &["locked"]),
+            record(WorktreeClassification::Broken, None, &["broken_gitdir"]),
+            record(
+                WorktreeClassification::Prunable,
+                Some("f"),
+                &["worktree_missing"],
+            ),
+            record(
+                WorktreeClassification::Main,
+                Some("main"),
+                &["main_worktree"],
+            ),
+            record(WorktreeClassification::Bare, None, &["bare_repository"]),
+            record(
+                WorktreeClassification::SubmoduleNested,
+                Some("f"),
+                &["submodule_gitdir"],
+            ),
+        ];
+        for rec in &blocked {
+            assert_eq!(worktree_classification_key(rec), None, "{rec:?}");
+            assert_eq!(worktree_disposition(rec), WorktreeDisposition::Blocked);
+        }
+    }
+
+    #[test]
+    fn incomplete_cleanliness_evidence_is_blocked_not_sensitive() {
+        // Status never proved clean (or Git never answered): a user
+        // confirmation must never be asked to bless unproven state.
+        for code in [
+            "status_evidence_incomplete",
+            "git_timeout",
+            "evidence_incomplete",
+        ] {
+            let rec = record(WorktreeClassification::Uncertain, Some("f"), &[code]);
+            assert_eq!(worktree_disposition(&rec), WorktreeDisposition::Blocked);
+        }
+    }
+
+    #[test]
+    fn candidate_only_records_are_never_linked() {
+        let mut rec = record(
+            WorktreeClassification::LikelyMerged,
+            Some("feat"),
+            &["patch_equivalent_commits"],
+        );
+        rec.worktree_path = rec.repository_path.clone();
+        assert_eq!(worktree_disposition(&rec), WorktreeDisposition::Blocked);
+    }
 }

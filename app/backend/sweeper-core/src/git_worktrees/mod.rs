@@ -101,6 +101,15 @@
 //!     dubious ownership, and any incomplete evidence. Fail-closed:
 //!     uncertainty is never rounded up to a safe classification.
 //!
+//! Cleanup disposition (#198, ADR 0011) maps each record to
+//! `Automatic` (attached `SafeMerged` only), `SensitiveConfirmation`
+//! (clean, unlocked linked `LikelyMerged`, detached `SafeMerged`,
+//! `Uncertain` with `unmerged_commits` or `merge_evidence_incomplete`
+//! — cleanliness was proven by the status pass, only merge evidence
+//! is heuristic or absent), or `Blocked` (everything else, including
+//! `Uncertain` records whose cleanliness was never proven). See
+//! [`worktree_disposition`] and [`worktree_classification_key`].
+//!
 //! Reported `size_bytes` is the checked-out working-tree content only:
 //! every `.git` entry (the shared object store for linked worktrees, the
 //! repository directory for the main worktree) is excluded. When a size
@@ -135,7 +144,12 @@
 pub mod cleanup;
 pub mod runner;
 
-pub use cleanup::{revalidate_safe_merged_worktree, RevalidatedWorktree, WorktreeCleanupTarget};
+pub use cleanup::{
+    revalidate_safe_merged_worktree, revalidate_worktree_cleanup, sensitive_key_from_codes,
+    worktree_classification_key, worktree_disposition, RevalidatedWorktree, WorktreeCleanupTarget,
+    WorktreeDisposition, LIKELY_MERGED_KEY, SAFE_MERGED_DETACHED_KEY, SAFE_MERGED_KEY,
+    UNCERTAIN_MERGE_INCOMPLETE_KEY, UNCERTAIN_UNMERGED_KEY,
+};
 
 use std::path::PathBuf;
 use std::time::Duration;
