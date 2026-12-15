@@ -1,90 +1,181 @@
-//! Worktrees Only scan-job report projection (#197): Safe Merged
-//! linked worktrees from core discovery become stored report items
-//! in the existing job/plan machinery. Only Safe Merged records are
-//! emitted in this slice — every other classification stays visible
-//! in the GUI discovery view and enters agent plans with the
-//! sensitive-confirmation slice (#198). Labels are non-sensitive
-//! (branch or worktree directory name); local paths and the
-//! repository path stay in the local store only, exactly like every
-//! other report item.
+//! Worktrees Only scan-job report projection (#197, #198, #214):
+//! core discovery dispositions become stored report items in the
+//! existing job/plan machinery. Since #214 every projected record
+//! is sensitive — attached Safe Merged included (pushed-evidence
+//! states `unpushed_commits` / `upstream_unverified`, and
+//! pushed-proven `inactivity_unproven` while automatic cleanup is
+//! suspended) — under `git-worktree-sensitive`, following the #194
+//! confirmation path unless the trust matrix explicitly allows
+//! that category for the principal. The automatic `git-worktree`
+//! category summary remains (zero items in the interim) for the
+//! future re-enable. Every blocked record (dirty, locked, broken,
+//! prunable, main, bare, submodule, cleanliness unproven) is never
+//! projected and is counted as skipped with its determining
+//! reason codes. Labels are non-sensitive (branch or worktree
+//! directory name); local paths and the repository path stay in
+//! the local store only, exactly like every other item.
 
 use sha2::{Digest, Sha256};
 
-use sweeper_core::git_worktrees::{WorktreeClassification, WorktreeDiscovery, WorktreeRecord};
+use sweeper_core::git_worktrees::{
+    worktree_disposition, WorktreeDiscovery, WorktreeDisposition, WorktreeRecord,
+};
 use sweeper_core::Risk;
 
-use crate::jobs::{StoredFileIdentity, StoredReportItem, GIT_WORKTREE_CATEGORY};
+use crate::jobs::{
+    StoredFileIdentity, StoredReportItem, GIT_WORKTREE_CATEGORY, GIT_WORKTREE_SENSITIVE_CATEGORY,
+    SENSITIVE_CONFIRMATION_CODE,
+};
 
 use super::target_roots::CompletedReport;
 
-/// Project one discovery pass into job categories/items: one
-/// `git-worktree` category holding every Safe Merged record.
+/// Project one discovery pass into job categories/items.
 pub fn completed_worktree_report(discovery: &WorktreeDiscovery) -> CompletedReport {
-    let items: Vec<StoredReportItem> = discovery
+    let projected: Vec<(&WorktreeRecord, WorktreeDisposition)> = discovery
         .worktrees
         .iter()
-        .filter(|record| record.classification == WorktreeClassification::SafeMerged)
-        .map(worktree_item)
+        .map(|record| (record, worktree_disposition(record)))
+        .filter(|(_, disposition)| *disposition != WorktreeDisposition::Blocked)
         .collect();
-    let total: u64 = items.iter().map(|item| item.size_bytes).sum();
-    let skipped = discovery.worktrees.len().saturating_sub(items.len());
+    let items: Vec<StoredReportItem> = projected
+        .iter()
+        .map(|&(record, disposition)| worktree_item(record, disposition))
+        .collect();
     CompletedReport {
-        categories: vec![category_summary(
-            total,
-            items.len(),
-            skipped,
-            &discovery.warnings,
-        )],
+        categories: worktree_category_summaries(discovery, &items),
         items,
     }
 }
 
-/// The single worktree category summary for a completed report.
-fn category_summary(
+/// Category summaries for a completed report: the automatic
+/// category always first, the sensitive category whenever sensitive
+/// items exist or blocked records were skipped.
+fn worktree_category_summaries(
+    discovery: &WorktreeDiscovery,
+    items: &[StoredReportItem],
+) -> Vec<crate::jobs::CategorySummary> {
+    let automatic: Vec<&StoredReportItem> = items
+        .iter()
+        .filter(|item| item.category == GIT_WORKTREE_CATEGORY)
+        .collect();
+    let sensitive: Vec<&StoredReportItem> = items
+        .iter()
+        .filter(|item| item.category == GIT_WORKTREE_SENSITIVE_CATEGORY)
+        .collect();
+    let blocked: Vec<&WorktreeRecord> = discovery
+        .worktrees
+        .iter()
+        .filter(|record| worktree_disposition(record) == WorktreeDisposition::Blocked)
+        .collect();
+    let mut categories = vec![category_summary(CategorySummaryInput {
+        category: GIT_WORKTREE_CATEGORY,
+        label: "Git worktree",
+        risk: Risk::Safe,
+        total_bytes: sum_sizes(&automatic),
+        item_count: automatic.len(),
+        skipped: 0,
+        skip_reason_codes: sorted_codes(discovery.warnings.iter().cloned()),
+    })];
+    if !sensitive.is_empty() || !blocked.is_empty() {
+        categories.push(category_summary(CategorySummaryInput {
+            category: GIT_WORKTREE_SENSITIVE_CATEGORY,
+            label: "Git worktree (sensitive)",
+            risk: Risk::Caution,
+            total_bytes: sum_sizes(&sensitive),
+            item_count: sensitive.len(),
+            skipped: blocked.len(),
+            skip_reason_codes: blocked_skip_codes(&blocked),
+        }));
+    }
+    categories
+}
+
+fn sum_sizes(items: &[&StoredReportItem]) -> u64 {
+    items.iter().map(|item| item.size_bytes).sum()
+}
+
+fn sorted_codes(codes: impl Iterator<Item = String>) -> Vec<String> {
+    let mut sorted: Vec<String> = codes.collect();
+    sorted.sort();
+    sorted.dedup();
+    sorted
+}
+
+/// Determining reason codes of blocked records, carried on the
+/// sensitive category summary so a skipped dirty/locked/broken
+/// worktree never reads as a silent absence.
+fn blocked_skip_codes(blocked: &[&WorktreeRecord]) -> Vec<String> {
+    sorted_codes(
+        blocked
+            .iter()
+            .flat_map(|record| record.reason_codes.iter().cloned()),
+    )
+}
+
+/// Bundled inputs for one worktree category summary.
+struct CategorySummaryInput {
+    category: &'static str,
+    label: &'static str,
+    risk: Risk,
     total_bytes: u64,
     item_count: usize,
     skipped: usize,
-    warnings: &[String],
-) -> crate::jobs::CategorySummary {
-    // Discovery warnings (already path-free codes such as
-    // `discovery_incomplete`) ride in the category reason codes so an
-    // incomplete scan never looks like a successful empty one; valid
-    // items found during the incomplete pass are preserved above.
-    let mut skip_reason_codes: Vec<String> = warnings.to_vec();
-    if skipped > 0 {
-        skip_reason_codes.push("worktree_not_safe_merged".to_string());
-    }
-    skip_reason_codes.sort();
-    skip_reason_codes.dedup();
+    skip_reason_codes: Vec<String>,
+}
+
+/// One worktree category summary for a completed report.
+fn category_summary(input: CategorySummaryInput) -> crate::jobs::CategorySummary {
     crate::jobs::CategorySummary {
-        category: GIT_WORKTREE_CATEGORY.to_string(),
-        label: "Git worktree".to_string(),
-        risk: Risk::Safe,
-        size_bytes: total_bytes,
-        item_count: item_count as u64,
-        skipped_count: skipped as u64,
-        skip_reason_codes,
+        category: input.category.to_string(),
+        label: input.label.to_string(),
+        risk: input.risk,
+        size_bytes: input.total_bytes,
+        item_count: input.item_count as u64,
+        skipped_count: input.skipped as u64,
+        skip_reason_codes: input.skip_reason_codes,
     }
 }
 
-/// Project one Safe Merged record into a stored report item. The
-/// worktree root is its own target root (root-style item), the scan
-/// filesystem identity is captured for execution revalidation, and
-/// the repository path + branch ride along for the fresh Git
-/// revalidation at execution time.
-fn worktree_item(record: &WorktreeRecord) -> StoredReportItem {
+/// Category of one projected record: automatic records keep the
+/// #197 category; sensitive records get their own trust category.
+fn disposition_category(disposition: WorktreeDisposition) -> &'static str {
+    match disposition {
+        WorktreeDisposition::Automatic => GIT_WORKTREE_CATEGORY,
+        WorktreeDisposition::SensitiveConfirmation => GIT_WORKTREE_SENSITIVE_CATEGORY,
+        WorktreeDisposition::Blocked => GIT_WORKTREE_SENSITIVE_CATEGORY,
+    }
+}
+
+/// Risk of one projected record: automatic worktrees are `Safe`;
+/// sensitive worktrees are `Caution` so trust rules must name the
+/// sensitive class explicitly (category + risk), never inherit the
+/// automatic allowance.
+fn disposition_risk(disposition: WorktreeDisposition) -> Risk {
+    match disposition {
+        WorktreeDisposition::Automatic => Risk::Safe,
+        WorktreeDisposition::SensitiveConfirmation | WorktreeDisposition::Blocked => Risk::Caution,
+    }
+}
+
+/// Project one automatic or sensitive record into a stored report
+/// item. The worktree root is its own target root (root-style item),
+/// the scan filesystem identity is captured for execution
+/// revalidation, and the repository path + branch ride along for the
+/// fresh Git revalidation at execution time.
+fn worktree_item(record: &WorktreeRecord, disposition: WorktreeDisposition) -> StoredReportItem {
+    let category = disposition_category(disposition);
     StoredReportItem {
-        item_id: worktree_item_id(record),
-        category: GIT_WORKTREE_CATEGORY.to_string(),
+        item_id: worktree_item_id(record, category),
+        category: category.to_string(),
         label: worktree_label(record),
-        risk: Risk::Safe,
+        risk: disposition_risk(disposition),
         // The remover's 120% circuit-breaker estimate must cover
         // every byte deletion will account, including the `.git`
         // pointer file (discovery sizes exclude `.git` entries).
         size_bytes: record
             .size_bytes
             .saturating_add(dotgit_pointer_len(&record.worktree_path)),
-        reason_codes: worktree_reason_codes(record),
+        reason_codes: worktree_reason_codes(record, disposition),
         eligible: true,
         local_path: record.worktree_path.clone(),
         target_root: record.worktree_path.clone(),
@@ -97,12 +188,12 @@ fn worktree_item(record: &WorktreeRecord) -> StoredReportItem {
 
 /// Stable opaque item id for one worktree record (same shape as the
 /// scanner projection: `item-<32 hex>` over a category-bound digest).
-fn worktree_item_id(record: &WorktreeRecord) -> String {
+fn worktree_item_id(record: &WorktreeRecord, category: &str) -> String {
     let branch = record.branch.as_deref().unwrap_or("");
     let digest = Sha256::digest(
         format!(
             "{}|{}|{}|{}",
-            GIT_WORKTREE_CATEGORY, record.repository_path, record.worktree_path, branch
+            category, record.repository_path, record.worktree_path, branch
         )
         .as_bytes(),
     );
@@ -123,11 +214,17 @@ fn worktree_label(record: &WorktreeRecord) -> String {
         .to_string()
 }
 
-/// Reason codes for a Safe Merged item: classifier evidence plus the
-/// stable `safe_merged` classification code.
-fn worktree_reason_codes(record: &WorktreeRecord) -> Vec<String> {
+/// Reason codes for a projected item: classifier evidence plus the
+/// stable classification code (`safe_merged` / `likely_merged` /
+/// `uncertain`), plus the `sensitive_confirmation` marker for
+/// sensitive items so execution revalidation can derive the exact
+/// expected classification key from stored evidence alone.
+fn worktree_reason_codes(record: &WorktreeRecord, disposition: WorktreeDisposition) -> Vec<String> {
     let mut codes = record.reason_codes.clone();
-    codes.push("safe_merged".to_string());
+    codes.push(record.classification.as_str().to_string());
+    if disposition == WorktreeDisposition::SensitiveConfirmation {
+        codes.push(SENSITIVE_CONFIRMATION_CODE.to_string());
+    }
     // A capped measurement stays explicitly partial in the report:
     // `size_bytes` is then a lower bound, and the GUI marker keys
     // off this fixed code (complete measurements are unchanged).
@@ -171,15 +268,23 @@ fn capture_identity(path: &str) -> Option<StoredFileIdentity> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sweeper_core::git_worktrees::WorktreeDiscovery;
+    use sweeper_core::git_worktrees::{WorktreeClassification, WorktreeDiscovery};
 
     fn record(classification: WorktreeClassification, branch: Option<&str>) -> WorktreeRecord {
+        record_with_codes(classification, branch, &["evidence"])
+    }
+
+    fn record_with_codes(
+        classification: WorktreeClassification,
+        branch: Option<&str>,
+        codes: &[&str],
+    ) -> WorktreeRecord {
         WorktreeRecord {
             repository_path: "repo-path".to_string(),
             worktree_path: "wt-path".to_string(),
             branch: branch.map(str::to_string),
             classification,
-            reason_codes: vec!["evidence".to_string()],
+            reason_codes: codes.iter().map(|code| code.to_string()).collect(),
             size_bytes: 42,
             prunable_residue_bytes: 0,
             size_complete: true,
@@ -188,21 +293,105 @@ mod tests {
     }
 
     #[test]
-    fn only_safe_merged_records_become_items() {
+    fn attached_safe_merged_records_become_sensitive_items() {
+        // #214 interim posture: attached Safe Merged is a sensitive
+        // item (never automatic) until inactivity can be proven.
         let discovery = WorktreeDiscovery {
             worktrees: vec![
                 record(WorktreeClassification::SafeMerged, Some("feat")),
-                record(WorktreeClassification::Dirty, Some("feat")),
+                record_with_codes(
+                    WorktreeClassification::Dirty,
+                    Some("feat"),
+                    &["dirty_worktree"],
+                ),
             ],
             warnings: Vec::new(),
         };
         let report = completed_worktree_report(&discovery);
         assert_eq!(report.items.len(), 1);
-        let item = &report.items[0];
-        assert_eq!(item.category, GIT_WORKTREE_CATEGORY);
-        assert_eq!(item.label, "feat");
-        assert_eq!(item.worktree_repository_path.as_deref(), Some("repo-path"));
-        assert_eq!(report.categories[0].skipped_count, 1);
+        assert_sensitive_item(&report.items[0]);
+        assert_eq!(report.items[0].label, "feat");
+        assert_eq!(
+            report.items[0].worktree_repository_path.as_deref(),
+            Some("repo-path")
+        );
+        assert_eq!(report.categories[0].item_count, 0);
+        let sensitive = &report.categories[1];
+        assert_eq!(sensitive.category, GIT_WORKTREE_SENSITIVE_CATEGORY);
+        assert_eq!(sensitive.skipped_count, 1);
+        assert_eq!(sensitive.skip_reason_codes, vec!["dirty_worktree"]);
+    }
+
+    /// Bounded sensitive-item assertions shared by projection tests.
+    fn assert_sensitive_item(item: &StoredReportItem) {
+        assert_eq!(item.category, GIT_WORKTREE_SENSITIVE_CATEGORY);
+        assert_eq!(item.risk, Risk::Caution);
+        assert!(item
+            .reason_codes
+            .iter()
+            .any(|c| c == SENSITIVE_CONFIRMATION_CODE));
+    }
+
+    #[test]
+    fn likely_merged_unmerged_and_detached_records_become_sensitive_items() {
+        let discovery = WorktreeDiscovery {
+            worktrees: vec![
+                record_with_codes(
+                    WorktreeClassification::LikelyMerged,
+                    Some("squashed"),
+                    &["patch_equivalent_commits"],
+                ),
+                record_with_codes(
+                    WorktreeClassification::Uncertain,
+                    Some("unmerged"),
+                    &["unmerged_commits"],
+                ),
+                record_with_codes(
+                    WorktreeClassification::SafeMerged,
+                    None,
+                    &["branch_merged_into_default", "detached_head"],
+                ),
+            ],
+            warnings: Vec::new(),
+        };
+        let report = completed_worktree_report(&discovery);
+        assert_eq!(report.items.len(), 3);
+        for item in &report.items {
+            assert_eq!(item.category, GIT_WORKTREE_SENSITIVE_CATEGORY);
+            assert_eq!(item.risk, Risk::Caution);
+            assert!(
+                item.reason_codes
+                    .iter()
+                    .any(|c| c == SENSITIVE_CONFIRMATION_CODE),
+                "sensitive marker required: {:?}",
+                item.reason_codes
+            );
+        }
+        assert_eq!(report.categories[0].item_count, 0);
+        assert_eq!(report.categories[1].item_count, 3);
+    }
+
+    #[test]
+    fn blocked_classifications_never_become_items() {
+        let blocked: Vec<WorktreeClassification> = vec![
+            WorktreeClassification::Locked,
+            WorktreeClassification::Broken,
+            WorktreeClassification::Prunable,
+            WorktreeClassification::Main,
+            WorktreeClassification::Bare,
+            WorktreeClassification::SubmoduleNested,
+        ];
+        let worktrees: Vec<WorktreeRecord> = blocked
+            .iter()
+            .map(|classification| record(*classification, Some("feat")))
+            .collect();
+        let discovery = WorktreeDiscovery {
+            worktrees,
+            warnings: Vec::new(),
+        };
+        let report = completed_worktree_report(&discovery);
+        assert!(report.items.is_empty(), "blocked records project nothing");
+        assert_eq!(report.categories[1].skipped_count, 6);
     }
 
     #[test]

@@ -130,6 +130,10 @@ fn pending_dto(pending: &crate::jobs::StoredPendingNotification) -> PendingNotif
         reason: pending.reason.clone(),
         status: pending.status.label().to_string(),
         created_at_unix_secs: U64String(pending.created_at_unix_secs),
+        repository_path: pending.worktree_repository_path.clone(),
+        worktree_path: pending.worktree_path.clone(),
+        branch: pending.worktree_branch.clone(),
+        reason_codes: pending.reason_codes.clone(),
     }
 }
 

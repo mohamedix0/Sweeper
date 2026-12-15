@@ -115,3 +115,11 @@ _Avoid_: Agent settings, permissions file
 **Plan**:
 The versioned, decided-upon report of a completed scan job (ADR 0007). Decision submission and execution require the current plan version plus an idempotency key; a stale plan deletes nothing.
 _Avoid_: Report (the read-only minimized view of a plan)
+
+**Worktree Classification**:
+The evidence-based label discovery assigns each Git worktree (ADR 0006, ADR 0010): Safe Merged, Likely Merged, or Uncertain, versus blocked states such as Dirty, Locked, Broken, Prunable, Main, Bare, or Submodule Nested. Every classification carries machine-readable reason codes. See also **Sensitive Worktree**.
+_Avoid_: Worktree status, branch state
+
+**Sensitive Worktree**:
+A clean, unlocked linked worktree whose merge evidence is heuristic, absent, detached, or not yet fully proven — Likely Merged (patch-equivalent, e.g. squash/rebase), detached, unmerged/unpushed (ahead of its upstream, or upstream state unverifiable), Safe Merged with inactivity unproven (interim posture, ADR 0011), or merge-uncertain. It enters plans under the `git-worktree-sensitive` trust category and requires local confirmation unless the Trust Policy explicitly allows that category for the principal; it is never deleted by timeout and is reclassified immediately before any execution.
+_Avoid_: Risky worktree, uncertain cleanup

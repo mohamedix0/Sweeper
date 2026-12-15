@@ -82,6 +82,10 @@ describe('mock decisionOps plan versions', () => {
       reason: 'agent_approval_insufficient',
       status: 'pending',
       createdAtUnixSecs: '1800000000',
+      repositoryPath: null,
+      worktreePath: null,
+      branch: null,
+      reasonCodes: [],
     });
     const resolved = await api.resolvePendingNotification('notif-1', true);
     expect(resolved.status).toBe('approved_locally');

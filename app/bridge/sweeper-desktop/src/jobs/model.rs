@@ -135,6 +135,27 @@ pub struct StoredReportItem {
 /// scan-target id so a worktree grant can never bind to a cache root.
 pub const GIT_WORKTREE_CATEGORY: &str = "git-worktree";
 
+/// Report category of sensitive linked-worktree items (#198, ADR
+/// 0011): likely merged, detached, unmerged/unpushed, attached Safe
+/// Merged in any pushed-evidence state (#214 interim posture), and
+/// otherwise merge-uncertain clean worktrees. Trust rules key on
+/// this category separately, so an allowance for the automatic
+/// `git-worktree` category (or for any other category/principal)
+/// never generalizes to sensitive confirmation items.
+pub const GIT_WORKTREE_SENSITIVE_CATEGORY: &str = "git-worktree-sensitive";
+
+/// Reason code marking sensitive-confirmation worktree items in
+/// stored reports (#198): execution revalidation derives the exact
+/// expected classification key from it plus the determining
+/// classifier codes recorded at scan time.
+pub const SENSITIVE_CONFIRMATION_CODE: &str = "sensitive_confirmation";
+
+/// Whether a stored category names a worktree cleanup item (either
+/// the automatic or the sensitive category).
+pub fn is_worktree_category(category: &str) -> bool {
+    category == GIT_WORKTREE_CATEGORY || category == GIT_WORKTREE_SENSITIVE_CATEGORY
+}
+
 /// Serializable scan-time filesystem identity stored beside a report item.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredFileIdentity {

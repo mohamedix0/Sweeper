@@ -30,7 +30,9 @@ use super::decisions::{
     EnsurePendingParams, ExecutionClaim, ItemExecutionResult, ItemOutcomeStatus,
     MarkRemovalStartedParams, RecordExecutionOutcomesParams, TrustApprovalQuery,
 };
-use super::model::{ClaimOwnerKind, JobError, StoredReportItem, GIT_WORKTREE_CATEGORY};
+use super::model::{
+    is_worktree_category, ClaimOwnerKind, JobError, StoredReportItem, GIT_WORKTREE_CATEGORY,
+};
 use super::store::JobStore;
 use super::worktree_run::{check_worktree_classification, WorktreeAdminCleanup};
 
@@ -992,7 +994,7 @@ fn check_classification(
     if let Some(definition) = targets.get(&item.category) {
         return check_embedded_classification(definition, item, settings);
     }
-    if item.category == GIT_WORKTREE_CATEGORY {
+    if is_worktree_category(&item.category) {
         return check_worktree_classification(item);
     }
     if item.category.starts_with("custom-path-") {
@@ -1110,10 +1112,12 @@ fn build_validated_item(
     let Some(identity) = item.file_identity else {
         return Err("identity_unavailable");
     };
-    // #197: worktree items revalidate fresh Git state and capture
-    // their scoped admin registration BEFORE any removal runs; the
-    // identity binding below stays identical to every other item.
-    if item.category == GIT_WORKTREE_CATEGORY {
+    // #197/#198: worktree items (automatic and sensitive) revalidate
+    // fresh Git state against their scan-time classification key and
+    // capture their scoped admin registration BEFORE any removal
+    // runs; the identity binding below stays identical to every
+    // other item.
+    if is_worktree_category(&item.category) {
         let (validated, admin) = super::worktree_run::build_worktree_candidate(item)?;
         worktree_admins.insert(item.item_id.clone(), admin);
         return Ok(validated.with_identity_binding(Some(identity.into())));

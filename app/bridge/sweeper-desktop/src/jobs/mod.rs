@@ -74,9 +74,10 @@ pub use execution::{
 };
 pub(crate) use model::next_report_cursor;
 pub use model::{
-    CancelJobRequest, CategorySummary, ClaimOwnerKind, CreateJobParams, FinishJobParams, JobError,
-    JobOutcome, JobProgress, JobStatus, ReportPage, ReportPageQuery, StoredFileIdentity, StoredJob,
-    StoredReportItem, DEFAULT_REPORT_LIMIT, GIT_WORKTREE_CATEGORY, MAX_REPORT_LIMIT,
+    is_worktree_category, CancelJobRequest, CategorySummary, ClaimOwnerKind, CreateJobParams,
+    FinishJobParams, JobError, JobOutcome, JobProgress, JobStatus, ReportPage, ReportPageQuery,
+    StoredFileIdentity, StoredJob, StoredReportItem, DEFAULT_REPORT_LIMIT, GIT_WORKTREE_CATEGORY,
+    GIT_WORKTREE_SENSITIVE_CATEGORY, MAX_REPORT_LIMIT, SENSITIVE_CONFIRMATION_CODE,
 };
 pub use profile::{
     config_fingerprint, configured_system_drive_anchor_path, effective_settings,

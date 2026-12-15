@@ -255,7 +255,7 @@ const FORBIDDEN_REF_BYTES: &[u8] = b"~^:?*[\\";
 /// `~ ^ : ? * [ \`, not the single character `@`, bounded length.
 /// Everything else Git permits (including `+`) is accepted; anything
 /// failing a rule is indeterminate, never resolved by guessing.
-fn valid_default_branch_name(name: &str) -> bool {
+pub(super) fn valid_default_branch_name(name: &str) -> bool {
     let nonempty = !name.is_empty();
     let bounded = name.len() <= 256;
     let not_single_at = name != "@";

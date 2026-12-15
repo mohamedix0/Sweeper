@@ -91,7 +91,12 @@
 //!    evidence exists at all, never as a substitute name.
 //!    HEAD is re-resolved before and after `status`, and all three
 //!    observations (porcelain, pre-status, post-status) must agree
-//!    before status is combined with merge evidence.
+//!    before status is combined with merge evidence. Attached
+//!    records additionally carry fail-closed pushed evidence (#214):
+//!    `unpushed_commits` (HEAD ahead of its resolved upstream),
+//!    `upstream_unverified` (no/gone upstream or any query
+//!    incompleteness), or `inactivity_unproven` (pushed-proven);
+//!    detached records carry `detached_head` only, unchanged.
 //! 9. `LikelyMerged` — clean and unlocked, not an ancestor, but `git cherry`
 //!    shows every unique commit is patch-equivalent (`-` lines) to a commit
 //!    already on the default branch (e.g. squash/rebase merge). Patch
@@ -100,6 +105,18 @@
 //!     detached HEADs with unique commits, git timeouts, spawn failures,
 //!     dubious ownership, and any incomplete evidence. Fail-closed:
 //!     uncertainty is never rounded up to a safe classification.
+//!
+//! Cleanup disposition (#198, ADR 0011; #214 interim posture) maps
+//! each record to `SensitiveConfirmation` (clean, unlocked linked
+//! `LikelyMerged`, detached `SafeMerged`, attached `SafeMerged` —
+//! by pushed-evidence state: `unpushed_commits`,
+//! `upstream_unverified`, or pushed-proven `inactivity_unproven` —
+//! and `Uncertain` with `unmerged_commits` or
+//! `merge_evidence_incomplete`, whose cleanliness was proven by the
+//! status pass) or `Blocked` (everything else, including `Uncertain`
+//! records whose cleanliness was never proven). `Automatic` is
+//! suspended for attached `SafeMerged` until inactivity can be
+//! proven; see [`worktree_disposition`].
 //!
 //! Reported `size_bytes` is the checked-out working-tree content only:
 //! every `.git` entry (the shared object store for linked worktrees, the
@@ -135,7 +152,13 @@
 pub mod cleanup;
 pub mod runner;
 
-pub use cleanup::{revalidate_safe_merged_worktree, RevalidatedWorktree, WorktreeCleanupTarget};
+pub use cleanup::{
+    revalidate_safe_merged_worktree, revalidate_worktree_cleanup, sensitive_key_from_codes,
+    worktree_classification_key, worktree_disposition, RevalidatedWorktree, WorktreeCleanupTarget,
+    WorktreeDisposition, LIKELY_MERGED_KEY, SAFE_MERGED_DETACHED_KEY,
+    SAFE_MERGED_INACTIVITY_UNPROVEN_KEY, SAFE_MERGED_KEY, SAFE_MERGED_UNPUSHED_KEY,
+    SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY, UNCERTAIN_MERGE_INCOMPLETE_KEY, UNCERTAIN_UNMERGED_KEY,
+};
 
 use std::path::PathBuf;
 use std::time::Duration;

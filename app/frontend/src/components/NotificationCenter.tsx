@@ -1,6 +1,26 @@
 import { useCallback, useEffect, useState } from 'react';
 import { formatContractError, type PendingNotification, type SweeperClient } from '../api/client';
 
+// Worktree evidence for a pending decision (#198): repository,
+// worktree, branch, and the determining reason codes snapshotted at
+// creation. Ordinary items carry none of this and render nothing.
+function WorktreeDetail(props: { pending: PendingNotification }) {
+  const { pending } = props;
+  const hasWorktree =
+    pending.repositoryPath !== null || pending.worktreePath !== null || pending.branch !== null;
+  if (!hasWorktree && pending.reasonCodes.length === 0) return null;
+  return (
+    <>
+      {pending.repositoryPath ? <span>Repository: {pending.repositoryPath}</span> : null}{' '}
+      {pending.worktreePath ? <span>Worktree: {pending.worktreePath}</span> : null}{' '}
+      {pending.branch ? <span>Branch: {pending.branch}</span> : null}{' '}
+      {pending.reasonCodes.length > 0 ? (
+        <span>Reasons: {pending.reasonCodes.join(', ')}</span>
+      ) : null}{' '}
+    </>
+  );
+}
+
 function PendingRow(props: {
   pending: PendingNotification;
   busy: boolean;
@@ -11,7 +31,7 @@ function PendingRow(props: {
     <li>
       <span>{pending.principalName}</span> <span>{pending.label || pending.category}</span>{' '}
       <span>{pending.category}</span> <span>{pending.risk}</span> <span>{pending.itemId}</span>{' '}
-      <span data-status={pending.status}>{pending.status}</span>{' '}
+      <span data-status={pending.status}>{pending.status}</span> <WorktreeDetail pending={pending} />{' '}
       {pending.status === 'pending' ? (
         <>
           <button
@@ -81,10 +101,12 @@ export function NotificationCenter(props: { client: SweeperClient }) {
       <h3>Notification center</h3>
       <p>
         Sensitive items an agent approved wait here for your decision. Pending items are never
-        deleted by timeout: if you do nothing, nothing is removed. Approving here makes the item
-        eligible for execution, which still revalidates scope, classification, filesystem
-        identity, protected paths, link points, cloud placeholders, and minimum age before any
-        removal.
+        deleted by timeout: if you do nothing, nothing is removed. Sensitive worktrees show
+        their repository, worktree, branch, and reason codes so you can see why confirmation is
+        needed. Approving here makes the item eligible for execution, which still revalidates
+        scope, classification, filesystem identity, protected paths, link points, cloud
+        placeholders, and minimum age before any removal (worktree items are exempt from
+        minimum-age checks: their just-in-time Git revalidation is the eligibility evidence).
       </p>
       {error ? (
         <div role="alert" className="notice error">

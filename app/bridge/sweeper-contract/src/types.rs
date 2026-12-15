@@ -865,6 +865,21 @@ pub struct PendingNotificationDto {
     pub status: String,
     /// Creation time as unix seconds (decimal string).
     pub created_at_unix_secs: U64String,
+    /// Linked-worktree items (#198): repository (main worktree)
+    /// path, presented in the GUI notification center. `None` for
+    /// ordinary items. Local GUI surface only.
+    pub repository_path: Option<String>,
+    /// Linked-worktree items (#198): checked-out worktree path,
+    /// presented in the GUI notification center. `None` for
+    /// ordinary items. Local GUI surface only.
+    pub worktree_path: Option<String>,
+    /// Linked-worktree items (#198): branch observed at scan time
+    /// (`None` for a detached HEAD or an ordinary item).
+    pub branch: Option<String>,
+    /// Determining scan-time reason codes snapshotted when the
+    /// notification was created (#198): for sensitive worktrees,
+    /// the classifier evidence the local user is confirming.
+    pub reason_codes: Vec<String>,
 }
 
 /// Per-item outcome of a plan execution (#194).
