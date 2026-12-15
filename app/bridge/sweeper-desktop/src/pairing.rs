@@ -387,6 +387,26 @@ struct RetainedDenialState {
     completed: VecDeque<u64>,
 }
 
+impl RetainedDenialState {
+    /// Whether `attempt_id` is already tracked in any of the three
+    /// retention stages: queued for retry, owned by a flush in
+    /// progress, or persisted by a completed flush (tombstone).
+    /// Identity is the attempt id only — never pairing/event/
+    /// timestamp fields — so a distinct attempt with identical audit
+    /// fields is never reported as tracked.
+    fn denial_already_tracked(&self, attempt_id: u64) -> bool {
+        if self.in_flight.contains(&attempt_id) {
+            return true;
+        }
+        if self.completed.contains(&attempt_id) {
+            return true;
+        }
+        self.queued
+            .iter()
+            .any(|queued| queued.attempt_id == attempt_id)
+    }
+}
+
 /// Path-backed (production), in-memory (tests), or unconfigured pairing store.
 #[derive(Debug)]
 pub struct PairingStore {
@@ -546,7 +566,7 @@ impl PairingStore {
     /// queued event is dropped (a persistently failing store must not
     /// grow memory without bound under repeated denials). Caller holds
     /// the `retained_denials` lock and has already decided this attempt
-    /// is neither queued nor in flight.
+    /// is not already tracked (see `RetainedDenialState::denial_already_tracked`).
     fn push_queued(retained: &mut RetainedDenialState, denial: RetainedDenial) {
         if retained.queued.len() >= MAX_RETAINED_DENIALS {
             retained.queued.remove(0);
@@ -598,13 +618,7 @@ impl PairingStore {
             .retained_denials
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if retained.in_flight.contains(&denial.attempt_id)
-            || retained.completed.contains(&denial.attempt_id)
-            || retained
-                .queued
-                .iter()
-                .any(|queued| queued.attempt_id == denial.attempt_id)
-        {
+        if retained.denial_already_tracked(denial.attempt_id) {
             return;
         }
         Self::push_queued(&mut retained, denial.clone());
@@ -2993,6 +3007,56 @@ mod tests {
             scope_denial_count(&fixture),
             1,
             "exactly one persisted audit event survives"
+        );
+    }
+
+    /// Truth table for `denial_already_tracked`: an attempt is tracked
+    /// when it is queued, in-flight, or completed, and untracked when
+    /// absent from all three — a different attempt id is never tracked
+    /// even when the queued entry's audit fields are identical.
+    #[test]
+    fn denial_already_tracked_covers_each_retention_stage() {
+        let denial = RetainedDenial {
+            attempt_id: 7,
+            pairing_id: "pairing-1".to_string(),
+            event: "agent_roots_denied_scope".to_string(),
+            now: 1_200,
+        };
+        let empty = RetainedDenialState::default();
+        assert!(
+            !empty.denial_already_tracked(7),
+            "absent attempt is untracked"
+        );
+
+        let queued = RetainedDenialState {
+            queued: vec![denial.clone()],
+            ..RetainedDenialState::default()
+        };
+        assert!(
+            queued.denial_already_tracked(7),
+            "queued attempt is tracked"
+        );
+        assert!(
+            !queued.denial_already_tracked(8),
+            "identical fields under a different id are untracked"
+        );
+
+        let in_flight = RetainedDenialState {
+            in_flight: HashSet::from([7]),
+            ..RetainedDenialState::default()
+        };
+        assert!(
+            in_flight.denial_already_tracked(7),
+            "in-flight attempt is tracked"
+        );
+
+        let completed = RetainedDenialState {
+            completed: VecDeque::from([7]),
+            ..RetainedDenialState::default()
+        };
+        assert!(
+            completed.denial_already_tracked(7),
+            "completed attempt is tracked"
         );
     }
 
