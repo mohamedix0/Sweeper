@@ -170,13 +170,16 @@ function Invoke-SignExe {
 # Absolute, dot-segment-free form of a path. Relative paths anchor
 # on the PowerShell location (where the caller invoked the script),
 # not the process current directory, which PowerShell does not keep
-# in sync under Set-Location.
+# in sync under Set-Location. Rooted drive-less paths ('\artifacts')
+# and drive-relative paths ('C:artifacts') anchor on PowerShell's
+# current drive/location for the same reason: .NET GetFullPath would
+# pick the process drive, which can differ from PowerShell's drive.
+# Resolve through PowerShell's path handling first, then let .NET
+# collapse any remaining dot segments.
 function ConvertTo-FullPath {
     param([string]$PathValue)
-    if ([System.IO.Path]::IsPathRooted($PathValue)) {
-        return [System.IO.Path]::GetFullPath($PathValue)
-    }
-    return [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $PathValue))
+    $resolved = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($PathValue)
+    return [System.IO.Path]::GetFullPath($resolved)
 }
 
 # Path of an artifact relative to the output directory, with forward
