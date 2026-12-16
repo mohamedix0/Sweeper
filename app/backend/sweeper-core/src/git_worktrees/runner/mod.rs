@@ -5,7 +5,8 @@
 //! environment (inherited `GIT_*` overrides, pagers, editors, and
 //! credential helpers cannot leak in), disables repository-controlled
 //! configuration influence (`core.fsmonitor`, `core.pager`, hooks,
-//! credential helpers, attributes files), neutralizes repository-defined
+//! credential helpers, attributes files, `log.showSignature`),
+//! neutralizes repository-defined
 //! `filter.<name>.clean`/`smudge`/`process` drivers before any `status`
 //! run (a tracked `.gitattributes` can otherwise select a program from
 //! local config that status would execute while hashing; enumeration
@@ -480,6 +481,8 @@ fn add_neutralized_config(cmd: &mut Command) {
         "core.attributesFile=NUL",
         "-c",
         "credential.helper=",
+        "-c",
+        "log.showSignature=false",
     ] {
         cmd.arg(cfg);
     }

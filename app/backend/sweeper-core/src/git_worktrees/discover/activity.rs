@@ -49,8 +49,12 @@ fn last_activity_secs(
 
 /// HEAD committer timestamp (`log -1 --format=%ct`) on the
 /// validated HEAD object id through the hardened runner: argv
-/// array, hex-validated id, never a fetch, bounded output. Any
-/// runner failure or unparsable/negative timestamp is incomplete
+/// array, hex-validated id, never a fetch, bounded output.
+/// `--no-show-signature` overrides any repository-local
+/// `log.showSignature=true`, so a rigged `gpg.program` can never
+/// execute on a signed HEAD (the runner's neutralized
+/// `log.showSignature=false` is the second layer). Any runner
+/// failure or unparsable/negative timestamp is incomplete
 /// evidence (`None`).
 fn head_committer_secs(
     runner: &GitRunner,
@@ -62,7 +66,13 @@ fn head_committer_secs(
     let out = runner.run(
         Path::new(&entry.path),
         ctx.safe,
-        &["log", "-1", "--format=%ct", &validated],
+        &[
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--format=%ct",
+            &validated,
+        ],
     );
     if output_failure(&out).is_some() {
         return None;
@@ -189,6 +199,256 @@ mod tests {
         assert_eq!(
             head_committer_secs(&runner, &ctx, &entry_at(&wt), "../evil"),
             None
+        );
+    }
+
+    /// Isolated fixture git command (host system/global config and
+    /// inherited `GIT_*` location/config injection excluded), for
+    /// the signature-rig arrangement below.
+    fn fixture_git_command(
+        dir: &Path,
+        empty_global: &Path,
+        args: &[&str],
+    ) -> std::process::Command {
+        let mut cmd = std::process::Command::new("git");
+        for var in [
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_INDEX_FILE",
+            "GIT_OBJECT_DIRECTORY",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+            "GIT_COMMON_DIR",
+            "GIT_NAMESPACE",
+            "GIT_PREFIX",
+            "GIT_CEILING_DIRECTORIES",
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_CONFIG_SYSTEM",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+        cmd.env("GIT_CONFIG_GLOBAL", empty_global);
+        cmd.current_dir(dir).args(args);
+        cmd
+    }
+
+    fn fixture_git(dir: &Path, empty_global: &Path, args: &[&str]) -> String {
+        let out = fixture_git_command(dir, empty_global, args)
+            .output()
+            .expect("spawn fixture git");
+        assert!(
+            out.status.success(),
+            "fixture git {args:?} failed in {dir:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Marker program rigged as `gpg.program`: leaves the marker
+    /// file whenever Git executes it for signature verification.
+    fn marker_program(tmp: &Path, marker: &Path) -> PathBuf {
+        #[cfg(windows)]
+        let (script, content) = (
+            tmp.join("evil-gpg.cmd"),
+            format!("@echo ran > \"{}\"\r\nexit /b 0\r\n", marker.display()),
+        );
+        #[cfg(not(windows))]
+        let (script, content) = (
+            tmp.join("evil-gpg.sh"),
+            format!(
+                "#!/bin/sh\necho ran > '{}'\n",
+                marker
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .replace('\'', "'\\''")
+            ),
+        );
+        std::fs::write(&script, content).expect("marker program");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&script, PermissionsExt::from_mode(0o755))
+                .expect("make marker program executable");
+        }
+        script
+    }
+
+    /// Sandbox repo whose HEAD commit carries a synthetic `gpgsig`
+    /// header (same tree/author/committer/message as the base
+    /// commit, committer time exactly 1_600_000_000) and whose
+    /// local config rigs `log.showSignature=true` with
+    /// `gpg.program` pointing at a marker script. Returns (repo,
+    /// HEAD oid, marker path, empty global config path).
+    fn rigged_signed_repo(tmp: &Path) -> (PathBuf, String, PathBuf, PathBuf) {
+        let empty_global = tmp.join("empty-gitconfig");
+        std::fs::write(&empty_global, b"").expect("empty global config");
+        let repo = tmp.join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        fixture_git(&repo, &empty_global, &["init", "-q", "-b", "main", "."]);
+        std::fs::write(repo.join("tracked.txt"), "base\n").expect("tracked file");
+        fixture_git(&repo, &empty_global, &["add", "."]);
+        let mut commit = fixture_git_command(
+            &repo,
+            &empty_global,
+            &[
+                "-c",
+                "user.email=tests@example.invalid",
+                "-c",
+                "user.name=Sweeper Tests",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-q",
+                "-m",
+                "base",
+            ],
+        );
+        commit.env("GIT_AUTHOR_DATE", "@1600000000 +0000");
+        commit.env("GIT_COMMITTER_DATE", "@1600000000 +0000");
+        let out = commit.output().expect("spawn dated commit");
+        assert!(
+            out.status.success(),
+            "dated commit failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let base = fixture_git(&repo, &empty_global, &["rev-parse", "HEAD"]);
+        let raw = fixture_git(&repo, &empty_global, &["cat-file", "commit", "HEAD"]);
+        let pos = raw.find("\n\n").expect("commit header/body separator");
+        let signed = format!(
+            "{}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n dummy-signature\n -----END PGP SIGNATURE-----\n\n{}",
+            &raw[..pos],
+            &raw[pos + 2..]
+        );
+        let mut hash = fixture_git_command(
+            &repo,
+            &empty_global,
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+        );
+        hash.stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = hash.spawn().expect("spawn hash-object");
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .expect("hash-object stdin")
+            .write_all(format!("{signed}\n").as_bytes())
+            .expect("write signed commit object");
+        let hashed = child.wait_with_output().expect("wait hash-object");
+        assert!(
+            hashed.status.success(),
+            "hash-object failed: {}",
+            String::from_utf8_lossy(&hashed.stderr)
+        );
+        let head = String::from_utf8_lossy(&hashed.stdout).trim().to_string();
+        assert_ne!(head, base, "signed object must be a new commit id");
+        fixture_git(&repo, &empty_global, &["update-ref", "HEAD", &head]);
+        let marker_dir = tmp.join("space dir");
+        std::fs::create_dir_all(&marker_dir).expect("marker dir");
+        let marker = marker_dir.join("gpg-marker.txt");
+        let program = marker_program(tmp, &marker);
+        fixture_git(
+            &repo,
+            &empty_global,
+            &["config", "log.showSignature", "true"],
+        );
+        fixture_git(
+            &repo,
+            &empty_global,
+            &[
+                "config",
+                "gpg.program",
+                program.to_str().expect("utf8 program path"),
+            ],
+        );
+        (repo, head, marker, empty_global)
+    }
+
+    /// Positive control: an unhardened `git log` in the rigged repo
+    /// executes the marker program (proving the rig can detect the
+    /// vulnerability), then the marker is cleared for the real
+    /// assertion.
+    fn assert_unhardened_log_runs_marker(
+        repo: &Path,
+        empty_global: &Path,
+        head: &str,
+        marker: &Path,
+    ) {
+        assert!(
+            !marker.exists(),
+            "rig must start without a marker (prior execution unproven)"
+        );
+        let out = fixture_git_command(repo, empty_global, &["log", "-1", "--format=%ct", head])
+            .output()
+            .expect("spawn unhardened git log");
+        assert!(
+            marker.exists(),
+            "positive control: unhardened git log must execute rigged gpg.program (status {})",
+            out.status
+        );
+        // Rename aside (never remove): clearing the positive-control
+        // marker without `remove_*` keeps this `src/` test module
+        // inside the handle-based-removal discipline.
+        let consumed = marker.with_extension("control-consumed");
+        std::fs::rename(marker, &consumed).expect("clear control marker aside");
+    }
+
+    #[test]
+    fn runner_log_query_neutralizes_repository_signature_config() {
+        // Defence-in-depth layer: the runner's neutralized
+        // `log.showSignature=false` alone (no `--no-show-signature`
+        // in this argv) must keep a rigged `gpg.program` inert
+        // while `%ct` still parses exactly.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (repo, head, marker, empty_global) = rigged_signed_repo(dir.path());
+        assert_unhardened_log_runs_marker(&repo, &empty_global, &head, &marker);
+        let runner = GitRunner::new(&super::super::super::GitInspectionConfig::default());
+        let out = runner.run(&repo, &[&repo], &["log", "-1", "--format=%ct", &head]);
+        assert_eq!(
+            out.status,
+            Some(0),
+            "runner log must succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "1600000000",
+            "committer timestamp must parse unchanged"
+        );
+        assert!(
+            !marker.exists(),
+            "neutralized log.showSignature must keep rigged gpg.program inert"
+        );
+    }
+
+    #[test]
+    fn head_committer_secs_ignores_repository_signature_config() {
+        // Primary layer: the activity query's `--no-show-signature`
+        // (with the runner neutralization behind it) must keep a
+        // rigged `gpg.program` inert and still parse the exact
+        // committer timestamp.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (repo, head, marker, empty_global) = rigged_signed_repo(dir.path());
+        assert_unhardened_log_runs_marker(&repo, &empty_global, &head, &marker);
+        let runner = GitRunner::new(&super::super::super::GitInspectionConfig::default());
+        let common = repo.join(".git");
+        let ctx = RepoCtx {
+            common_dir: &common.to_string_lossy(),
+            safe: &[repo.as_path()],
+            default_head: None,
+            repository_path: "repo",
+            admins: &[],
+            admin_scan_complete: true,
+        };
+        assert_eq!(
+            head_committer_secs(&runner, &ctx, &entry_at(&repo), &head),
+            Some(1_600_000_000)
+        );
+        assert!(
+            !marker.exists(),
+            "--no-show-signature must keep rigged gpg.program inert"
         );
     }
 
