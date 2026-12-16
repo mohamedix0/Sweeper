@@ -274,23 +274,17 @@ mod tests {
         script
     }
 
-    /// Sandbox repo whose HEAD commit carries a synthetic `gpgsig`
-    /// header (same tree/author/committer/message as the base
-    /// commit, committer time exactly 1_600_000_000) and whose
-    /// local config rigs `log.showSignature=true` with
-    /// `gpg.program` pointing at a marker script. Returns (repo,
-    /// HEAD oid, marker path, empty global config path).
-    fn rigged_signed_repo(tmp: &Path) -> (PathBuf, String, PathBuf, PathBuf) {
-        let empty_global = tmp.join("empty-gitconfig");
-        std::fs::write(&empty_global, b"").expect("empty global config");
+    /// Base repo with one commit whose author/committer dates are
+    /// pinned to exactly 1_600_000_000. Returns (repo, base oid).
+    fn rig_base_repo(tmp: &Path, empty_global: &Path) -> (PathBuf, String) {
         let repo = tmp.join("repo");
         std::fs::create_dir_all(&repo).expect("repo dir");
-        fixture_git(&repo, &empty_global, &["init", "-q", "-b", "main", "."]);
+        fixture_git(&repo, empty_global, &["init", "-q", "-b", "main", "."]);
         std::fs::write(repo.join("tracked.txt"), "base\n").expect("tracked file");
-        fixture_git(&repo, &empty_global, &["add", "."]);
+        fixture_git(&repo, empty_global, &["add", "."]);
         let mut commit = fixture_git_command(
             &repo,
-            &empty_global,
+            empty_global,
             &[
                 "-c",
                 "user.email=tests@example.invalid",
@@ -312,8 +306,15 @@ mod tests {
             "dated commit failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
-        let base = fixture_git(&repo, &empty_global, &["rev-parse", "HEAD"]);
-        let raw = fixture_git(&repo, &empty_global, &["cat-file", "commit", "HEAD"]);
+        let base = fixture_git(&repo, empty_global, &["rev-parse", "HEAD"]);
+        (repo, base)
+    }
+
+    /// Rewrite the base commit with a synthetic `gpgsig` header
+    /// (same tree/author/committer/message) and point HEAD at the
+    /// resulting signed object. Returns the signed HEAD oid.
+    fn rig_gpgsig_head(repo: &Path, empty_global: &Path, base: &str) -> String {
+        let raw = fixture_git(repo, empty_global, &["cat-file", "commit", "HEAD"]);
         let pos = raw.find("\n\n").expect("commit header/body separator");
         let signed = format!(
             "{}\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n dummy-signature\n -----END PGP SIGNATURE-----\n\n{}",
@@ -321,8 +322,8 @@ mod tests {
             &raw[pos + 2..]
         );
         let mut hash = fixture_git_command(
-            &repo,
-            &empty_global,
+            repo,
+            empty_global,
             &["hash-object", "-t", "commit", "-w", "--stdin"],
         );
         hash.stdin(std::process::Stdio::piped())
@@ -344,25 +345,44 @@ mod tests {
         );
         let head = String::from_utf8_lossy(&hashed.stdout).trim().to_string();
         assert_ne!(head, base, "signed object must be a new commit id");
-        fixture_git(&repo, &empty_global, &["update-ref", "HEAD", &head]);
+        fixture_git(repo, empty_global, &["update-ref", "HEAD", &head]);
+        head
+    }
+
+    /// Rig local config so signature display runs the marker
+    /// program (`log.showSignature=true`, `gpg.program` = marker
+    /// script, marker path under a space-containing directory).
+    /// Returns the marker path.
+    fn rig_signature_config(repo: &Path, empty_global: &Path, tmp: &Path) -> PathBuf {
         let marker_dir = tmp.join("space dir");
         std::fs::create_dir_all(&marker_dir).expect("marker dir");
         let marker = marker_dir.join("gpg-marker.txt");
         let program = marker_program(tmp, &marker);
+        fixture_git(repo, empty_global, &["config", "log.showSignature", "true"]);
         fixture_git(
-            &repo,
-            &empty_global,
-            &["config", "log.showSignature", "true"],
-        );
-        fixture_git(
-            &repo,
-            &empty_global,
+            repo,
+            empty_global,
             &[
                 "config",
                 "gpg.program",
                 program.to_str().expect("utf8 program path"),
             ],
         );
+        marker
+    }
+
+    /// Sandbox repo whose HEAD commit carries a synthetic `gpgsig`
+    /// header (same tree/author/committer/message as the base
+    /// commit, committer time exactly 1_600_000_000) and whose
+    /// local config rigs `log.showSignature=true` with
+    /// `gpg.program` pointing at a marker script. Returns (repo,
+    /// HEAD oid, marker path, empty global config path).
+    fn rigged_signed_repo(tmp: &Path) -> (PathBuf, String, PathBuf, PathBuf) {
+        let empty_global = tmp.join("empty-gitconfig");
+        std::fs::write(&empty_global, b"").expect("empty global config");
+        let (repo, base) = rig_base_repo(tmp, &empty_global);
+        let head = rig_gpgsig_head(&repo, &empty_global, &base);
+        let marker = rig_signature_config(&repo, &empty_global, tmp);
         (repo, head, marker, empty_global)
     }
 

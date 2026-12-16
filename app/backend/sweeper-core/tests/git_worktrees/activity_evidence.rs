@@ -242,11 +242,15 @@ fn future_dated_evidence_is_recently_active_never_inactive() {
     );
 }
 
-#[test]
-fn recent_committer_time_wins_over_old_index() {
-    // Last activity is the MAX: the fresh committer time governs.
+/// Max-wins scenario: with injected "now" one day after
+/// `ACTIVITY_SECS` (inside the 30-day threshold), whichever signal
+/// is recent governs last activity, so the worktree reads
+/// `recently_active` (Sensitive) despite the other signal being
+/// 40 days older than the baseline.
+fn check_recent_signal_wins(committer_secs: u64, index_secs: u64) {
     let mut spec = scenario(ACTIVITY_SECS + DAY_SECS);
-    spec.index_secs = ACTIVITY_SECS - 40 * DAY_SECS;
+    spec.committer_secs = committer_secs;
+    spec.index_secs = index_secs;
     check_scenario(
         &spec,
         "recently_active",
@@ -256,15 +260,14 @@ fn recent_committer_time_wins_over_old_index() {
 }
 
 #[test]
+fn recent_committer_time_wins_over_old_index() {
+    // Last activity is the MAX: the fresh committer time governs.
+    check_recent_signal_wins(ACTIVITY_SECS, ACTIVITY_SECS - 40 * DAY_SECS);
+}
+
+#[test]
 fn recent_index_time_wins_over_old_committer() {
-    let mut spec = scenario(ACTIVITY_SECS + DAY_SECS);
-    spec.committer_secs = ACTIVITY_SECS - 40 * DAY_SECS;
-    check_scenario(
-        &spec,
-        "recently_active",
-        SAFE_MERGED_RECENTLY_ACTIVE_KEY,
-        None,
-    );
+    check_recent_signal_wins(ACTIVITY_SECS - 40 * DAY_SECS, ACTIVITY_SECS);
 }
 
 #[test]
