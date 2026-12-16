@@ -500,6 +500,7 @@ mod tests {
             file_identity: None,
             worktree_repository_path: None,
             worktree_branch: None,
+            worktree_head_oid: None,
         };
         assert_eq!(
             crate::jobs::minimized_item_json(&item)["risk"],

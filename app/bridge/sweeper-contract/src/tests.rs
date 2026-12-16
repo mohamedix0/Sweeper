@@ -359,6 +359,51 @@ fn contract_exposes_git_worktree_discovery_surface() {
     assert_eq!(back, dto);
 }
 
+/// #216: the pending-notification DTO carries the bound scan-time
+/// HEAD oid as `headOid`; payloads predating the field deserialize
+/// with `None` (legacy records) instead of failing.
+#[test]
+fn pending_notification_dto_carries_head_oid() {
+    let rendered = crate::render_bindings().expect("render bindings");
+    assert!(
+        rendered.contains("headOid"),
+        "bindings must contain headOid"
+    );
+    let oid = "a".repeat(40);
+    let mut dto = sample_pending_notification();
+    dto.head_oid = Some(oid.clone());
+    let value = serde_json::to_value(&dto).unwrap();
+    assert_eq!(value["headOid"], serde_json::json!(oid));
+    let back: crate::PendingNotificationDto = serde_json::from_value(value).unwrap();
+    assert_eq!(back, dto);
+    // Legacy payload without the field: defaults to None.
+    let mut legacy = serde_json::to_value(&dto).unwrap();
+    legacy.as_object_mut().unwrap().remove("headOid");
+    let back: crate::PendingNotificationDto = serde_json::from_value(legacy).unwrap();
+    assert_eq!(back.head_oid, None);
+}
+
+fn sample_pending_notification() -> crate::PendingNotificationDto {
+    crate::PendingNotificationDto {
+        notification_id: "notif-1".into(),
+        job_id: "job-1".into(),
+        item_id: "item-1".into(),
+        pairing_id: "pairing-1".into(),
+        principal_name: "Host".into(),
+        category: "git-worktree-sensitive".into(),
+        label: "feat".into(),
+        risk: crate::RiskDto::Caution,
+        reason: "agent_approval_insufficient".into(),
+        status: "pending".into(),
+        created_at_unix_secs: crate::U64String(1000),
+        repository_path: Some("repo".into()),
+        worktree_path: Some("wt".into()),
+        branch: Some("feat".into()),
+        head_oid: None,
+        reason_codes: vec!["upstream_unverified".into()],
+    }
+}
+
 #[test]
 fn export_ts_bindings_matches_committed_file() {
     let committed = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

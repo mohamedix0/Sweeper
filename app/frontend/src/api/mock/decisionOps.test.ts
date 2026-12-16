@@ -85,6 +85,7 @@ describe('mock decisionOps plan versions', () => {
       repositoryPath: null,
       worktreePath: null,
       branch: null,
+      headOid: null,
       reasonCodes: [],
     });
     const resolved = await api.resolvePendingNotification('notif-1', true);

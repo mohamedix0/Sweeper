@@ -252,7 +252,7 @@ async updateTrustPolicy(args: { rules: { pairingId: string; principalName: strin
     else return { status: "error", error: e  as any };
 }
 },
-async listPendingNotifications() : Promise<Result<({ notificationId: string; jobId: string; itemId: string; pairingId: string; principalName: string; category: string; label: string; risk: RiskDto; reason: string; status: string; createdAtUnixSecs: string; repositoryPath: string | null; worktreePath: string | null; branch: string | null; reasonCodes: string[] })[], ContractError>> {
+async listPendingNotifications() : Promise<Result<({ notificationId: string; jobId: string; itemId: string; pairingId: string; principalName: string; category: string; label: string; risk: RiskDto; reason: string; status: string; createdAtUnixSecs: string; repositoryPath: string | null; worktreePath: string | null; branch: string | null; headOid: string | null; reasonCodes: string[] })[], ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("list_pending_notifications") };
 } catch (e) {
@@ -260,7 +260,7 @@ async listPendingNotifications() : Promise<Result<({ notificationId: string; job
     else return { status: "error", error: e  as any };
 }
 },
-async resolvePendingNotification(args: { notificationId: string; approve: boolean }) : Promise<Result<{ notificationId: string; jobId: string; itemId: string; pairingId: string; principalName: string; category: string; label: string; risk: RiskDto; reason: string; status: string; createdAtUnixSecs: string; repositoryPath: string | null; worktreePath: string | null; branch: string | null; reasonCodes: string[] }, ContractError>> {
+async resolvePendingNotification(args: { notificationId: string; approve: boolean }) : Promise<Result<{ notificationId: string; jobId: string; itemId: string; pairingId: string; principalName: string; category: string; label: string; risk: RiskDto; reason: string; status: string; createdAtUnixSecs: string; repositoryPath: string | null; worktreePath: string | null; branch: string | null; headOid: string | null; reasonCodes: string[] }, ContractError>> {
     try {
     return { status: "ok", data: await TAURI_INVOKE("resolve_pending_notification", args) };
 } catch (e) {

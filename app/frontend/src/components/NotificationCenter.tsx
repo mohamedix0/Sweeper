@@ -1,22 +1,62 @@
 import { useCallback, useEffect, useState } from 'react';
 import { formatContractError, type PendingNotification, type SweeperClient } from '../api/client';
 
+// Short display form of a bound HEAD oid (#216): the first 12 hex
+// chars, unambiguous in practice and carrying the full oid in the
+// title for exact inspection.
+function shortHeadOid(headOid: string): string {
+  return headOid.slice(0, 12);
+}
+
+// Whether a pending item carries any snapshotted worktree evidence
+// (repository, worktree, branch, or bound HEAD).
+function hasWorktreeDetail(pending: PendingNotification): boolean {
+  return (
+    pending.repositoryPath !== null ||
+    pending.worktreePath !== null ||
+    pending.branch !== null ||
+    pending.headOid != null
+  );
+}
+
+function RepositoryDetail(props: { repositoryPath: string | null }) {
+  const { repositoryPath } = props;
+  return repositoryPath ? <span>Repository: {repositoryPath}</span> : null;
+}
+
+function WorktreePathDetail(props: { worktreePath: string | null }) {
+  const { worktreePath } = props;
+  return worktreePath ? <span>Worktree: {worktreePath}</span> : null;
+}
+
+function BranchDetail(props: { branch: string | null }) {
+  const { branch } = props;
+  return branch ? <span>Branch: {branch}</span> : null;
+}
+
+function HeadDetail(props: { headOid: string | null }) {
+  const { headOid } = props;
+  return headOid ? <span title={headOid}>Head: {shortHeadOid(headOid)}</span> : null;
+}
+
+function ReasonCodesDetail(props: { reasonCodes: string[] }) {
+  const { reasonCodes } = props;
+  return reasonCodes.length > 0 ? <span>Reasons: {reasonCodes.join(', ')}</span> : null;
+}
+
 // Worktree evidence for a pending decision (#198): repository,
-// worktree, branch, and the determining reason codes snapshotted at
-// creation. Ordinary items carry none of this and render nothing.
+// worktree, branch, bound HEAD, and the determining reason codes
+// snapshotted at creation. Ordinary items carry none of this and
+// render nothing.
 function WorktreeDetail(props: { pending: PendingNotification }) {
   const { pending } = props;
-  const hasWorktree =
-    pending.repositoryPath !== null || pending.worktreePath !== null || pending.branch !== null;
-  if (!hasWorktree && pending.reasonCodes.length === 0) return null;
+  if (!hasWorktreeDetail(pending) && pending.reasonCodes.length === 0) return null;
   return (
     <>
-      {pending.repositoryPath ? <span>Repository: {pending.repositoryPath}</span> : null}{' '}
-      {pending.worktreePath ? <span>Worktree: {pending.worktreePath}</span> : null}{' '}
-      {pending.branch ? <span>Branch: {pending.branch}</span> : null}{' '}
-      {pending.reasonCodes.length > 0 ? (
-        <span>Reasons: {pending.reasonCodes.join(', ')}</span>
-      ) : null}{' '}
+      <RepositoryDetail repositoryPath={pending.repositoryPath} />{' '}
+      <WorktreePathDetail worktreePath={pending.worktreePath} />{' '}
+      <BranchDetail branch={pending.branch} /> <HeadDetail headOid={pending.headOid} />{' '}
+      <ReasonCodesDetail reasonCodes={pending.reasonCodes} />{' '}
     </>
   );
 }
@@ -102,8 +142,8 @@ export function NotificationCenter(props: { client: SweeperClient }) {
       <p>
         Sensitive items an agent approved wait here for your decision. Pending items are never
         deleted by timeout: if you do nothing, nothing is removed. Sensitive worktrees show
-        their repository, worktree, branch, and reason codes so you can see why confirmation is
-        needed. Approving here makes the item eligible for execution, which still revalidates
+        their repository, worktree, branch, bound HEAD, and reason codes so you can see why
+        confirmation is needed — approval binds to that exact HEAD. Approving here makes the item eligible for execution, which still revalidates
         scope, classification, filesystem identity, protected paths, link points, cloud
         placeholders, and minimum age before any removal (worktree items are exempt from
         minimum-age checks: their just-in-time Git revalidation is the eligibility evidence).

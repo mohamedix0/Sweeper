@@ -1731,6 +1731,7 @@ mod tests {
             file_identity: identity(),
             worktree_repository_path: None,
             worktree_branch: None,
+            worktree_head_oid: None,
         }
     }
 

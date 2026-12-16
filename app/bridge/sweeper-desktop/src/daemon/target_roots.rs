@@ -58,6 +58,7 @@ pub(crate) fn completed_report(report: &ScanReport) -> CompletedReport {
                 }),
                 worktree_repository_path: None,
                 worktree_branch: None,
+                worktree_head_oid: None,
             });
         }
     }

@@ -133,6 +133,7 @@ fn pending_dto(pending: &crate::jobs::StoredPendingNotification) -> PendingNotif
         repository_path: pending.worktree_repository_path.clone(),
         worktree_path: pending.worktree_path.clone(),
         branch: pending.worktree_branch.clone(),
+        head_oid: pending.worktree_head_oid.clone(),
         reason_codes: pending.reason_codes.clone(),
     }
 }
@@ -340,6 +341,7 @@ mod tests {
             file_identity: None,
             worktree_repository_path: None,
             worktree_branch: None,
+            worktree_head_oid: None,
         }
     }
 

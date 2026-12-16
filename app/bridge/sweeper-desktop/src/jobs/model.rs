@@ -128,6 +128,16 @@ pub struct StoredReportItem {
     /// state at execution. Local store only.
     #[serde(default)]
     pub worktree_branch: Option<String>,
+    /// Linked-worktree items (#216): the validated scan-time HEAD
+    /// oid the approval binds to (attached and detached alike),
+    /// re-checked against fresh Git state at candidate build and
+    /// again at the deletion boundary; drift skips `head_changed`
+    /// with zero deletions. Local store only — the minimized agent
+    /// report projection never carries it. `None` on non-worktree
+    /// items and on legacy records (sensitive legacy items then
+    /// fail closed at revalidation; see ADR 0011).
+    #[serde(default)]
+    pub worktree_head_oid: Option<String>,
 }
 
 /// Report category of Safe Merged linked-worktree items (#197): the

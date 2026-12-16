@@ -367,6 +367,7 @@ mod tests {
                         file_identity: None,
                         worktree_repository_path: None,
                         worktree_branch: None,
+                        worktree_head_oid: None,
                     }],
                 },
                 progress: JobProgress::default(),
@@ -394,6 +395,7 @@ mod tests {
                     worktree_repository_path: None,
                     worktree_path: None,
                     worktree_branch: None,
+                    worktree_head_oid: None,
                     reason_codes: Vec::new(),
                 });
             })
