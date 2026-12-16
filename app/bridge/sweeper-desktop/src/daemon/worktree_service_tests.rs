@@ -369,36 +369,40 @@ fn boundary_codes(codes: &[&str]) -> Vec<String> {
     codes.iter().map(|code| (*code).to_string()).collect()
 }
 
+/// Bundled inputs for one stored boundary item.
+struct BoundaryStoredItemSpec<'a> {
+    item_id: &'a str,
+    category: &'a str,
+    risk: Risk,
+    reason_codes: &'a [&'a str],
+    repo: &'a Path,
+    linked: &'a Path,
+}
+
 /// Stored item exactly as projection stores it for candidate-boundary
 /// scenarios: scanned paths, captured identity, scan-time HEAD oid.
-fn boundary_stored_item(
-    item_id: &str,
-    category: &str,
-    risk: Risk,
-    reason_codes: &[&str],
-    repo: &Path,
-    linked: &Path,
-) -> StoredReportItem {
-    let identity =
-        sweeper_core::remover::capture_file_identity(linked).map(|identity| StoredFileIdentity {
+fn boundary_stored_item(input: BoundaryStoredItemSpec<'_>) -> StoredReportItem {
+    let identity = sweeper_core::remover::capture_file_identity(input.linked).map(|identity| {
+        StoredFileIdentity {
             volume_serial: identity.volume_serial,
             file_index: identity.file_index,
-        });
+        }
+    });
     StoredReportItem {
-        item_id: item_id.to_string(),
-        category: category.to_string(),
+        item_id: input.item_id.to_string(),
+        category: input.category.to_string(),
         label: "feat".to_string(),
-        risk,
+        risk: input.risk,
         size_bytes: 10,
-        reason_codes: boundary_codes(reason_codes),
+        reason_codes: boundary_codes(input.reason_codes),
         eligible: true,
-        local_path: linked.to_string_lossy().into_owned(),
-        target_root: linked.to_string_lossy().into_owned(),
+        local_path: input.linked.to_string_lossy().into_owned(),
+        target_root: input.linked.to_string_lossy().into_owned(),
         mtime_unix_secs: None,
         file_identity: identity,
-        worktree_repository_path: Some(repo.to_string_lossy().into_owned()),
+        worktree_repository_path: Some(input.repo.to_string_lossy().into_owned()),
         worktree_branch: Some("feat".to_string()),
-        worktree_head_oid: Some(fixture_head_oid(linked)),
+        worktree_head_oid: Some(fixture_head_oid(input.linked)),
     }
 }
 
@@ -409,37 +413,43 @@ fn assert_boundary_skipped(outcomes: &[(String, ItemExecutionResult)], reason: &
     assert_eq!(outcomes[0].1.reason.as_deref(), Some(reason));
 }
 
-/// Build a candidate for `item`, apply post-build `drift`, then run
-/// the candidate through the deletion-boundary runner.
-fn run_candidate_boundary(
-    tmp: &Path,
-    item: &StoredReportItem,
-    job_id: &str,
-    key: &str,
+/// Bundled inputs for one candidate-boundary run, including the
+/// post-build `drift` applied between build and the boundary.
+struct CandidateBoundarySpec<'a, D> {
+    tmp: &'a Path,
+    item: &'a StoredReportItem,
+    job_id: &'a str,
+    key: &'a str,
     now_unix_secs: u64,
-    build_message: &str,
-    drift: impl FnOnce(),
+    build_message: &'a str,
+    drift: D,
+}
+
+/// Build a candidate for the spec's item, apply post-build `drift`,
+/// then run the candidate through the deletion-boundary runner.
+fn run_candidate_boundary<D: FnOnce()>(
+    input: CandidateBoundarySpec<'_, D>,
 ) -> Vec<(String, ItemExecutionResult)> {
     let (candidate, admin) =
-        build_worktree_candidate(item, &SweeperSettings::default(), now_unix_secs)
-            .expect(build_message);
-    drift();
-    let runner = production_clean_runner_with_journal(Some(tmp.join("journal")));
+        build_worktree_candidate(input.item, &SweeperSettings::default(), input.now_unix_secs)
+            .expect(input.build_message);
+    (input.drift)();
+    let runner = production_clean_runner_with_journal(Some(input.tmp.join("journal")));
     let params = ExecutePlanParams {
-        job_id,
+        job_id: input.job_id,
         pairing_id: Some("pairing-1"),
         expected_plan_version: 1,
-        idempotency_key: key,
-        now_unix_secs,
+        idempotency_key: input.key,
+        now_unix_secs: input.now_unix_secs,
         lock_deadline: None,
         settings: SweeperSettings::default(),
         settings_read_failed: false,
         runner: &runner,
-        journal_base_dir: Some(tmp.join("journal")),
+        journal_base_dir: Some(input.tmp.join("journal")),
         before_run_hook: None,
     };
     let mut admins = std::collections::HashMap::new();
-    admins.insert(item.item_id.clone(), admin);
+    admins.insert(input.item.item_id.clone(), admin);
     run_worktree_candidates(vec![candidate], &admins, &params).expect("boundary run")
 }
 
@@ -525,30 +535,30 @@ fn dirty_after_candidate_build_skips_at_deletion_boundary() {
     let (_root, repo, linked) = repo_fixture(tmp.path(), FixtureMode::SafeMerged);
     // Sensitive item exactly as #214 projection stores it for this
     // no-upstream fixture (legacy automatic shape fails closed).
-    let item = boundary_stored_item(
-        "wt-boundary",
-        GIT_WORKTREE_SENSITIVE_CATEGORY,
-        Risk::Caution,
-        &[
+    let item = boundary_stored_item(BoundaryStoredItemSpec {
+        item_id: "wt-boundary",
+        category: GIT_WORKTREE_SENSITIVE_CATEGORY,
+        risk: Risk::Caution,
+        reason_codes: &[
             "branch_merged_into_default",
             "safe_merged",
             "sensitive_confirmation",
             "upstream_unverified",
         ],
-        &repo,
-        &linked,
-    );
-    let outcomes = run_candidate_boundary(
-        tmp.path(),
-        &item,
-        "job-boundary",
-        "wt-boundary-1",
-        2000,
-        "clean at build",
-        || {
+        repo: &repo,
+        linked: &linked,
+    });
+    let outcomes = run_candidate_boundary(CandidateBoundarySpec {
+        tmp: tmp.path(),
+        item: &item,
+        job_id: "job-boundary",
+        key: "wt-boundary-1",
+        now_unix_secs: 2000,
+        build_message: "clean at build",
+        drift: || {
             std::fs::write(linked.join("untracked.txt"), "new\n").expect("dirty after build");
         },
-    );
+    });
     assert_boundary_skipped(&outcomes, "worktree_dirty");
     assert_tree_file_exists(&linked, "feat.txt");
 }
@@ -589,28 +599,28 @@ fn head_advance_after_scan_skips_head_changed_without_removing() {
 fn head_advance_after_candidate_build_skips_at_deletion_boundary() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let (_root, repo, linked) = repo_fixture(tmp.path(), FixtureMode::SafeMerged);
-    let item = boundary_stored_item(
-        "wt-head-boundary",
-        GIT_WORKTREE_SENSITIVE_CATEGORY,
-        Risk::Caution,
-        &[
+    let item = boundary_stored_item(BoundaryStoredItemSpec {
+        item_id: "wt-head-boundary",
+        category: GIT_WORKTREE_SENSITIVE_CATEGORY,
+        risk: Risk::Caution,
+        reason_codes: &[
             "branch_merged_into_default",
             "safe_merged",
             "sensitive_confirmation",
             "upstream_unverified",
         ],
-        &repo,
-        &linked,
-    );
-    let outcomes = run_candidate_boundary(
-        tmp.path(),
-        &item,
-        "job-head-boundary",
-        "wt-head-boundary-1",
-        2000,
-        "bound at build",
-        || advance_feat_head(&repo, &linked),
-    );
+        repo: &repo,
+        linked: &linked,
+    });
+    let outcomes = run_candidate_boundary(CandidateBoundarySpec {
+        tmp: tmp.path(),
+        item: &item,
+        job_id: "job-head-boundary",
+        key: "wt-head-boundary-1",
+        now_unix_secs: 2000,
+        build_message: "bound at build",
+        drift: || advance_feat_head(&repo, &linked),
+    });
     assert_boundary_skipped(&outcomes, "head_changed");
     assert_tree_file_exists(&linked, "feat.txt");
     assert_registration_present(&repo);
@@ -1101,26 +1111,26 @@ fn activity_drift_after_candidate_build_skips_at_deletion_boundary() {
     let now = ACTIVITY_SECS + 31 * DAY_SECS;
     // Automatic item exactly as #215 projection stores a
     // pushed + proven-inactive record.
-    let item = boundary_stored_item(
-        "wt-activity-boundary",
-        GIT_WORKTREE_CATEGORY,
-        Risk::Safe,
-        &[
+    let item = boundary_stored_item(BoundaryStoredItemSpec {
+        item_id: "wt-activity-boundary",
+        category: GIT_WORKTREE_CATEGORY,
+        risk: Risk::Safe,
+        reason_codes: &[
             "branch_merged_into_default",
             "inactivity_proven",
             "safe_merged",
         ],
-        &repo,
-        &linked,
-    );
-    let outcomes = run_candidate_boundary(
-        tmp.path(),
-        &item,
-        "job-activity-boundary",
-        "wt-activity-boundary-1",
-        now,
-        "proven inactive at build",
-        || {
+        repo: &repo,
+        linked: &linked,
+    });
+    let outcomes = run_candidate_boundary(CandidateBoundarySpec {
+        tmp: tmp.path(),
+        item: &item,
+        job_id: "job-activity-boundary",
+        key: "wt-activity-boundary-1",
+        now_unix_secs: now,
+        build_message: "proven inactive at build",
+        drift: || {
             // Index touched after candidate build: activity is now recent.
             sweeper_testkit::set_last_write_time(
                 &admin_index_path(&repo),
@@ -1128,7 +1138,7 @@ fn activity_drift_after_candidate_build_skips_at_deletion_boundary() {
             )
             .expect("touch index");
         },
-    );
+    });
     assert_boundary_skipped(&outcomes, "worktree_changed");
     assert_tree_file_exists(&linked, "feat.txt");
 }
