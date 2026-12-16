@@ -200,6 +200,10 @@ export type Settings = {
   // audit history (#201). Optional so older fixtures stay compatible;
   // normalized to the backend default (30) when absent.
   reportRetentionDays?: number;
+  // Inactivity threshold in days for automatic Git worktree cleanup
+  // (#215). Optional so older fixtures stay compatible; normalized
+  // to the backend default (30) when absent.
+  worktreeInactivityDays?: number;
   // Non-fatal sanitization diagnostics from the store's load/parse (#146).
   // Optional so older persisted payloads and mock clients stay compatible.
   warnings?: string[];
@@ -269,6 +273,7 @@ function normalizeSettings(settings: Settings & { enableElevationTargets?: boole
     enableElevationTargets: settings.enableElevationTargets ?? false,
     gitWorktreeRoots: settings.gitWorktreeRoots ?? [],
     reportRetentionDays: settings.reportRetentionDays ?? 30,
+    worktreeInactivityDays: settings.worktreeInactivityDays ?? 30,
   };
 }
 

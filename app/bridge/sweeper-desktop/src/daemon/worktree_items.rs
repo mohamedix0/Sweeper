@@ -1,14 +1,16 @@
-//! Worktrees Only scan-job report projection (#197, #198, #214):
-//! core discovery dispositions become stored report items in the
-//! existing job/plan machinery. Since #214 every projected record
-//! is sensitive — attached Safe Merged included (pushed-evidence
-//! states `unpushed_commits` / `upstream_unverified`, and
-//! pushed-proven `inactivity_unproven` while automatic cleanup is
-//! suspended) — under `git-worktree-sensitive`, following the #194
-//! confirmation path unless the trust matrix explicitly allows
-//! that category for the principal. The automatic `git-worktree`
-//! category summary remains (zero items in the interim) for the
-//! future re-enable. Every blocked record (dirty, locked, broken,
+//! Worktrees Only scan-job report projection (#197, #198, #214,
+//! #215): core discovery dispositions become stored report items
+//! in the existing job/plan machinery. Attached Safe Merged is
+//! automatic ONLY with both pushed evidence proven and inactivity
+//! proven (`inactivity_proven`); every other projected record is
+//! sensitive — attached Safe Merged included (pushed-evidence
+//! states `unpushed_commits` / `upstream_unverified`, activity
+//! states `recently_active` / `inactivity_unproven`) — under
+//! `git-worktree-sensitive`, following the #194 confirmation path
+//! unless the trust matrix explicitly allows that category for
+//! the principal. The automatic `git-worktree` category summary
+//! is always present (zero items when nothing is proven
+//! inactive). Every blocked record (dirty, locked, broken,
 //! prunable, main, bare, submodule, cleanliness unproven) is never
 //! projected and is counted as skipped with its determining
 //! reason codes. Labels are non-sensitive (branch or worktree
@@ -294,8 +296,8 @@ mod tests {
 
     #[test]
     fn attached_safe_merged_records_become_sensitive_items() {
-        // #214 interim posture: attached Safe Merged is a sensitive
-        // item (never automatic) until inactivity can be proven.
+        // No determining evidence codes: unknown upstream state
+        // fails closed to a sensitive item, never automatic.
         let discovery = WorktreeDiscovery {
             worktrees: vec![
                 record(WorktreeClassification::SafeMerged, Some("feat")),

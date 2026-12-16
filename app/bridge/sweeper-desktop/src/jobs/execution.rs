@@ -588,6 +588,7 @@ fn evaluate_all_items(
                 context,
                 targets: &targets,
                 settings: &params.settings,
+                now_unix_secs: params.now_unix_secs,
                 preliminary: &mut preliminary,
                 pending_ids: &mut pending_ids,
                 candidates: &mut candidates,
@@ -644,6 +645,10 @@ struct ItemEvaluation<'a> {
     context: &'a DecisionContext,
     targets: &'a HashMap<String, TargetDefinition>,
     settings: &'a SweeperSettings,
+    /// Injected execution clock (#215): worktree revalidation at
+    /// candidate build evaluates activity against this, never the
+    /// wall clock inside core logic.
+    now_unix_secs: u64,
     preliminary: &'a mut HashMap<String, ItemExecutionResult>,
     pending_ids: &'a mut Vec<String>,
     candidates: &'a mut Vec<ValidatedItem>,
@@ -774,7 +779,10 @@ fn record_pending_outcome(evaluation: &mut ItemEvaluation<'_>, item: &StoredRepo
 fn record_sufficient_outcome(evaluation: &mut ItemEvaluation<'_>, item: &StoredReportItem) {
     match build_validated_item(
         item,
-        evaluation.settings,
+        ItemPolicy {
+            settings: evaluation.settings,
+            now_unix_secs: evaluation.now_unix_secs,
+        },
         evaluation.targets,
         evaluation.worktree_admins,
     ) {
@@ -1094,12 +1102,24 @@ fn same_path(a: &str, b: &str) -> bool {
 /// root constructors, everything else must sit inside its target root,
 /// and the scan-time filesystem identity is bound for moment-of-deletion
 /// revalidation (a missing identity fails closed).
+/// Execution-time policy inputs for candidate building: the
+/// settings sampled at execution plus the injected clock (#215).
+#[derive(Clone, Copy)]
+struct ItemPolicy<'a> {
+    settings: &'a SweeperSettings,
+    now_unix_secs: u64,
+}
+
 fn build_validated_item(
     item: &StoredReportItem,
-    settings: &SweeperSettings,
+    policy: ItemPolicy<'_>,
     targets: &HashMap<String, TargetDefinition>,
     worktree_admins: &mut HashMap<String, WorktreeAdminCleanup>,
 ) -> Result<ValidatedItem, &'static str> {
+    let ItemPolicy {
+        settings,
+        now_unix_secs,
+    } = policy;
     if item.target_root.is_empty() {
         return Err("target_root_unavailable");
     }
@@ -1118,7 +1138,8 @@ fn build_validated_item(
     // runs; the identity binding below stays identical to every
     // other item.
     if is_worktree_category(&item.category) {
-        let (validated, admin) = super::worktree_run::build_worktree_candidate(item)?;
+        let (validated, admin) =
+            super::worktree_run::build_worktree_candidate(item, settings, now_unix_secs)?;
         worktree_admins.insert(item.item_id.clone(), admin);
         return Ok(validated.with_identity_binding(Some(identity.into())));
     }

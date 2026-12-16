@@ -120,15 +120,18 @@ fn worktree_principal() -> AuthenticatedPrincipal {
     }
 }
 
-fn worktree_service(
+/// Service with an injected clock instant (#215 activity tests pin
+/// "now" so no assertion depends on the wall clock).
+fn worktree_service_at(
     jobs: Arc<JobStore>,
     roots: Vec<String>,
     journal_dir: PathBuf,
+    now_unix_secs: u64,
 ) -> DaemonService<FixedClock> {
     let provider_roots = roots.clone();
     DaemonService::with_job_components(
         Arc::new(PairingStore::new_in_memory()),
-        FixedClock::new(2000),
+        FixedClock::new(now_unix_secs),
         JobComponents {
             jobs,
             runner: crate::daemon::production_scan_runner(),
@@ -188,10 +191,21 @@ fn scanned_single_item_plan(
     root: &Path,
     journal_dir: PathBuf,
 ) -> (DaemonService<FixedClock>, String, String, u64) {
-    let service = worktree_service(
+    scanned_single_item_plan_at(jobs, root, journal_dir, 2000)
+}
+
+/// [`scanned_single_item_plan`] under an injected clock instant.
+fn scanned_single_item_plan_at(
+    jobs: Arc<JobStore>,
+    root: &Path,
+    journal_dir: PathBuf,
+    now_unix_secs: u64,
+) -> (DaemonService<FixedClock>, String, String, u64) {
+    let service = worktree_service_at(
         Arc::clone(&jobs),
         vec![root.to_string_lossy().into_owned()],
         journal_dir,
+        now_unix_secs,
     );
     let principal = worktree_principal();
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -420,7 +434,8 @@ fn dirty_after_candidate_build_skips_at_deletion_boundary() {
         worktree_repository_path: Some(repo.to_string_lossy().into_owned()),
         worktree_branch: Some("feat".to_string()),
     };
-    let (candidate, admin) = build_worktree_candidate(&item).expect("clean at build");
+    let (candidate, admin) =
+        build_worktree_candidate(&item, &SweeperSettings::default(), 2000).expect("clean at build");
     std::fs::write(linked.join("untracked.txt"), "new\n").expect("dirty after build");
     let runner = production_clean_runner_with_journal(Some(tmp.path().join("journal")));
     let params = ExecutePlanParams {
@@ -716,5 +731,239 @@ fn stale_sensitive_approval_is_reclassified_and_skips() {
     );
     let execution = execute_once(&service, &jobs, &job_id, "stale-exec-1");
     assert_executed(&execution, "skipped", Some("worktree_changed"));
+    assert_tree_file_exists(&linked, "feat.txt");
+}
+
+/// Controlled activity instant for the #215 fixtures below.
+const ACTIVITY_SECS: u64 = 1_600_000_000;
+const DAY_SECS: u64 = 86_400;
+
+/// One fixture Git command with both dates pinned to `secs`.
+fn fixture_git_dated(dir: &Path, args: &[&str], secs: u64) {
+    let mut cmd = sanitized_git_command(dir);
+    cmd.env("GIT_CONFIG_NOSYSTEM", "1");
+    cmd.env("GIT_AUTHOR_DATE", format!("@{secs} +0000"));
+    cmd.env("GIT_COMMITTER_DATE", format!("@{secs} +0000"));
+    cmd.args(["-c", "core.autocrlf=false"])
+        .args(["-c", "user.email=tests@example.invalid"])
+        .args(["-c", "user.name=Sweeper Tests"])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args);
+    let out = cmd.output().expect("spawn dated git in fixture setup");
+    assert!(
+        out.status.success(),
+        "dated git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The sole admin index file under `<repo>/.git/worktrees/`.
+fn admin_index_path(repo: &Path) -> PathBuf {
+    let registrations = repo.join(".git").join("worktrees");
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(&registrations).expect("registrations") {
+        let index = entry.expect("registration entry").path().join("index");
+        if index.exists() {
+            found.push(index);
+        }
+    }
+    assert_eq!(found.len(), 1, "exactly one admin index expected");
+    found.pop().expect("one index")
+}
+
+/// Repo with a pushed, directly merged `feat` linked worktree whose
+/// committer time and index mtime are both pinned to
+/// `ACTIVITY_SECS`. Returns (root, repo, linked).
+fn dated_pushed_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let root = canonical_stripped(tmp).join("roots");
+    std::fs::create_dir_all(&root).expect("roots");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).expect("repo");
+    fixture_git(&repo, &["init", "-q", "-b", "main", "."]);
+    std::fs::write(repo.join("tracked.txt"), "base\n").expect("tracked");
+    fixture_git(&repo, &["add", "."]);
+    fixture_git_identity(&repo, &["commit", "-q", "-m", "base"]);
+    let linked = root.join("linked-feat");
+    fixture_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "feat",
+            linked.to_str().expect("utf8 linked path"),
+        ],
+    );
+    std::fs::write(linked.join("feat.txt"), "feat\n").expect("feat file");
+    fixture_git(&linked, &["add", "."]);
+    fixture_git_dated(&linked, &["commit", "-q", "-m", "feat work"], ACTIVITY_SECS);
+    // Pushed-proven: tracking ref equals the merged branch tip.
+    fixture_git(&repo, &["config", "branch.feat.remote", "origin"]);
+    fixture_git(&repo, &["config", "branch.feat.merge", "refs/heads/feat"]);
+    fixture_git(
+        &repo,
+        &[
+            "config",
+            "remote.origin.fetch",
+            "+refs/heads/*:refs/remotes/origin/*",
+        ],
+    );
+    let feat_tip = {
+        let out = sanitized_git_command(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["rev-parse", "feat"])
+            .output()
+            .expect("rev-parse feat");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    fixture_git(
+        &repo,
+        &["update-ref", "refs/remotes/origin/feat", &feat_tip],
+    );
+    fixture_git_identity(
+        &repo,
+        &["merge", "-q", "--no-ff", "feat", "-m", "merge feat"],
+    );
+    sweeper_testkit::set_last_write_time(
+        &admin_index_path(&repo),
+        sweeper_testkit::filetime_from_unix_secs(ACTIVITY_SECS),
+    )
+    .expect("pin index mtime");
+    (root, repo, linked)
+}
+
+/// Bounded assertion helper: no code equal to `code` is present.
+fn assert_code_absent(codes: &[String], code: &str) {
+    assert!(
+        !codes.iter().any(|candidate| candidate == code),
+        "unexpected code {code}: {codes:?}"
+    );
+}
+
+/// #215: pushed + proven-inactive Safe Merged is AUTOMATIC — the
+/// automatic-category trust allowance suffices, no pending local
+/// confirmation, and the tree + registration clean end to end.
+#[test]
+fn pushed_inactive_safe_merged_is_automatic_and_cleans() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (root, repo, linked) = dated_pushed_fixture(tmp.path());
+    let now = ACTIVITY_SECS + 31 * DAY_SECS;
+    let jobs = Arc::new(JobStore::new_in_memory());
+    allow_worktree_trust(&jobs);
+    let (service, job_id, item_id, version) =
+        scanned_single_item_plan_at(Arc::clone(&jobs), &root, tmp.path().join("journal"), now);
+    let (item, codes) = sole_report_item(&service, &job_id);
+    assert_eq!(item["category"], GIT_WORKTREE_CATEGORY);
+    assert_eq!(item["risk"], "Safe");
+    assert_code_present(&codes, "inactivity_proven");
+    assert_code_absent(&codes, "sensitive_confirmation");
+    let _decided = approve_only(ApproveOnly {
+        service: &service,
+        job_id: &job_id,
+        item_id: &item_id,
+        version,
+        key: "inactive-decide-1",
+    });
+    let execution = execute_once(&service, &jobs, &job_id, "inactive-exec-1");
+    assert_executed(&execution, "deleted", None);
+    assert_tree_removed(&linked);
+    assert_registration_gone(&repo);
+    assert_no_pending(&jobs);
+}
+
+/// #215: pushed but recently active Safe Merged stays SENSITIVE —
+/// automatic-category trust does not suffice; approval waits
+/// `pending_local_confirmation` with the determining code visible.
+#[test]
+fn pushed_recent_safe_merged_waits_for_local_confirmation() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_root, repo, linked) = dated_pushed_fixture(tmp.path());
+    let now = ACTIVITY_SECS + DAY_SECS;
+    let jobs = Arc::new(JobStore::new_in_memory());
+    allow_worktree_trust(&jobs);
+    let (service, job_id, item_id, version) =
+        scanned_single_item_plan_at(Arc::clone(&jobs), &_root, tmp.path().join("journal"), now);
+    let (item, codes) = sole_report_item(&service, &job_id);
+    assert_eq!(item["category"], GIT_WORKTREE_SENSITIVE_CATEGORY);
+    assert_code_present(&codes, "recently_active");
+    assert_code_present(&codes, "sensitive_confirmation");
+    let _decided = approve_only(ApproveOnly {
+        service: &service,
+        job_id: &job_id,
+        item_id: &item_id,
+        version,
+        key: "recent-decide-1",
+    });
+    let execution = execute_once(&service, &jobs, &job_id, "recent-exec-1");
+    assert_executed(&execution, "skipped", Some("pending_local_confirmation"));
+    assert_tree_file_exists(&linked, "feat.txt");
+    assert_pending_identity(&jobs, &repo, &linked);
+    assert_pending_branch_and_code(&jobs, "recently_active");
+}
+
+/// #215 boundary: a candidate built while proven inactive must
+/// still skip at its deletion boundary if activity evidence has
+/// since become recent (index touched) — zero deletions.
+#[test]
+fn activity_drift_after_candidate_build_skips_at_deletion_boundary() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_root, repo, linked) = dated_pushed_fixture(tmp.path());
+    let now = ACTIVITY_SECS + 31 * DAY_SECS;
+    let identity =
+        sweeper_core::remover::capture_file_identity(&linked).map(|identity| StoredFileIdentity {
+            volume_serial: identity.volume_serial,
+            file_index: identity.file_index,
+        });
+    // Automatic item exactly as #215 projection stores a
+    // pushed + proven-inactive record.
+    let item = StoredReportItem {
+        item_id: "wt-activity-boundary".to_string(),
+        category: GIT_WORKTREE_CATEGORY.to_string(),
+        label: "feat".to_string(),
+        risk: Risk::Safe,
+        size_bytes: 10,
+        reason_codes: vec![
+            "branch_merged_into_default".to_string(),
+            "inactivity_proven".to_string(),
+            "safe_merged".to_string(),
+        ],
+        eligible: true,
+        local_path: linked.to_string_lossy().into_owned(),
+        target_root: linked.to_string_lossy().into_owned(),
+        mtime_unix_secs: None,
+        file_identity: identity,
+        worktree_repository_path: Some(repo.to_string_lossy().into_owned()),
+        worktree_branch: Some("feat".to_string()),
+    };
+    let (candidate, admin) = build_worktree_candidate(&item, &SweeperSettings::default(), now)
+        .expect("proven inactive at build");
+    // Index touched after candidate build: activity is now recent.
+    sweeper_testkit::set_last_write_time(
+        &admin_index_path(&repo),
+        sweeper_testkit::filetime_from_unix_secs(now - DAY_SECS),
+    )
+    .expect("touch index");
+    let runner = production_clean_runner_with_journal(Some(tmp.path().join("journal")));
+    let params = ExecutePlanParams {
+        job_id: "job-activity-boundary",
+        pairing_id: Some("pairing-1"),
+        expected_plan_version: 1,
+        idempotency_key: "wt-activity-boundary-1",
+        now_unix_secs: now,
+        lock_deadline: None,
+        settings: SweeperSettings::default(),
+        settings_read_failed: false,
+        runner: &runner,
+        journal_base_dir: Some(tmp.path().join("journal")),
+        before_run_hook: None,
+    };
+    let mut admins = std::collections::HashMap::new();
+    admins.insert(item.item_id.clone(), admin);
+    let outcomes =
+        run_worktree_candidates(vec![candidate], &admins, &params).expect("boundary run");
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].1.status, ItemOutcomeStatus::Skipped);
+    assert_eq!(outcomes[0].1.reason.as_deref(), Some("worktree_changed"));
     assert_tree_file_exists(&linked, "feat.txt");
 }

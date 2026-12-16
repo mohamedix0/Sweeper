@@ -28,8 +28,8 @@ parallel cleanup path.
   (unique commits absent from the default branch — unmerged or
   unpushed) or `merge_evidence_incomplete` (the status pass proved
   clean, merge evidence could not be established); `Blocked` for
-  everything else. `Automatic` is currently unreachable (interim
-  posture, below) but its variant and machinery are retained.
+  everything else. `Automatic` requires BOTH proven pushed
+  evidence AND proven inactivity (below, #215).
 - **Attached Safe Merged carries fail-closed pushed evidence
   (#214).** Discovery resolves `<branch>@{upstream}` for attached
   `SafeMerged` records only (validated branch name, hardened
@@ -45,21 +45,61 @@ parallel cleanup path.
   `safe_merged_inactivity_unproven`), so pushed<->unpushed drift
   reclassifies and skips at execution. Detached `SafeMerged`
   mappings are unchanged (no upstream query without a branch).
-- **Interim posture: automatic cleanup for attached Safe Merged is
-  suspended (#214, owner decision 2026-12-15).** Spec #191 makes
-  Safe Merged automatic only after sufficient inactivity under
-  policy, but #196 emits no recency/activity signal and #194–#197
-  define no inactivity threshold, so inactivity cannot currently
-  be proven for any record. Attached `SafeMerged` therefore maps
-  to `SensitiveConfirmation` with `inactivity_unproven` (when
-  pushed-proven) until a follow-up issue lands recency evidence
-  and a policy threshold; that follow-up is tracked in a follow-up
-  issue. When it lands, `Automatic` will require BOTH proven
-  pushed evidence AND proven inactivity — neither alone suffices.
-  The automatic category, risk pairing, candidate/removal
-  machinery, and legacy `safe_merged` key handling stay intact
-  for that re-enable; in the interim they are unreachable from
-  fresh discovery and stale legacy approvals fail closed.
+- **Interim posture SUPERSEDED by #215: automatic cleanup for
+  attached Safe Merged is re-enabled for the proven subset
+  (#214 suspension lifted).** The #214 posture (every attached
+  `SafeMerged` sensitive as `inactivity_unproven` because
+  inactivity could not be proven) held until this follow-up
+  landed activity evidence and a policy threshold:
+  - **Signal.** Last activity is the later of (a) the HEAD
+    committer timestamp (`log -1 --format=%ct` on the validated
+    HEAD object id, hardened runner, never a fetch) and (b) the
+    worktree index file's mtime under its validated admin
+    registration (`<common-dir>/worktrees/<id>` with matching
+    `gitdir` back-pointer; the index must be a regular non-link
+    file). The maximum is conservative: committer time alone
+    misses checkout/index churn after the commit; index mtime
+    alone misses committed-but-untouched recency. No reflog
+    parsing (avoided: extra surface for no conservative gain).
+  - **Threshold/knob.** `worktree_inactivity_days` (days),
+    following the `stale_project_days`/`report_retention_days`
+    pattern exactly: core constants (default 30, bounded
+    1..=3650), sanitized on load with reset-to-default on
+    out-of-bounds, contract field with the same default, GUI row
+    in General settings. 30 days aligns with the existing
+    30-day stale/retention windows and is conservative for an
+    automation re-enable. Unlike tier toggles there is NO
+    disabling value: 0/below-minimum sanitizes to the default
+    (and the core evaluation treats 0 as unproven) — inactivity
+    is a safety proof, never "always proven".
+  - **Disposition/re-enable rule.** Attached `SafeMerged` is
+    `Automatic` IFF pushed evidence is proven (#214 taxonomy:
+    none of `unpushed_commits`/`upstream_unverified`) AND
+    activity evidence is COMPLETE and at least the threshold in
+    the past (`inactivity_proven`). Complete-but-recent —
+    including future-dated evidence (clock skew reads as
+    recent, never inactive) — is `SensitiveConfirmation` with
+    `recently_active`. Missing/incomplete evidence (either
+    signal unobservable, runner failure, unparsable timestamp,
+    index/admin identity failure) is `SensitiveConfirmation`
+    with `inactivity_unproven`. Overflow-safe checked math
+    fails closed. Detached/likely/unmerged/blocked mappings are
+    unchanged.
+  - **Keys.** Activity state is part of the exact revalidation
+    key via reason codes, exactly like pushed evidence
+    (`safe_merged_recently_active` / `safe_merged_inactivity_unproven`
+    sensitive keys; `inactivity_proven` yields the automatic
+    `safe_merged` key). No schema change: stored items derive
+    keys from codes alone. Fresh discovery at candidate build
+    and again at the deletion boundary recomputes the codes
+    against the execution-time settings threshold and injected
+    clock, so any activity drift (recent<->inactive) reclassifies
+    and skips with zero deletions.
+  - **Clock seam.** Discovery, disposition-key derivation, and
+    revalidation take "now" from injection (`GitInspectionConfig`
+    in core; the worker/scan clock and execution `now` in the
+    bridge) — core disposition logic never calls the wall clock,
+    and tests pin every timestamp (no sleeps).
 - **Blocked is never projected and never forced.** Dirty, locked,
   broken, prunable, main, bare, submodule-nested, and `Uncertain`
   records whose cleanliness was never proven
@@ -128,13 +168,16 @@ parallel cleanup path.
   evidence is only as fresh as the local remote-tracking refs —
   inspection never fetches (ADR 0006), so a stale tracking ref can
   prove only what local refs prove, never remote state.
-- Recency remains unproven: no recency evidence exists in #196
-  (no activity timestamp, no policy threshold in #194–#197), so
-  "recently active" is **not** claimed in this slice rather than
-  inventing a threshold; instead every attached Safe Merged
-  worktree stays sensitive (`inactivity_unproven` when
-  pushed-proven) until the follow-up recency issue lands. This
-  remains a recorded gap against spec #191 story 28.
+- Recency is now proven-or-sensitive (#215 supersedes the #214
+  interim posture above): a clean attached Safe Merged worktree
+  with proven inactivity past `worktree_inactivity_days` and
+  pushed evidence OK returns to `Automatic` (the #197 machinery,
+  unchanged); recently active worktrees are sensitive with
+  `recently_active`, and missing/incomplete activity evidence is
+  sensitive with `inactivity_unproven` — never automatic. This
+  closes the recorded gap against spec #191 story 28 for the
+  attached Safe Merged subset; detached Safe Merged remains
+  sensitive (no branch, no upstream query) by design.
 - Blocked records appear in the sensitive category summary's
   skipped count and reason codes (they have no category of their
   own) and remain fully detailed in the discovery view.

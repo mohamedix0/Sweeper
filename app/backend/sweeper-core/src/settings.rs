@@ -29,6 +29,18 @@ pub const DEFAULT_REPORT_RETENTION_DAYS: u32 = 30;
 pub const MIN_REPORT_RETENTION_DAYS: u32 = 1;
 /// Maximum allowed `report_retention_days` (~10 years).
 pub const MAX_REPORT_RETENTION_DAYS: u32 = 3650;
+/// Default `worktree_inactivity_days` (#215): a clean attached
+/// Safe Merged worktree is proven inactive only when its last
+/// activity is at least this many days in the past. Follows the
+/// `stale_project_days` analogue (30 days, bounded 1..=3650); a
+/// value of 0 is out of bounds and resets to the default, never
+/// "always inactive" — inactivity is a safety proof, so there is
+/// no disabling value.
+pub const DEFAULT_WORKTREE_INACTIVITY_DAYS: u32 = 30;
+/// Minimum allowed `worktree_inactivity_days`.
+pub const MIN_WORKTREE_INACTIVITY_DAYS: u32 = 1;
+/// Maximum allowed `worktree_inactivity_days` (~10 years).
+pub const MAX_WORKTREE_INACTIVITY_DAYS: u32 = 3650;
 
 /// Validated, safe-by-default settings model for scan/clean/analyzer behavior.
 ///
@@ -69,6 +81,13 @@ pub struct SweeperSettings {
     /// notifications or in-progress executions are never purged by age.
     #[serde(default = "default_report_retention_days")]
     pub report_retention_days: u32,
+    /// Inactivity threshold in days for attached Safe Merged Git
+    /// worktrees (#215): automatic cleanup requires proven
+    /// inactivity beyond this window (plus pushed evidence).
+    /// Bounded to `1..=3650`; untrusted out-of-bounds values
+    /// (including 0) are reset to 30.
+    #[serde(default = "default_worktree_inactivity_days")]
+    pub worktree_inactivity_days: u32,
     /// In-memory-only system-drive anchor root for the guaranteed
     /// Full-profile scan target (#193): the bridge sets it per job from its
     /// system-drive resolver seam; it is never persisted to or read from
@@ -87,6 +106,10 @@ fn default_report_retention_days() -> u32 {
     DEFAULT_REPORT_RETENTION_DAYS
 }
 
+fn default_worktree_inactivity_days() -> u32 {
+    DEFAULT_WORKTREE_INACTIVITY_DAYS
+}
+
 impl Default for SweeperSettings {
     fn default() -> Self {
         Self {
@@ -100,6 +123,7 @@ impl Default for SweeperSettings {
             git_worktree_roots: Vec::new(),
             stale_project_days: DEFAULT_STALE_PROJECT_DAYS,
             report_retention_days: DEFAULT_REPORT_RETENTION_DAYS,
+            worktree_inactivity_days: DEFAULT_WORKTREE_INACTIVITY_DAYS,
             system_drive_anchor_path: None,
         }
     }
@@ -279,6 +303,7 @@ fn validate_settings_value(value: &serde_json::Value) -> Result<(), String> {
     validate_bounded_field(obj, &MIN_AGE_FIELD_SPEC)?;
     validate_bounded_field(obj, &STALE_PROJECT_DAYS_FIELD_SPEC)?;
     validate_bounded_field(obj, &REPORT_RETENTION_DAYS_FIELD_SPEC)?;
+    validate_bounded_field(obj, &WORKTREE_INACTIVITY_DAYS_FIELD_SPEC)?;
     validate_path_list_field(obj, CUSTOM_PATH_SPEC)?;
     validate_path_list_field(obj, GIT_WORKTREE_ROOT_SPEC)
 }
@@ -310,6 +335,13 @@ const REPORT_RETENTION_DAYS_FIELD_SPEC: BoundedFieldSpec = BoundedFieldSpec {
     range: MIN_REPORT_RETENTION_DAYS as u64..=MAX_REPORT_RETENTION_DAYS as u64,
     invalid_message: "report_retention_days must be a positive integer",
     out_of_bounds_message: "report_retention_days is out of bounds",
+};
+
+const WORKTREE_INACTIVITY_DAYS_FIELD_SPEC: BoundedFieldSpec = BoundedFieldSpec {
+    keys: &["worktree_inactivity_days", "worktreeInactivityDays"],
+    range: MIN_WORKTREE_INACTIVITY_DAYS as u64..=MAX_WORKTREE_INACTIVITY_DAYS as u64,
+    invalid_message: "worktree_inactivity_days must be a positive integer",
+    out_of_bounds_message: "worktree_inactivity_days is out of bounds",
 };
 
 fn validate_bounded_field(
@@ -496,6 +528,18 @@ fn apply_numeric_fields(
             out_of_bounds_warning: "report_retention_days out of bounds; reset to default (30d)",
         },
         &mut settings.report_retention_days,
+    );
+    extract_u32_field(
+        &mut ctx,
+        U32FieldSpec {
+            keys: &["worktree_inactivity_days", "worktreeInactivityDays"],
+            min: MIN_WORKTREE_INACTIVITY_DAYS,
+            max: MAX_WORKTREE_INACTIVITY_DAYS,
+            default: DEFAULT_WORKTREE_INACTIVITY_DAYS,
+            invalid_name: "worktree_inactivity_days",
+            out_of_bounds_warning: "worktree_inactivity_days out of bounds; reset to default (30d)",
+        },
+        &mut settings.worktree_inactivity_days,
     );
 }
 
@@ -1024,37 +1068,64 @@ mod tests {
         );
     }
 
+    /// Shared case for the bounded day fields that follow the
+    /// `stale_project_days` pattern (default 30, bounds 1..=3650):
+    /// `{}` keeps the default silently, a valid value is kept
+    /// silently, and 0 / too-large / non-integer values reset to
+    /// the default with a warning naming the field. The camelCase
+    /// key must validate too.
+    fn assert_day_field_defaults_and_sanitizes(
+        snake_key: &str,
+        camel_key: &str,
+        valid_value: u32,
+        get: fn(&SweeperSettings) -> u32,
+    ) {
+        let loaded = SweeperSettings::parse_untrusted_json("{}");
+        assert_eq!(get(&loaded.settings), 30);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        let valid_json = format!("{{\"{snake_key}\":{valid_value}}}");
+        let loaded = SweeperSettings::parse_untrusted_json(&valid_json);
+        assert_eq!(get(&loaded.settings), valid_value);
+        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
+        for bad_value in ["0", "99999", "\"x\""] {
+            let bad = format!("{{\"{snake_key}\":{bad_value}}}");
+            let loaded = SweeperSettings::parse_untrusted_json(&bad);
+            assert_eq!(get(&loaded.settings), 30, "{bad}");
+            assert!(
+                loaded.warnings.iter().any(|w| w.contains(snake_key)),
+                "{bad} must warn: {:?}",
+                loaded.warnings
+            );
+        }
+        let bad_value = serde_json::json!({camel_key: 0});
+        assert!(
+            validate_settings_value(&bad_value).is_err(),
+            "camelCase key must validate too"
+        );
+    }
+
     /// #201: report/audit retention follows the `stale_project_days`
     /// pattern: default 30 days, valid values kept, out-of-bounds or
     /// non-integer values reset to the default with a warning.
     #[test]
     fn report_retention_days_defaults_and_sanitizes() {
-        let loaded = SweeperSettings::parse_untrusted_json("{}");
-        assert_eq!(loaded.settings.report_retention_days, 30);
-        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-        let loaded = SweeperSettings::parse_untrusted_json("{\"report_retention_days\":45}");
-        assert_eq!(loaded.settings.report_retention_days, 45);
-        assert!(loaded.warnings.is_empty(), "{:?}", loaded.warnings);
-        for bad in [
-            "{\"report_retention_days\":0}",
-            "{\"report_retention_days\":99999}",
-            "{\"report_retention_days\":\"x\"}",
-        ] {
-            let loaded = SweeperSettings::parse_untrusted_json(bad);
-            assert_eq!(loaded.settings.report_retention_days, 30, "{bad}");
-            assert!(
-                loaded
-                    .warnings
-                    .iter()
-                    .any(|w| w.contains("report_retention_days")),
-                "{bad} must warn: {:?}",
-                loaded.warnings
-            );
-        }
-        let bad_value = serde_json::json!({"reportRetentionDays": 0});
-        assert!(
-            validate_settings_value(&bad_value).is_err(),
-            "camelCase key must validate too"
+        assert_day_field_defaults_and_sanitizes(
+            "report_retention_days",
+            "reportRetentionDays",
+            45,
+            |s| s.report_retention_days,
+        );
+    }
+
+    /// #215: worktree inactivity follows the same pattern, and 0
+    /// resets to the default — it never means "always inactive".
+    #[test]
+    fn worktree_inactivity_days_defaults_and_sanitizes() {
+        assert_day_field_defaults_and_sanitizes(
+            "worktree_inactivity_days",
+            "worktreeInactivityDays",
+            7,
+            |s| s.worktree_inactivity_days,
         );
     }
 

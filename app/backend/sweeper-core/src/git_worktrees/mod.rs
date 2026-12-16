@@ -7,7 +7,12 @@
 //! out, or runs hooks/pagers/fsmonitor from a repository. Git reads are
 //! plumbing-style queries (`rev-parse`, `worktree list --porcelain`,
 //! `status --porcelain`, `merge-base --is-ancestor`, `cherry`) executed
-//! through the hardened runner in [`runner`].
+//! through the hardened runner in [`runner`]. Attached Safe Merged
+//! records additionally carry activity evidence (#215): the maximum
+//! of the HEAD committer timestamp (`log -1 --format=%ct` on the
+//! validated HEAD object id) and the worktree index file's mtime
+//! under its validated admin registration, evaluated against the
+//! injected clock and the `worktree_inactivity_days` threshold.
 //!
 //! ## Classification semantics (fail-closed)
 //!
@@ -93,9 +98,13 @@
 //!    observations (porcelain, pre-status, post-status) must agree
 //!    before status is combined with merge evidence. Attached
 //!    records additionally carry fail-closed pushed evidence (#214):
-//!    `unpushed_commits` (HEAD ahead of its resolved upstream),
+//!    `unpushed_commits` (HEAD ahead of its resolved upstream) or
 //!    `upstream_unverified` (no/gone upstream or any query
-//!    incompleteness), or `inactivity_unproven` (pushed-proven);
+//!    incompleteness); pushed-proven records instead carry activity
+//!    evidence (#215): `inactivity_proven` (complete evidence at
+//!    least the threshold in the past), `recently_active` (complete
+//!    evidence inside the threshold, or future-dated), or
+//!    `inactivity_unproven` (missing/incomplete evidence);
 //!    detached records carry `detached_head` only, unchanged.
 //! 9. `LikelyMerged` — clean and unlocked, not an ancestor, but `git cherry`
 //!    shows every unique commit is patch-equivalent (`-` lines) to a commit
@@ -106,17 +115,18 @@
 //!     dubious ownership, and any incomplete evidence. Fail-closed:
 //!     uncertainty is never rounded up to a safe classification.
 //!
-//! Cleanup disposition (#198, ADR 0011; #214 interim posture) maps
-//! each record to `SensitiveConfirmation` (clean, unlocked linked
-//! `LikelyMerged`, detached `SafeMerged`, attached `SafeMerged` —
-//! by pushed-evidence state: `unpushed_commits`,
-//! `upstream_unverified`, or pushed-proven `inactivity_unproven` —
-//! and `Uncertain` with `unmerged_commits` or
+//! Cleanup disposition (#198, ADR 0011; #214/#215) maps each record
+//! to `Automatic` (attached `SafeMerged` with BOTH pushed evidence
+//! proven AND inactivity proven: `inactivity_proven`), to
+//! `SensitiveConfirmation` (clean, unlocked linked `LikelyMerged`,
+//! detached `SafeMerged`, attached `SafeMerged` by evidence state:
+//! `unpushed_commits`, `upstream_unverified`, `recently_active`, or
+//! `inactivity_unproven`; and `Uncertain` with `unmerged_commits` or
 //! `merge_evidence_incomplete`, whose cleanliness was proven by the
-//! status pass) or `Blocked` (everything else, including `Uncertain`
-//! records whose cleanliness was never proven). `Automatic` is
-//! suspended for attached `SafeMerged` until inactivity can be
-//! proven; see [`worktree_disposition`].
+//! status pass), or `Blocked` (everything else, including
+//! `Uncertain` records whose cleanliness was never proven). Neither
+//! pushed evidence nor proven inactivity alone suffices for
+//! `Automatic`; see [`worktree_disposition`].
 //!
 //! Reported `size_bytes` is the checked-out working-tree content only:
 //! every `.git` entry (the shared object store for linked worktrees, the
@@ -153,11 +163,13 @@ pub mod cleanup;
 pub mod runner;
 
 pub use cleanup::{
-    revalidate_safe_merged_worktree, revalidate_worktree_cleanup, sensitive_key_from_codes,
-    worktree_classification_key, worktree_disposition, RevalidatedWorktree, WorktreeCleanupTarget,
+    activity_reason_code, revalidate_safe_merged_worktree, revalidate_worktree_cleanup,
+    sensitive_key_from_codes, worktree_activity_state, worktree_classification_key,
+    worktree_disposition, RevalidatedWorktree, WorktreeActivity, WorktreeCleanupTarget,
     WorktreeDisposition, LIKELY_MERGED_KEY, SAFE_MERGED_DETACHED_KEY,
-    SAFE_MERGED_INACTIVITY_UNPROVEN_KEY, SAFE_MERGED_KEY, SAFE_MERGED_UNPUSHED_KEY,
-    SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY, UNCERTAIN_MERGE_INCOMPLETE_KEY, UNCERTAIN_UNMERGED_KEY,
+    SAFE_MERGED_INACTIVITY_UNPROVEN_KEY, SAFE_MERGED_KEY, SAFE_MERGED_RECENTLY_ACTIVE_KEY,
+    SAFE_MERGED_UNPUSHED_KEY, SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY, UNCERTAIN_MERGE_INCOMPLETE_KEY,
+    UNCERTAIN_UNMERGED_KEY,
 };
 
 use std::path::PathBuf;
@@ -280,6 +292,15 @@ pub struct GitInspectionConfig {
     pub timeout: Duration,
     /// Maximum captured stdout/stderr bytes per invocation.
     pub max_output_bytes: usize,
+    /// Inactivity threshold in days for attached Safe Merged
+    /// worktrees (#215); mirrors the sanitized
+    /// `worktree_inactivity_days` settings knob. `0` never proves
+    /// inactivity (see `worktree_activity_state`).
+    pub worktree_inactivity_days: u32,
+    /// Injected "now" (unix seconds) for activity evaluation;
+    /// `None` resolves the wall clock once per discovery pass.
+    /// Tests always inject it — no test depends on wall-clock time.
+    pub activity_now_unix_secs: Option<u64>,
 }
 
 impl Default for GitInspectionConfig {
@@ -288,6 +309,8 @@ impl Default for GitInspectionConfig {
             git_executable: PathBuf::from("git"),
             timeout: Duration::from_secs(10),
             max_output_bytes: 1024 * 1024,
+            worktree_inactivity_days: crate::settings::DEFAULT_WORKTREE_INACTIVITY_DAYS,
+            activity_now_unix_secs: None,
         }
     }
 }

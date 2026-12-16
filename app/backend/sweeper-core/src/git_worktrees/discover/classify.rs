@@ -496,8 +496,14 @@ fn apply_merge_evidence(
                 // query exists without a branch.
                 base.reason_codes.push("detached_head".to_string());
             } else {
+                // #215: pushed-proven records carry activity
+                // evidence instead; unpushed/unverified stay
+                // sensitive on pushed evidence alone (both
+                // evidences are required for Automatic).
                 let code = match pushed_evidence(runner, ctx, entry, head) {
-                    PushedEvidence::Pushed => "inactivity_unproven",
+                    PushedEvidence::Pushed => {
+                        super::activity::attached_activity_code(runner, ctx, entry, head)
+                    }
                     PushedEvidence::Unpushed => "unpushed_commits",
                     PushedEvidence::Unverified => "upstream_unverified",
                 };

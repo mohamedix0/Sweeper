@@ -5,7 +5,8 @@
 //! environment (inherited `GIT_*` overrides, pagers, editors, and
 //! credential helpers cannot leak in), disables repository-controlled
 //! configuration influence (`core.fsmonitor`, `core.pager`, hooks,
-//! credential helpers, attributes files), neutralizes repository-defined
+//! credential helpers, attributes files, `log.showSignature`),
+//! neutralizes repository-defined
 //! `filter.<name>.clean`/`smudge`/`process` drivers before any `status`
 //! run (a tracked `.gitattributes` can otherwise select a program from
 //! local config that status would execute while hashing; enumeration
@@ -23,6 +24,8 @@
 //! ever issued (see `discover`), and promisor lazy fetching is disabled
 //! (`GIT_NO_LAZY_FETCH=1`) so partial-clone missing objects fail closed
 //! instead of fetching.
+
+mod activity;
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -65,6 +68,9 @@ pub struct GitRunner {
     executable: PathBuf,
     timeout: Duration,
     max_output_bytes: usize,
+    /// Resolved activity clock for this pass (#215; see
+    /// [`activity::ActivityClock`]).
+    activity: activity::ActivityClock,
 }
 
 impl GitRunner {
@@ -74,6 +80,10 @@ impl GitRunner {
             executable: config.git_executable.clone(),
             timeout: config.timeout,
             max_output_bytes: config.max_output_bytes.max(1),
+            activity: activity::ActivityClock::resolve(
+                config.activity_now_unix_secs,
+                config.worktree_inactivity_days,
+            ),
         }
     }
 
@@ -471,6 +481,8 @@ fn add_neutralized_config(cmd: &mut Command) {
         "core.attributesFile=NUL",
         "-c",
         "credential.helper=",
+        "-c",
+        "log.showSignature=false",
     ] {
         cmd.arg(cfg);
     }

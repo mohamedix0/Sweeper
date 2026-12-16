@@ -7,7 +7,7 @@ use std::path::Path;
 use super::support::*;
 use sweeper_core::git_worktrees::{
     worktree_classification_key, worktree_disposition, GitInspectionConfig, WorktreeClassification,
-    WorktreeDisposition, SAFE_MERGED_DETACHED_KEY, SAFE_MERGED_INACTIVITY_UNPROVEN_KEY,
+    WorktreeDisposition, SAFE_MERGED_DETACHED_KEY, SAFE_MERGED_RECENTLY_ACTIVE_KEY,
     SAFE_MERGED_UNPUSHED_KEY, SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
 };
 
@@ -402,7 +402,9 @@ impl UpstreamCase {
     /// Determining reason code and exact sensitive key for the case.
     fn expected(self) -> (&'static str, &'static str) {
         match self {
-            UpstreamCase::Pushed => ("inactivity_unproven", SAFE_MERGED_INACTIVITY_UNPROVEN_KEY),
+            // #215: pushed-proven but freshly committed/indexed in
+            // this fixture, so activity reads recently-active.
+            UpstreamCase::Pushed => ("recently_active", SAFE_MERGED_RECENTLY_ACTIVE_KEY),
             UpstreamCase::Unpushed => ("unpushed_commits", SAFE_MERGED_UNPUSHED_KEY),
             UpstreamCase::NoUpstream | UpstreamCase::GoneUpstream => {
                 ("upstream_unverified", SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY)
@@ -449,7 +451,8 @@ fn safe_merged_upstream_evidence_states() {
 
 /// One pushed-evidence case end to end: merged `feat` worktree under
 /// `case`'s upstream arrangement carries exactly its sensitive code
-/// and key (pushed is still sensitive: inactivity is unproven).
+/// and key (pushed is still sensitive here: the fixture commits are
+/// fresh, so activity is recently-active under #215).
 fn assert_upstream_case(case: UpstreamCase) {
     let tmp = tempfile::tempdir().expect("tempdir");
     let root = fixture_root(tmp.path(), "roots");

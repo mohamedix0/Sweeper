@@ -18,6 +18,7 @@ use sweeper_core::remover::{
     capture_file_identity, FileIdentity, GitWorktreeAdminRootInput, GitWorktreeRootInput,
     ValidatedItem,
 };
+use sweeper_core::settings::SweeperSettings;
 use sweeper_core::Risk;
 
 use super::decisions::{ItemExecutionResult, ItemOutcomeStatus};
@@ -31,13 +32,27 @@ fn has_item_code(item: &StoredReportItem, code: &str) -> bool {
     item.reason_codes.iter().any(|existing| existing == code)
 }
 
+/// Inspection config for revalidation (#215): the execution-time
+/// settings threshold and the injected execution clock, so fresh
+/// discovery classifies activity exactly as the scan-time pass did
+/// (a changed knob or clock can therefore only drift a stale item
+/// to a skip, never silently re-approve it).
+fn inspection_config(settings: &SweeperSettings, now_unix_secs: u64) -> GitInspectionConfig {
+    GitInspectionConfig {
+        worktree_inactivity_days: settings.worktree_inactivity_days,
+        activity_now_unix_secs: Some(now_unix_secs),
+        ..GitInspectionConfig::default()
+    }
+}
+
 /// The exact classification key this stored item must still carry at
 /// execution time, derived from its scan-time reason codes alone:
 /// sensitive items derive through the shared core mapping, automatic
-/// items (current and legacy #197 records) require the `safe_merged`
-/// evidence without a detached head. Since #214 fresh discovery
-/// never produces the automatic key, legacy automatic items fail
-/// closed at revalidation until the re-enable — intended.
+/// items (current #215 proven-inactive records and legacy #197
+/// records) require the `safe_merged` evidence without a detached
+/// head. Fresh discovery re-derives the same key from fresh
+/// evidence; legacy automatic items whose worktree is no longer
+/// proven inactive fail closed at revalidation — intended.
 /// Anything else fails closed.
 fn expected_worktree_key(item: &StoredReportItem) -> Result<&'static str, &'static str> {
     if has_item_code(item, SENSITIVE_CONFIRMATION_CODE) {
@@ -102,6 +117,8 @@ pub fn check_worktree_classification(item: &StoredReportItem) -> Result<(), &'st
 /// exactly like every other validated item.
 pub fn build_worktree_candidate(
     item: &StoredReportItem,
+    settings: &SweeperSettings,
+    now_unix_secs: u64,
 ) -> Result<(ValidatedItem, WorktreeAdminCleanup), &'static str> {
     let target = WorktreeCleanupTarget {
         repository_path: item
@@ -113,8 +130,11 @@ pub fn build_worktree_candidate(
         branch: item.worktree_branch.clone(),
     };
     let expected_key = expected_worktree_key(item)?;
-    let ready =
-        revalidate_worktree_cleanup(&target, expected_key, &GitInspectionConfig::default())?;
+    let ready = revalidate_worktree_cleanup(
+        &target,
+        expected_key,
+        &inspection_config(settings, now_unix_secs),
+    )?;
     let validated = ValidatedItem::from_git_worktree_root(GitWorktreeRootInput {
         id: item.item_id.clone(),
         path: item.local_path.clone(),
@@ -167,7 +187,7 @@ pub fn run_worktree_candidates(
         let ready = match revalidate_worktree_cleanup(
             &captured.target,
             captured.expected_key,
-            &GitInspectionConfig::default(),
+            &inspection_config(&params.settings, params.now_unix_secs),
         ) {
             Ok(ready) => ready,
             Err(code) => {

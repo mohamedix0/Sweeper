@@ -43,6 +43,10 @@ fn settings_dto_omitted_retention_defaults_to_thirty_not_zero() {
     }))
     .unwrap();
     assert_eq!(omitted.report_retention_days, 30);
+    assert_eq!(
+        omitted.worktree_inactivity_days, 30,
+        "omitted worktreeInactivityDays must default to 30 (#215)"
+    );
     // Explicit values pass through untouched for core validation (0 stays
     // 0 here and is sanitized, with a warning, by the settings layer).
     let explicit: SettingsDto = serde_json::from_value(serde_json::json!({

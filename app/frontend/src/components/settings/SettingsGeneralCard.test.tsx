@@ -14,6 +14,7 @@ const baseSettings: Settings = {
   customPaths: [],
   staleProjectDays: 30,
   reportRetentionDays: 30,
+  worktreeInactivityDays: 30,
 };
 
 function Harness() {
@@ -22,6 +23,7 @@ function Harness() {
     <>
       <SettingsGeneralCard draft={draft} setDraft={setDraft} />
       <output data-testid="retention-days">{String(draft.reportRetentionDays)}</output>
+      <output data-testid="inactivity-days">{String(draft.worktreeInactivityDays)}</output>
     </>
   );
 }
@@ -81,5 +83,28 @@ describe('SettingsGeneralCard retention input', () => {
     expect(draftValue()).toBe('3650');
     fireEvent.blur(input);
     expect(draftValue()).toBe('45');
+  });
+});
+
+describe('SettingsGeneralCard worktree inactivity input', () => {
+  it('keeps transient text local and publishes the normalized value on blur', () => {
+    render(<Harness />);
+    const input = screen.getByLabelText('Worktree inactivity days') as HTMLInputElement;
+    const draftValue = () => screen.getByTestId('inactivity-days').textContent;
+    expect(input.value).toBe('30');
+
+    fireEvent.change(input, { target: { value: '' } });
+    expect(input.value).toBe('');
+    expect(draftValue()).toBe('30');
+    fireEvent.change(input, { target: { value: '0' } });
+    // Raw 0 stays local while editing; it never reaches the draft.
+    expect(draftValue()).toBe('30');
+    fireEvent.blur(input);
+    // Blur clamps below-minimum to 1 — never an "always inactive" 0.
+    expect(draftValue()).toBe('1');
+
+    fireEvent.change(input, { target: { value: '99999' } });
+    fireEvent.blur(input);
+    expect(draftValue()).toBe('3650');
   });
 });

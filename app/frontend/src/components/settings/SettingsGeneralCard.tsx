@@ -92,6 +92,43 @@ function RetentionDaysRow(props: { draft: Settings; setDraft: (s: Settings) => v
   );
 }
 
+function WorktreeInactivityDaysRow(props: { draft: Settings; setDraft: (s: Settings) => void; inputsDisabled?: boolean }) {
+  const { draft, setDraft, inputsDisabled } = props;
+  // Same transient-edit pattern as RetentionDaysRow (#215): raw text
+  // stays component-local; the shared draft only ever receives the
+  // normalized value published on blur (truncated to the 1–3650
+  // range, or the 30 default). There is no 0/"disabled" value:
+  // inactivity is a safety proof, so a below-minimum entry can
+  // never make a worktree read as proven inactive.
+  const [editing, setEditing] = useState<string | null>(null);
+  const value = editing ?? String(draft.worktreeInactivityDays ?? 30);
+  const onChange = (raw: string) => {
+    setEditing(raw);
+  };
+  const onBlur = () => {
+    if (editing === null) return;
+    const parsed = Number(editing);
+    const committed =
+      editing.trim() !== '' && Number.isFinite(parsed)
+        ? Math.min(3650, Math.max(1, Math.trunc(parsed)))
+        : 30;
+    setDraft({ ...draft, worktreeInactivityDays: committed });
+    setEditing(null);
+  };
+  return (
+    <div className="settings-list-row">
+      <div className="settings-row-copy">
+        <h3><label htmlFor="worktree-inactivity-days">Worktree inactivity</label></h3>
+        <p>Merged Git worktrees inactive at least this long (and pushed) may clean automatically. Recent or unproven worktrees always ask first.</p>
+      </div>
+      <div className="settings-row-control numeric-control">
+        <input id="worktree-inactivity-days" className="compact-number" type="number" min={1} max={3650} value={value} onChange={(e) => onChange(e.target.value)} onBlur={onBlur} disabled={inputsDisabled} aria-label="Worktree inactivity days" />
+        <span className="unit-suffix">days</span>
+      </div>
+    </div>
+  );
+}
+
 function AppearanceRow(props: {
   theme?: Theme;
   onThemeChange?: (theme: Theme) => void;
@@ -138,6 +175,7 @@ export function SettingsGeneralCard(props: SettingsGeneralCardProps) {
         />
         <MinimumAgeRow draft={draft} setDraft={setDraft} inputsDisabled={inputsDisabled} />
         <RetentionDaysRow draft={draft} setDraft={setDraft} inputsDisabled={inputsDisabled} />
+        <WorktreeInactivityDaysRow draft={draft} setDraft={setDraft} inputsDisabled={inputsDisabled} />
         <AppearanceRow theme={theme} onThemeChange={onThemeChange} inputsDisabled={inputsDisabled} />
       </div>
     </section>
