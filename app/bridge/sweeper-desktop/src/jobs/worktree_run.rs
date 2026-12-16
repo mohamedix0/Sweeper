@@ -128,6 +128,7 @@ pub fn build_worktree_candidate(
             .ok_or("worktree_changed")?,
         worktree_path: item.local_path.clone(),
         branch: item.worktree_branch.clone(),
+        head_oid: item.worktree_head_oid.clone(),
     };
     let expected_key = expected_worktree_key(item)?;
     let ready = revalidate_worktree_cleanup(

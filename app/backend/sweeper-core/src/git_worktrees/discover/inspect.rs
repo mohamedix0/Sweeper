@@ -110,6 +110,7 @@ fn candidate_record(
         repository_path: display(candidate),
         worktree_path: display(candidate),
         branch: None,
+        head_oid: None,
         classification,
         reason_codes: vec![reason_code.to_string()],
         size_bytes: measured.bytes,

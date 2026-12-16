@@ -37,6 +37,7 @@ pub(super) fn classify_entry(
         repository_path: ctx.repository_path.to_string(),
         worktree_path: entry.path.clone(),
         branch: entry.branch.clone(),
+        head_oid: None,
         classification: WorktreeClassification::Uncertain,
         reason_codes: Vec::new(),
         size_bytes: 0,
@@ -436,6 +437,11 @@ fn classify_clean(check: CleanCheck<'_>, base: &mut WorktreeRecord) {
         base.reason_codes = vec!["head_evidence_inconsistent".to_string()];
         return;
     }
+    // #216: the three observations agree on one validated HEAD oid
+    // (lowercase 40/64-hex from the existing plumbing); capture it as
+    // the scan-time binding every clean classification (attached or
+    // detached) carries into its stored item / pending snapshot.
+    base.head_oid = check.entry.head.as_deref().and_then(valid_object_id);
     apply_merge_evidence(check.runner, check.ctx, check.entry, base);
 }
 

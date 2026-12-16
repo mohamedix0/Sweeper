@@ -160,7 +160,10 @@
 //! outright (incomplete measurement, never traversal through it).
 
 pub mod cleanup;
+mod head_binding;
 pub mod runner;
+
+pub use head_binding::HEAD_CHANGED_CODE;
 
 pub use cleanup::{
     activity_reason_code, revalidate_safe_merged_worktree, revalidate_worktree_cleanup,
@@ -241,6 +244,14 @@ pub struct WorktreeRecord {
     pub worktree_path: String,
     /// Short branch name (`refs/heads/<name>` stripped), when attached.
     pub branch: Option<String>,
+    /// Validated scan-time HEAD object id (#216): the hex-validated
+    /// (40/64-hex, lowercased, exactly as the porcelain/fresh-HEAD
+    /// plumbing produces) HEAD the three consistent observations
+    /// agreed on for a CLEAN linked record. `None` for every record
+    /// whose cleanliness was never proven (dirty/locked/main/bare/
+    /// prunable/broken/candidate failures). Sensitive approvals bind
+    /// to this value; execution skips `head_changed` on any drift.
+    pub head_oid: Option<String>,
     /// Classification from Git evidence (see module docs).
     pub classification: WorktreeClassification,
     /// Machine-readable reason codes explaining the classification.

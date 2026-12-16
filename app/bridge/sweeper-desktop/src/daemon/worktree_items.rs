@@ -185,6 +185,7 @@ fn worktree_item(record: &WorktreeRecord, disposition: WorktreeDisposition) -> S
         file_identity: capture_identity(&record.worktree_path),
         worktree_repository_path: Some(record.repository_path.clone()),
         worktree_branch: record.branch.clone(),
+        worktree_head_oid: record.head_oid.clone(),
     }
 }
 
@@ -285,6 +286,7 @@ mod tests {
             repository_path: "repo-path".to_string(),
             worktree_path: "wt-path".to_string(),
             branch: branch.map(str::to_string),
+            head_oid: None,
             classification,
             reason_codes: codes.iter().map(|code| code.to_string()).collect(),
             size_bytes: 42,
@@ -427,6 +429,41 @@ mod tests {
             "partial size must be marked: {:?}",
             report.items[0].reason_codes
         );
+    }
+
+    /// #216: the validated scan-time HEAD oid rides the stored item
+    /// for attached AND detached sensitive records alike; a record
+    /// without one (legacy/blocked shapes) stores `None`.
+    #[test]
+    fn projected_items_carry_scan_time_head_oid() {
+        let oid = "a".repeat(40);
+        let mut attached = record_with_codes(
+            WorktreeClassification::SafeMerged,
+            Some("feat"),
+            &["branch_merged_into_default", "upstream_unverified"],
+        );
+        attached.head_oid = Some(oid.clone());
+        let mut detached = record_with_codes(
+            WorktreeClassification::SafeMerged,
+            None,
+            &["branch_merged_into_default", "detached_head"],
+        );
+        detached.head_oid = Some("b".repeat(40));
+        let legacy = record(WorktreeClassification::LikelyMerged, Some("old"));
+        let discovery = WorktreeDiscovery {
+            worktrees: vec![attached, detached, legacy],
+            warnings: Vec::new(),
+        };
+        let report = completed_worktree_report(&discovery);
+        assert_eq!(
+            report.items[0].worktree_head_oid.as_deref(),
+            Some(oid.as_str())
+        );
+        assert_eq!(
+            report.items[1].worktree_head_oid.as_deref(),
+            Some("b".repeat(40).as_str())
+        );
+        assert_eq!(report.items[2].worktree_head_oid, None);
     }
 
     #[test]

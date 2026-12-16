@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use super::support::*;
 use sweeper_core::git_worktrees::{
     revalidate_safe_merged_worktree, revalidate_worktree_cleanup, GitInspectionConfig,
-    WorktreeCleanupTarget, LIKELY_MERGED_KEY, SAFE_MERGED_KEY, SAFE_MERGED_RECENTLY_ACTIVE_KEY,
-    SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
+    WorktreeCleanupTarget, LIKELY_MERGED_KEY, SAFE_MERGED_DETACHED_KEY, SAFE_MERGED_KEY,
+    SAFE_MERGED_RECENTLY_ACTIVE_KEY, SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
 };
 use sweeper_core::remover::{
     capture_file_identity, execute_clean, CleanOptions, GitWorktreeAdminRootInput,
@@ -65,7 +65,26 @@ fn target(repo: &Path, linked: &Path) -> WorktreeCleanupTarget {
         repository_path: repo.to_string_lossy().into_owned(),
         worktree_path: linked.to_string_lossy().into_owned(),
         branch: Some("feat".to_string()),
+        head_oid: Some(git(linked, &["rev-parse", "HEAD"])),
     }
+}
+
+/// Advance the linked `feat` HEAD by one commit, then merge it into
+/// `main` so the fresh record keeps the exact upstream-unverified
+/// sensitive key while its HEAD oid differs from scan time (#216).
+fn advance_feat_head_preserving_key(repo: &Path, linked: &Path) {
+    commit_file(
+        linked,
+        &CommitSpec {
+            name: "extra.txt",
+            content: "extra\n",
+            message: "extra work",
+        },
+    );
+    git_with_test_identity(
+        repo,
+        &["merge", "-q", "--no-ff", "feat", "-m", "merge extra"],
+    );
 }
 
 #[test]
@@ -431,4 +450,160 @@ fn tree_constructor_rejects_main_worktree_without_pointer_file() {
         err.is_err(),
         "main worktree (.git directory) is not a linked checkout"
     );
+}
+
+/// #216: HEAD advances after scan (classification key preserved by
+/// merging the new tip into main) — both revalidation passes skip
+/// `head_changed` with zero deletions in tree and admin metadata.
+#[test]
+fn head_advance_after_scan_skips_head_changed_both_passes() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (repo, linked) = merged_fixture(tmp.path(), MergeMode::Direct);
+    let scan_target = target(&repo, &linked);
+    let ready = revalidate_worktree_cleanup(
+        &scan_target,
+        SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
+        &GitInspectionConfig::default(),
+    )
+    .expect("unchanged HEAD revalidates at candidate build");
+    advance_feat_head_preserving_key(&repo, &linked);
+    let err = revalidate_worktree_cleanup(
+        &scan_target,
+        SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
+        &GitInspectionConfig::default(),
+    )
+    .expect_err("advanced HEAD must not revalidate at the deletion boundary");
+    assert_eq!(err, "head_changed");
+    assert!(linked.join("feat.txt").exists(), "tree untouched");
+    assert!(ready.admin_dir.exists(), "admin registration untouched");
+}
+
+/// Shared #216 precedence arrange: scan target captured, HEAD
+/// advanced (key preserved), then `mutation` applied; returns the
+/// revalidation error so each precedence test asserts one code.
+fn head_drift_error_after(mutation: &str) -> &'static str {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (repo, linked) = merged_fixture(tmp.path(), MergeMode::Direct);
+    let scan_target = target(&repo, &linked);
+    advance_feat_head_preserving_key(&repo, &linked);
+    match mutation {
+        "dirty" => std::fs::write(linked.join("untracked.txt"), "new\n").expect("dirty it"),
+        "locked" => {
+            git(
+                &repo,
+                &["worktree", "lock", linked.to_str().expect("utf8 linked")],
+            );
+        }
+        other => panic!("unknown mutation {other}"),
+    }
+    let err = revalidate_worktree_cleanup(
+        &scan_target,
+        SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
+        &GitInspectionConfig::default(),
+    )
+    .expect_err("drifted worktree must not revalidate");
+    assert!(linked.join("feat.txt").exists(), "nothing removed");
+    err
+}
+
+#[test]
+fn head_advance_then_dirty_keeps_dirty_precedence() {
+    if allow_git() {
+        assert_eq!(head_drift_error_after("dirty"), "worktree_dirty");
+    }
+}
+
+#[test]
+fn head_advance_then_locked_keeps_locked_precedence() {
+    if allow_git() {
+        assert_eq!(head_drift_error_after("locked"), "worktree_locked");
+    }
+}
+
+/// #216 detached path: a detached Safe Merged worktree binds its
+/// HEAD oid exactly like an attached one (`branch` stays `None`).
+#[test]
+fn detached_head_advance_skips_head_changed() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (repo, _feat_linked) = merged_fixture(tmp.path(), MergeMode::Direct);
+    let root = fixture_root(tmp.path(), "roots");
+    let detached = root.join("linked-detached");
+    git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            detached.to_str().expect("utf8 detached"),
+            "feat",
+        ],
+    );
+    let scan_target = WorktreeCleanupTarget {
+        repository_path: repo.to_string_lossy().into_owned(),
+        worktree_path: detached.to_string_lossy().into_owned(),
+        branch: None,
+        head_oid: Some(git(&detached, &["rev-parse", "HEAD"])),
+    };
+    revalidate_worktree_cleanup(
+        &scan_target,
+        SAFE_MERGED_DETACHED_KEY,
+        &GitInspectionConfig::default(),
+    )
+    .expect("unchanged detached HEAD revalidates");
+    commit_file(
+        &detached,
+        &CommitSpec {
+            name: "extra.txt",
+            content: "extra\n",
+            message: "detached extra",
+        },
+    );
+    let new_tip = git(&detached, &["rev-parse", "HEAD"]);
+    git_with_test_identity(
+        &repo,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            &new_tip,
+            "-m",
+            "merge detached extra",
+        ],
+    );
+    let err = revalidate_worktree_cleanup(
+        &scan_target,
+        SAFE_MERGED_DETACHED_KEY,
+        &GitInspectionConfig::default(),
+    )
+    .expect_err("advanced detached HEAD must not revalidate");
+    assert_eq!(err, "head_changed");
+    assert!(detached.join("feat.txt").exists(), "tree untouched");
+}
+
+/// #216 legacy rule: a sensitive approval persisted before the
+/// binding existed (no stored oid) fails closed — rescan rebinds.
+#[test]
+fn legacy_sensitive_without_head_oid_skips_head_changed() {
+    if !allow_git() {
+        return;
+    }
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (repo, linked) = merged_fixture(tmp.path(), MergeMode::Direct);
+    let mut legacy = target(&repo, &linked);
+    legacy.head_oid = None;
+    let err = revalidate_worktree_cleanup(
+        &legacy,
+        SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY,
+        &GitInspectionConfig::default(),
+    )
+    .expect_err("legacy sensitive item without an oid binding must not revalidate");
+    assert_eq!(err, "head_changed");
+    assert!(linked.join("feat.txt").exists(), "nothing removed");
 }

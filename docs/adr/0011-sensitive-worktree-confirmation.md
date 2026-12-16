@@ -138,13 +138,40 @@ parallel cleanup path.
   becoming safe — skips fail-closed (`worktree_changed`, or
   `worktree_dirty`/`worktree_locked` for those states) with zero
   deletions. Approvals never execute on stale evidence.
+- **Approvals bind to the scan-time HEAD oid (#216).** Discovery
+  captures the validated HEAD oid (40/64-hex, lowercased once by
+  the existing `valid_object_id` plumbing) for every clean linked
+  record — attached and detached alike — once the three HEAD
+  observations agree. It is carried on the stored report item
+  (`worktree_head_oid`, local store only) and snapshotted into the
+  pending notification and its contract DTO (`headOid`, GUI-local
+  only; the minimized agent report projection does not include
+  pending items and is unchanged). Revalidation at candidate build
+  AND again at the deletion boundary compares the fresh validated
+  oid against the stored one by exact equality, AFTER branch,
+  dirty/locked, and classification-key checks, so those codes keep
+  their precedence exactly. Drift with all prior bindings intact
+  skips `head_changed` with zero deletions in tree and admin
+  metadata; classification drift still skips `worktree_changed`
+  (or the dirty/locked code) as before. Mismatch disposition is
+  skip-and-rescan, the existing drift pattern: the approval is
+  never silently rebound to the new HEAD mid-execution, stored
+  pending snapshots are never mutated, and a fresh scan produces
+  a fresh item/pending snapshot bound to the new oid for a fresh
+  decision. Legacy sensitive items persisted before the binding
+  (no stored oid) fail closed `head_changed`; legacy automatic
+  (`safe_merged`) items keep their prior path, while new automatic
+  items carry and enforce the oid too. Activity/pushed evidence
+  (#214/#215) is unchanged: binding guarantees the executed HEAD
+  is the HEAD that evidence described.
 - **Pending decisions present their evidence and never expire into
   deletion.** A pending notification snapshots the worktree's
-  repository path, worktree path, branch, and determining reason
-  codes at creation; the GUI notification center presents all four
-  for each pending decision (local GUI surface only — paths never
-  cross to agent hosts, whose minimized report keeps showing the
-  label, category, risk, size, and reason codes). Audit of the
+  repository path, worktree path, branch, bound HEAD oid, and
+  determining reason codes at creation; the GUI notification
+  center presents all five for each pending decision (local GUI
+  surface only — paths never cross to agent hosts, whose
+  minimized report keeps showing the label, category, risk, size,
+  and reason codes). Audit of the
   store confirms no timer/expiry path touches pending items: the
   pending list is only ever appended to, and `created_at` is
   display data. Expiry can therefore never become implicit

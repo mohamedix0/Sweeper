@@ -1242,6 +1242,7 @@ mod tests {
             file_identity: stored_identity(spec.path),
             worktree_repository_path: None,
             worktree_branch: None,
+            worktree_head_oid: None,
         }
     }
 

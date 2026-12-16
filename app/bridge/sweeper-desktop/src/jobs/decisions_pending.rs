@@ -84,6 +84,12 @@ pub struct StoredPendingNotification {
     /// time (`None` for a detached HEAD). `None` for ordinary items.
     #[serde(default)]
     pub worktree_branch: Option<String>,
+    /// Linked-worktree items (#216): the validated scan-time HEAD
+    /// oid snapshotted at creation — the exact commit a local
+    /// approval binds to, shown in the notification center.
+    /// `None` for ordinary items and legacy records.
+    #[serde(default)]
+    pub worktree_head_oid: Option<String>,
     /// Determining scan-time reason codes snapshotted at creation
     /// (#198): for sensitive worktrees these carry the classifier
     /// evidence (e.g. `patch_equivalent_commits`, `unmerged_commits`,
@@ -183,6 +189,7 @@ fn make_pending_notification(
             .as_ref()
             .map(|_| item.local_path.clone()),
         worktree_branch: item.worktree_branch.clone(),
+        worktree_head_oid: item.worktree_head_oid.clone(),
         reason_codes: item.reason_codes.clone(),
     })
 }

@@ -116,6 +116,7 @@ fn find_exact_returns_exact_sub_worktree_not_sub_tests_substring_match() {
             repository_path: "repo".to_string(),
             worktree_path: worktree_path.to_string(),
             branch: Some(branch.to_string()),
+            head_oid: None,
             classification: WorktreeClassification::SubmoduleNested,
             reason_codes: Vec::new(),
             size_bytes: 0,

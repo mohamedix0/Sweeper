@@ -50,6 +50,7 @@ fn completed_file_job(store: &JobStore, now: u64) -> String {
                     file_identity: None,
                     worktree_repository_path: None,
                     worktree_branch: None,
+                    worktree_head_oid: None,
                 }],
             },
             progress: JobProgress::default(),

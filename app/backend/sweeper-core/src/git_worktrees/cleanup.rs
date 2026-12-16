@@ -12,11 +12,14 @@
 //! and for attached Safe Merged worktrees by evidence state —
 //! `safe_merged_unpushed` / `safe_merged_upstream_unverified` /
 //! `safe_merged_recently_active` /
-//! `safe_merged_inactivity_unproven`) with the same branch. Any
+//! `safe_merged_inactivity_unproven`) with the same branch and,
+//! since #216, the same validated scan-time HEAD oid. Any
 //! drift — dirty, locked, new commits, a replaced checkout, broken
 //! linkage, a change between sensitive states, pushed<->unpushed
-//! drift, or activity drift (recent<->inactive) — fails closed
-//! with a fixed skip code and nothing is removed.
+//! drift, activity drift (recent<->inactive), or HEAD-oid drift
+//! alone (`head_changed`, checked last so prior codes keep
+//! precedence) — fails closed with a fixed skip code and nothing
+//! is removed.
 //!
 //! The scoped Git metadata cleanup target is DERIVED, never taken
 //! from caller input as a path: the worktree's `.git` pointer file
@@ -36,6 +39,7 @@
 use std::path::{Path, PathBuf};
 
 use super::discover::metadata::{dot_git_gitdir, normalize_dots, read_bounded_text};
+use super::head_binding::check_head_binding;
 use super::runner::{GitOutput, GitRunner};
 use super::{
     discover_worktrees_in_roots, GitInspectionConfig, WorktreeClassification, WorktreeRecord,
@@ -283,6 +287,12 @@ pub struct WorktreeCleanupTarget {
     pub worktree_path: String,
     /// Branch observed at scan time (`None` for a detached HEAD).
     pub branch: Option<String>,
+    /// Scan-time validated HEAD oid the approval binds to (#216;
+    /// detached HEADs bind identically). `None` only on legacy
+    /// records persisted before the binding existed: sensitive keys
+    /// then fail closed (`head_changed`, rescan to rebind) while the
+    /// legacy automatic `safe_merged` key keeps its prior path.
+    pub head_oid: Option<String>,
 }
 
 /// A worktree that revalidated as still Safe Merged, with its scoped
@@ -366,11 +376,11 @@ fn fresh_keyed_record(
         WorktreeClassification::Dirty => return Err("worktree_dirty"),
         _ => {}
     }
-    if worktree_classification_key(record) == Some(expected_key) {
-        Ok(record.clone())
-    } else {
-        changed()
+    if worktree_classification_key(record) != Some(expected_key) {
+        return changed();
     }
+    check_head_binding(record, target, expected_key)?;
+    Ok(record.clone())
 }
 
 /// Whether `path` is an existing directory that is not itself a link.
@@ -598,6 +608,7 @@ fn norm_path(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::head_binding::HEAD_CHANGED_CODE;
     use super::*;
 
     fn record(
@@ -609,6 +620,7 @@ mod tests {
             repository_path: "repo".to_string(),
             worktree_path: "wt".to_string(),
             branch: branch.map(str::to_string),
+            head_oid: None,
             classification,
             reason_codes: reason_codes.iter().map(|code| code.to_string()).collect(),
             size_bytes: 1,
@@ -913,6 +925,58 @@ mod tests {
         assert_eq!(sensitive_key_from_codes(&rec.reason_codes), None);
         assert_eq!(worktree_classification_key(&rec), None);
         assert_eq!(worktree_disposition(&rec), WorktreeDisposition::Blocked);
+    }
+
+    /// HEAD binding (#216): exact match passes (stored value is
+    /// normalized once through the discovery plumbing), any drift,
+    /// an unparsable stored value, or a missing fresh oid skips
+    /// `head_changed`; a missing stored oid fails closed for
+    /// sensitive keys but keeps legacy automatic items eligible.
+    #[test]
+    fn head_binding_match_mismatch_and_legacy_rules() {
+        let oid_a = "a".repeat(40);
+        let oid_b = "b".repeat(40);
+        let mut fresh = record(
+            WorktreeClassification::SafeMerged,
+            Some("feat"),
+            &["branch_merged_into_default", "upstream_unverified"],
+        );
+        fresh.head_oid = Some(oid_a.clone());
+        let mut target = WorktreeCleanupTarget {
+            repository_path: "repo".to_string(),
+            worktree_path: "wt".to_string(),
+            branch: Some("feat".to_string()),
+            head_oid: Some(oid_a.to_uppercase()),
+        };
+        assert_eq!(
+            check_head_binding(&fresh, &target, SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY),
+            Ok(())
+        );
+        target.head_oid = Some(oid_b.clone());
+        assert_eq!(
+            check_head_binding(&fresh, &target, SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY),
+            Err(HEAD_CHANGED_CODE)
+        );
+        target.head_oid = Some("--upload-pack=x".to_string());
+        assert_eq!(
+            check_head_binding(&fresh, &target, SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY),
+            Err(HEAD_CHANGED_CODE)
+        );
+        target.head_oid = None;
+        assert_eq!(
+            check_head_binding(&fresh, &target, SAFE_MERGED_UPSTREAM_UNVERIFIED_KEY),
+            Err(HEAD_CHANGED_CODE)
+        );
+        assert_eq!(check_head_binding(&fresh, &target, SAFE_MERGED_KEY), Ok(()));
+        // A fresh record with no captured oid can never match a
+        // stored binding, sensitive or automatic alike.
+        let mut unbound = fresh.clone();
+        unbound.head_oid = None;
+        target.head_oid = Some(oid_a.clone());
+        assert_eq!(
+            check_head_binding(&unbound, &target, SAFE_MERGED_KEY),
+            Err(HEAD_CHANGED_CODE)
+        );
     }
 
     #[test]

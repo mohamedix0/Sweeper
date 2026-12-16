@@ -288,6 +288,7 @@ fn push_orphan_record(
         repository_path: repository_path.to_string(),
         worktree_path: target.to_string(),
         branch: None,
+        head_oid: None,
         classification: WorktreeClassification::Prunable,
         reason_codes: vec!["orphaned_admin_metadata".to_string()],
         size_bytes: 0,

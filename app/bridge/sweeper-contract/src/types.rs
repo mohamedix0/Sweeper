@@ -904,6 +904,11 @@ pub struct PendingNotificationDto {
     /// Linked-worktree items (#198): branch observed at scan time
     /// (`None` for a detached HEAD or an ordinary item).
     pub branch: Option<String>,
+    /// Linked-worktree items (#216): validated scan-time HEAD oid
+    /// (full 40/64-hex, lowercase) the approval binds to; shown
+    /// short-form in the GUI. `None` for ordinary items and legacy
+    /// records. Local GUI surface only.
+    pub head_oid: Option<String>,
     /// Determining scan-time reason codes snapshotted when the
     /// notification was created (#198): for sensitive worktrees,
     /// the classifier evidence the local user is confirming.

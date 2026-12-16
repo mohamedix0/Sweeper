@@ -37,6 +37,21 @@ fn fixture_git(dir: &Path, args: &[&str]) {
     );
 }
 
+/// Current HEAD oid of a fixture worktree (sanitized setup git).
+fn fixture_head_oid(dir: &Path) -> String {
+    let out = sanitized_git_command(dir)
+        .args(["-c", "core.autocrlf=false", "rev-parse", "HEAD"])
+        .output()
+        .expect("spawn rev-parse in fixture setup");
+    assert!(
+        out.status.success(),
+        "rev-parse failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 fn fixture_git_identity(dir: &Path, args: &[&str]) {
     let mut full: Vec<&str> = vec![
         "-c",
@@ -317,6 +332,28 @@ fn assert_registration_gone(repo: &Path) {
     assert_eq!(remaining, 0, "scoped admin registration removed");
 }
 
+/// Bounded assertion helper: a scoped admin registration remains.
+fn assert_registration_present(repo: &Path) {
+    let registrations = repo.join(".git").join("worktrees");
+    let remaining = std::fs::read_dir(&registrations)
+        .map(|entries| entries.count())
+        .unwrap_or(0);
+    assert!(remaining > 0, "scoped admin registration must remain");
+}
+
+/// Advance the linked `feat` HEAD by one commit and merge it into
+/// main, preserving the upstream-unverified sensitive key while
+/// the HEAD oid moves past the scan-time binding (#216).
+fn advance_feat_head(repo: &Path, linked: &Path) {
+    std::fs::write(linked.join("extra.txt"), "extra\n").expect("extra file");
+    fixture_git(linked, &["add", "."]);
+    fixture_git_identity(linked, &["commit", "-q", "-m", "extra work"]);
+    fixture_git_identity(
+        repo,
+        &["merge", "-q", "--no-ff", "feat", "-m", "merge extra"],
+    );
+}
+
 /// Bounded assertion helper: no pending notification awaits.
 fn assert_no_pending(jobs: &JobStore) {
     assert!(
@@ -433,6 +470,7 @@ fn dirty_after_candidate_build_skips_at_deletion_boundary() {
         file_identity: identity,
         worktree_repository_path: Some(repo.to_string_lossy().into_owned()),
         worktree_branch: Some("feat".to_string()),
+        worktree_head_oid: Some(fixture_head_oid(&linked)),
     };
     let (candidate, admin) =
         build_worktree_candidate(&item, &SweeperSettings::default(), 2000).expect("clean at build");
@@ -459,6 +497,102 @@ fn dirty_after_candidate_build_skips_at_deletion_boundary() {
     assert_eq!(outcomes[0].1.status, ItemOutcomeStatus::Skipped);
     assert_eq!(outcomes[0].1.reason.as_deref(), Some("worktree_dirty"));
     assert_tree_file_exists(&linked, "feat.txt");
+}
+
+/// #216 candidate-build pass: HEAD advances between scan and
+/// execution (key preserved by merging the new tip) — the locally
+/// approved sensitive item skips `head_changed`, the pending
+/// snapshot shows the bound scan-time oid, and nothing is removed.
+#[test]
+fn head_advance_after_scan_skips_head_changed_without_removing() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (root, repo, linked) = repo_fixture(tmp.path(), FixtureMode::SafeMerged);
+    let jobs = Arc::new(JobStore::new_in_memory());
+    let (service, job_id, item_id, version) =
+        scanned_single_item_plan(Arc::clone(&jobs), &root, tmp.path().join("journal"));
+    let scan_oid = fixture_head_oid(&linked);
+    let _decided = approve_only(ApproveOnly {
+        service: &service,
+        job_id: &job_id,
+        item_id: &item_id,
+        version,
+        key: "head-drift-decide-1",
+    });
+    let pending = jobs.list_pending_notifications().expect("pending list");
+    assert_eq!(pending.len(), 1, "exactly one pending notification");
+    assert_eq!(
+        pending[0].worktree_head_oid.as_deref(),
+        Some(scan_oid.as_str()),
+        "pending snapshot must carry the bound scan-time HEAD oid"
+    );
+    advance_feat_head(&repo, &linked);
+    approve_pending_locally(&jobs);
+    let execution = execute_once(&service, &jobs, &job_id, "head-drift-exec-1");
+    assert_executed(&execution, "skipped", Some("head_changed"));
+    assert_tree_file_exists(&linked, "feat.txt");
+    assert_registration_present(&repo);
+    fixture_git(&repo, &["rev-parse", "--verify", "refs/heads/feat"]);
+}
+
+/// #216 deletion-boundary pass: a candidate built against the
+/// bound HEAD must still skip `head_changed` (zero tree and admin
+/// deletions) when HEAD advances before its deletion boundary.
+#[test]
+fn head_advance_after_candidate_build_skips_at_deletion_boundary() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let (_root, repo, linked) = repo_fixture(tmp.path(), FixtureMode::SafeMerged);
+    let identity =
+        sweeper_core::remover::capture_file_identity(&linked).map(|identity| StoredFileIdentity {
+            volume_serial: identity.volume_serial,
+            file_index: identity.file_index,
+        });
+    let item = StoredReportItem {
+        item_id: "wt-head-boundary".to_string(),
+        category: GIT_WORKTREE_SENSITIVE_CATEGORY.to_string(),
+        label: "feat".to_string(),
+        risk: Risk::Caution,
+        size_bytes: 10,
+        reason_codes: vec![
+            "branch_merged_into_default".to_string(),
+            "safe_merged".to_string(),
+            "sensitive_confirmation".to_string(),
+            "upstream_unverified".to_string(),
+        ],
+        eligible: true,
+        local_path: linked.to_string_lossy().into_owned(),
+        target_root: linked.to_string_lossy().into_owned(),
+        mtime_unix_secs: None,
+        file_identity: identity,
+        worktree_repository_path: Some(repo.to_string_lossy().into_owned()),
+        worktree_branch: Some("feat".to_string()),
+        worktree_head_oid: Some(fixture_head_oid(&linked)),
+    };
+    let (candidate, admin) =
+        build_worktree_candidate(&item, &SweeperSettings::default(), 2000).expect("bound at build");
+    advance_feat_head(&repo, &linked);
+    let runner = production_clean_runner_with_journal(Some(tmp.path().join("journal")));
+    let params = ExecutePlanParams {
+        job_id: "job-head-boundary",
+        pairing_id: Some("pairing-1"),
+        expected_plan_version: 1,
+        idempotency_key: "wt-head-boundary-1",
+        now_unix_secs: 2000,
+        lock_deadline: None,
+        settings: SweeperSettings::default(),
+        settings_read_failed: false,
+        runner: &runner,
+        journal_base_dir: Some(tmp.path().join("journal")),
+        before_run_hook: None,
+    };
+    let mut admins = std::collections::HashMap::new();
+    admins.insert(item.item_id.clone(), admin);
+    let outcomes =
+        run_worktree_candidates(vec![candidate], &admins, &params).expect("boundary run");
+    assert_eq!(outcomes.len(), 1);
+    assert_eq!(outcomes[0].1.status, ItemOutcomeStatus::Skipped);
+    assert_eq!(outcomes[0].1.reason.as_deref(), Some("head_changed"));
+    assert_tree_file_exists(&linked, "feat.txt");
+    assert_registration_present(&repo);
 }
 
 /// Bundled inputs for one agent approval submission.
@@ -935,6 +1069,7 @@ fn activity_drift_after_candidate_build_skips_at_deletion_boundary() {
         file_identity: identity,
         worktree_repository_path: Some(repo.to_string_lossy().into_owned()),
         worktree_branch: Some("feat".to_string()),
+        worktree_head_oid: Some(fixture_head_oid(&linked)),
     };
     let (candidate, admin) = build_worktree_candidate(&item, &SweeperSettings::default(), now)
         .expect("proven inactive at build");

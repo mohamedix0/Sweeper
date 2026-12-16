@@ -20,6 +20,7 @@ function makePending(overrides: Partial<PendingNotification> = {}): PendingNotif
     repositoryPath: null,
     worktreePath: null,
     branch: null,
+    headOid: null,
     reasonCodes: [],
     ...overrides,
   };
@@ -104,6 +105,7 @@ describe('NotificationCenter', () => {
               repositoryPath: 'D:\\sandbox\\demo',
               worktreePath: 'D:\\sandbox\\demo-feat',
               branch: 'feat',
+              headOid: 'abcdef1234567890abcdef1234567890abcdef12',
               reasonCodes: ['patch_equivalent_commits', 'sensitive_confirmation'],
             }),
           ]),
@@ -114,6 +116,7 @@ describe('NotificationCenter', () => {
     expect(await screen.findByText(/Repository: D:\\sandbox\\demo/)).toBeTruthy();
     expect(screen.getByText(/Worktree: D:\\sandbox\\demo-feat/)).toBeTruthy();
     expect(screen.getByText(/Branch: feat/)).toBeTruthy();
+    expect(screen.getByText(/Head: abcdef123456/)).toBeTruthy();
     expect(screen.getByText(/Reasons: patch_equivalent_commits, sensitive_confirmation/)).toBeTruthy();
   });
 
